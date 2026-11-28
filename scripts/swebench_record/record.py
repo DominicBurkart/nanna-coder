@@ -11,6 +11,7 @@ sys.path.insert(0, str(HERE))
 
 import archive
 import ingest
+import preflight
 import wrapper
 
 DEFAULT_UPSTREAM = "http://localhost:11434"
@@ -37,6 +38,7 @@ def prepare(args):
             raise SystemExit(f"{path} is not a file")
     if (out / "config.json").exists():
         raise SystemExit(f"{out} is already prepared; choose a new directory")
+    preflight.check(real, args.model, args.preflight_timeout_secs)
     dirty = None
     commit = args.commit
     if args.source_dir:
@@ -108,6 +110,9 @@ def main(argv=None):
     make.add_argument("--root")
     make.add_argument("--upstream", default=DEFAULT_UPSTREAM)
     make.add_argument("--runner-timeout-secs", type=int)
+    make.add_argument(
+        "--preflight-timeout-secs", type=int, default=preflight.TIMEOUT_SECONDS
+    )
     make.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
     take = commands.add_parser("ingest")
     take.add_argument("--run", required=True)

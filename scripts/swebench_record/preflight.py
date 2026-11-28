@@ -1,0 +1,143 @@
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SENTINEL = "swebench-record preflight: this task prompt must reach the model"
+TIMEOUT_SECONDS = 600
+TAIL_CHARS = 2000
+REPLY = {
+    "model": "preflight",
+    "created_at": "1970-01-01T00:00:00Z",
+    "message": {"role": "assistant", "content": "done"},
+    "done": True,
+}
+
+
+class Capture:
+    def __init__(self):
+        self.body = None
+        self.seen = threading.Event()
+        capture = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                chat = self.path.endswith("/api/chat")
+                if chat and not capture.seen.is_set():
+                    capture.body = body
+                    capture.seen.set()
+                data = json.dumps(REPLY if chat else {}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = answer
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.handle_error = lambda *args: None
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *error):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def empty_repository(path):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    identity = ("-c", "user.name=preflight", "-c", "user.email=preflight@localhost")
+    for args in (
+        ("init", "--quiet"),
+        (*identity, "commit", "--quiet", "--allow-empty", "-m", "preflight"),
+    ):
+        subprocess.run(
+            ["git", "-C", str(path), *args], env=env, check=True, timeout=60
+        )
+
+
+def prompt_problem(body):
+    try:
+        messages = json.loads(body)["messages"]
+        for message in messages:
+            if message["role"] == "user" and SENTINEL in str(message.get("content")):
+                return None
+        roles = ", ".join(str(m["role"]) for m in messages) or "none"
+    except (ValueError, KeyError, TypeError):
+        return "its first model request could not be read"
+    return (
+        "no user message in its first model request contains the task prompt; "
+        f"roles sent: {roles}"
+    )
+
+
+def observe(real_bin, model, timeout, scratch, capture):
+    work = scratch / "work"
+    work.mkdir()
+    empty_repository(work)
+    argv = [
+        str(real_bin),
+        "agent",
+        "--prompt",
+        SENTINEL,
+        "--model",
+        model,
+        "--max-iterations",
+        "1",
+        "--work-dir",
+        str(work),
+        "--output-json",
+        str(scratch / "report.json"),
+        "--tools",
+        "--ollama-url",
+        capture.url,
+    ]
+    log = scratch / "output.log"
+    with open(log, "wb") as out:
+        child = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            env={**os.environ, "NANNA_NO_ENSURE_POD": "1"},
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + timeout
+            while not capture.seen.wait(0.05):
+                if child.poll() is not None or time.monotonic() > deadline:
+                    break
+            code = child.poll()
+        finally:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
+    if capture.seen.wait(0.2):
+        return prompt_problem(capture.body)
+    ended = f"exit code {code}" if code is not None else f"nothing in {timeout} s"
+    output = log.read_bytes().decode("utf-8", "replace")[-TAIL_CHARS:]
+    return f"it made no model request ({ended}):\n{output}"
+
+
+def check(real_bin, model, timeout=TIMEOUT_SECONDS):
+    with tempfile.TemporaryDirectory() as scratch, Capture() as capture:
+        problem = observe(real_bin, model, timeout, Path(scratch), capture)
+    if problem:
+        raise SystemExit(f"preflight refused {real_bin}: {problem}")

@@ -4,6 +4,13 @@ Records every model exchange of a nanna SWE-bench run, archives each attempt, an
 
 It changes nothing in nanna: it sits between `harness-score` and the `nanna` binary through `NANNA_HARNESS_BIN`, and between `nanna` and ollama through `--ollama-url`. It adds no timeout to model requests and does not limit turns.
 
+## Before a run
+
+- `prepare` first runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
+- `nanna` from `main` at `d04ead83` does not put the prompt in any request, so `prepare` refuses it. Fixing that is outside this directory and blocks the pilot.
+- `nanna`'s model client gives each request 300 s and the agent does not retry, so one slow turn ends the instance. Nothing here can lift a client-side limit. On hardware where turns can exceed 300 s this also blocks the pilot.
+- Pass `--timeout-secs` to `harness-score` explicitly: without it each instance gets 1800 s. Give `prepare` the same value as `--runner-timeout-secs`.
+
 ## Use
 
     cd scripts/swebench_record
