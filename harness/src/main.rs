@@ -506,6 +506,14 @@ fn run_to_completion<F: std::future::Future>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|arg| arg == harness::model_lifecycle::WATCHDOG_SUBCOMMAND)
+    {
+        let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+        return Ok(harness::model_lifecycle::watchdog_main(&args)?);
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     run_to_completion(runtime, run(), RUNTIME_SHUTDOWN_LIMIT)
 }
