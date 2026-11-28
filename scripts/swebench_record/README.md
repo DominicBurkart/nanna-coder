@@ -27,6 +27,8 @@ After each `harness-score` sitting, after `--finalize`, and after any separate s
 
 `--scorer-dir` is any directory holding `logs/run_evaluation/<run>/<model>/<instance>/`, such as one run directory of an external scoring script. `STATE_DIR/verify` is picked up automatically.
 
+Runs whose model directory is `gold`, and their `gold.*.json` summaries, are control runs: nothing is copied from them. Output for any other model is copied in full only when its patch equals an archived attempt's patch; otherwise only `report.json` is kept, because the patch and the scorer logs could hold gold content. The originals stay in the scorer directory. Nothing under `unlinked/` counts as an attempt or a result.
+
 Prepare a new shim for each new binary, dataset or setting. `--commit` and `--runner-timeout-secs` are recorded as declared; neither is checked.
 
 ## Layout
@@ -45,7 +47,7 @@ The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/
         patch.diff                  from the harness predictions (ingest)
         harness/state.json          harness-score state; later versions are state-2.json, ...
         scorer/<run>__<model>/      report.json, test_output.txt, run_instance.log, patch.diff
-      <instance_id>/unlinked/       harness or scorer output that matches no attempt
+      <instance_id>/unlinked/       harness output, or a scorer report, that matches no attempt
       harness/  scorer-summaries/
 
 Nothing is overwritten: a changed file gets a numbered sibling. An instance is identified when `--prompt` equals a dataset row's `problem_statement`, alone or followed by a blank line, `Hints:` and its `hints_text` (both forms that `harness-score` builds). Other prompts are filed under `unidentified-<hash>`, listed in the report and left out of its counts and clusters. If an attempt cannot be recorded before nanna starts, the shim exits 70 without running it.

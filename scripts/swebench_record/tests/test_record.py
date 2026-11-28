@@ -330,6 +330,39 @@ class Wrapper(TempCase):
             (self.scenario / IID / "unlinked" / "scorer" / "run1__model" / "report.json").is_file()
         )
 
+    def control(self, base, instance, model="gold"):
+        out = base / "logs" / "run_evaluation" / "gold" / model / instance
+        out.mkdir(parents=True)
+        for name in ("patch.diff", "run_instance.log", "test_output.txt"):
+            (out / name).write_text("diff --git a/x.py b/x.py\n+1\nGOLD-SENTINEL\n")
+        (out / "report.json").write_text(json.dumps({instance: {"resolved": True}}))
+        (base / f"{model}.gold.json").write_text(json.dumps({"resolved_ids": [instance]}))
+
+    def archived(self):
+        return {p.relative_to(self.scenario).as_posix(): p.read_bytes() for p in self.scenario.rglob("*") if p.is_file()}
+
+    def test_ingest_skips_gold_control_runs_entirely(self):
+        self.run_shim("ok")
+        self.ingest("--state-dir", self.state("state1"))
+        before = self.archived()
+        scored = self.root / "controls"
+        self.control(scored, IID)
+        self.control(scored, "repo__repo-7")
+        result = self.ingest("--scorer-dir", scored)
+        self.assertEqual(self.archived(), before)
+        self.assertFalse((self.scenario / "repo__repo-7").exists())
+        self.assertIn("control run gold__gold", result.stdout)
+
+    def test_unmatched_scorer_output_keeps_only_the_report(self):
+        self.run_shim("ok")
+        scored = self.root / "scored"
+        self.control(scored, "repo__repo-7", model="reference")
+        self.ingest("--scorer-dir", scored)
+        slot = self.scenario / "repo__repo-7" / "unlinked" / "scorer" / "gold__reference"
+        self.assertEqual([p.name for p in slot.iterdir()], ["report.json"])
+        for path, data in self.archived().items():
+            self.assertNotIn(b"GOLD-SENTINEL", data, path)
+
     def test_a_harness_failure_without_an_agent_run_is_kept_separately(self):
         self.run_shim("ok")
         state_dir = self.state("state2", wall=0, status="infra_failure", diff=False)

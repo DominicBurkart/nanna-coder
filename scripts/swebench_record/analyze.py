@@ -230,7 +230,7 @@ def instance_features(run, directory, gold):
         (p for p in directory.glob("attempt-*") if (p / "attempt.json").is_file()),
         key=lambda p: int(p.name.rsplit("-", 1)[1]),
     )
-    attempt = attempts[-1] if attempts else directory / "unlinked"
+    attempt = attempts[-1]
     state = latest_state(attempt)
     finish = load_json(attempt / "finish.json") or {}
     harness_reason = state.get("terminal_reason")
@@ -296,9 +296,18 @@ def collect(run, rows):
     return [
         instance_features(run, d, gold.get(d.name, {}))
         for d in sorted(run.iterdir())
-        if d.is_dir()
-        and (any(d.glob("attempt-*/attempt.json")) or (d / "unlinked").is_dir())
+        if d.is_dir() and any(d.glob("attempt-*/attempt.json"))
     ]
+
+
+def without_attempt(run):
+    found = {}
+    for directory in sorted(Path(run).iterdir()):
+        state = latest_state(directory / "unlinked")
+        if state and not any(directory.glob("attempt-*/attempt.json")):
+            reason = state.get("terminal_reason") or state.get("status")
+            found[directory.name] = f"{reason}: {state.get('error')}"[:EXCERPT_CHARS]
+    return found
 
 
 def signature(features):
@@ -441,6 +450,9 @@ def render(found, run, missing):
     if unidentified:
         lines += ["", "## Unidentified attempts", ""]
         lines += [f"- {f['instance_id']}: `{f['transcript']}`" for f in unidentified]
+    if failed := without_attempt(run):
+        lines += ["", "## Harness state without an agent attempt", ""]
+        lines += fenced([f"- {name}: {reason}" for name, reason in failed.items()])
     if missing:
         lines += ["", "## Never attempted", ""]
         lines += [f"- {instance}" for instance in missing]

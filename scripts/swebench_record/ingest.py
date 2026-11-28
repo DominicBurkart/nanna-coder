@@ -4,6 +4,8 @@ from pathlib import Path
 import archive
 
 SCORER_FILES = ("report.json", "test_output.txt", "run_instance.log", "patch.diff")
+UNMATCHED_FILES = ("report.json",)
+CONTROL_MODEL = "gold"
 SLACK_SECONDS = 5
 
 
@@ -112,6 +114,11 @@ def ingest_scorer_dir(run, scorer_dir, notes):
             if not source.is_dir() or source.is_symlink():
                 continue
             run_id, model, instance = source.relative_to(logs).parts
+            if model == CONTROL_MODEL:
+                notes.append(
+                    f"{instance}: skipped control run {run_id}__{model}; nothing copied"
+                )
+                continue
             try:
                 slot = archive.component(f"{run_id}__{model}")
                 instance_dir = run / archive.component(instance)
@@ -125,13 +132,18 @@ def ingest_scorer_dir(run, scorer_dir, notes):
                 else None
             )
             if not attempt:
-                notes.append(f"{instance}: scorer run {slot} matches no archived patch")
+                notes.append(
+                    f"{instance}: scorer run {slot} matches no archived patch; "
+                    "only its report was kept"
+                )
             target = (attempt or instance_dir / "unlinked") / "scorer" / slot
-            for name in SCORER_FILES:
+            for name in SCORER_FILES if attempt else UNMATCHED_FILES:
                 if regular(source / name):
                     archive.write_new(target, name, (source / name).read_bytes())
     for summary in sorted(scorer_dir.rglob("*.json")):
         if "logs" in summary.relative_to(scorer_dir).parts or not regular(summary):
+            continue
+        if summary.name.startswith(f"{CONTROL_MODEL}."):
             continue
         value = load_json(summary)
         if isinstance(value, dict) and "resolved_ids" in value:

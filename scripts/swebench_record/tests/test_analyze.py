@@ -292,6 +292,23 @@ class Report(RunCase):
         clusters = json.loads((out / "clusters.json").read_text())
         self.assertEqual(sum(c["size"] for c in clusters), 4)
 
+    def test_unlinked_output_is_never_an_attempt(self):
+        self.build()
+        unlinked = self.run_dir / "z__z-9" / "unlinked"
+        (unlinked / "scorer" / "r__m").mkdir(parents=True)
+        (unlinked / "scorer" / "r__m" / "report.json").write_text(json.dumps({"z__z-9": report(True, 1, 0)}))
+        (unlinked / "harness").mkdir()
+        (unlinked / "harness" / "state.json").write_text(
+            json.dumps({"status": "materialize_error", "error": "clone failed"})
+        )
+        out = self.root / "out"
+        self.assertEqual(self.analyze(out).returncode, 0)
+        text = (out / "report.md").read_text()
+        for line in ("attempted: 5\n", "resolved: 1\n", "never attempted: 1\n"):
+            self.assertIn(line, text)
+        self.assertIn("## Harness state without an agent attempt\n\n~~~text\n- z__z-9: materialize_error", text)
+        self.assertEqual(len((out / "features.jsonl").read_text().splitlines()), 5)
+
     def test_output_is_deterministic(self):
         self.build()
         self.analyze(self.root / "a")
