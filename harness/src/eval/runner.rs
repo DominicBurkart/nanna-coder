@@ -34,6 +34,7 @@ use crate::eval::swebench_verify::{
 use crate::tools::create_tool_registry_in_checkout;
 use model::config::OllamaConfig;
 use model::ollama::OllamaProvider;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,6 +43,34 @@ use tracing::{info, warn};
 
 const SWEBENCH_TAG: &str = "swebench-verified";
 const DEFAULT_SWEBENCH_DATASET_REL: &str = "datasets/swebench-verified-sample.jsonl";
+const AGENT_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSL_CERT_FILE",
+    "NIX_SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "PATHEXT",
+    "COMSPEC",
+    "NANNA_CONFIG_DIR",
+    "NANNA_POD_CONFIG",
+    "NANNA_AGENT_SESSION",
+    "container",
+];
 
 /// Errors that can occur when running an eval case.
 #[derive(Debug, Error)]
@@ -463,7 +492,9 @@ async fn run_agent_subprocess(
     let max_iter = config.max_iterations.to_string();
 
     let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("agent")
+    cmd.env_clear()
+        .envs(agent_environment(std::env::vars_os()))
+        .arg("agent")
         .arg("--prompt")
         .arg(&eval_case.task.prompt)
         .arg("--model")
@@ -526,6 +557,25 @@ async fn run_agent_subprocess(
     let report = AgentRunReport::read_from_path(&report_path)
         .map_err(|e| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e.to_string()))?;
     Ok(Ok(AgentOutcome::Subprocess(report)))
+}
+
+fn agent_environment(
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    parent
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                AGENT_ENV_ALLOWLIST.iter().any(|allowed| {
+                    if cfg!(windows) {
+                        allowed.eq_ignore_ascii_case(key)
+                    } else {
+                        *allowed == key
+                    }
+                })
+            })
+        })
+        .collect()
 }
 
 fn locate_nanna_binary() -> Result<PathBuf, EvalRunnerError> {
@@ -1579,6 +1629,71 @@ echo "this is not json" > "$out"
         .await;
 
         assert!(matches!(result.unwrap_err(), EvalRunnerError::Timeout(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn run_agent_subprocess_withholds_unlisted_environment_variables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seen = dir.path().join("seen-env");
+        let args = dir.path().join("seen-args");
+        let script = format!(
+            "#!/usr/bin/env bash\nenv > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            seen.display(),
+            args.display()
+        );
+        let bin = write_fake_nanna(dir.path(), &script);
+        let case = make_swebench_case("swebench-fake-env");
+        let config = EvalRunnerConfig::default();
+
+        std::env::set_var("NANNA_DRIVER_TEST_SECRET", "must-not-leak");
+        let _ = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+        std::env::remove_var("NANNA_DRIVER_TEST_SECRET");
+
+        let seen = std::fs::read_to_string(seen).unwrap();
+        assert!(!seen.contains("must-not-leak"), "secret reached the agent");
+        assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(!args.lines().any(|a| a == "--no-ensure-pod"));
+    }
+
+    #[test]
+    fn agent_environment_keeps_only_allowlisted_variables() {
+        let parent = [
+            "PATH",
+            "HOME",
+            "container",
+            "NANNA_POD_CONFIG",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "HTTPS_PROXY",
+            "NANNA_NO_ENSURE_POD",
+            "GIT_DIR",
+        ]
+        .map(|k| (OsString::from(k), OsString::from("v")));
+        let kept: Vec<OsString> = agent_environment(parent)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kept, ["PATH", "HOME", "container", "NANNA_POD_CONFIG"]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn agent_environment_never_passes_a_credential_like_name(
+            prefix in "[A-Z_]{0,12}",
+            suffix in "(TOKEN|SECRET|PASSWORD|API_KEY)",
+        ) {
+            let name = OsString::from(format!("{prefix}{suffix}"));
+            proptest::prop_assert!(agent_environment([(name, OsString::from("v"))]).is_empty());
+        }
     }
 
     fn scrubbed_git() -> std::process::Command {
