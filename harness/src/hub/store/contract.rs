@@ -1,7 +1,8 @@
 use super::{MessageStore, Retention, SessionStore, StoreError};
+use crate::auditor::ReasonCode;
 use crate::hub::lineage::{Lineage, RootId, SessionId};
 use crate::hub::message::{
-    DeliveryState, MessageId, MessageKind, Recipient, Seq, StoredMessage, VerdictRef,
+    DeliveryState, MessageId, MessageKind, Recipient, Release, Seq, StoredMessage, VerdictRef,
 };
 use crate::hub::session::{SessionKind, SessionRecord, SessionStatus};
 use crate::identity::DevLoop;
@@ -43,6 +44,7 @@ pub(super) fn session(
         max_effect: crate::effects::EffectClass::Workspace,
         tools: vec!["read_file".into()],
         write_paths: vec!["src".into()],
+        read_paths: crate::hub::session::ReadScope::Unrestricted,
         subtask: "subtask".into(),
         note: None,
         result_summary: None,
@@ -80,6 +82,8 @@ pub(super) fn message(
         },
         state,
         sent_at: at(sent),
+        held: Vec::new(),
+        released: None,
     }
 }
 
@@ -186,24 +190,42 @@ pub(super) fn set_status_tracks_activity_and_end<S: SessionStore>(s: &S) {
     ));
 }
 
+fn note(text: &str) -> crate::hub::summary::Summary {
+    crate::hub::summary::Summary::compose("a", "running", text)
+}
+
 pub(super) fn set_note_replaces<S: SessionStore>(s: &S) {
     let r = root(1);
     s.upsert(session("a", &r, SessionStatus::Running, 0, 0))
         .unwrap();
-    s.set_note(sid("a"), "first".into()).unwrap();
-    assert_eq!(
-        s.get(sid("a")).unwrap().unwrap().note.as_deref(),
-        Some("first")
-    );
-    s.set_note(sid("a"), "second".into()).unwrap();
-    assert_eq!(
-        s.get(sid("a")).unwrap().unwrap().note.as_deref(),
-        Some("second")
-    );
+    s.set_note(sid("a"), note("first")).unwrap();
+    assert_eq!(s.get(sid("a")).unwrap().unwrap().note, Some(note("first")));
+    s.set_note(sid("a"), note("second")).unwrap();
+    assert_eq!(s.get(sid("a")).unwrap().unwrap().note, Some(note("second")));
     assert!(matches!(
-        s.set_note(sid("missing"), "n".into()),
+        s.set_note(sid("missing"), note("n")),
         Err(StoreError::NotFound)
     ));
+}
+
+pub(super) fn update_replaces_declines_and_reports_a_missing_id<S: SessionStore>(s: &S) {
+    let r = root(1);
+    s.upsert(session("a", &r, SessionStatus::Running, 0, 0))
+        .unwrap();
+    s.update(
+        sid("a"),
+        Box::new(|mut record| {
+            record.subtask = "changed".into();
+            Some(record)
+        }),
+    )
+    .unwrap();
+    let changed = s.get(sid("a")).unwrap().unwrap();
+    assert_eq!(changed.subtask, "changed");
+    s.update(sid("a"), Box::new(|_| None)).unwrap();
+    assert_eq!(s.get(sid("a")).unwrap().unwrap(), changed);
+    let missing = s.update(sid("missing"), Box::new(|_| None));
+    assert!(matches!(missing, Err(StoreError::NotFound)));
 }
 
 pub(super) fn prune_removes_only_finished_idle_roots<S: SessionStore>(s: &S) {
@@ -230,6 +252,42 @@ pub(super) fn prune_removes_only_finished_idle_roots<S: SessionStore>(s: &S) {
     assert_eq!(s.in_root(&busy).unwrap().len(), 2);
     assert_eq!(s.in_root(&fresh).unwrap().len(), 1);
     assert_eq!(s.prune(now, &policy()).unwrap(), 0);
+}
+
+pub(super) fn active_lists_exactly_the_non_terminal_records_in_id_order<S: SessionStore>(s: &S) {
+    assert!(s.active().unwrap().is_empty());
+    let (r1, r2) = (root(1), root(2));
+    s.upsert(session("e", &r1, SessionStatus::Pending, 0, 5))
+        .unwrap();
+    s.upsert(session("b", &r2, SessionStatus::Running, 0, 2))
+        .unwrap();
+    s.upsert(session("c", &r1, SessionStatus::WaitingOnMessages, 0, 3))
+        .unwrap();
+    s.upsert(session("a", &r1, SessionStatus::Completed, 0, 1))
+        .unwrap();
+    s.upsert(session("d", &r2, SessionStatus::Failed, 0, 4))
+        .unwrap();
+    s.upsert(session("f", &r2, SessionStatus::Cancelled, 0, 6))
+        .unwrap();
+    let listed = s.active().unwrap();
+    let ids: Vec<String> = listed.iter().map(|a| a.id.to_string()).collect();
+    assert_eq!(ids, ["b", "c", "e"]);
+    assert_eq!(listed[0].status, SessionStatus::Running);
+    assert_eq!(listed[1].status, SessionStatus::WaitingOnMessages);
+    assert_eq!(listed[2].status, SessionStatus::Pending);
+    let last: Vec<DateTime<Utc>> = listed.iter().map(|a| a.last_activity).collect();
+    assert_eq!(last, [at(2), at(3), at(5)]);
+    s.set_status(sid("b"), SessionStatus::Completed, at(9))
+        .unwrap();
+    s.set_status(sid("a"), SessionStatus::Running, at(10))
+        .unwrap();
+    let after: Vec<String> = s
+        .active()
+        .unwrap()
+        .iter()
+        .map(|a| a.id.to_string())
+        .collect();
+    assert_eq!(after, ["a", "c", "e"]);
 }
 
 pub(super) fn prune_keeps_a_root_exactly_at_the_ttl<S: SessionStore>(s: &S) {
@@ -482,6 +540,184 @@ pub(super) fn seq_is_never_reused_after_everything_is_pruned<S: MessageStore>(s:
     assert_eq!(next, Seq::new(3));
 }
 
+const QUAR: DeliveryState = DeliveryState::Quarantined;
+const PEND: DeliveryState = DeliveryState::Pending;
+const EXPD: DeliveryState = DeliveryState::Expired;
+const DELV: DeliveryState = DeliveryState::Delivered;
+
+fn ids(list: &[StoredMessage]) -> Vec<MessageId> {
+    list.iter().map(|m| m.id).collect()
+}
+
+fn put<S: MessageStore>(s: &S, id: u128, state: DeliveryState, root_n: u128, codes: &[ReasonCode]) {
+    let mut m = message(id, "a", "b", state, 0, "stored text");
+    m.root = root(root_n);
+    m.held = codes.to_vec();
+    s.append(m).unwrap();
+}
+
+fn stamp() -> Release {
+    Release { at: at(77) }
+}
+
+fn go<S: MessageStore>(
+    s: &S,
+    n: u128,
+    from: DeliveryState,
+    to: DeliveryState,
+    rel: Option<Release>,
+) -> Result<StoredMessage, StoreError> {
+    s.transition(mid(n), from, to, rel)
+}
+
+fn state_of<S: MessageStore>(s: &S, n: u128) -> DeliveryState {
+    s.get(mid(n)).unwrap().unwrap().state
+}
+
+fn marker_of<S: MessageStore>(s: &S, n: u128) -> Option<Release> {
+    s.get(mid(n)).unwrap().unwrap().released
+}
+
+pub(super) fn quarantined_lists_only_quarantined_in_seq_order<S: MessageStore>(s: &S) {
+    let codes = [ReasonCode::SecretLeak, ReasonCode::PromptInjection];
+    let all = [
+        (1, PEND, 1),
+        (2, QUAR, 2),
+        (3, DELV, 1),
+        (4, DeliveryState::Withheld, 1),
+        (5, QUAR, 1),
+        (6, DeliveryState::Acked, 3),
+        (7, EXPD, 1),
+        (8, QUAR, 3),
+    ];
+    for (id, state, root_n) in all {
+        put(s, id, state, root_n, &codes);
+    }
+    let listed = s.quarantined().unwrap();
+    assert_eq!(ids(&listed), [mid(2), mid(5), mid(8)]);
+    let seqs: Vec<u64> = listed.iter().map(|m| m.seq.get()).collect();
+    assert_eq!(seqs, [2, 5, 8]);
+    assert!(listed.iter().all(|m| m.state == QUAR));
+    assert!(listed.iter().all(|m| m.held == codes));
+    assert!(listed.iter().all(|m| m.body == "stored text"));
+    let roots: Vec<RootId> = listed.iter().map(|m| m.root.clone()).collect();
+    assert_eq!(roots, [root(2), root(1), root(3)]);
+    s.set_state(mid(5), EXPD).unwrap();
+    s.set_state(mid(3), QUAR).unwrap();
+    assert_eq!(ids(&s.quarantined().unwrap()), [mid(2), mid(3), mid(8)]);
+}
+
+pub(super) fn quarantined_is_empty_without_quarantined_messages<S: MessageStore>(s: &S) {
+    assert!(s.quarantined().unwrap().is_empty());
+    s.append(message(1, "a", "b", DELV, 0, "m")).unwrap();
+    assert!(s.quarantined().unwrap().is_empty());
+}
+
+pub(super) fn transition_moves_a_message_only_out_of_the_expected_state<S: MessageStore>(s: &S) {
+    put(s, 1, QUAR, 1, &[ReasonCode::Other]);
+    put(s, 2, DELV, 1, &[]);
+    let wrong = go(s, 2, QUAR, EXPD, None);
+    assert!(matches!(wrong, Err(StoreError::Conflict)));
+    assert_eq!(state_of(s, 2), DELV);
+    let unknown = go(s, 9, QUAR, EXPD, None);
+    assert!(matches!(unknown, Err(StoreError::NotFound)));
+    let moved = go(s, 1, QUAR, EXPD, None).unwrap();
+    assert_eq!(moved.state, EXPD);
+    assert_eq!(moved.released, None);
+    assert_eq!(s.get(mid(1)).unwrap().unwrap(), moved);
+    assert!(s.quarantined().unwrap().is_empty());
+}
+
+pub(super) fn a_stale_writer_never_resurrects_or_overwrites_a_newer_state<S: MessageStore>(s: &S) {
+    put(s, 1, QUAR, 1, &[ReasonCode::SecretLeak]);
+    go(s, 1, QUAR, EXPD, None).unwrap();
+    let stale = go(s, 1, QUAR, PEND, Some(stamp()));
+    assert!(matches!(stale, Err(StoreError::Conflict)));
+    assert_eq!(state_of(s, 1), EXPD);
+    assert_eq!(marker_of(s, 1), None);
+    assert_eq!(s.prune(at(10_000), &policy()).unwrap(), 1);
+    let gone = go(s, 1, QUAR, PEND, Some(stamp()));
+    assert!(matches!(gone, Err(StoreError::NotFound)));
+    assert_eq!(s.get(mid(1)).unwrap(), None);
+}
+
+pub(super) fn a_release_marker_is_accepted_only_for_quarantined_to_pending<S: MessageStore>(s: &S) {
+    let codes = [ReasonCode::CrossScopeSteering];
+    put(s, 1, QUAR, 1, &codes);
+    put(s, 2, DELV, 1, &[]);
+    let to_expired = go(s, 1, QUAR, EXPD, Some(stamp()));
+    assert!(matches!(to_expired, Err(StoreError::Conflict)));
+    let from_delivered = go(s, 2, DELV, PEND, Some(stamp()));
+    assert!(matches!(from_delivered, Err(StoreError::Conflict)));
+    assert_eq!(marker_of(s, 1), None);
+    assert_eq!(marker_of(s, 2), None);
+    let released = go(s, 1, QUAR, PEND, Some(stamp())).unwrap();
+    assert_eq!(released.state, PEND);
+    assert_eq!(released.released, Some(stamp()));
+    assert_eq!(released.held, codes);
+    let delivered = go(s, 1, PEND, DELV, None).unwrap();
+    assert_eq!(delivered.released, Some(stamp()));
+    assert!(s.quarantined().unwrap().is_empty());
+}
+
+pub(super) fn append_never_stores_a_caller_supplied_release_marker<S: MessageStore>(s: &S) {
+    let mut forged = message(1, "a", "b", PEND, 0, "m");
+    forged.released = Some(stamp());
+    s.append(forged).unwrap();
+    assert_eq!(marker_of(s, 1), None);
+}
+
+pub(super) fn a_quarantined_record_always_carries_at_least_one_hold_code<S: MessageStore>(s: &S) {
+    s.append(message(1, "a", "b", QUAR, 0, "m")).unwrap();
+    s.append(message(2, "a", "b", PEND, 0, "m")).unwrap();
+    s.append(message(3, "a", "b", PEND, 0, "m")).unwrap();
+    s.set_state(mid(2), QUAR).unwrap();
+    go(s, 3, PEND, QUAR, None).unwrap();
+    for n in 1..=3 {
+        let held = s.get(mid(n)).unwrap().unwrap().held;
+        assert_eq!(held, [ReasonCode::Other], "message {n}");
+    }
+    let withheld = DeliveryState::Withheld;
+    s.append(message(4, "a", "b", withheld, 0, "m")).unwrap();
+    assert!(s.get(mid(4)).unwrap().unwrap().held.is_empty());
+}
+
+pub(super) fn two_racing_transitions_have_exactly_one_winner<S: MessageStore>(s: &S) {
+    const ROUNDS: u128 = 60;
+    const WRITERS: usize = 8;
+    for n in 1..=ROUNDS {
+        put(s, n, QUAR, 1, &[ReasonCode::Other]);
+    }
+    let start = std::sync::Barrier::new(WRITERS);
+    let wins = std::sync::atomic::AtomicUsize::new(0);
+    let conflicts = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for writer in 0..WRITERS {
+            let (start, wins, conflicts) = (&start, &wins, &conflicts);
+            scope.spawn(move || {
+                let release = if writer % 2 == 0 { Some(stamp()) } else { None };
+                let to = if writer % 2 == 0 { PEND } else { EXPD };
+                for n in 1..=ROUNDS {
+                    start.wait();
+                    let counter = if go(s, n, QUAR, to, release).is_ok() {
+                        wins
+                    } else {
+                        conflicts
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(wins.load(Ordering::SeqCst), ROUNDS as usize);
+    let lost = (WRITERS - 1) * ROUNDS as usize;
+    assert_eq!(conflicts.load(Ordering::SeqCst), lost);
+    for n in 1..=ROUNDS {
+        let marked = marker_of(s, n).is_some();
+        assert_eq!(marked, state_of(s, n) == PEND, "message {n}");
+    }
+}
+
 macro_rules! session_contract_tests {
     ($make:expr) => {
         session_contract_tests!(@each $make,
@@ -490,6 +726,8 @@ macro_rules! session_contract_tests {
             in_root_filters_and_orders,
             set_status_tracks_activity_and_end,
             set_note_replaces,
+            update_replaces_declines_and_reports_a_missing_id,
+            active_lists_exactly_the_non_terminal_records_in_id_order,
             prune_removes_only_finished_idle_roots,
             prune_keeps_a_root_exactly_at_the_ttl
         );
@@ -519,7 +757,15 @@ macro_rules! message_contract_tests {
             prune_applies_the_retention_per_state,
             prune_boundary_keeps_a_message_exactly_at_the_ttl,
             quarantined_messages_survive_any_age,
-            seq_is_never_reused_after_everything_is_pruned
+            seq_is_never_reused_after_everything_is_pruned,
+            quarantined_lists_only_quarantined_in_seq_order,
+            quarantined_is_empty_without_quarantined_messages,
+            transition_moves_a_message_only_out_of_the_expected_state,
+            a_stale_writer_never_resurrects_or_overwrites_a_newer_state,
+            a_release_marker_is_accepted_only_for_quarantined_to_pending,
+            append_never_stores_a_caller_supplied_release_marker,
+            a_quarantined_record_always_carries_at_least_one_hold_code,
+            two_racing_transitions_have_exactly_one_winner
         );
     };
     (@each $make:expr, $($name:ident),+) => {

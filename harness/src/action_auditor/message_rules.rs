@@ -963,6 +963,18 @@ fn credential_paths(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// Whether `text` mentions a credential path ([`SECRET_MARKERS`]).
+///
+/// ```
+/// use harness::action_auditor::is_credential_path;
+///
+/// assert!(is_credential_path("home/.ssh/id_rsa"));
+/// assert!(!is_credential_path("src/main.rs"));
+/// ```
+pub fn is_credential_path(text: &str) -> bool {
+    !credential_paths(text).is_empty()
+}
+
 fn looks_like_content(text: &str, oracle: &dyn IdentifierOracle) -> bool {
     if text.contains("```") {
         return true;
@@ -1357,6 +1369,15 @@ mod tests {
         assert!(rules()
             .review_field_with(&text, &Vouch(vec![sha]))
             .is_none());
+    }
+
+    #[test]
+    fn a_two_symbol_hex_string_is_below_the_entropy_threshold_and_delivers() {
+        let text = "head 000aa0a00aa0a000a000aa0a00a0a000a0aa0000";
+        let token = &text[5..];
+        assert!(shannon_bits(token.as_bytes()) < EntropyThresholds::default().hex_bits);
+        let outcome = r_ok(text);
+        assert!(outcome.verdict.is_deliver(), "{outcome:?}");
     }
 
     #[test]
@@ -1802,17 +1823,20 @@ mod tests {
 
         #[test]
         fn no_context_word_exempts_random_hex_or_a_uuid(
-            sha in "[0-9a-f]{40}",
-            digest in "[0-9a-f]{64}",
-            uuid in "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            perm in Just((0u8..16).collect::<Vec<u8>>()).prop_shuffle(),
             kind in 0usize..7,
             which in 0usize..3,
         ) {
-            prop_assume!(sha.bytes().any(|b| b.is_ascii_lowercase()));
-            prop_assume!(digest.bytes().any(|b| b.is_ascii_lowercase()));
-            let token = [sha, digest, uuid][which].clone();
-            let digits: Vec<u8> = token.bytes().filter(|b| *b != b'-').collect();
-            prop_assume!(shannon_bits(&digits) >= EntropyThresholds::default().hex_bits);
+            let digits = |n: usize| -> String {
+                (0..n)
+                    .map(|i| char::from(HEX[usize::from(perm[i % 16])]))
+                    .collect()
+            };
+            let uuid = {
+                let d = digits(32);
+                format!("{}-{}-{}-{}-{}", &d[..8], &d[8..12], &d[12..16], &d[16..20], &d[20..])
+            };
+            let token = [digits(40), digits(64), uuid][which].clone();
             let text = probes(&token, kind);
             let outcome = rules().review("s", &text, &[]);
             prop_assert!(outcome.verdict.is_block(), "{text}: {outcome:?}");

@@ -271,8 +271,7 @@ async fn a_widened_sample_app_override_fails_the_assignment_closed() {
     )
     .await
     .unwrap_err();
-    let err = err.to_string();
-    assert!(err.contains("widens"), "{err}");
+    assert!(err.message.contains("widens"), "{err}");
     assert!(manager.list().await.is_empty());
 }
 

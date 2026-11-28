@@ -2,6 +2,7 @@ use crate::auditor::{
     AuditContext, AuditLog, AuditOutcome, AuditRecord, CardSuggestion, Reason, ReasonCode,
     RuleAuditor, SpawnRequest, SpawnVerdict, TaskSummary,
 };
+use crate::failure::FailureKind;
 use crate::identity::{IdentityCatalog, AUDITOR_IDENTITY};
 use crate::scope::{check_repo, origin_slug, repo_slug};
 use serde_json::{json, Map, Value};
@@ -24,11 +25,23 @@ pub fn repos_root() -> PathBuf {
     repos_root_with(|key| std::env::var(key).ok())
 }
 
+#[doc = r#"Why `assign_task` returned no task, with the stable
+[`FailureKind`] a caller can branch on without parsing the message.
+
+```
+use harness::failure::FailureKind;
+use harness::mcp::handlers::AssignError;
+
+let invalid = AssignError::from("Missing required field: identity".to_string());
+assert_eq!(invalid.kind, FailureKind::InvalidRequest);
+assert_eq!(AssignError::refused("spawn refused").kind, FailureKind::SpawnRefused);
+```"#]
 #[derive(Debug, Clone)]
 pub struct Refusal {
     error: &'static str,
     reason_code: String,
-    message: String,
+    pub message: String,
+    pub kind: FailureKind,
     fix: String,
     extra: Map<String, Value>,
 }
@@ -39,9 +52,20 @@ impl Refusal {
             error,
             reason_code: error.to_string(),
             message: message.into(),
+            kind: FailureKind::InvalidRequest,
             fix: fix.into(),
             extra: Map::new(),
         }
+    }
+
+    pub fn refused(message: impl Into<String>) -> Self {
+        Refusal::new("spawn_refused", message, "Read the message for the cause.")
+            .of_kind(FailureKind::SpawnRefused)
+    }
+
+    pub fn of_kind(mut self, kind: FailureKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub fn with_reason_code(mut self, code: impl Into<String>) -> Self {
@@ -600,7 +624,7 @@ pub fn precheck(
         Ok(()) => Ok(()),
         Err(denial) => {
             record_denial(&denial, request, ctx, log);
-            Err(denial.refusal)
+            Err(denial.refusal.of_kind(FailureKind::SpawnRefused))
         }
     }
 }

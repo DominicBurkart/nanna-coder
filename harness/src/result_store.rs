@@ -16,6 +16,7 @@ pub const DEFAULT_RETENTION_DAYS: u64 = 14;
 pub const RESULTS_DIR: &str = "results";
 pub const MAX_RESULT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
+const ERROR_DAEMON_RESTARTED: &str = "DaemonRestarted";
 pub const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, thiserror::Error)]
@@ -83,7 +84,7 @@ pub fn daemon_restarted_status(now: DateTime<Utc>, iterations: usize) -> TaskSta
         diagnostics: FailureDiagnostics {
             changes: None,
             tools_unavailable: vec![],
-            error_type: "DaemonRestarted".to_string(),
+            error_type: ERROR_DAEMON_RESTARTED.to_string(),
             iterations_completed: iterations,
             last_tool_call: None,
             partial_changes: None,

@@ -1,18 +1,31 @@
 #[cfg(test)]
 #[macro_use]
 mod contract;
+mod activity;
+mod activity_write;
 mod engine;
 mod journal;
 mod messages;
 mod sessions;
 
+pub use activity::{
+    activity_path_from, ActivityEntry, ActivityStore, Direction, InMemoryActivityStore,
+    JsonlActivityStore, ACTIVITY_PATH_ENV, ACTIVITY_PER_SESSION_MAX, ACTIVITY_TOTAL_BYTES_MAX,
+    ENTRY_OVERHEAD,
+};
+pub use activity_write::{
+    ArgsSummary, MAX_ARGS_CHARS, MAX_SUBJECT_CHARS, MAX_TOOL_CHARS, MAX_TURN_BYTES,
+};
 pub use journal::HubLock;
+pub(crate) use messages::ReadOnlyMessageStore;
 pub use messages::{InMemoryMessageStore, JsonlMessageStore};
+pub(crate) use sessions::ReadOnlySessionStore;
 pub use sessions::{InMemorySessionStore, JsonlSessionStore};
 
 use super::lineage::{RootId, SessionId};
-use super::message::{DeliveryState, MessageId, Recipient, Seq, StoredMessage};
+use super::message::{DeliveryState, MessageId, Recipient, Release, Seq, StoredMessage};
 use super::session::{SessionRecord, SessionStatus};
+use super::summary::Summary;
 use chrono::{DateTime, Duration, Utc};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,6 +46,7 @@ pub const MESSAGES_PATH_ENV: &str = "NANNA_MESSAGES_PATH";
 /// assert_eq!(StoreError::Locked.to_string(), "hub state locked by another nanna process");
 /// assert_eq!(StoreError::NotFound.to_string(), "no such record");
 /// assert_eq!(StoreError::Duplicate.to_string(), "record already exists");
+/// assert_eq!(StoreError::Conflict.to_string(), "record is not in the expected state");
 /// ```
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -46,6 +60,8 @@ pub enum StoreError {
     NotFound,
     #[error("record already exists")]
     Duplicate,
+    #[error("record is not in the expected state")]
+    Conflict,
 }
 
 /// How long finished state is kept. Quarantined messages are never pruned:
@@ -75,6 +91,30 @@ impl Default for Retention {
             unacked_message_ttl: Duration::days(7),
         }
     }
+}
+
+/// The part of a non-terminal session record that the orphan sweep reads: no agent-authored
+/// text, so it is cheap to copy and safe to log.
+///
+/// ```
+/// use chrono::Utc;
+/// use harness::hub::lineage::SessionId;
+/// use harness::hub::session::SessionStatus;
+/// use harness::hub::store::ActiveSession;
+///
+/// let listed = ActiveSession {
+///     id: SessionId::from_task(harness::task::TaskId("t".into())),
+///     status: SessionStatus::Running,
+///     last_activity: Utc::now(),
+/// };
+/// assert!(listed.status.is_active());
+/// assert!(format!("{listed:?}").contains("Running"));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSession {
+    pub id: SessionId,
+    pub status: SessionStatus,
+    pub last_activity: DateTime<Utc>,
 }
 
 /// Storage for [`SessionRecord`]s. `prune` removes a whole root once every
@@ -107,6 +147,21 @@ pub trait SessionStore: Send + Sync {
     /// assert!(InMemorySessionStore::new().get(id).unwrap().is_none());
     /// ```
     fn get(&self, id: SessionId) -> Result<Option<SessionRecord>, StoreError>;
+    /// Replace the record with this id by what `change` returns for it, reading and writing under
+    /// one hold of the store's lock, so no other writer can run between the two. `change` returning
+    /// `None` leaves the record as it was. Unknown id: `NotFound`.
+    ///
+    /// ```
+    /// use harness::hub::store::{InMemorySessionStore, SessionStore, StoreError};
+    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
+    /// let store = InMemorySessionStore::new();
+    /// assert!(matches!(store.update(id, Box::new(|_| None)), Err(StoreError::NotFound)));
+    /// ```
+    fn update(
+        &self,
+        id: SessionId,
+        change: Box<dyn FnOnce(SessionRecord) -> Option<SessionRecord> + '_>,
+    ) -> Result<(), StoreError>;
     /// Every session in `root`, ordered by `created_at` then id.
     ///
     /// ```
@@ -136,10 +191,11 @@ pub trait SessionStore: Send + Sync {
     /// ```
     /// use harness::hub::store::{InMemorySessionStore, SessionStore, StoreError};
     /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
-    /// let result = InMemorySessionStore::new().set_note(id, "n".into());
+    /// let note = harness::hub::summary::Summary::compose("a", "running", "n");
+    /// let result = InMemorySessionStore::new().set_note(id, note);
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
-    fn set_note(&self, id: SessionId, note: String) -> Result<(), StoreError>;
+    fn set_note(&self, id: SessionId, note: Summary) -> Result<(), StoreError>;
     /// Remove expired roots; returns the number of sessions removed.
     ///
     /// ```
@@ -148,6 +204,14 @@ pub trait SessionStore: Send + Sync {
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
     fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    /// Every record that is not terminal (`Pending`, `Running` or `WaitingOnMessages`), ordered
+    /// by id, as `(id, status, last_activity)`. A read failure is an error, never an empty list.
+    ///
+    /// ```
+    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
+    /// assert!(InMemorySessionStore::new().active().unwrap().is_empty());
+    /// ```
+    fn active(&self) -> Result<Vec<ActiveSession>, StoreError>;
 }
 
 /// Storage for [`StoredMessage`]s. The store assigns `seq` on `append`
@@ -243,6 +307,41 @@ pub trait MessageStore: Send + Sync {
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
     fn set_state(&self, id: MessageId, s: DeliveryState) -> Result<(), StoreError>;
+    /// Every `Quarantined` message of every root in ascending `Seq` order, and nothing else. The
+    /// records carry the stored (already redacted) text and the reason codes of the hold; a read
+    /// failure is an error, never an empty list.
+    ///
+    /// ```
+    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+    /// assert!(InMemoryMessageStore::new().quarantined().unwrap().is_empty());
+    /// ```
+    fn quarantined(&self) -> Result<Vec<StoredMessage>, StoreError>;
+    /// Move the message from `from` to `to` only if it is in `from` now, deciding and writing in
+    /// one commit under the store's single lock, so of two writers racing for the same message
+    /// exactly one wins and a writer holding a stale view never overwrites a newer state. Returns
+    /// the record as written. A message in another state: `Conflict`; unknown id: `NotFound`.
+    /// `release` is the only way a release marker reaches a record, and it is accepted only for
+    /// `Quarantined` to `Pending`; any other combination is `Conflict` and changes nothing. A
+    /// transition without `release` keeps the marker the record already has.
+    ///
+    /// ```
+    /// use harness::hub::message::{DeliveryState, MessageId};
+    /// use harness::hub::store::{InMemoryMessageStore, MessageStore, StoreError};
+    /// let result = InMemoryMessageStore::new().transition(
+    ///     MessageId::new(),
+    ///     DeliveryState::Quarantined,
+    ///     DeliveryState::Expired,
+    ///     None,
+    /// );
+    /// assert!(matches!(result, Err(StoreError::NotFound)));
+    /// ```
+    fn transition(
+        &self,
+        id: MessageId,
+        from: DeliveryState,
+        to: DeliveryState,
+        release: Option<Release>,
+    ) -> Result<StoredMessage, StoreError>;
     /// Remove expired messages; returns how many.
     ///
     /// ```
@@ -362,6 +461,8 @@ mod tests {
         );
         assert_eq!(StoreError::NotFound.to_string(), "no such record");
         assert_eq!(StoreError::Duplicate.to_string(), "record already exists");
+        let conflict = StoreError::Conflict.to_string();
+        assert_eq!(conflict, "record is not in the expected state");
         let io = StoreError::from(io::Error::other("disk"));
         assert_eq!(io.to_string(), "io: disk");
     }

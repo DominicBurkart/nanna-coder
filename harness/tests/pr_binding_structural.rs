@@ -227,6 +227,7 @@ fn nothing_a_task_controls_gains_a_pull_request_or_window_field() {
             "client_ref",
             "requested_effect",
             "dev_loop",
+            "launch",
         ])
     );
     let tools = source("src/tools.rs");

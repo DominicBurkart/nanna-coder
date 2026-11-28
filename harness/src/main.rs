@@ -124,6 +124,11 @@ enum Commands {
         /// in a 0700 directory and there is no network listener.
         #[arg(long, value_name = "SOCKET")]
         listen: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            help = "Run audited tasks on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
+        )]
+        pi_route: bool,
     },
     /// Bridge stdin/stdout to a running `mcp-serve --listen` daemon.
     ///
@@ -173,6 +178,11 @@ enum Commands {
         /// Name of the agent identity the task runs under
         #[arg(short, long)]
         identity: String,
+        #[arg(
+            long,
+            help = "Run the task on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
+        )]
+        pi_route: bool,
     },
     /// Pull open GitHub issues into the persistent task queue
     ///
@@ -219,6 +229,18 @@ enum Commands {
     Escalation {
         #[command(subcommand)]
         action: EscalationAction,
+    },
+    /// The message hub: sessions of a root, and quarantined messages to list, show, release or drop
+    Hub {
+        /// Queue log location; the hub journals sit beside it unless
+        /// NANNA_SESSIONS_PATH or NANNA_MESSAGES_PATH name them
+        #[arg(long, global = true)]
+        queue_path: Option<std::path::PathBuf>,
+        /// Print JSON instead of text
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: HubAction,
     },
     /// Inspect or scaffold the per-repo deployment template (.nanna/deploy.toml)
     Deploy {
@@ -270,6 +292,45 @@ enum EscalationAction {
         /// escalations.jsonl next to the queue log)
         #[arg(long)]
         path: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HubAction {
+    /// List the sessions of one root: a `plan-` id, a `backlog-<owner/repo>#<n>` id, an
+    /// `mcp-<uuid>` id or the id of any session in it
+    Sessions {
+        /// Root id or the id of a session in the root
+        #[arg(long)]
+        root: String,
+    },
+    /// Quarantined messages
+    Quarantine {
+        #[command(subcommand)]
+        action: QuarantineAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum QuarantineAction {
+    /// List quarantined messages: ids, reason codes and sizes, never text
+    List,
+    /// Show one quarantined message's stored, redacted text (terminal only)
+    Show {
+        /// Message id from `quarantine list`
+        id: String,
+    },
+    /// Release one quarantined message to its recipient (terminal only; works only while
+    /// no other nanna process, such as mcp-serve, holds the hub)
+    Release {
+        /// Message id from `quarantine list`
+        id: String,
+    },
+    /// Drop one quarantined message so it is never delivered (terminal only; works only
+    /// while no other nanna process, such as mcp-serve, holds the hub)
+    Drop {
+        /// Message id from `quarantine list`
+        id: String,
     },
 }
 
@@ -585,12 +646,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_iterations,
             planner_model,
             listen,
+            pi_route,
         } => {
             let from_env = std::env::var("NANNA_PLANNER_MODEL").ok();
             let planner = planner_model
                 .or(from_env)
                 .filter(|name| !name.trim().is_empty());
-            run_mcp_server(model, audit_model, max_iterations, planner, listen).await?;
+            run_mcp_server(
+                model,
+                audit_model,
+                max_iterations,
+                planner,
+                listen,
+                pi_route,
+            )
+            .await?;
         }
         Commands::McpAttach { socket, client } => {
             run_mcp_attach(&socket, &client).await?;
@@ -604,6 +674,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_iterations,
             ttl_ms,
             identity,
+            pi_route,
         } => {
             run_delegate(
                 &description,
@@ -613,6 +684,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 max_iterations,
                 ttl_ms,
                 &identity,
+                pi_route,
             )
             .await?;
         }
@@ -651,6 +723,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             action: EscalationAction::Resolve { id, path },
         } => {
             run_escalation_resolve(&id, path)?;
+        }
+        Commands::Hub {
+            queue_path,
+            json,
+            action,
+        } => {
+            run_hub(queue_path, json, action)?;
         }
         Commands::Auditor {
             action:
@@ -1417,6 +1496,37 @@ fn run_escalation_resolve(
     Ok(())
 }
 
+fn run_hub(
+    queue_path: Option<std::path::PathBuf>,
+    json: bool,
+    action: HubAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use harness::hub::operator::{self, ResolveAction};
+
+    let paths = harness::hub::runtime::HubPaths::resolve(&resolve_queue_path(queue_path)?);
+    let report = match action {
+        HubAction::Sessions { root } => operator::sessions_report(&paths, &root, json),
+        HubAction::Quarantine {
+            action: QuarantineAction::List,
+        } => operator::quarantine_list_report(&paths, json),
+        HubAction::Quarantine {
+            action: QuarantineAction::Show { id },
+        } => operator::quarantine_show_report(&paths, &id, json),
+        HubAction::Quarantine {
+            action: QuarantineAction::Release { id },
+        } => operator::quarantine_resolve_report(&paths, &id, ResolveAction::Release, json),
+        HubAction::Quarantine {
+            action: QuarantineAction::Drop { id },
+        } => operator::quarantine_resolve_report(&paths, &id, ResolveAction::Drop, json),
+    };
+    let text = report.unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(1)
+    });
+    writeln!(io::stdout().lock(), "{text}")?;
+    Ok(())
+}
+
 /// Print every recorded coordination lease with live and expired counts.
 /// A missing lease log means no lease has been granted yet.
 fn report_lease_health() -> Result<(), Box<dyn std::error::Error>> {
@@ -1886,6 +1996,7 @@ async fn build_mcp_task_manager(
     lease_path: &std::path::Path,
     plane: harness::escalation::EscalationPlane,
     catalog: &IdentityCatalog,
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
 ) -> Result<harness::task::TaskManager, Box<dyn std::error::Error>> {
     let budget_path = harness::budget::budget_path_from(
         std::env::var_os(harness::budget::BUDGET_PATH_ENV),
@@ -1899,10 +2010,12 @@ async fn build_mcp_task_manager(
         plane,
         budget_path,
         catalog,
+        bell,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_mcp_task_manager_with_budget(
     provider: std::sync::Arc<dyn model::ModelProvider>,
     model: &str,
@@ -1911,6 +2024,7 @@ async fn build_mcp_task_manager_with_budget(
     plane: harness::escalation::EscalationPlane,
     budget_path: Option<std::path::PathBuf>,
     catalog: &IdentityCatalog,
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
 ) -> Result<harness::task::TaskManager, Box<dyn std::error::Error>> {
     use harness::leases::JsonlLeaseStore;
     use harness::scheduler::{HybridPolicy, JsonlQueueStore};
@@ -1924,13 +2038,20 @@ async fn build_mcp_task_manager_with_budget(
         spawn_escalation_hook(&plane),
         Some((provider.clone(), model.to_string())),
     )?;
-    let action_gate = TaskManager::action_policy_gate(
+    let hub_paths = harness::hub::runtime::HubPaths::resolve(queue_path);
+    let mut opening = harness::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
+    if let Some(bell) = bell {
+        opening = opening.with_doorbell(bell);
+    }
+    let hub = harness::hub::runtime::HubRuntime::open(&hub_paths, opening);
+    let action_gate = TaskManager::action_policy_gate_routed(
         Arc::clone(&leases),
         harness::task::action_windows_from(&|key| std::env::var_os(key)),
         Some((provider.clone(), model.to_string())),
         harness::action_auditor::ActionAuditLog::file(
             queue_path.with_file_name("action_audit.jsonl"),
         ),
+        hub.router_weak(),
     );
     let results = std::sync::Arc::new(harness::result_store::ResultStore::open(
         &harness::result_store::state_dir_from(
@@ -1949,20 +2070,21 @@ async fn build_mcp_task_manager_with_budget(
             "Tasks that were running when the previous process ended will be marked failed (DaemonRestarted)"
         );
     }
-    let manager = TaskManager::restore_with_escalations(
-        DEFAULT_MAX_CONCURRENT_TASKS,
-        Box::new(HybridPolicy::default()),
-        Box::new(JsonlQueueStore::open(queue_path)?),
-        leases,
-        provider,
-        catalog,
-        plane,
-        action_gate,
-        &spawn_gate,
-    )
-    .await?
-    .with_durable_budget(budget_path)
-    .with_inactivity_window(harness::agent::inactivity_window_from_env());
+    let manager = hub
+        .restore(harness::task::RestoreParts {
+            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+            policy: Box::new(HybridPolicy::default()),
+            store: Box::new(JsonlQueueStore::open(queue_path)?),
+            leases,
+            provider,
+            identities: catalog,
+            escalations: plane,
+            action_gate,
+            spawn_gate: &spawn_gate,
+        })
+        .await?
+        .with_durable_budget(budget_path)
+        .with_inactivity_window(harness::agent::inactivity_window_from_env());
     let loaded = manager.attach_result_store(results).await;
     info!(loaded, "Loaded persisted task results");
     Ok(manager)
@@ -1983,6 +2105,72 @@ fn build_delegate_task_manager(
         harness::action_auditor::ActionAuditLog::in_memory(),
     )
     .with_inactivity_window(harness::agent::inactivity_window_from_env())
+}
+
+fn pi_doorbell(enabled: bool) -> Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>> {
+    enabled.then(|| std::sync::Arc::new(harness::harness_adapter::PiSteerDoorbell::new()))
+}
+
+fn pi_route_from_env(
+    enabled: bool,
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+) -> Result<Option<harness::harness_adapter::PiRoute>, Box<dyn std::error::Error>> {
+    pi_route_logged(enabled, &|key| std::env::var_os(key), bell)
+}
+
+fn pi_route_logged(
+    enabled: bool,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+) -> Result<Option<harness::harness_adapter::PiRoute>, Box<dyn std::error::Error>> {
+    pi_route_with(enabled, lookup, &warn_notice, bell)
+}
+
+const PI_ROUTE_INERT_NOTICE: &str =
+    "the pi route is on but inert: until a pi image and a model path exist, every task fails closed";
+
+fn warn_notice(message: &str) {
+    warn!("{message}");
+}
+
+#[cfg(unix)]
+fn pi_executor(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+) -> Result<std::sync::Arc<dyn harness::harness_adapter::PiExecutor>, Box<dyn std::error::Error>> {
+    let mut executor = harness::harness_adapter::PodmanPiExecutor::from_lookup(lookup)?;
+    if let Some(bell) = bell {
+        executor = executor.with_doorbells(bell);
+    }
+    Ok(std::sync::Arc::new(executor))
+}
+
+#[cfg(not(unix))]
+fn pi_executor(
+    _lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    _bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+) -> Result<std::sync::Arc<dyn harness::harness_adapter::PiExecutor>, Box<dyn std::error::Error>> {
+    warn!(
+        "the pi route is on and this platform has no pi executor: every audited task fails closed"
+    );
+    Ok(std::sync::Arc::new(
+        harness::harness_adapter::UnwiredPiExecutor,
+    ))
+}
+
+fn pi_route_with(
+    enabled: bool,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    notify: &dyn Fn(&str),
+    bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+) -> Result<Option<harness::harness_adapter::PiRoute>, Box<dyn std::error::Error>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let executor = pi_executor(lookup, bell)?;
+    let route = harness::harness_adapter::PiRoute::from_lookup(lookup, executor)?;
+    notify(PI_ROUTE_INERT_NOTICE);
+    Ok(Some(route))
 }
 
 const TELEMETRY_FILE: &str = "telemetry.jsonl";
@@ -2150,6 +2338,7 @@ async fn run_mcp_server(
     max_iterations: usize,
     planner_model: Option<String>,
     listen: Option<std::path::PathBuf>,
+    pi_route: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use harness::mcp::NannaMcpServer;
     use std::sync::Arc;
@@ -2173,6 +2362,7 @@ async fn run_mcp_server(
     let catalog = load_identities();
     let escalation_path = resolve_escalation_path(&queue_path);
     let plane = resolve_escalation_plane(&queue_path)?;
+    let bell = pi_doorbell(pi_route);
     let task_manager = Arc::new(
         build_mcp_task_manager(
             provider.clone(),
@@ -2181,8 +2371,10 @@ async fn run_mcp_server(
             &lease_path,
             plane.clone(),
             &catalog,
+            bell.clone(),
         )
-        .await?,
+        .await?
+        .with_pi_route(pi_route_from_env(pi_route, bell)?),
     );
 
     let telemetry = export_action_audit(
@@ -2210,6 +2402,10 @@ async fn run_mcp_server(
         plane,
     )?;
     let mut server = NannaMcpServer::new(task_manager, provider, gate, max_iterations);
+    server = server.with_manager_hub();
+    if listen.is_some() {
+        server = server.without_operator_send();
+    }
     if let Some(planner) = planner_model {
         info!("plan_task enabled (planner model: {})", planner);
         server = server.with_planner(planner);
@@ -2281,6 +2477,7 @@ async fn run_mcp_attach(
 /// in-process server as a client over an in-memory duplex. This dogfoods the
 /// exact wire protocol external orchestrators use, without spawning a child
 /// process.
+#[allow(clippy::too_many_arguments)]
 async fn run_delegate(
     description: &str,
     repo_path: &std::path::Path,
@@ -2289,6 +2486,7 @@ async fn run_delegate(
     max_iterations: usize,
     ttl_ms: Option<u64>,
     identity: &str,
+    pi_route: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use harness::mcp::client::NannaMcpClient;
     use harness::mcp::NannaMcpServer;
@@ -2310,11 +2508,10 @@ async fn run_delegate(
     .await?;
     let queue_path = resolve_queue_path(None)?;
     let plane = resolve_escalation_plane(&queue_path)?;
-    let task_manager = Arc::new(build_delegate_task_manager(
-        provider.clone(),
-        Some(auditor_name.as_str()),
-        plane.clone(),
-    ));
+    let task_manager = Arc::new(
+        build_delegate_task_manager(provider.clone(), Some(auditor_name.as_str()), plane.clone())
+            .with_pi_route(pi_route_from_env(pi_route, None)?),
+    );
     let telemetry = export_action_audit(
         &task_manager.action_gate(),
         queue_path.with_file_name(DELEGATE_TELEMETRY_FILE),
@@ -3109,6 +3306,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -3143,6 +3341,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -3202,6 +3401,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             harness::escalation::EscalationPlane::from(std::sync::Arc::clone(&log)),
             &catalog,
+            None,
         )
         .await
         .unwrap();
@@ -3233,6 +3433,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             harness::escalation::EscalationPlane::from(std::sync::Arc::clone(&log)),
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -3268,6 +3469,7 @@ mod tests {
             )),
             budget,
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap()
@@ -3305,6 +3507,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -3658,6 +3861,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -3847,6 +4051,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             plane,
             &fixture_catalog(),
+            None,
         )
         .await
         .unwrap();
@@ -4019,6 +4224,223 @@ mod tests {
     }
 
     #[test]
+    fn the_pi_route_is_off_unless_the_flag_is_passed() {
+        let serve = |extra: &[&str]| {
+            let mut args = vec!["nanna", "mcp-serve"];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::McpServe { pi_route, .. } => pi_route,
+                _ => panic!("not mcp-serve"),
+            }
+        };
+        let delegate = |extra: &[&str]| {
+            let mut args = vec![
+                "nanna",
+                "delegate",
+                "-d",
+                "task",
+                "-r",
+                "/tmp/x",
+                "-i",
+                "rust-implementer",
+            ];
+            args.extend_from_slice(extra);
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::Delegate { pi_route, .. } => pi_route,
+                _ => panic!("not delegate"),
+            }
+        };
+        assert!(!serve(&[]));
+        assert!(serve(&["--pi-route"]));
+        assert!(!delegate(&[]));
+        assert!(delegate(&["--pi-route"]));
+    }
+
+    #[test]
+    fn the_pi_route_needs_the_flag_and_host_configuration() {
+        let configured = |key: &str| match key {
+            harness::harness_adapter::PI_IMAGE_ENV => Some(std::ffi::OsString::from(format!(
+                "nanna-pi@sha256:{}",
+                "a".repeat(64)
+            ))),
+            harness::harness_adapter::PI_BROKER_DIR_ENV => {
+                Some(std::ffi::OsString::from("/run/user/1000/nanna/broker"))
+            }
+            _ => None,
+        };
+        assert!(pi_route_with(false, &configured, &|_| {}, None)
+            .unwrap()
+            .is_none());
+        assert!(pi_route_with(false, &|_| None, &|_| {}, None)
+            .unwrap()
+            .is_none());
+        assert!(pi_route_with(true, &configured, &|_| {}, None)
+            .unwrap()
+            .is_some());
+        assert!(pi_route_with(true, &|_| None, &|_| {}, None).is_err());
+    }
+
+    #[test]
+    fn an_enabled_pi_route_announces_that_it_is_inert_and_a_disabled_one_is_silent() {
+        let configured = |key: &str| match key {
+            harness::harness_adapter::PI_IMAGE_ENV => Some(std::ffi::OsString::from(format!(
+                "nanna-pi@sha256:{}",
+                "a".repeat(64)
+            ))),
+            harness::harness_adapter::PI_BROKER_DIR_ENV => {
+                Some(std::ffi::OsString::from("/run/user/1000/nanna/broker"))
+            }
+            _ => None,
+        };
+        let heard = std::cell::RefCell::new(Vec::new());
+        let notify = |message: &str| heard.borrow_mut().push(message.to_string());
+        assert!(pi_route_with(false, &configured, &notify, None)
+            .unwrap()
+            .is_none());
+        assert!(heard.borrow().is_empty());
+        assert!(pi_route_with(true, &configured, &notify, None)
+            .unwrap()
+            .is_some());
+        let heard = heard.borrow();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0].contains("inert"), "{}", heard[0]);
+        assert!(heard[0].contains("fails closed"), "{}", heard[0]);
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn the_logged_pi_route_writes_the_inert_notice_at_warn_level() {
+        let configured = |key: &str| match key {
+            harness::harness_adapter::PI_IMAGE_ENV => Some(std::ffi::OsString::from(format!(
+                "nanna-pi@sha256:{}",
+                "a".repeat(64)
+            ))),
+            harness::harness_adapter::PI_BROKER_DIR_ENV => {
+                Some(std::ffi::OsString::from("/run/user/1000/nanna/broker"))
+            }
+            _ => None,
+        };
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(pi_route_logged(false, &configured, None).unwrap().is_none());
+            assert!(captured.0.lock().unwrap().is_empty());
+            assert!(pi_route_logged(true, &configured, None).unwrap().is_some());
+        });
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("inert"), "{text}");
+        assert!(text.contains("fails closed"), "{text}");
+        assert!(pi_route_from_env(false, None).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_enabled_pi_route_runs_pi_in_a_container_with_no_network_by_default() {
+        let configured = |key: &str| match key {
+            harness::harness_adapter::PI_IMAGE_ENV => Some(std::ffi::OsString::from(format!(
+                "nanna-pi@sha256:{}",
+                "a".repeat(64)
+            ))),
+            harness::harness_adapter::PI_BROKER_DIR_ENV => {
+                Some(std::ffi::OsString::from("/run/user/1000/nanna/broker"))
+            }
+            _ => None,
+        };
+        let route = pi_route_with(true, &configured, &|_| {}, None)
+            .unwrap()
+            .unwrap();
+        let shown = format!("{:?}", route.executor());
+        assert!(shown.contains("PodmanPiExecutor"), "{shown}");
+        assert!(shown.contains("None"), "{shown}");
+        let named = |key: &str| match key {
+            harness::harness_adapter::PI_NETWORK_ENV => Some(std::ffi::OsString::from("model-net")),
+            other => configured(other),
+        };
+        let route = pi_route_with(true, &named, &|_| {}, None).unwrap().unwrap();
+        assert!(format!("{:?}", route.executor()).contains("model-net"));
+        let reserved = |key: &str| match key {
+            harness::harness_adapter::PI_NETWORK_ENV => Some(std::ffi::OsString::from("host")),
+            other => configured(other),
+        };
+        assert!(pi_route_with(true, &reserved, &|_| {}, None).is_err());
+    }
+
+    #[test]
+    fn the_pi_doorbell_exists_only_when_the_pi_route_is_on() {
+        assert!(pi_doorbell(false).is_none());
+        let first = pi_doorbell(true).unwrap();
+        let second = pi_doorbell(true).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pi_executor_carries_the_doorbell_it_is_given_and_none_otherwise() {
+        let configured = |key: &str| match key {
+            harness::harness_adapter::PI_IMAGE_ENV => Some(std::ffi::OsString::from(format!(
+                "nanna-pi@sha256:{}",
+                "a".repeat(64)
+            ))),
+            harness::harness_adapter::PI_BROKER_DIR_ENV => {
+                Some(std::ffi::OsString::from("/run/user/1000/nanna/broker"))
+            }
+            _ => None,
+        };
+        let plain = pi_route_with(true, &configured, &|_| {}, None)
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{:?}", plain.executor()).contains("PiSteerDoorbell"));
+        let belled = pi_route_with(true, &configured, &|_| {}, pi_doorbell(true));
+        assert!(format!("{:?}", belled.unwrap().unwrap().executor()).contains("PiSteerDoorbell"));
+    }
+
+    #[tokio::test]
+    async fn a_hub_built_with_a_doorbell_still_builds_the_manager_and_one_without_does_too() {
+        let dir = tempfile::tempdir().unwrap();
+        for bell in [None, pi_doorbell(true)] {
+            let manager = build_mcp_task_manager(
+                offline_provider(),
+                "reviewer-model",
+                &dir.path().join("queue.jsonl"),
+                &dir.path().join("leases.jsonl"),
+                harness::escalation::EscalationPlane::from(std::sync::Arc::new(
+                    harness::escalation::EscalationLog::in_memory(),
+                )),
+                &fixture_catalog(),
+                bell,
+            )
+            .await
+            .unwrap();
+            assert!(manager.hub().is_some());
+        }
+    }
+
+    #[test]
     fn the_cli_registry_refuses_a_bad_policy_and_accepts_a_solo_one() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".nanna")).unwrap();
@@ -4089,6 +4511,13 @@ mod tests {
             without.action_gate().auditor_name(),
             RULE_ACTION_AUDITOR_NAME
         );
+    }
+
+    #[test]
+    fn the_delegate_task_manager_has_no_message_hub() {
+        let manager =
+            build_delegate_task_manager(offline_provider(), Some("delegate-model"), quiet_plane());
+        assert!(manager.hub().is_none());
     }
     use harness::eval::swebench_results::{
         SweBenchInstanceResult, SweBenchRunConfig, SweBenchRunResult, TokenUsage,

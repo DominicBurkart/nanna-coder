@@ -110,6 +110,8 @@ struct Scan {
     calls: BTreeMap<String, usize>,
     item_uses: BTreeSet<String>,
     field_writes: BTreeSet<String>,
+    pi_route_writes: BTreeSet<String>,
+    pi_route_calls: BTreeMap<String, usize>,
     functions: BTreeSet<String>,
     sequences: BTreeMap<String, Calls>,
     audit_tokens: BTreeSet<String>,
@@ -130,6 +132,13 @@ impl Scan {
 
     fn record_call(&mut self, name: &str) {
         let name = plain(name);
+        if name == "with_pi_route" {
+            let function = self.function.last().cloned().unwrap_or_default();
+            *self
+                .pi_route_calls
+                .entry(format!("{}: {function} uses {name}", self.file))
+                .or_default() += 1;
+        }
         let Some(function) = self.function.last().cloned() else {
             if dispatch_name(name) {
                 self.item_uses
@@ -335,6 +344,11 @@ impl<'ast> Visit<'ast> for Scan {
         if node.method == "write" {
             if let syn::Expr::Field(field) = &*node.receiver {
                 if let syn::Member::Named(member) = &field.member {
+                    if member == "pi_route" {
+                        let function = self.function.last().cloned().unwrap_or_default();
+                        self.pi_route_writes
+                            .insert(format!("{}: {function} writes {member}", self.file));
+                    }
                     if member == "escalations" || member == "escalator" {
                         let function = self.function.last().cloned().unwrap_or_default();
                         self.field_writes
@@ -523,11 +537,13 @@ fn the_set_of_submit_and_enqueue_functions_is_pinned() {
             "backlog.rs: StoreSink::enqueue (private)",
             "mcp/client.rs: NannaMcpClient::submit_task (pub)",
             "scheduler/dispatch.rs: Dispatcher::enqueue (pub)",
+            "scheduler/dispatch.rs: Dispatcher::enqueue_ephemeral (pub)",
             "task.rs: TaskManager::submit_audited (pub(restricted))",
             "task.rs: TaskManager::submit_for_audit (pub)",
             "task.rs: TaskManager::submit_spawn (pub)",
             "task.rs: TaskManager::submit_task (pub(restricted))",
             "task.rs: TaskManager::submit_bound (private)",
+            "task/librarian.rs: TaskManager::submit_librarian (pub(restricted))",
         ]),
         "a submit/enqueue function was added, removed or had its visibility changed; every such function must go through SpawnGate and be reviewed here"
     );
@@ -569,6 +585,14 @@ fn every_use_of_a_submit_or_enqueue_name_is_counted_per_function() {
         ("task.rs: TaskManager::submit_spawn uses submit_bound", 1),
         ("task.rs: TaskManager::submit_task uses enqueue", 1),
         ("task.rs: TaskManager::submit_bound uses submit_task", 1),
+        (
+            "task/librarian.rs: TaskLibrarian::answer uses submit_librarian",
+            1,
+        ),
+        (
+            "task/librarian.rs: TaskManager::submit_librarian uses enqueue_ephemeral",
+            1,
+        ),
     ]
     .into_iter()
     .map(|(key, count)| (key.to_string(), count))
@@ -1071,8 +1095,10 @@ fn the_audit_token_is_minted_only_where_the_gate_proof_is_consumed() {
             "task.rs: audit_restored constructs AuditedIdentity::split",
             "task.rs: token shape: derives Debug",
             "task.rs: token shape: split is private",
+            "task/librarian.rs: TaskManager::submit_librarian constructs AuditedIdentity::split",
+            "task/librarian.rs: TaskManager::submit_librarian constructs BoundIdentity::Audited",
         ]),
-        "the audited-identity token may only be created from a gate proof in submit_spawn, submit_audited, audit_restored and TaskRunner::audit_pending (the run-time audit behind assign_task)"
+        "the audited-identity token may only be created from a gate proof in submit_spawn, submit_audited, submit_librarian, audit_restored and TaskRunner::audit_pending (the run-time audit behind assign_task)"
     );
 }
 
@@ -1255,6 +1281,8 @@ fn every_production_mention_of_the_bound_identity_map_is_counted_per_function() 
             ("task.rs: TaskRunner::audit_pending", 1),
             ("task.rs: TaskRunner::resolve_identity", 1),
             ("task.rs: TaskRunner::set_status", 1),
+            ("task/librarian.rs: TaskManager::submit_librarian", 1),
+            ("task/librarian.rs: TaskRunner::run_librarian", 1),
         ]),
         "a production function started or stopped touching `runner.bound`, or reaches it through an alias, helper or macro; review that every insert still has a remove"
     );
@@ -1279,6 +1307,10 @@ fn every_production_operation_on_the_bound_identity_map_is_counted_per_function(
             ("task.rs: TaskRunner::resolve_identity bound.write", 1),
             ("task.rs: TaskRunner::set_status bound.remove", 1),
             ("task.rs: TaskRunner::set_status bound.write", 1),
+            ("task/librarian.rs: TaskManager::submit_librarian bound.insert", 1),
+            ("task/librarian.rs: TaskManager::submit_librarian bound.write", 1),
+            ("task/librarian.rs: TaskRunner::run_librarian bound.remove", 1),
+            ("task/librarian.rs: TaskRunner::run_librarian bound.write", 1),
         ]),
         "an insert into or removal from `runner.bound` was added, removed or moved to another function; every insert site needs a matching remove path"
     );
@@ -1300,6 +1332,7 @@ fn every_bound_identity_insert_has_a_remove_path_on_failure_cancel_and_terminal_
             "task.rs: TaskManager::submit_audited",
             "task.rs: TaskManager::submit_bound",
             "task.rs: TaskRunner::audit_pending",
+            "task/librarian.rs: TaskManager::submit_librarian",
         ]),
         "an insert into `runner.bound` was added or moved: give the new site a remove path (terminal status, cancel, or consumption by resolve_identity) and update this list in the same change"
     );
@@ -1309,6 +1342,7 @@ fn every_bound_identity_insert_has_a_remove_path_on_failure_cancel_and_terminal_
             "task.rs: TaskManager::cancel",
             "task.rs: TaskRunner::resolve_identity",
             "task.rs: TaskRunner::set_status",
+            "task/librarian.rs: TaskRunner::run_librarian",
         ]),
         "a removal from `runner.bound` was added, deleted or moved: every insert site needs a remove reachable for it; update this list only after checking that"
     );
@@ -1421,26 +1455,70 @@ fn the_task_runner_has_one_map_of_bound_identities_and_a_pinned_field_list() {
             "audit",
             "bound",
             "build_locks",
+            "check_runner",
             "ci_client",
             "client_refs",
             "cost_accountant",
             "default_provider",
             "escalations",
             "escalator",
+            "hub",
             "identities",
             "image_cache",
             "inactivity",
             "intake",
             "leases",
+            "librarian_tools",
             "pending_audits",
+            "pi_route",
             "progress",
             "providers",
             "results",
+            "sessions",
             "sink",
             "status_senders",
             "tasks",
         ]),
         "TaskRunner gained or lost a field: if it keeps per-task state, check that it is cleaned up on terminal status, then update this list"
+    );
+}
+
+#[test]
+fn the_pi_route_is_host_configuration_written_only_by_its_builder() {
+    assert_eq!(
+        union(|scan| &scan.pi_route_writes),
+        expected(&["task.rs: TaskManager::with_pi_route writes pi_route"])
+    );
+}
+
+#[test]
+fn only_the_command_line_entry_point_calls_the_pi_route_builder() {
+    assert_eq!(
+        union_counts(|scan| &scan.pi_route_calls),
+        counts(&[
+            ("main.rs: run_delegate uses with_pi_route", 1),
+            ("main.rs: run_mcp_server uses with_pi_route", 1),
+        ]),
+        "something other than main.rs now enables the pi route: it must stay an operator decision, never a request, card or repo setting"
+    );
+}
+
+#[test]
+fn the_pi_route_scanners_see_writes_and_calls_and_skip_test_code() {
+    let scan = scan_source(
+        "x.rs",
+        "impl A { fn builder(self) { *self.runner.pi_route.write().unwrap() = None; } fn other(self) { *self.runner.ci_client.write().unwrap() = None; } fn go(m: M) { m.with_pi_route(r); M::with_pi_route(m, r); dbg!(m.with_pi_route(r)); } } #[cfg(test)] mod t { fn go(m: M) { m.with_pi_route(r); *m.pi_route.write().unwrap() = None; } } fn free() { with_pi_route(); }",
+    );
+    assert_eq!(
+        scan.pi_route_writes,
+        expected(&["x.rs: A::builder writes pi_route"])
+    );
+    assert_eq!(
+        scan.pi_route_calls,
+        counts(&[
+            ("x.rs: A::go uses with_pi_route", 3),
+            ("x.rs: free uses with_pi_route", 1),
+        ])
     );
 }
 

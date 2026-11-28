@@ -1,4 +1,6 @@
 use super::lineage::{RootId, SessionId};
+use super::notice::Notices;
+use crate::auditor::ReasonCode;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -107,6 +109,131 @@ pub enum Recipient {
     Root,
 }
 
+/// What a sender asks `msg_send` to deliver. Every field is agent-authored.
+/// `Debug` prints lengths, never text.
+///
+/// ```
+/// use harness::hub::message::{MessageKind, Recipient, SendRequest};
+///
+/// let req = SendRequest {
+///     to: Recipient::Parent,
+///     kind: MessageKind::Info,
+///     subject: "status".into(),
+///     body: "a secret plan".into(),
+///     in_reply_to: None,
+/// };
+/// assert!(!format!("{req:?}").contains("secret"));
+/// assert!(format!("{req:?}").contains("body_len: 13"));
+/// ```
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendRequest {
+    pub to: Recipient,
+    pub kind: MessageKind,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<MessageId>,
+}
+
+impl fmt::Debug for SendRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendRequest")
+            .field("to", &self.to)
+            .field("kind", &self.kind)
+            .field("in_reply_to", &self.in_reply_to)
+            .field("subject_len", &self.subject.len())
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// The ids of the stored messages, one per recipient.
+///
+/// ```
+/// use harness::hub::message::SendReceipt;
+///
+/// let receipt = SendReceipt { ids: vec![], recipients: 0, notices: Default::default() };
+/// assert_eq!(receipt.recipients, receipt.ids.len());
+/// assert!(receipt.notices.is_empty());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SendReceipt {
+    pub ids: Vec<MessageId>,
+    pub recipients: usize,
+    #[serde(skip_serializing_if = "Notices::is_empty")]
+    pub notices: Notices,
+}
+
+/// How far a session's identity card lets it message: `None` forbids
+/// `msg_send`, `Lineage` allows the parent, children, siblings and the root
+/// mailbox, `Root` allows any session in the root. The order is the
+/// permission order, so a narrowing card may only pick a value less than or
+/// equal to its base, and a card that does not state a value gets `None`.
+///
+/// ```
+/// use harness::hub::message::MessageReach;
+///
+/// assert!(MessageReach::None < MessageReach::Lineage && MessageReach::Lineage < MessageReach::Root);
+/// assert_eq!(MessageReach::default(), MessageReach::None);
+/// assert_eq!("lineage".parse::<MessageReach>(), Ok(MessageReach::Lineage));
+/// assert_eq!(MessageReach::Root.as_str(), "root");
+/// assert!("everyone".parse::<MessageReach>().is_err());
+/// ```
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageReach {
+    #[default]
+    None,
+    Lineage,
+    Root,
+}
+
+impl MessageReach {
+    /// Every value, in ascending permission order.
+    ///
+    /// ```
+    /// use harness::hub::message::MessageReach;
+    /// assert!(MessageReach::ALL.windows(2).all(|pair| pair[0] < pair[1]));
+    /// ```
+    pub const ALL: [MessageReach; 3] = [
+        MessageReach::None,
+        MessageReach::Lineage,
+        MessageReach::Root,
+    ];
+
+    /// Stable snake_case name, identical to the serde representation.
+    ///
+    /// ```
+    /// use harness::hub::message::MessageReach;
+    /// assert_eq!(MessageReach::None.as_str(), "none");
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MessageReach::None => "none",
+            MessageReach::Lineage => "lineage",
+            MessageReach::Root => "root",
+        }
+    }
+}
+
+impl fmt::Display for MessageReach {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MessageReach {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        MessageReach::ALL
+            .into_iter()
+            .find(|reach| reach.as_str() == s)
+            .ok_or(())
+    }
+}
+
 /// The purpose of a message.
 ///
 /// ```
@@ -157,8 +284,25 @@ pub struct VerdictRef {
     pub content_hash: u64,
 }
 
+/// Host-written proof that a human released a quarantined message. Only
+/// `MessageStore::transition` can attach it to a record.
+///
+/// ```
+/// use harness::hub::message::Release;
+///
+/// let release = Release { at: chrono::Utc::now() };
+/// let json = serde_json::to_string(&release).unwrap();
+/// assert_eq!(serde_json::from_str::<Release>(&json).unwrap(), release);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub at: DateTime<Utc>,
+}
+
 /// One message addressed to one session. Fan-out is one record per
-/// recipient. This is the one place message bodies are stored, so `Debug`
+/// recipient. `held` lists the reason codes of the hold on a quarantined
+/// message (never text); `released` is present only on a message a human
+/// released. This is the one place message bodies are stored, so `Debug`
 /// prints sizes and ids, never subject, body or sender-chosen text.
 ///
 /// ```
@@ -182,6 +326,8 @@ pub struct VerdictRef {
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Pending,
 ///     sent_at: Utc::now(),
+///     held: vec![],
+///     released: None,
 /// };
 /// assert!(!format!("{message:?}").contains("secret"));
 /// ```
@@ -201,6 +347,10 @@ pub struct StoredMessage {
     pub outbound_verdict: VerdictRef,
     pub state: DeliveryState,
     pub sent_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<ReasonCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<Release>,
 }
 
 impl fmt::Debug for StoredMessage {
@@ -215,6 +365,8 @@ impl fmt::Debug for StoredMessage {
             .field("thread_depth", &self.thread_depth)
             .field("state", &self.state)
             .field("sent_at", &self.sent_at)
+            .field("held", &self.held)
+            .field("released", &self.released.is_some())
             .field("subject_bytes", &self.subject.len())
             .field("body_bytes", &self.body.len())
             .finish_non_exhaustive()
@@ -224,6 +376,35 @@ impl fmt::Debug for StoredMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_of_a_send_request_prints_lengths_and_no_text() {
+        let request = SendRequest {
+            to: Recipient::Parent,
+            kind: MessageKind::Info,
+            subject: "subject-SECRET".into(),
+            body: "body-SECRET".into(),
+            in_reply_to: None,
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("SECRET"), "{debug}");
+        assert!(
+            debug.contains("subject_len: 14") && debug.contains("body_len: 11"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn message_reach_defaults_to_none_and_orders_by_permission() {
+        assert_eq!(MessageReach::default(), MessageReach::None);
+        assert!(MessageReach::None < MessageReach::Lineage);
+        assert!(MessageReach::Lineage < MessageReach::Root);
+        assert_eq!(MessageReach::Lineage.to_string(), "lineage");
+        assert_eq!(
+            serde_json::to_string(&MessageReach::Root).unwrap(),
+            "\"root\""
+        );
+    }
 
     fn stored() -> StoredMessage {
         StoredMessage {
@@ -244,6 +425,8 @@ mod tests {
             },
             state: DeliveryState::Pending,
             sent_at: Utc::now(),
+            held: Vec::new(),
+            released: None,
         }
     }
 
@@ -279,6 +462,41 @@ mod tests {
             serde_json::from_str::<StoredMessage>(&json).unwrap(),
             message
         );
+    }
+
+    #[test]
+    fn a_message_without_hold_or_marker_serializes_without_the_new_keys() {
+        let json = serde_json::to_value(stored()).unwrap();
+        let keys = json.as_object().unwrap();
+        assert!(!keys.contains_key("held") && !keys.contains_key("released"));
+        assert_eq!(keys.len(), 14);
+    }
+
+    #[test]
+    fn hold_codes_and_the_marker_round_trip_and_old_json_loads_without_them() {
+        let mut message = stored();
+        message.held = vec![ReasonCode::SecretLeak, ReasonCode::CrossScopeSteering];
+        message.released = Some(Release { at: Utc::now() });
+        let json = serde_json::to_value(&message).unwrap();
+        let codes = serde_json::json!(["secret_leak", "cross_scope_steering"]);
+        assert_eq!(json["held"], codes);
+        let back: StoredMessage = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back, message);
+        let mut old = json;
+        old.as_object_mut().unwrap().remove("held");
+        old.as_object_mut().unwrap().remove("released");
+        let loaded: StoredMessage = serde_json::from_value(old).unwrap();
+        assert!(loaded.held.is_empty() && loaded.released.is_none());
+    }
+
+    #[test]
+    fn debug_of_a_held_message_shows_codes_and_whether_it_was_released_never_text() {
+        let mut message = stored();
+        message.held = vec![ReasonCode::SecretLeak];
+        let debug = format!("{message:?}");
+        assert!(debug.contains("held: [SecretLeak]"), "{debug}");
+        assert!(debug.contains("released: false"), "{debug}");
+        assert!(!debug.contains("SECRET"), "{debug}");
     }
 
     #[test]

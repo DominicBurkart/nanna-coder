@@ -19,6 +19,7 @@ pub mod escalation;
 pub mod eval;
 pub mod exec_capabilities;
 pub mod exec_sandbox;
+pub mod failure;
 pub mod harness_adapter;
 pub mod hub;
 pub mod identity;
@@ -49,6 +50,7 @@ pub mod telemetry;
 pub(crate) mod test_support;
 pub mod tool_grants;
 pub mod tools;
+pub mod verify;
 pub mod windows;
 pub mod workspace;
 
