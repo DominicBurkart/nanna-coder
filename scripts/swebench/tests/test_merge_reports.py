@@ -1,0 +1,107 @@
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent.parent / "merge_reports.py"
+IDS = [f"repo__repo-{n}" for n in range(500)]
+CATEGORIES = ("resolved_ids", "unresolved_ids", "empty_patch_ids", "error_ids")
+
+
+class MergeReports(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dataset = self.write_dataset(IDS)
+
+    def write_dataset(self, ids):
+        path = self.root / "dataset.jsonl"
+        path.write_text("".join(json.dumps({"instance_id": i}) + "\n" for i in ids))
+        return path
+
+    def run_dir(self, name, model="m", schema=2, **outcomes):
+        run = self.root / name
+        run.mkdir()
+        report = {key: outcomes.get(key.removesuffix("_ids"), []) for key in CATEGORIES}
+        report["schema_version"] = schema
+        (run / f"{model}.{name}.json").write_text(json.dumps(report))
+        return run
+
+    def merge(self, *runs):
+        return subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), str(self.dataset), *map(str, runs)],
+            capture_output=True,
+            text=True,
+        )
+
+    def assertRejected(self, result, *fragments):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, "")
+        for fragment in fragments:
+            self.assertIn(fragment, result.stderr)
+
+    def test_counts_every_category_and_missing_of_500(self):
+        a = self.run_dir("a", resolved=IDS[:2], unresolved=IDS[2:3])
+        b = self.run_dir("b", empty_patch=IDS[3:4], error=IDS[4:5])
+        result = self.merge(a, b)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merged = json.loads(result.stdout)
+        self.assertEqual(
+            merged["counts"],
+            {"total": 500, "resolved": 2, "unresolved": 1, "empty_patch": 1, "error": 1, "missing": 495},
+        )
+        self.assertEqual(merged["resolved_ids"], sorted(IDS[:2]))
+        self.assertEqual(merged["missing_ids"], sorted(IDS[5:]))
+
+    def test_complete_run_has_nothing_missing(self):
+        result = self.merge(self.run_dir("a", resolved=IDS))
+        self.assertEqual(json.loads(result.stdout)["counts"]["missing"], 0)
+
+    def test_rejects_id_resolved_in_one_run_and_unresolved_in_another(self):
+        a = self.run_dir("a", resolved=IDS[:1])
+        b = self.run_dir("b", unresolved=IDS[:1])
+        self.assertRejected(self.merge(a, b), IDS[0], "a", "b")
+
+    def test_rejects_id_with_the_same_outcome_in_two_runs(self):
+        a = self.run_dir("a", resolved=IDS[:1])
+        b = self.run_dir("b", resolved=IDS[:1])
+        self.assertRejected(self.merge(a, b), IDS[0])
+
+    def test_rejects_the_same_run_passed_twice(self):
+        a = self.run_dir("a", resolved=IDS[:1])
+        self.assertRejected(self.merge(a, a), IDS[0])
+
+    def test_rejects_id_in_two_categories_of_one_report(self):
+        a = self.run_dir("a", resolved=IDS[:1], error=IDS[:1])
+        self.assertRejected(self.merge(a), IDS[0])
+
+    def test_rejects_id_outside_the_dataset(self):
+        a = self.run_dir("a", resolved=["other__other-1"])
+        self.assertRejected(self.merge(a), "other__other-1")
+
+    def test_rejects_run_without_a_report(self):
+        empty = self.root / "crashed"
+        empty.mkdir()
+        self.assertRejected(self.merge(self.run_dir("a", resolved=IDS[:1]), empty), "crashed")
+
+    def test_rejects_reports_from_different_models(self):
+        a = self.run_dir("a", model="gold", resolved=IDS[:1])
+        b = self.run_dir("b", model="nanna", resolved=IDS[1:2])
+        self.assertRejected(self.merge(a, b), "gold", "nanna")
+
+    def test_rejects_a_report_of_another_schema(self):
+        self.assertRejected(self.merge(self.run_dir("a", schema=1, resolved=IDS[:1])), "schema")
+
+    def test_rejects_a_dataset_that_is_not_500_unique_ids(self):
+        self.dataset = self.write_dataset(IDS[:499] + IDS[:1])
+        self.assertRejected(self.merge(self.run_dir("a", resolved=IDS[:1])), "500")
+
+    def test_rejects_no_runs(self):
+        self.assertRejected(self.merge(), "usage")
+
+
+if __name__ == "__main__":
+    unittest.main()

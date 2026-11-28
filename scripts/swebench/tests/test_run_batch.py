@@ -1,0 +1,93 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+BATCH = "swebench/sweb.eval.x86_64.a_1776_a-1:latest\nswebench/sweb.eval.x86_64.b_1776_b-2:latest\n"
+
+
+class RunBatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        scorer = self.root / "scorer"
+        scorer.mkdir()
+        for name in ("env.sh", "run_batch.sh"):
+            shutil.copy(SCRIPTS / name, scorer / name)
+        self.log = self.root / "calls.log"
+        self.stub(scorer / "pull_images.sh", 'echo pull >>"$CALLS"')
+        self.stub(scorer / "evaluate.sh", 'echo "evaluate $#" >>"$CALLS"; printf "arg<%s>\\n" "$@" >>"$CALLS"')
+        self.stub(self.root / "bin" / "podman", 'echo "podman ${*: -2}" >>"$CALLS"')
+        self.stub(self.root / "venv" / "bin" / "python", f'exec "{sys.executable}" "$@"')
+        self.batch = self.root / "batch.txt"
+        self.batch.write_text(BATCH)
+        self.script = scorer / "run_batch.sh"
+
+    def stub(self, path, body):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+        path.chmod(0o755)
+
+    def predictions(self, *ids):
+        path = self.root / "preds.jsonl"
+        path.write_text("".join(json.dumps({"instance_id": i}) + "\n" for i in ids))
+        return path
+
+    def run_batch(self, predictions, **extra):
+        env = {
+            "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
+            "ROOT": str(self.root),
+            "CALLS": str(self.log),
+            **extra,
+        }
+        result = subprocess.run(
+            [str(self.script), "run", str(predictions), str(self.batch)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        calls = self.log.read_text().splitlines() if self.log.exists() else []
+        return result, calls
+
+    def test_batch_without_any_predicted_id_does_nothing_and_succeeds(self):
+        result, calls = self.run_batch(self.predictions("c__c-3"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [])
+        self.assertIn("no predictions", result.stdout)
+
+    def test_only_predicted_ids_are_evaluated(self):
+        result, calls = self.run_batch(self.predictions("b__b-2", "c__c-3"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([c for c in calls if c.startswith("arg<")][2:], ["arg<b__b-2>"])
+        self.assertEqual(calls[0], "pull")
+        self.assertEqual(sum(c.startswith("podman rmi") for c in calls), 2)
+
+    def test_gold_evaluates_the_whole_batch(self):
+        result, calls = self.run_batch("gold")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [c for c in calls if c.startswith("arg<")],
+            ["arg<run>", "arg<gold>", "arg<a__a-1>", "arg<b__b-2>"],
+        )
+
+    def test_unreadable_predictions_fail_without_side_effects(self):
+        broken = self.root / "broken.jsonl"
+        broken.write_text("not json\n")
+        result, calls = self.run_batch(broken)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_keep_images_skips_removal(self):
+        result, calls = self.run_batch("gold", KEEP_IMAGES="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(c.startswith("podman rmi") for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()
