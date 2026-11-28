@@ -22,6 +22,8 @@ pub mod recv;
 pub mod registry;
 pub mod router;
 pub mod runtime;
+#[cfg(test)]
+mod runtime_librarian_tests;
 pub mod send;
 pub mod session;
 pub mod store;

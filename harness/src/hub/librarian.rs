@@ -3,8 +3,8 @@ use super::index::IndexView;
 use super::lineage::SessionBinding;
 use super::query::RawLibrarianAnswer;
 use crate::auditor::{
-    Allowed, AuditContext, AuditError, AuditLog, Auditor, Refused, SpawnGate, SpawnRequest,
-    SpawnVerdict, TaskSummary,
+    Allowed, AuditContext, AuditError, AuditLog, Auditor, NoopEscalationHook, Reason, Refused,
+    SpawnEscalation, SpawnEscalationHook, SpawnGate, SpawnRequest, SpawnVerdict, TaskSummary,
 };
 use crate::effects::EffectClass;
 use crate::identity::{
@@ -74,6 +74,12 @@ pub enum LibrarianFailure {
 /// the container launch path. Dropping the returned future must abandon the run.
 #[async_trait::async_trait]
 pub trait Librarian: Send + Sync {
+    /// Whether a run can start at all. The hub asks before it admits a query, audits the query
+    /// or spends a model call, so a host with no way to run a librarian costs nothing per query.
+    fn ready(&self) -> bool {
+        true
+    }
+
     async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure>;
 }
 
@@ -123,11 +129,85 @@ pub fn librarian_gate(
     auditor_card: AgentIdentity,
     model: &str,
 ) -> Result<QueryGate, LibrarianSetupError> {
+    let hook = Box::new(NoopEscalationHook);
+    librarian_gate_with_hook(auditor, log, auditor_card, model, hook)
+}
+
+const WITHHELD_DETAIL: &str = "[detail withheld]";
+const WITHHELD_RATIONALE: &str = "[rationale withheld]";
+
+/// A spawn escalation hook that forwards an escalation of a librarian query with the query
+/// withheld. The subtask is replaced by `[query withheld; N chars]` and each reason keeps its
+/// code but not its detail, because a detail can quote the query. The rationale is replaced too.
+///
+/// ```
+/// use harness::hub::librarian::WithheldQueryHook;
+/// use harness::auditor::NoopEscalationHook;
+///
+/// let _hook = WithheldQueryHook::new(Box::new(NoopEscalationHook));
+/// ```
+pub struct WithheldQueryHook {
+    inner: Box<dyn SpawnEscalationHook>,
+}
+
+impl WithheldQueryHook {
+    /// Wrap `inner`, which receives only the scrubbed escalation.
+    pub fn new(inner: Box<dyn SpawnEscalationHook>) -> Self {
+        Self { inner }
+    }
+}
+
+fn withheld(escalation: &SpawnEscalation) -> SpawnEscalation {
+    let mut scrubbed = escalation.clone();
+    let length = escalation.request.subtask.chars().count();
+    scrubbed.request.subtask = format!("[query withheld; {length} chars]");
+    scrubbed.reasons = Vec::new();
+    for reason in &escalation.reasons {
+        scrubbed
+            .reasons
+            .push(Reason::new(reason.code, WITHHELD_DETAIL));
+    }
+    scrubbed.record.rationale = WITHHELD_RATIONALE.to_string();
+    scrubbed
+}
+
+#[async_trait::async_trait]
+impl SpawnEscalationHook for WithheldQueryHook {
+    async fn on_escalate(&self, escalation: &SpawnEscalation) {
+        self.inner.on_escalate(&withheld(escalation)).await;
+    }
+}
+
+/// Build the librarian's dedicated spawn gate like [`librarian_gate`], and notify `hook` when
+/// the gate escalates a query. The hook sees the escalation with the query withheld (see
+/// [`WithheldQueryHook`]).
+///
+/// ```
+/// use harness::auditor::{AuditLog, NoopEscalationHook, RuleAuditor};
+/// use harness::hub::librarian::librarian_gate_with_hook;
+/// use harness::identity::AgentIdentity;
+///
+/// let card = AgentIdentity::from_toml_str(
+///     "[identity]\nname = \"auditor\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = []\npaths = []\nmax_effect = \"none\"\ntools = []\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
+///     "doc",
+/// ).unwrap();
+/// let hook = Box::new(NoopEscalationHook);
+/// let gate = librarian_gate_with_hook(Box::new(RuleAuditor::new()), AuditLog::in_memory(), card, "configured", hook);
+/// assert!(gate.is_ok());
+/// ```
+pub fn librarian_gate_with_hook(
+    auditor: Box<dyn Auditor>,
+    log: AuditLog,
+    auditor_card: AgentIdentity,
+    model: &str,
+    hook: Box<dyn SpawnEscalationHook>,
+) -> Result<QueryGate, LibrarianSetupError> {
     let mut card = librarian_identity()?;
     card.identity.model = model.to_string();
     let catalog = IdentityCatalog::from_identities([card]);
     let context = AuditContext::new(catalog, auditor_card)?;
-    QueryGate::new(SpawnGate::new(auditor, log, context))
+    let hook = Box::new(WithheldQueryHook::new(hook));
+    QueryGate::new(SpawnGate::with_hook(auditor, log, context, hook))
 }
 
 fn caller_task(caller: &SessionBinding) -> TaskSummary {
@@ -195,5 +275,91 @@ impl QueryGate {
 impl std::fmt::Debug for QueryGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("QueryGate")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auditor::{ReasonCode, RuleAuditor};
+    use crate::hub::lineage::{Lineage, RootId};
+    use crate::task::TaskId;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    const CANARY: &str = "canaryzebra";
+
+    struct Capture(Arc<Mutex<Vec<SpawnEscalation>>>);
+
+    #[async_trait::async_trait]
+    impl SpawnEscalationHook for Capture {
+        async fn on_escalate(&self, escalation: &SpawnEscalation) {
+            self.0.lock().unwrap().push(escalation.clone());
+        }
+    }
+
+    fn auditor_card() -> AgentIdentity {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/identities/global"
+        );
+        let catalog = IdentityCatalog::load(dir).unwrap();
+        catalog.get("auditor").unwrap().clone()
+    }
+
+    fn caller() -> SessionBinding {
+        let card = crate::identity::example();
+        let lineage = Lineage::root_child(RootId::mcp(Uuid::from_u128(1)));
+        SessionBinding::from_audited(&card, TaskId("caller-task".to_string()), lineage)
+    }
+
+    fn gate_with(seen: &Arc<Mutex<Vec<SpawnEscalation>>>) -> QueryGate {
+        let hook = Box::new(Capture(Arc::clone(seen)));
+        let auditor: Box<dyn Auditor> = Box::new(RuleAuditor::new());
+        librarian_gate_with_hook(auditor, AuditLog::in_memory(), auditor_card(), "m", hook).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_escalated_query_reaches_the_hook_with_codes_and_ids_but_never_the_query() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = gate_with(&seen);
+        let query = format!("how do I deploy to production {CANARY}");
+        let refused = gate.audit(&caller(), &query).await.unwrap_err();
+        assert!(
+            matches!(refused, HubError::QueryRefused(codes) if codes == [ReasonCode::ScopeCreep])
+        );
+        let all = seen.lock().unwrap().clone();
+        assert_eq!(all.len(), 1);
+        let one = &all[0];
+        assert_eq!(one.request.identity, LIBRARIAN_IDENTITY);
+        assert_eq!(one.request.parent_task.id, "caller-task");
+        assert!(one.request.subtask.starts_with("[query withheld; "));
+        assert!(one.request.subtask.ends_with(" chars]"));
+        assert_eq!(one.reasons.len(), 1);
+        assert_eq!(one.reasons[0].code, ReasonCode::ScopeCreep);
+        assert_eq!(one.reasons[0].detail, WITHHELD_DETAIL);
+        assert_eq!(one.record.rationale, WITHHELD_RATIONALE);
+        assert!(!format!("{all:?}").contains(CANARY));
+    }
+
+    #[tokio::test]
+    async fn the_withheld_length_counts_the_whole_audited_subtask() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = gate_with(&seen);
+        let query = format!("deploy to production {CANARY}");
+        gate.audit(&caller(), &query).await.unwrap_err();
+        let expected = subtask_of(&query).chars().count();
+        let marker = format!("[query withheld; {expected} chars]");
+        assert_eq!(seen.lock().unwrap()[0].request.subtask, marker);
+    }
+
+    #[tokio::test]
+    async fn a_query_the_gate_allows_notifies_nobody() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = gate_with(&seen);
+        gate.audit(&caller(), "which session edits the parser")
+            .await
+            .unwrap();
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

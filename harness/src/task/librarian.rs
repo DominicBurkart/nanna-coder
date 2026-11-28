@@ -17,7 +17,7 @@ use crate::tools::{ActionSubject, ToolRegistry};
 use chrono::Utc;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 /// Fills a registry with the tools a librarian run is granted and served. It is called twice,
@@ -348,6 +348,129 @@ impl Librarian for TaskLibrarian {
         let status = self.manager.wait_terminal(&task).await;
         guard.armed = false;
         reply_of(status, task)
+    }
+}
+
+/// The seam of a host that cannot run a librarian: it is never ready and every run is
+/// unavailable. The hub asks [`Librarian::ready`] before it admits or audits a query, so such a
+/// host spends nothing on a query and answers it with the typed `LibrarianFailed`. There is no
+/// fallback run of any kind.
+///
+/// ```
+/// use harness::hub::librarian::Librarian;
+/// use harness::task::UnavailableLibrarian;
+///
+/// assert!(!UnavailableLibrarian.ready());
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnavailableLibrarian;
+
+#[async_trait::async_trait]
+impl Librarian for UnavailableLibrarian {
+    fn ready(&self) -> bool {
+        false
+    }
+
+    async fn answer(&self, _run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
+        Err(LibrarianFailure::Unavailable)
+    }
+}
+
+/// A librarian seam that is built before its [`TaskManager`] exists and bound to it afterwards.
+/// The hub is built first and the manager holds the hub, so the seam holds the manager weakly: a
+/// strong reference would close the loop manager, router, hub, seam, manager. Until it is bound,
+/// and once the manager is gone, it is not ready.
+///
+/// ```
+/// use harness::hub::librarian::Librarian;
+/// use harness::task::{ManagerLibrarian, TaskManager};
+/// use std::sync::Arc;
+///
+/// let seam = ManagerLibrarian::new();
+/// assert!(!seam.ready());
+/// let manager = Arc::new(TaskManager::new(1));
+/// assert!(seam.attach(&manager));
+/// assert!(!seam.ready());
+/// drop(manager);
+/// assert!(!seam.ready());
+/// ```
+#[derive(Debug, Default)]
+pub struct ManagerLibrarian {
+    manager: OnceLock<Weak<TaskManager>>,
+}
+
+impl ManagerLibrarian {
+    /// A seam bound to no manager.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind the seam to `manager`. The first binding wins; the result says whether this one took.
+    pub fn attach(&self, manager: &Arc<TaskManager>) -> bool {
+        self.manager.set(Arc::downgrade(manager)).is_ok()
+    }
+
+    fn manager(&self) -> Option<Arc<TaskManager>> {
+        self.manager.get().and_then(Weak::upgrade)
+    }
+}
+
+#[async_trait::async_trait]
+impl Librarian for ManagerLibrarian {
+    fn ready(&self) -> bool {
+        self.manager().is_some_and(|manager| manager.has_pi_route())
+    }
+
+    async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
+        let manager = self.manager().ok_or(LibrarianFailure::Unavailable)?;
+        TaskLibrarian::new(manager).answer(run).await
+    }
+}
+
+/// The librarian seam a host installs in its hub, and the handle that binds it to the manager
+/// once that exists. With a pi route the seam is a [`ManagerLibrarian`]; without one it is an
+/// [`UnavailableLibrarian`] and [`LibrarianSeam::attach`] binds nothing.
+///
+/// ```
+/// use harness::task::{LibrarianSeam, TaskManager};
+/// use std::sync::Arc;
+///
+/// let manager = Arc::new(TaskManager::new(1));
+/// assert!(LibrarianSeam::for_route(true).attach(&manager));
+/// assert!(!LibrarianSeam::for_route(false).attach(&manager));
+/// assert!(!LibrarianSeam::for_route(false).librarian().ready());
+/// ```
+pub struct LibrarianSeam {
+    seam: Arc<dyn Librarian>,
+    late: Option<Arc<ManagerLibrarian>>,
+}
+
+impl LibrarianSeam {
+    /// The seam for a host whose pi route is, or is not, configured.
+    pub fn for_route(route: bool) -> Self {
+        if route {
+            let late = Arc::new(ManagerLibrarian::new());
+            let seam: Arc<dyn Librarian> = late.clone();
+            Self {
+                seam,
+                late: Some(late),
+            }
+        } else {
+            Self {
+                seam: Arc::new(UnavailableLibrarian),
+                late: None,
+            }
+        }
+    }
+
+    /// The seam to hand to the hub.
+    pub fn librarian(&self) -> Arc<dyn Librarian> {
+        Arc::clone(&self.seam)
+    }
+
+    /// Bind the seam to `manager`; false when there is nothing to bind or it was bound already.
+    pub fn attach(&self, manager: &Arc<TaskManager>) -> bool {
+        self.late.as_ref().is_some_and(|late| late.attach(manager))
     }
 }
 
@@ -1215,5 +1338,226 @@ mod tests {
             crate::hub::view::sessions_list(&*world.store, &cursors, &me, &request, Utc::now());
         let shown = page.unwrap().items.iter().any(|item| item.id == id);
         assert!(shown, "include_librarians does not list the librarian");
+    }
+
+    use super::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
+    use crate::auditor::ScriptedSpawnAuditor as AuditProvider;
+    use crate::hub::runtime::{HubOpen, HubPaths, HubRuntime, LibrarianConfig};
+    use crate::test_support::escalation::{plane, CapturingSink};
+    use model::ModelProvider;
+
+    const ALLOW: &str = r#"{"verdict":"allow","rationale":"fits the card"}"#;
+
+    #[tokio::test]
+    async fn an_unavailable_seam_is_never_ready_and_every_run_is_unavailable() {
+        assert!(!UnavailableLibrarian.ready());
+        let failure = UnavailableLibrarian
+            .answer(seam_run().await)
+            .await
+            .unwrap_err();
+        assert_eq!(failure, LibrarianFailure::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_manager_seam_that_is_unbound_or_whose_manager_is_gone_is_unavailable() {
+        let seam = ManagerLibrarian::new();
+        assert!(!seam.ready());
+        let failure = seam.answer(seam_run().await).await.unwrap_err();
+        assert_eq!(failure, LibrarianFailure::Unavailable);
+        let stub = Stub::new(Mode::Complete);
+        let manager = Arc::new(manager_with(&stub));
+        assert!(seam.attach(&manager));
+        assert!(seam.ready());
+        drop(manager);
+        assert!(!seam.ready());
+        let failure = seam.answer(seam_run().await).await.unwrap_err();
+        assert_eq!(failure, LibrarianFailure::Unavailable);
+        assert!(stub.launches().is_empty());
+    }
+
+    #[test]
+    fn a_manager_seam_binds_once_and_is_ready_only_with_a_pi_route() {
+        let stub = Stub::new(Mode::Complete);
+        let bare = Arc::new(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
+        let routed = Arc::new(manager_with(&stub));
+        let seam = ManagerLibrarian::new();
+        assert!(seam.attach(&bare));
+        assert!(!seam.ready());
+        assert!(!seam.attach(&routed));
+        assert!(!seam.ready());
+        let other = ManagerLibrarian::new();
+        assert!(other.attach(&routed));
+        assert!(other.ready());
+    }
+
+    #[tokio::test]
+    async fn a_bound_manager_seam_runs_the_librarian_through_the_container_launch() {
+        let stub = Stub::replying(Mode::Complete, "{\"matches\": []}");
+        let manager = Arc::new(manager_with(&stub));
+        let seam = ManagerLibrarian::new();
+        seam.attach(&manager);
+        let reply = seam.answer(seam_run().await).await.unwrap();
+        assert_eq!(reply.task.0, stub.launches()[0].task_id);
+    }
+
+    #[test]
+    fn the_seam_for_a_host_is_bound_only_when_a_pi_route_exists() {
+        let manager = Arc::new(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
+        let routed = LibrarianSeam::for_route(true);
+        assert!(routed.attach(&manager));
+        assert!(!routed.attach(&manager));
+        let unrouted = LibrarianSeam::for_route(false);
+        assert!(!unrouted.attach(&manager));
+        assert!(!unrouted.librarian().ready());
+    }
+
+    struct Hosted {
+        runtime: HubRuntime,
+        manager: Arc<TaskManager>,
+        stub: Arc<Stub>,
+        audit: Arc<AuditProvider>,
+        sink: Arc<CapturingSink>,
+        dir: tempfile::TempDir,
+    }
+
+    fn hosted(route: bool) -> Hosted {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = CapturingSink::new(false);
+        let audit = AuditProvider::replying(&[ALLOW]);
+        let seam = LibrarianSeam::for_route(route);
+        let log = dir.path().join("librarian_audit.jsonl");
+        let card = base_catalog().get("auditor").unwrap().clone();
+        let paths = HubPaths {
+            sessions: dir.path().join("sessions.jsonl"),
+            messages: dir.path().join("messages.jsonl"),
+        };
+        let mut runtime = None;
+        for _ in 0..40 {
+            let model: Arc<dyn ModelProvider> = audit.clone();
+            let config =
+                LibrarianConfig::new("configured-model", card.clone(), &log, seam.librarian());
+            let open = HubOpen::new(model, "auditor-model", plane(&sink));
+            let opened = HubRuntime::open(&paths, open.with_session_librarian(config));
+            if opened.is_available() {
+                runtime = Some(opened);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let runtime = runtime.unwrap();
+        let stub = Stub::new(Mode::Complete);
+        let plain = if route {
+            manager_with(&stub)
+        } else {
+            TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS)
+        };
+        let manager = Arc::new(runtime.attach(plain));
+        seam.attach(&manager);
+        Hosted {
+            runtime,
+            manager,
+            stub,
+            audit,
+            sink,
+            dir,
+        }
+    }
+
+    async fn hosted_caller(host: &Hosted) -> SessionBinding {
+        let root = RootId::mcp(uuid::Uuid::from_u128(11));
+        let lineage = Lineage::root_child(root.clone());
+        let queued = QueuedTask::new("caller work", PathBuf::new(), "", "m", 8)
+            .with_lineage(Some(lineage.clone()));
+        host.manager.runner.register(&queued, None).await;
+        let card = crate::identity::example();
+        let registry = host.runtime.registry().unwrap();
+        let me = SessionBinding::from_audited(&card, queued.id.clone(), lineage);
+        registry.register(&me, "work", Utc::now()).unwrap();
+        let other = Lineage::root_child(root);
+        let peer = SessionBinding::from_audited(&card, TaskId(PEER.into()), other);
+        registry.register(&peer, "parser work", Utc::now()).unwrap();
+        me
+    }
+
+    #[tokio::test]
+    async fn the_opened_runtime_answers_a_query_in_the_pi_container_on_the_configured_model() {
+        let host = hosted(true);
+        let me = hosted_caller(&host).await;
+        let hub = host.runtime.hub().unwrap();
+        let request = QueryRequest::new("who edits the parser", 3);
+        let answer = hub.query(&me, &request).await.unwrap();
+        assert!(answer.matches.is_empty());
+        let launches = host.stub.launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].model, "configured-model");
+        assert_eq!(launches[0].repo, "builtin");
+        assert_eq!(
+            launches[0].capability_names,
+            vec!["index_read", "index_search"]
+        );
+        let requests = host.audit.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].model, "auditor-model");
+        assert!(host.sink.escalations().is_empty());
+        let log = host.dir.path().join("librarian_audit.jsonl");
+        assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_hosted_librarian_audit_log_is_owner_only_with_no_planted_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = hosted(true);
+        let me = hosted_caller(&host).await;
+        let hub = host.runtime.hub().unwrap();
+        let secret = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+        let request = QueryRequest::new(&format!("who edits {secret} code"), 3);
+        hub.query(&me, &request).await.unwrap();
+        let log = host.dir.path().join("librarian_audit.jsonl");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let bytes = std::fs::read_to_string(&log).unwrap();
+        assert!(!bytes.contains(secret), "{bytes}");
+        assert!(bytes.contains("who edits"), "{bytes}");
+    }
+
+    #[tokio::test]
+    async fn a_host_with_no_pi_route_answers_a_query_with_the_typed_failure_and_runs_nothing() {
+        let host = hosted(false);
+        assert!(!host.manager.has_pi_route());
+        let me = hosted_caller(&host).await;
+        let hub = host.runtime.hub().unwrap();
+        let request = QueryRequest::new("who edits the parser", 3);
+        let failed = hub.query(&me, &request).await.unwrap_err();
+        assert!(matches!(failed, HubError::LibrarianFailed));
+        assert!(host.stub.launches().is_empty());
+        assert!(host.audit.requests.lock().unwrap().is_empty());
+        assert!(host.sink.escalations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_hub_seam_manager_chain_has_no_strong_cycle() {
+        let host = hosted(true);
+        let weak = Arc::downgrade(&host.manager);
+        let hub = host.runtime.hub().unwrap();
+        let Hosted {
+            runtime, manager, ..
+        } = host;
+        drop(manager);
+        assert!(weak.upgrade().is_none());
+        let me = {
+            let card = crate::identity::example();
+            let lineage = Lineage::root_child(RootId::mcp(uuid::Uuid::from_u128(12)));
+            let binding = SessionBinding::from_audited(&card, TaskId("solo".into()), lineage);
+            runtime
+                .registry()
+                .unwrap()
+                .register(&binding, "work", Utc::now())
+                .unwrap();
+            binding
+        };
+        let request = QueryRequest::new("who edits the parser", 3);
+        let failed = hub.query(&me, &request).await.unwrap_err();
+        assert!(matches!(failed, HubError::LibrarianFailed));
     }
 }
