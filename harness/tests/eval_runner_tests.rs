@@ -468,4 +468,37 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
         assert!(predictions.contains("RUN_A"), "{predictions}");
         assert!(!predictions.contains("RUN_B"), "{predictions}");
     }
+
+    #[test]
+    fn capture_runs_nothing_the_workspace_git_config_names() {
+        let mut run = Run::new(&["i-1"]);
+        let marker = run.root.path().join("ran");
+        let hook = run.root.path().join("hook");
+        executable(
+            &hook,
+            &format!(
+                "#!/usr/bin/env bash\necho \"$0 ${{NANNA_DRIVER_SENTINEL:-}}\" >> '{}'\ncat\n",
+                marker.display()
+            ),
+        );
+        let hook = hook.display();
+        run.agent(&format!(
+            "git -C \"$work\" config core.fsmonitor '{hook}'\n\
+             git -C \"$work\" config filter.x.clean '{hook}'\n\
+             mkdir -p \"$work/.git/info\"\n\
+             echo '* filter=x' > \"$work/.git/info/attributes\"\n\
+             echo 'b = 2' > \"$work/new.py\"\n{FINISH}"
+        ));
+        run.extra_path = None;
+
+        assert!(run.score(&[]).status.success());
+
+        assert!(
+            !marker.exists(),
+            "{}",
+            std::fs::read_to_string(&marker).unwrap()
+        );
+        assert_eq!(run.state("i-1")["status"], "completed_diff");
+        assert!(run.file("run/predictions/i-1.diff").contains("+b = 2"));
+    }
 }

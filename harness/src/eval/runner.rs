@@ -722,19 +722,28 @@ async fn capture_swebench_patch(
     work_dir: &Path,
     base_commit: &str,
 ) -> Result<String, EvalRunnerError> {
-    git_in_checkout(work_dir, &["add", "-A"]).await?;
-    let listing = git_in_checkout(
-        work_dir,
-        &[
+    let git = CaptureGit::new(work_dir).await?;
+    git.run(&["read-tree", base_commit]).await?;
+    let index = git.run(&["ls-files", "--stage", "-z"]).await?;
+    let submodules: Vec<String> = String::from_utf8_lossy(&index)
+        .split_terminator('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, path)| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut add = vec!["add", "-A", "--", "."];
+    add.extend(submodules.iter().map(String::as_str));
+    git.run(&add).await?;
+    let listing = git
+        .run(&[
             "diff",
             "--cached",
             "--name-status",
             "--no-renames",
             "-z",
             base_commit,
-        ],
-    )
-    .await?;
+        ])
+        .await?;
     let listing = String::from_utf8_lossy(&listing);
     let mut fields = listing.split_terminator('\0');
     let mut artifacts = Vec::new();
@@ -746,11 +755,10 @@ async fn capture_swebench_patch(
     if !artifacts.is_empty() {
         let mut args = vec!["--literal-pathspecs", "reset", "-q", base_commit, "--"];
         args.extend(artifacts);
-        git_in_checkout(work_dir, &args).await?;
+        git.run(&args).await?;
     }
-    let diff = git_in_checkout(
-        work_dir,
-        &[
+    let diff = git
+        .run(&[
             "diff",
             "--cached",
             "--binary",
@@ -762,16 +770,73 @@ async fn capture_swebench_patch(
             "--src-prefix=a/",
             "--dst-prefix=b/",
             base_commit,
-        ],
-    )
-    .await?;
+        ])
+        .await?;
     Ok(String::from_utf8_lossy(&diff).into_owned())
 }
 
-async fn git_in_checkout(work_dir: &Path, args: &[&str]) -> Result<Vec<u8>, EvalRunnerError> {
-    let output = tokio::process::Command::from(isolated_git())
-        .args(args)
-        .current_dir(work_dir)
+struct CaptureGit<'a> {
+    work_dir: &'a Path,
+    repository: tempfile::TempDir,
+}
+
+impl<'a> CaptureGit<'a> {
+    async fn new(work_dir: &'a Path) -> Result<Self, EvalRunnerError> {
+        let objects =
+            std::fs::canonicalize(work_dir.join(".git").join("objects")).map_err(|e| {
+                EvalRunnerError::GitDiff(format!(
+                    "no git object store in {}: {e}",
+                    work_dir.display()
+                ))
+            })?;
+        let git = Self {
+            work_dir,
+            repository: tempfile::TempDir::new()?,
+        };
+        let mut init = capture_git_command();
+        init.args(["init", "--quiet", "--template="])
+            .arg(git.repository.path());
+        run_capture_git(init, &["init"]).await?;
+        let info = git.repository.path().join(".git/objects/info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
+        Ok(git)
+    }
+
+    async fn run(&self, args: &[&str]) -> Result<Vec<u8>, EvalRunnerError> {
+        let mut command = capture_git_command();
+        command
+            .arg("--git-dir")
+            .arg(self.repository.path().join(".git"))
+            .arg("--work-tree")
+            .arg(self.work_dir)
+            .args(args)
+            .current_dir(self.work_dir);
+        run_capture_git(command, args).await
+    }
+}
+
+fn capture_git_command() -> std::process::Command {
+    let mut command = isolated_git();
+    for (key, _) in std::env::vars_os() {
+        let kept = key.to_str().is_some_and(|key| {
+            key.starts_with("GIT_")
+                || ["PATH", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"]
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key))
+        });
+        if !kept {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+async fn run_capture_git(
+    command: std::process::Command,
+    args: &[&str],
+) -> Result<Vec<u8>, EvalRunnerError> {
+    let output = tokio::process::Command::from(command)
         .output()
         .await
         .map_err(|e| EvalRunnerError::GitDiff(format!("spawn git {args:?}: {e}")))?;
@@ -2436,6 +2501,48 @@ tags = ["{}"]
             result,
             Err(EvalRunnerError::SwebenchDatasetMissing(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_swebench_patch_runs_nothing_a_tracked_submodule_configures() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = isolated_git()
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for dir in [repo.path(), sub.as_path()] {
+            git(dir, &["init", "--quiet"]);
+            std::fs::write(dir.join("f.py"), "f = 1\n").unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "--quiet", "-m", "base"]);
+        }
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "sub"]);
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        let marker = outside.path().join("ran");
+        let hook = outside.path().join("hook");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&sub, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        std::fs::write(repo.path().join("f.py"), "f = 2\n").unwrap();
+
+        let patch = capture_swebench_patch(repo.path(), &base).await.unwrap();
+
+        assert!(!marker.exists());
+        assert!(patch.contains("+f = 2"), "{patch}");
+        assert!(!patch.contains("Subproject"), "{patch}");
     }
 
     #[tokio::test]
