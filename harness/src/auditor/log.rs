@@ -2,9 +2,9 @@
 
 use super::{AuditError, AuditOutcome, AuditRecord, SpawnRequest, SpawnVerdict};
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// One logged decision: the request, the verdict, and how it was reached.
@@ -34,6 +34,35 @@ static APPEND_LOCK: Mutex<()> = Mutex::new(());
 enum Backing {
     Memory(Arc<Mutex<Vec<AuditLogEntry>>>),
     File(PathBuf),
+    Private(PathBuf),
+}
+
+#[cfg(unix)]
+fn owner_only(options: &mut OpenOptions) {
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+}
+
+#[cfg(not(unix))]
+fn owner_only(_options: &mut OpenOptions) {}
+
+#[cfg(unix)]
+fn tighten(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn tighten(_file: &File) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn open_append(path: &Path, private: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    if private {
+        owner_only(&mut options);
+    }
+    options.open(path)
 }
 
 /// Append-only audit trail: one entry per reviewed spawn.
@@ -84,8 +113,21 @@ impl std::fmt::Debug for AuditLog {
                 entries.lock().unwrap_or_else(|p| p.into_inner()).len()
             ),
             Backing::File(path) => write!(f, "AuditLog::file({})", path.display()),
+            Backing::Private(path) => write!(f, "AuditLog::private_file({})", path.display()),
         }
     }
+}
+
+fn append_line(path: &Path, entry: &AuditLogEntry, private: bool) -> Result<(), AuditError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    let _serialized = APPEND_LOCK.lock();
+    let mut file = open_append(path, private)?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
 }
 
 impl AuditLog {
@@ -104,6 +146,29 @@ impl AuditLog {
         }
     }
 
+    /// Like [`AuditLog::file`], for a log that only its owner may read. The file is created now
+    /// with mode `0600` on Unix, an existing one is tightened to `0600`, and a file that is later
+    /// removed is recreated `0600`.
+    ///
+    /// ```
+    /// use harness::auditor::AuditLog;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let log = AuditLog::private_file(dir.path().join("librarian_audit.jsonl")).unwrap();
+    /// assert!(log.entries().unwrap().is_empty());
+    /// ```
+    pub fn private_file(path: impl Into<PathBuf>) -> Result<Self, AuditError> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = open_append(&path, true)?;
+        tighten(&file)?;
+        Ok(Self {
+            backing: Backing::Private(path),
+        })
+    }
+
     /// Append `outcome` for `request`.
     pub fn append(&self, request: &SpawnRequest, outcome: &AuditOutcome) -> Result<(), AuditError> {
         let entry = AuditLogEntry::from_outcome(request.clone(), outcome);
@@ -115,17 +180,8 @@ impl AuditLog {
                     .push(entry);
                 Ok(())
             }
-            Backing::File(path) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut line = serde_json::to_string(&entry)?;
-                line.push('\n');
-                let _serialized = APPEND_LOCK.lock();
-                let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-                file.write_all(line.as_bytes())?;
-                Ok(())
-            }
+            Backing::File(path) => append_line(path, &entry, false),
+            Backing::Private(path) => append_line(path, &entry, true),
         }
     }
 
@@ -136,7 +192,7 @@ impl AuditLog {
             Backing::Memory(entries) => {
                 Ok(entries.lock().unwrap_or_else(|p| p.into_inner()).clone())
             }
-            Backing::File(path) => {
+            Backing::File(path) | Backing::Private(path) => {
                 if !path.exists() {
                     return Ok(Vec::new());
                 }
@@ -278,5 +334,61 @@ mod tests {
         log.append(&request, &allow_outcome()).unwrap();
         assert_eq!(log.entries().unwrap().len(), 1);
         assert!(format!("{log:?}").contains("1 entries"));
+    }
+
+    #[cfg(unix)]
+    fn one_entry() -> (SpawnRequest, AuditOutcome) {
+        let spawn = request(
+            "rust-implementer",
+            "Add a test.",
+            DevLoop::Inner,
+            EffectClass::Workspace,
+        );
+        (spawn, allow_outcome())
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_log_is_created_owner_only_and_stays_so_when_appended_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("librarian_audit.jsonl");
+        let log = AuditLog::private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        let (spawn, outcome) = one_entry();
+        log.append(&spawn, &outcome).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(log.entries().unwrap().len(), 1);
+        assert_eq!(
+            format!("{log:?}"),
+            format!("AuditLog::private_file({})", path.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_log_tightens_an_existing_file_and_recreates_a_removed_one_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("librarian_audit.jsonl");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let log = AuditLog::private_file(&path).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+        std::fs::remove_file(&path).unwrap();
+        let (spawn, outcome) = one_entry();
+        log.append(&spawn, &outcome).unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[test]
+    fn a_private_log_over_a_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(AuditLog::private_file(dir.path()).is_err());
     }
 }
