@@ -6,6 +6,7 @@
 //! binary is the async glue that calls `run_eval` (per instance) and
 //! `verify_predictions` (once in `--finalize`).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -14,11 +15,12 @@ use std::time::Duration;
 use clap::Parser;
 use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 use harness::eval::scoring::{
-    account_for_dataset, aggregate_scorecard, append_line, eval_case_for, fresh_before_retries,
-    instance_state_from_outcome, load_all_states, outcome_from_run_eval, predictions_dir,
-    read_state, resolve_model, sanitize_model_for_path, state_path, states_dir,
-    verdict_without_evaluator, write_dataset_report, write_state, InstanceState, InstanceStatus,
-    Scorecard, ScorecardCategory, ScorecardMetadata, StoredVerdict, TerminalReason,
+    accept_exhausted, account_for_dataset, aggregate_scorecard, append_line, attempts_exhausted,
+    eval_case_for, fresh_before_retries, instance_state_from_outcome, load_all_states,
+    outcome_from_run_eval, predictions_dir, read_state, resolve_model, sanitize_model_for_path,
+    state_path, states_dir, verdict_without_evaluator, write_dataset_report, write_state,
+    AttemptBudget, InstanceState, InstanceStatus, Scorecard, ScorecardCategory, ScorecardMetadata,
+    StoredVerdict, TerminalReason,
 };
 #[cfg(unix)]
 use harness::eval::supervisor::{supervise, SUPERVISE_ARG};
@@ -90,8 +92,14 @@ struct Args {
     #[arg(long, default_value_t = 900)]
     pod_timeout_secs: u64,
 
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    max_attempts: u32,
+
     #[arg(long)]
     finalize: bool,
+
+    #[arg(long, requires = "finalize")]
+    accept_exhausted: bool,
 }
 
 fn iso_now() -> String {
@@ -209,7 +217,13 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
             }
         }
     }
-    let queue = fresh_before_retries(candidates);
+    let used: HashMap<&str, u32> = candidates
+        .iter()
+        .filter_map(|(task, prior)| {
+            Some((task.instance_id.as_str(), prior.as_ref()?.agent_attempts))
+        })
+        .collect();
+    let queue = fresh_before_retries(candidates, args.max_attempts);
 
     let mut attempted = 0usize;
     let mut infra_failed = 0usize;
@@ -237,17 +251,26 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         let started = std::time::Instant::now();
         let outcome = outcome_from_run_eval(attempt_instance(args, model, run_id, task).await);
         let wall = started.elapsed().as_secs();
-        let state =
-            match instance_state_from_outcome(&args.state_dir, &task.instance_id, outcome, wall) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!(
-                        "::error::failed to materialise state for {}: {e}",
-                        task.instance_id
-                    );
-                    return ExitCode::from(2);
-                }
-            };
+        let budget = AttemptBudget {
+            used: used.get(task.instance_id.as_str()).copied().unwrap_or(0),
+            max: args.max_attempts,
+        };
+        let state = match instance_state_from_outcome(
+            &args.state_dir,
+            &task.instance_id,
+            outcome,
+            wall,
+            budget,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "::error::failed to materialise state for {}: {e}",
+                    task.instance_id
+                );
+                return ExitCode::from(2);
+            }
+        };
         let status = state.status;
         if let Err(e) = write_state(&args.state_dir, &state) {
             eprintln!(
@@ -334,7 +357,7 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let loaded = match load_all_states(&args.state_dir) {
+    let mut loaded = match load_all_states(&args.state_dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("::error::failed to read state dir: {e}");
@@ -347,6 +370,24 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
     }
     for (path, error) in &loaded.unreadable {
         eprintln!("::error::{}: {error}", path.display());
+    }
+
+    if args.accept_exhausted {
+        for state in &mut loaded.states {
+            if !attempts_exhausted(state, args.max_attempts) {
+                continue;
+            }
+            *state = match accept_exhausted(&args.state_dir, state.clone()) {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    eprintln!("::error::failed to accept {}: {e}", state.instance_id);
+                    return ExitCode::from(2);
+                }
+            };
+            if let Err(code) = save_state(args, state) {
+                return code;
+            }
+        }
     }
 
     let model_name_or_path = format!(
@@ -501,6 +542,10 @@ fn print_summary(card: &Scorecard) {
     println!(
         "unaccounted:        missing={}, infra_failed={}, unverified={}",
         card.instances_missing, card.instances_infra_failed, card.instances_unverified
+    );
+    println!(
+        "attempts:           retried={}, exhausted={}",
+        card.instances_retried, card.instances_exhausted
     );
     println!("score_pct:          {:.2}", card.score_pct);
     println!(

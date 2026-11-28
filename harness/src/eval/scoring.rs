@@ -111,8 +111,6 @@ pub enum InstanceStatus {
     /// The agent attempted the instance and its diff was captured. Awaiting
     /// batch verify.
     CompletedDiff,
-    /// The instance was never attempted successfully (clone, model, pod or
-    /// agent process failure). Diff is `None`.
     InfraFailure,
     /// Diff was passed to the upstream harness and a verdict was returned.
     Verified,
@@ -134,6 +132,7 @@ pub enum TerminalReason {
     ActionEscalated,
     Timeout,
     InfraFailure,
+    AttemptsExhausted,
     NotAttempted,
     UnreadableState,
 }
@@ -145,6 +144,7 @@ impl From<AgentStop> for TerminalReason {
             AgentStop::IterationLimit => Self::IterationLimit,
             AgentStop::ActionEscalated => Self::ActionEscalated,
             AgentStop::TimedOut => Self::Timeout,
+            AgentStop::Failed => Self::InfraFailure,
         }
     }
 }
@@ -188,6 +188,8 @@ pub struct InstanceState {
     pub verdict: Option<StoredVerdict>,
     /// Free-form error description for `infra_failure`.
     pub error: Option<String>,
+    #[serde(default)]
+    pub agent_attempts: u32,
 }
 
 impl InstanceState {
@@ -205,6 +207,7 @@ impl InstanceState {
             agent_metrics,
             verdict: None,
             error: None,
+            agent_attempts: 0,
         }
     }
 
@@ -222,6 +225,7 @@ impl InstanceState {
             agent_metrics,
             verdict: None,
             error: Some(error.into()),
+            agent_attempts: 0,
         }
     }
 
@@ -277,6 +281,10 @@ pub struct Scorecard {
     pub instances_infra_failed: usize,
     #[serde(default)]
     pub instances_unverified: usize,
+    #[serde(default)]
+    pub instances_retried: usize,
+    #[serde(default)]
+    pub instances_exhausted: usize,
     pub score_pct: f64,
     pub is_complete: bool,
     pub state_dir: String,
@@ -328,6 +336,11 @@ pub fn aggregate_scorecard(
         instances_missing: instances_total.saturating_sub(states.len()),
         instances_infra_failed: infra_failed,
         instances_unverified: unverified,
+        instances_retried: states.iter().filter(|s| s.agent_attempts > 1).count(),
+        instances_exhausted: states
+            .iter()
+            .filter(|s| s.terminal_reason == TerminalReason::AttemptsExhausted)
+            .count(),
         score_pct,
         is_complete: instances_total > 0
             && states.len() == instances_total
@@ -471,22 +484,44 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     writeln!(f, "{line}")
 }
 
+pub fn attempts_exhausted(state: &InstanceState, max_attempts: u32) -> bool {
+    state.status == InstanceStatus::InfraFailure && state.agent_attempts >= max_attempts
+}
+
+pub fn accept_exhausted(state_dir: &Path, state: InstanceState) -> std::io::Result<InstanceState> {
+    let path = diff_path(state_dir, &state.instance_id);
+    write_atomic(&path, b"")?;
+    let verdict = StoredVerdict {
+        resolved: false,
+        error: Some(format!(
+            "no patch after {} attempts, accepted as unresolved",
+            state.agent_attempts
+        )),
+    };
+    Ok(InstanceState {
+        diff_path: Some(path.display().to_string()),
+        terminal_reason: TerminalReason::AttemptsExhausted,
+        ..state.with_verdict(verdict)
+    })
+}
+
 /// Decide whether an instance should be (re)attempted given the prior
 /// state file (or its absence). Returns `true` when the runner should
 /// run the agent for this instance; `false` when it should be skipped.
-pub fn should_attempt(prior: Option<&InstanceState>) -> bool {
+pub fn should_attempt(prior: Option<&InstanceState>, max_attempts: u32) -> bool {
     match prior {
         None => true,
-        Some(s) => !s.status.is_terminal(),
+        Some(s) => !s.status.is_terminal() && !attempts_exhausted(s, max_attempts),
     }
 }
 
 pub fn fresh_before_retries<T>(
     candidates: impl IntoIterator<Item = (T, Option<InstanceState>)>,
+    max_attempts: u32,
 ) -> Vec<T> {
     let (mut fresh, mut retries) = (Vec::new(), Vec::new());
     for (candidate, prior) in candidates {
-        if should_attempt(prior.as_ref()) {
+        if should_attempt(prior.as_ref(), max_attempts) {
             match prior {
                 None => fresh.push(candidate),
                 Some(_) => retries.push(candidate),
@@ -636,6 +671,11 @@ pub enum AttemptOutcome {
         metrics: AgentMetrics,
         reason: TerminalReason,
     },
+    AgentFailed {
+        patch: String,
+        metrics: AgentMetrics,
+        error: String,
+    },
     InfraFailure(String),
 }
 
@@ -644,24 +684,49 @@ pub enum AttemptOutcome {
 pub fn outcome_from_run_eval(
     res: Result<crate::eval::runner::EvalRunResult, crate::eval::runner::EvalRunnerError>,
 ) -> AttemptOutcome {
+    use crate::eval::runner::EvalRunnerError;
     match res {
-        Ok(r) => match r.swebench_patch {
-            Some(patch) => AttemptOutcome::Attempted {
+        Ok(r) => {
+            let Some(patch) = r.swebench_patch else {
+                return AttemptOutcome::InfraFailure(
+                    "agent produced no swebench_patch (run_eval skipped swebench branch)"
+                        .to_string(),
+                );
+            };
+            let metrics = AgentMetrics {
+                iterations: r.iterations,
+                prompt_tokens: r.token_usage.prompt_tokens as u64,
+                completion_tokens: r.token_usage.completion_tokens as u64,
+                wall_secs: 0,
+            };
+            let stop = r.agent_stop.unwrap_or(AgentStop::Finished);
+            let timed_out_empty = stop == AgentStop::TimedOut && patch.is_empty();
+            if stop == AgentStop::Failed || timed_out_empty {
+                return AttemptOutcome::AgentFailed {
+                    patch,
+                    metrics,
+                    error: r.failures.first().cloned().unwrap_or_default(),
+                };
+            }
+            AttemptOutcome::Attempted {
                 patch,
-                metrics: AgentMetrics {
-                    iterations: r.iterations,
-                    prompt_tokens: r.token_usage.prompt_tokens as u64,
-                    completion_tokens: r.token_usage.completion_tokens as u64,
-                    wall_secs: 0,
-                },
-                reason: r.agent_stop.unwrap_or(AgentStop::Finished).into(),
-            },
-            None => AttemptOutcome::InfraFailure(
-                "agent produced no swebench_patch (run_eval skipped swebench branch)".to_string(),
-            ),
+                metrics,
+                reason: stop.into(),
+            }
+        }
+        Err(e @ EvalRunnerError::GitDiff(_)) => AttemptOutcome::AgentFailed {
+            patch: String::new(),
+            metrics: AgentMetrics::default(),
+            error: e.to_string(),
         },
         Err(e) => AttemptOutcome::InfraFailure(e.to_string()),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AttemptBudget {
+    pub used: u32,
+    pub max: u32,
 }
 
 /// Map an [`AttemptOutcome`] to the next state file. Side-effect: writes
@@ -671,30 +736,64 @@ pub fn instance_state_from_outcome(
     instance_id: &str,
     outcome: AttemptOutcome,
     wall_secs: u64,
+    budget: AttemptBudget,
 ) -> std::io::Result<InstanceState> {
+    let timed = |metrics: AgentMetrics| AgentMetrics {
+        wall_secs,
+        ..metrics
+    };
+    let complete = |patch: &str, metrics: AgentMetrics| -> std::io::Result<InstanceState> {
+        let path = diff_path(state_dir, instance_id);
+        write_atomic(&path, patch.as_bytes())?;
+        Ok(InstanceState::completed_diff(
+            instance_id,
+            path.display().to_string(),
+            timed(metrics),
+        ))
+    };
     Ok(match outcome {
         AttemptOutcome::Attempted {
             patch,
             metrics,
             reason,
+        } => InstanceState {
+            agent_attempts: budget.used + 1,
+            ..complete(&patch, metrics)?.with_terminal_reason(reason)
+        },
+        AttemptOutcome::AgentFailed {
+            patch,
+            metrics,
+            error,
         } => {
-            let dpath = diff_path(state_dir, instance_id);
-            write_atomic(&dpath, patch.as_bytes())?;
-            let metrics = AgentMetrics {
-                wall_secs,
-                ..metrics
+            let attempt = budget.used + 1;
+            let exhausted = attempt >= budget.max;
+            if !patch.is_empty() {
+                let kept = predictions_dir(state_dir)
+                    .join(format!("{instance_id}.attempt-{attempt}.diff"));
+                write_atomic(&kept, patch.as_bytes())?;
+            }
+            let state = if exhausted && !patch.is_empty() {
+                InstanceState {
+                    error: Some(error),
+                    ..complete(&patch, metrics)?
+                }
+            } else {
+                InstanceState::infra_failure(instance_id, timed(metrics), error)
             };
-            InstanceState::completed_diff(instance_id, dpath.display().to_string(), metrics)
-                .with_terminal_reason(reason)
+            let reason = if exhausted {
+                TerminalReason::AttemptsExhausted
+            } else {
+                TerminalReason::InfraFailure
+            };
+            InstanceState {
+                agent_attempts: attempt,
+                ..state.with_terminal_reason(reason)
+            }
         }
-        AttemptOutcome::InfraFailure(e) => InstanceState::infra_failure(
-            instance_id,
-            AgentMetrics {
-                wall_secs,
-                ..AgentMetrics::default()
-            },
-            e,
-        ),
+        AttemptOutcome::InfraFailure(e) => InstanceState {
+            agent_attempts: budget.used,
+            ..InstanceState::infra_failure(instance_id, timed(AgentMetrics::default()), e)
+        },
     })
 }
 
@@ -715,6 +814,8 @@ mod tests {
             state_dir: "evals/scorecards/state/local-1",
         }
     }
+
+    const BUDGET: AttemptBudget = AttemptBudget { used: 0, max: 3 };
 
     fn verdict(resolved: bool) -> StoredVerdict {
         StoredVerdict {
@@ -925,19 +1026,19 @@ mod tests {
 
     #[test]
     fn should_attempt_skips_attempts_and_retries_infra_failures() {
-        assert!(should_attempt(None));
+        assert!(should_attempt(None, 3));
         let s = InstanceState::completed_diff("x", "p", AgentMetrics::default());
-        assert!(!should_attempt(Some(&s)));
-        assert!(!should_attempt(Some(&s.with_verdict(verdict(false)))));
+        assert!(!should_attempt(Some(&s), 3));
+        assert!(!should_attempt(Some(&s.with_verdict(verdict(false))), 3));
         let m = InstanceState::infra_failure("x", AgentMetrics::default(), "boom");
-        assert!(should_attempt(Some(&m)));
+        assert!(should_attempt(Some(&m), 3));
     }
 
     #[test]
     fn fresh_instances_are_queued_before_retries() {
         let infra = InstanceState::infra_failure("a", AgentMetrics::default(), "boom");
         let done = InstanceState::completed_diff("b", "p", AgentMetrics::default());
-        let queue = fresh_before_retries([("a", Some(infra)), ("b", Some(done)), ("c", None)]);
+        let queue = fresh_before_retries([("a", Some(infra)), ("b", Some(done)), ("c", None)], 3);
         assert_eq!(queue, ["c", "a"]);
     }
 
@@ -1043,6 +1144,7 @@ mod tests {
                 reason: TerminalReason::Timeout,
             },
             42,
+            BUDGET,
         )
         .unwrap();
         assert_eq!(state.status, InstanceStatus::CompletedDiff);
@@ -1061,6 +1163,7 @@ mod tests {
             "x",
             AttemptOutcome::InfraFailure("model not found".to_string()),
             33,
+            BUDGET,
         )
         .unwrap();
         assert_eq!(state.status, InstanceStatus::InfraFailure);
@@ -1109,6 +1212,47 @@ mod tests {
         match o {
             AttemptOutcome::InfraFailure(msg) => assert!(msg.contains("ollama refused")),
             other => panic!("expected InfraFailure, got {other:?}"),
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn no_sequence_of_failures_retries_past_the_cap(
+            outcomes in proptest::collection::vec((0u8..3, proptest::bool::ANY), 1..12),
+            max in 1u32..5,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut prior: Option<InstanceState> = None;
+            let mut agent_runs = 0u32;
+            for (kind, edited) in outcomes {
+                if !should_attempt(prior.as_ref(), max) {
+                    break;
+                }
+                let patch = if edited { "diff\n" } else { "" }.to_string();
+                let outcome = match kind {
+                    0 => AttemptOutcome::InfraFailure("env".to_string()),
+                    1 => AttemptOutcome::AgentFailed {
+                        patch,
+                        metrics: AgentMetrics::default(),
+                        error: "agent".to_string(),
+                    },
+                    _ => AttemptOutcome::Attempted {
+                        patch,
+                        metrics: AgentMetrics::default(),
+                        reason: TerminalReason::AgentFinished,
+                    },
+                };
+                agent_runs += u32::from(kind != 0);
+                let budget = AttemptBudget {
+                    used: prior.as_ref().map_or(0, |s| s.agent_attempts),
+                    max,
+                };
+                let state =
+                    instance_state_from_outcome(dir.path(), "x", outcome, 0, budget).unwrap();
+                proptest::prop_assert_eq!(state.agent_attempts, agent_runs);
+                prior = Some(state);
+            }
+            proptest::prop_assert!(agent_runs <= max);
         }
     }
 

@@ -738,4 +738,105 @@ touch "$(dirname "$0")/ready"
             run.file("args")
         );
     }
+
+    fn card(run: &Run, row: usize) -> serde_json::Value {
+        json_lines(&run.file("evals/scorecards/index.jsonl"))[row].clone()
+    }
+
+    #[test]
+    fn an_agent_that_never_produces_work_is_retried_to_a_cap_and_stays_incomplete() {
+        let run = Run::new(&["i-1"]);
+        run.agent("exec sleep 60");
+        let flags = ["--timeout-secs", "1", "--max-attempts", "2"];
+
+        for _ in 0..3 {
+            assert!(run.score(&flags).status.success());
+        }
+
+        assert_eq!(run.calls(), 2);
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert_eq!(state["terminal_reason"], "attempts_exhausted", "{state}");
+        assert_eq!(state["agent_attempts"], 2, "{state}");
+        assert!(run
+            .score(&["--finalize", "--max-attempts", "2"])
+            .status
+            .success());
+        assert_eq!(card(&run, 0)["is_complete"], false);
+        assert_eq!(card(&run, 0)["instances_exhausted"], 1);
+
+        let out = run.score(&["--finalize", "--max-attempts", "2", "--accept-exhausted"]);
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(card(&run, 1)["is_complete"], true);
+        assert_eq!(card(&run, 1)["instances_exhausted"], 1);
+        assert_eq!(card(&run, 1)["instances_resolved"], 0);
+        assert_eq!(run.state("i-1")["verdict"]["resolved"], false);
+    }
+
+    #[test]
+    fn a_failure_after_edits_keeps_each_patch_and_submits_the_last_one_at_the_cap() {
+        let run = Run::new(&["i-1"]);
+        run.agent(&format!(
+            "n=$(wc -l < '{}')\n\
+             echo \"attempt = $n\" > \"$work/partial.py\"\n\
+             echo 'nanna: agent error: Agent state error: LLM call failed: Request timeout' >&2\n\
+             exit 2",
+            run.root.path().join("calls").display()
+        ));
+
+        assert!(run.score(&["--max-attempts", "2"]).status.success());
+
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert_eq!(state["agent_attempts"], 1, "{state}");
+        assert!(state["error"].as_str().unwrap().contains("Request timeout"));
+        assert!(run
+            .file("run/predictions/i-1.attempt-1.diff")
+            .contains("+attempt = 1"));
+
+        for _ in 0..2 {
+            assert!(run.score(&["--max-attempts", "2"]).status.success());
+        }
+
+        assert_eq!(run.calls(), 2);
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "completed_diff", "{state}");
+        assert_eq!(state["terminal_reason"], "attempts_exhausted", "{state}");
+        assert!(run
+            .file("run/predictions/i-1.diff")
+            .contains("+attempt = 2"));
+        assert!(run
+            .file("run/predictions/i-1.attempt-1.diff")
+            .contains("+attempt = 1"));
+    }
+
+    #[test]
+    fn an_uncapturable_workspace_counts_toward_the_cap() {
+        let run = Run::new(&["i-1"]);
+        run.agent(&format!("git init --quiet \"$work/nested\"\n{FINISH}"));
+
+        for _ in 0..3 {
+            assert!(run.score(&["--max-attempts", "2"]).status.success());
+        }
+
+        assert_eq!(run.calls(), 2);
+        assert_eq!(run.state("i-1")["terminal_reason"], "attempts_exhausted");
+    }
+
+    #[test]
+    fn a_failure_before_the_agent_runs_is_not_counted_as_an_attempt() {
+        let run = Run::new(&["i-1"]);
+        std::fs::write(run.root.path().join("nanna"), "not executable").unwrap();
+        for _ in 0..2 {
+            assert!(run.score(&["--max-attempts", "1"]).status.success());
+        }
+        assert_eq!(run.state("i-1")["agent_attempts"], 0);
+
+        run.agent(FINISH);
+        assert!(run.score(&["--max-attempts", "1"]).status.success());
+
+        assert_eq!(run.state("i-1")["status"], "completed_diff");
+        assert_eq!(run.state("i-1")["agent_attempts"], 1);
+    }
 }

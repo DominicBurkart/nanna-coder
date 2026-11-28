@@ -40,9 +40,10 @@ pub use claude_cli::{ClaudeCodeError, ClaudeCodeRun, ClaudeCodeRunner};
 pub use runner::{run_eval, AgentStop, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 #[cfg(feature = "eval-runner")]
 pub use scoring::{
-    account_for_dataset, aggregate_scorecard, AgentMetrics, InstanceAccount, InstanceState,
-    InstanceStatus, Scorecard, ScorecardCategory, ScorecardMetadata, StateError, StoredVerdict,
-    TerminalReason, INSTANCE_STATE_SCHEMA_VERSION as SCORING_INSTANCE_STATE_SCHEMA_VERSION,
+    accept_exhausted, account_for_dataset, aggregate_scorecard, attempts_exhausted, AgentMetrics,
+    AttemptBudget, InstanceAccount, InstanceState, InstanceStatus, Scorecard, ScorecardCategory,
+    ScorecardMetadata, StateError, StoredVerdict, TerminalReason,
+    INSTANCE_STATE_SCHEMA_VERSION as SCORING_INSTANCE_STATE_SCHEMA_VERSION,
     SCORECARD_SCHEMA_VERSION as SCORING_SCORECARD_SCHEMA_VERSION,
 };
 #[cfg(feature = "eval-runner")]

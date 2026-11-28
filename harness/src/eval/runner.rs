@@ -122,6 +122,7 @@ pub enum AgentStop {
     IterationLimit,
     ActionEscalated,
     TimedOut,
+    Failed,
 }
 
 #[derive(Debug)]
@@ -129,6 +130,16 @@ struct SubprocessRun {
     outcome: Option<AgentOutcome>,
     stop: AgentStop,
     failure: Option<String>,
+}
+
+impl SubprocessRun {
+    fn failed(message: String) -> Self {
+        Self {
+            outcome: None,
+            stop: AgentStop::Failed,
+            failure: Some(message),
+        }
+    }
 }
 
 /// The agent execution outcome — either captured in-process (fixture
@@ -361,7 +372,16 @@ pub async fn run_eval(
     // happy-path tests stay fast and don't require an installed binary.
     let timeout = Duration::from_secs(eval_case.metadata.timeout_secs);
     if let Some(task) = &swebench_task {
-        let run = run_agent_subprocess(work_dir, eval_case, config, timeout).await?;
+        let run = match run_agent_subprocess(work_dir, eval_case, config, timeout).await {
+            Ok(run) => run,
+            Err(EvalRunnerError::AgentExit(message)) if config.swebench_skip_verify => {
+                SubprocessRun::failed(message)
+            }
+            Err(e @ EvalRunnerError::SubprocessNoOutput(..)) if config.swebench_skip_verify => {
+                SubprocessRun::failed(e.to_string())
+            }
+            Err(e) => return Err(e),
+        };
         let failures = run
             .failure
             .into_iter()
@@ -2928,9 +2948,13 @@ tags = ["{tag}"]
         }
 
         let case_dir = tempfile::tempdir().unwrap();
-        let config = EvalRunnerConfig::default()
-            .with_max_iterations(2)
-            .with_swebench_skip_verify(true);
+        let config = EvalRunnerConfig::default().with_max_iterations(2);
+        let scored = run_eval(
+            &case,
+            case_dir.path(),
+            &config.clone().with_swebench_skip_verify(true),
+        )
+        .await;
         let result = run_eval(&case, case_dir.path(), &config).await;
 
         for (k, v) in saved {
@@ -2940,7 +2964,11 @@ tags = ["{tag}"]
             }
         }
 
-        match result.expect_err("a failing agent is not an attempt") {
+        let scored = scored.expect("score mode keeps the failed attempt's patch");
+        assert_eq!(scored.agent_stop, Some(AgentStop::Failed));
+        assert_eq!(scored.swebench_patch.as_deref(), Some(""));
+        assert!(scored.failures[0].contains("fake error"), "{scored:?}");
+        match result.expect_err("a failing agent is not verified") {
             EvalRunnerError::AgentExit(message) => {
                 assert!(message.contains("fake error"), "{message}")
             }
