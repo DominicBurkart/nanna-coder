@@ -289,7 +289,11 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
         args.category.as_str(),
         sanitize_model_for_path(model)
     );
-    let accounts = account_for_dataset(tasks.iter().map(|t| t.instance_id.as_str()), &loaded);
+    let accounts = account_for_dataset(
+        &args.state_dir,
+        tasks.iter().map(|t| t.instance_id.as_str()),
+        &loaded,
+    );
     if let Err(e) = write_dataset_report(&args.state_dir, &model_name_or_path, &accounts) {
         eprintln!("::error::failed to write the dataset report: {e}");
         return ExitCode::from(2);

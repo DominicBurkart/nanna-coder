@@ -531,6 +531,7 @@ pub struct InstanceAccount {
 }
 
 pub fn account_for_dataset<'a>(
+    state_dir: &Path,
     instance_ids: impl IntoIterator<Item = &'a str>,
     loaded: &LoadedStates,
 ) -> Vec<InstanceAccount> {
@@ -566,10 +567,15 @@ pub fn account_for_dataset<'a>(
             };
             let model_patch = match (&state.diff_path, state.status) {
                 (_, InstanceStatus::InfraFailure) => String::new(),
-                (Some(path), _) => match std::fs::read_to_string(path) {
-                    Ok(patch) => patch,
-                    Err(e) => return unusable(format!("cannot read diff {path}: {e}")),
-                },
+                (Some(_), _) => {
+                    let path = diff_path(state_dir, id);
+                    match std::fs::read_to_string(&path) {
+                        Ok(patch) => patch,
+                        Err(e) => {
+                            return unusable(format!("cannot read diff {}: {e}", path.display()))
+                        }
+                    }
+                }
                 (None, _) => return unusable("state names no diff file".to_string()),
             };
             InstanceAccount {
@@ -1128,6 +1134,7 @@ mod tests {
         write_state(dir.path(), &diff_state(dir.path(), "foreign", "diff\n")).unwrap();
 
         let accounts = account_for_dataset(
+            dir.path(),
             ["done", "infra", "lost", "bad", "never"],
             &load_all_states(dir.path()).unwrap(),
         );
@@ -1162,6 +1169,7 @@ mod tests {
         ) {
             let dir = tempfile::tempdir().unwrap();
             let accounts = account_for_dataset(
+                dir.path(),
                 ids.iter().map(String::as_str),
                 &LoadedStates::default(),
             );

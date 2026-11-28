@@ -255,9 +255,17 @@ JSON
         }
 
         fn score(&self, extra: &[&str]) -> Output {
+            self.score_in("run", extra)
+        }
+
+        fn score_in(&self, state_dir: &str, extra: &[&str]) -> Output {
+            self.command(state_dir, extra).output().unwrap()
+        }
+
+        fn command(&self, state_dir: &str, extra: &[&str]) -> Command {
             let mut cmd = scrubbed(env!("CARGO_BIN_EXE_harness-score"));
             cmd.current_dir(self.root.path())
-                .args(["--dataset", "dataset.jsonl", "--state-dir", "run"])
+                .args(["--dataset", "dataset.jsonl", "--state-dir", state_dir])
                 .args(["--category", "nanna_solo", "--model", "m"])
                 .args(extra)
                 .env("NANNA_HARNESS_BIN", self.root.path().join("nanna"))
@@ -266,7 +274,7 @@ JSON
                 let path = std::env::var("PATH").unwrap();
                 cmd.env("PATH", format!("{}:{path}", dir.display()));
             }
-            cmd.output().unwrap()
+            cmd
         }
 
         fn file(&self, relative: &str) -> String {
@@ -438,5 +446,26 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
             .as_str()
             .unwrap()
             .contains("new.py"));
+    }
+
+    #[test]
+    fn finalize_reads_the_diffs_of_the_state_dir_it_was_given() {
+        let run = Run::new(&["i-1"]);
+        run.agent(&format!("echo 'a = \"RUN_A\"' > \"$work/a.py\"\n{FINISH}"));
+        assert!(run.score(&[]).status.success());
+        std::fs::create_dir(run.root.path().join("archive")).unwrap();
+        std::fs::rename(
+            run.root.path().join("run"),
+            run.root.path().join("archive/run"),
+        )
+        .unwrap();
+        run.agent(&format!("echo 'a = \"RUN_B\"' > \"$work/a.py\"\n{FINISH}"));
+        assert!(run.score(&[]).status.success());
+
+        run.score_in("archive/run", &["--finalize"]);
+
+        let predictions = run.file("archive/run/predictions.jsonl");
+        assert!(predictions.contains("RUN_A"), "{predictions}");
+        assert!(!predictions.contains("RUN_B"), "{predictions}");
     }
 }
