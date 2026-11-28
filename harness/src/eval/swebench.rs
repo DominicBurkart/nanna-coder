@@ -159,7 +159,7 @@ pub(crate) fn extract_changed_files(patch: &str) -> Vec<String> {
 
 /// Materialize a fixture repository for a SWE-bench task at `workspace`.
 ///
-/// 1. Clones the upstream GitHub repo (`https://github.com/{repo}.git`).
+/// 1. Fetches `base_commit` and its ancestors from `https://github.com/{repo}.git`.
 /// 2. Checks out `base_commit` as a detached HEAD.
 ///
 /// Network required. For tests, call `materialize_from_url` with a local
@@ -186,18 +186,31 @@ pub(crate) fn materialize_from_url(
     git2::Oid::from_str(base_commit)
         .map_err(|_| SWEBenchError::InvalidOid(base_commit.to_string()))?;
     run_git(
-        "clone",
+        "init",
         isolated_git()
-            .args(["clone", "--quiet", "--no-checkout", "--template=", "--"])
-            .arg(url)
+            .args(["init", "--quiet", "--template=", "--"])
             .arg(workspace),
+    )?;
+    run_git(
+        "fetch",
+        isolated_git()
+            .arg("-C")
+            .arg(workspace)
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+            ])
+            .arg(url)
+            .arg(base_commit),
     )?;
     run_git(
         "checkout",
         isolated_git().arg("-C").arg(workspace).args([
             "checkout",
             "--quiet",
-            "--force",
             "--detach",
             base_commit,
         ]),

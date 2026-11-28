@@ -2020,6 +2020,76 @@ tags = ["{tag}"]
     }
 
     #[cfg(unix)]
+    fn files_outside_the_object_store(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != "objects" {
+                    files.extend(files_outside_the_object_store(&path));
+                }
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn materialize_leaves_no_history_after_base_commit() {
+        let seed = tempfile::tempdir().unwrap();
+        let root = seed.path();
+        git_ok(root, &["init", "--quiet"]);
+        write_file_at(root, "src/mod.py", b"return 'initial'\n");
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-q", "-m", "initial"]);
+        write_file_at(root, "src/mod.py", b"return 'bug'\n");
+        git_ok(root, &["commit", "-q", "-a", "-m", "base"]);
+        let base = git_ok(root, &["rev-parse", "HEAD"]);
+        write_file_at(root, "src/mod.py", b"return 'GOLD_FIX'\n");
+        write_file_at(root, "src/gold_helper.py", b"gold = 1\n");
+        write_file_at(root, "tests/test_gold.py", b"def test_gold(): pass\n");
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-q", "-m", "fix"]);
+        let fix = git_ok(root, &["rev-parse", "HEAD"]);
+        git_ok(root, &["branch", "old-release"]);
+        git_ok(root, &["tag", "-a", "v9", "-m", "v9"]);
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("repo");
+
+        crate::eval::swebench::materialize_from_url(root.to_str().unwrap(), &base, &checkout)
+            .unwrap();
+
+        let registry = crate::tools::create_tool_registry_in_checkout(&checkout).unwrap();
+        let status = registry
+            .get_tool("github_pr_status")
+            .unwrap()
+            .execute(serde_json::json!({"level": "l1", "field": "diff"}))
+            .await
+            .map(|v| v.to_string())
+            .unwrap();
+        assert!(!status.contains("gold"), "{status}");
+        assert!(!status.contains("src/mod.py"), "{status}");
+        assert_eq!(git_ok(&checkout, &["for-each-ref"]), "");
+        assert_eq!(git_ok(&checkout, &["remote"]), "");
+        assert_eq!(git_ok(&checkout, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_ok(&checkout, &["log", "--format=%s"]), "base\ninitial");
+        let objects = git_ok(
+            &checkout,
+            &["cat-file", "--batch-all-objects", "--batch-check"],
+        );
+        assert!(!objects.contains(&fix), "{objects}");
+        assert_eq!(objects.lines().count(), 8, "{objects}");
+        for file in files_outside_the_object_store(&checkout.join(".git")) {
+            let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+            for leak in [fix.as_str(), "old-release", "v9"] {
+                assert!(!text.contains(leak), "{} names {leak}", file.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env)]
     async fn run_agent_subprocess_keeps_its_report_outside_the_checkout() {
