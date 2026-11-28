@@ -10,7 +10,7 @@ use harness::model_lifecycle::{
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
@@ -437,7 +437,7 @@ impl World {
             thread::sleep(CHECK_EVERY);
         }
         for file in locked(&self.idle).drain(..) {
-            let _ = file.unlock();
+            let _ = fs4::FileExt::unlock(&file);
         }
     }
 
@@ -631,16 +631,16 @@ fn becomes_shareable(path: &Path) -> bool {
     let file = open_lock(path);
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        match file.try_lock_shared() {
+        match fs4::FileExt::try_lock_shared(&file) {
             Ok(()) => {
-                file.unlock().expect("unlock probe");
+                fs4::FileExt::unlock(&file).expect("unlock probe");
                 return true;
             }
-            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+            Err(fs4::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(CHECK_EVERY);
             }
-            Err(TryLockError::WouldBlock) => return false,
-            Err(TryLockError::Error(error)) => panic!("lock probe failed: {error}"),
+            Err(fs4::TryLockError::WouldBlock) => return false,
+            Err(fs4::TryLockError::Error(error)) => panic!("lock probe failed: {error}"),
         }
     }
 }
@@ -694,7 +694,7 @@ impl WatchdogSpawner for IdleSpawner {
             .lock_dir
             .join(format!("{}.watchdog", request.model.container_name()));
         let file = open_lock(&path);
-        if file.try_lock().is_ok() {
+        if fs4::FileExt::try_lock(&file).is_ok() {
             locked(&self.held).push(file);
         }
         Ok(())
@@ -903,13 +903,13 @@ fn is_free(path: &Path) -> bool {
         return true;
     }
     let file = open_lock(path);
-    match file.try_lock() {
+    match fs4::FileExt::try_lock(&file) {
         Ok(()) => {
-            file.unlock().expect("unlock probe");
+            fs4::FileExt::unlock(&file).expect("unlock probe");
             true
         }
-        Err(TryLockError::WouldBlock) => false,
-        Err(TryLockError::Error(error)) => panic!("lock probe failed: {error}"),
+        Err(fs4::TryLockError::WouldBlock) => false,
+        Err(fs4::TryLockError::Error(error)) => panic!("lock probe failed: {error}"),
     }
 }
 
@@ -919,7 +919,7 @@ impl Held {
     fn exclusive(path: &Path) -> Self {
         let file = open_lock(path);
         eventually("the test takes an exclusive lock", || {
-            file.try_lock().is_ok()
+            fs4::FileExt::try_lock(&file).is_ok()
         });
         Self(file)
     }
@@ -927,7 +927,7 @@ impl Held {
     fn shared(path: &Path) -> Self {
         let file = open_lock(path);
         eventually("the test takes a shared lock", || {
-            file.try_lock_shared().is_ok()
+            fs4::FileExt::try_lock_shared(&file).is_ok()
         });
         Self(file)
     }
@@ -935,7 +935,7 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = fs4::FileExt::unlock(&self.0);
     }
 }
 
@@ -2677,7 +2677,7 @@ fn c20_watchdog_completes_a_pending_record_before_touching_the_container() {
         let spec = spec("watched-record");
         let old = leave_pending_record(&world, &world.quiet(), &spec);
         for file in locked(&world.idle).drain(..) {
-            file.unlock().expect("release idle watchdog");
+            fs4::FileExt::unlock(&file).expect("release idle watchdog");
         }
         world.spy.forget();
         world
@@ -3193,7 +3193,7 @@ fn c24_watchdog_is_confirmed_before_a_pending_record_is_completed() {
         let spec = spec("ordered-record");
         let old = leave_pending_record(&world, &world.quiet(), &spec);
         for file in locked(&world.idle).drain(..) {
-            file.unlock().expect("release idle watchdog");
+            fs4::FileExt::unlock(&file).expect("release idle watchdog");
         }
         let spawner = Arc::new(Observing {
             inner: world.idle_spawner(),
@@ -3271,7 +3271,7 @@ fn c24_unavailable_watchdog_leaves_other_holders_alone() {
         let spec = spec("survivor");
         let holder = acquire(&world.quiet(), &spec);
         for file in locked(&world.idle).drain(..) {
-            file.unlock().expect("kill idle watchdog");
+            fs4::FileExt::unlock(&file).expect("kill idle watchdog");
         }
         let broken = world.leaser_with(
             config(),
