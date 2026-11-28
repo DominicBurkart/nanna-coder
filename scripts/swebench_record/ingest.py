@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import archive
+import transcript
 
 SCORER_FILES = ("report.json", "test_output.txt", "run_instance.log", "patch.diff")
 UNMATCHED_FILES = ("report.json",)
@@ -36,29 +37,61 @@ def state_identity(state_dir, state):
     }
 
 
+def observed_seconds(attempt):
+    path, start, finish = attempt
+    if finish:
+        return finish["wall_s"]
+    try:
+        events = transcript.read_events(path / "transcript.jsonl")
+    except (OSError, ValueError):
+        return None
+    return max((e["t"] for e in events), default=start["started_at"]) - start[
+        "started_at"
+    ]
+
+
+def could_have_produced(attempt, state):
+    wall = (state.get("agent_metrics") or {}).get("wall_secs") or 0
+    finish = attempt[2]
+    if state.get("status") not in ("completed_diff", "verified"):
+        timed_out = state.get("terminal_reason") == "timeout" or str(
+            state.get("error") or ""
+        ).startswith("agent timeout after ")
+        if not wall or state.get("status") == "materialize_error":
+            return False
+        if timed_out == bool(finish) or (finish and finish["exit_code"] == 0):
+            return False
+    elif not finish:
+        return False
+    seconds = observed_seconds(attempt)
+    return seconds is not None and seconds <= wall + SLACK_SECONDS
+
+
 def choose_attempt(attempts, identity, state, modified):
-    completed = state.get("status") in ("completed_diff", "verified")
-    free = []
+    linked, unclaimed = [], []
     for attempt in attempts:
         links = [load_json(p) for p in attempt[0].glob("harness-link*.json")]
-        if completed and identity in links:
-            return attempt[0]
-        if not any(
+        if identity in links:
+            linked.append(attempt)
+        elif not any(
             link and link["state_dir"] == identity["state_dir"] for link in links
-        ) or (identity in links):
-            free.append(attempt)
+        ):
+            unclaimed.append(attempt)
+    if linked:
+        latest = max(a[1]["started_at"] for a in linked)
+        completed = state.get("status") in ("completed_diff", "verified")
+        if completed or not any(a[1]["started_at"] > latest for a in unclaimed):
+            return max(linked, key=lambda a: a[1]["started_at"])[0]
     wall = (state.get("agent_metrics") or {}).get("wall_secs") or 0
     window = [
         a
-        for a in free
+        for a in linked + unclaimed
         if modified - wall - SLACK_SECONDS <= a[1]["started_at"] <= modified + 1
     ]
     if window:
         return max(window, key=lambda a: a[1]["started_at"])[0]
-    if completed and len(attempts) == 1 and free:
-        finish = free[0][2]
-        if finish and finish["wall_s"] <= wall + SLACK_SECONDS:
-            return free[0][0]
+    if len(attempts) == 1 and unclaimed and could_have_produced(unclaimed[0], state):
+        return unclaimed[0][0]
     return None
 
 

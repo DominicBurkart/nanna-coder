@@ -380,6 +380,94 @@ class Wrapper(TempCase):
             self.ingest("--state-dir", state_dir)
             self.assertTrue((self.scenario / IID / number / "harness" / "state.json").is_file())
 
+    def move_mtime(self, state_dir, seconds=7200):
+        later = time.time() + seconds
+        os.utime(state_dir / "state" / f"{IID}.json", (later, later))
+
+    def timed_out_state(self, name, wall=30):
+        state_dir = self.state(name, wall=wall, status="agent_error", diff=False)
+        path = state_dir / "state" / f"{IID}.json"
+        value = json.loads(path.read_text())
+        value.update(terminal_reason="timeout", error="agent timeout after 30s")
+        path.write_text(json.dumps(value))
+        return state_dir
+
+    def killed_attempt(self):
+        child = subprocess.Popen(self.argv("hang"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pid_file = self.root / "hang" / "pid"
+        deadline = time.time() + 20
+        while not (pid_file.exists() and pid_file.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
+        child.send_signal(signal.SIGKILL)
+        child.wait()
+        pid_file.unlink()
+
+    def linked(self, attempt):
+        harness = self.scenario / IID / attempt / "harness"
+        return sorted(p.name for p in harness.glob("*")) if harness.exists() else []
+
+    def assert_nothing_unlinked(self):
+        self.assertFalse((self.scenario / IID / "unlinked").exists())
+
+    def test_a_linked_timeout_state_stays_linked_after_a_rewrite(self):
+        self.killed_attempt()
+        state_dir = self.timed_out_state("state4")
+        self.ingest("--state-dir", state_dir)
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-001"), ["state.json"])
+        self.assert_nothing_unlinked()
+
+    def test_a_timeout_state_first_seen_after_a_rewrite_is_linked(self):
+        self.killed_attempt()
+        state_dir = self.timed_out_state("state5")
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-001"), ["state.json"])
+        self.assert_nothing_unlinked()
+
+    def test_a_failed_state_first_seen_after_a_rewrite_is_linked(self):
+        self.run_shim("iterations")
+        state_dir = self.state("state6", wall=30, status="agent_error", diff=False)
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-001"), ["state.json"])
+
+    def test_identical_timeouts_follow_the_latest_linked_attempt(self):
+        state_dir = self.timed_out_state("state7")
+        for _ in range(2):
+            self.killed_attempt()
+            self.timed_out_state("state7")
+            self.ingest("--state-dir", state_dir)
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-001"), ["state.json"])
+        self.assertEqual(self.linked("attempt-002"), ["state.json"])
+        self.assert_nothing_unlinked()
+
+    def test_an_unseen_retry_does_not_take_an_earlier_link_after_a_rewrite(self):
+        self.killed_attempt()
+        state_dir = self.timed_out_state("state8")
+        self.ingest("--state-dir", state_dir)
+        self.killed_attempt()
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-002"), [])
+        self.assertTrue((self.scenario / IID / "unlinked" / "harness" / "state.json").is_file())
+
+    def test_a_timeout_shorter_than_the_attempt_is_not_linked(self):
+        self.killed_attempt()
+        transcript_path = self.scenario / IID / "attempt-001" / "transcript.jsonl"
+        transcript.EventLog(transcript_path).append({"event": "client_disconnect", "seq": 0})
+        start = self.scenario / IID / "attempt-001" / "attempt.json"
+        value = json.loads(start.read_text())
+        value["started_at"] -= 600
+        start.write_text(json.dumps(value))
+        state_dir = self.timed_out_state("state9", wall=30)
+        self.move_mtime(state_dir)
+        self.ingest("--state-dir", state_dir)
+        self.assertEqual(self.linked("attempt-001"), [])
+
     def test_ingest_refuses_symlinked_artifacts(self):
         self.run_shim("ok")
         state_dir = self.state("state1")
