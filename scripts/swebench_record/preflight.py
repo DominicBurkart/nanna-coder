@@ -58,8 +58,12 @@ class Capture:
         self.server.server_close()
 
 
+def without_git_variables():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def empty_repository(path):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = without_git_variables()
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     identity = ("-c", "user.name=preflight", "-c", "user.email=preflight@localhost")
     for args in (
@@ -114,7 +118,7 @@ def observe(real_bin, model, timeout, scratch, capture):
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=out,
-            env={**os.environ, "NANNA_NO_ENSURE_POD": "1"},
+            env={**without_git_variables(), "NANNA_NO_ENSURE_POD": "1"},
             start_new_session=True,
         )
         try:

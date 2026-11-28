@@ -16,7 +16,7 @@ args = sys.argv[1:]
 opt = lambda name: args[args.index(name) + 1]
 prompt = opt("--prompt")
 mode = MODE
-open(SEEN, "w").write(json.dumps({"argv": args, "pid": os.getpid(), "no_pod": os.environ.get("NANNA_NO_ENSURE_POD"), "git": os.path.isdir(os.path.join(opt("--work-dir"), ".git"))}))
+open(SEEN, "w").write(json.dumps({"argv": args, "pid": os.getpid(), "no_pod": os.environ.get("NANNA_NO_ENSURE_POD"), "git_env": sorted(k for k in os.environ if k.startswith("GIT_")), "git": os.path.isdir(os.path.join(opt("--work-dir"), ".git"))}))
 if mode == "silent":
     print("nanna: pod ensure failed: nope", file=sys.stderr)
     sys.exit(3)
@@ -48,7 +48,8 @@ class Preflight(TempCase):
              "--commit", "c0ffee", "--bench", "b", "--scenario", "s", "--dataset", str(dataset),
              "--dataset-id", "d", "--dataset-revision", "r", "--model", "m:1",
              "--upstream", self.fake.url, *extra],
-            capture_output=True, text=True, env=clean_env(), timeout=60,
+            capture_output=True, text=True, timeout=60,
+            env=clean_env(GIT_DIR=str(self.root / "leaked"), GIT_INDEX_FILE=str(self.root / "index")),
         )
         self.assertLess(time.monotonic() - began, 40)
         return result
@@ -75,6 +76,7 @@ class Preflight(TempCase):
         self.assertEqual((seen["no_pod"], seen["git"]), ("1", True))
         self.assertIn("--tools", seen["argv"])
         self.assertFalse(self.alive(seen["pid"]))
+        self.assertEqual(seen["git_env"], [])
 
     def test_a_binary_that_never_sends_the_prompt_is_refused(self):
         self.assert_refused(self.prepare("no_user"), "task prompt", "roles sent: system")
