@@ -2088,8 +2088,19 @@ fn c38_heartbeat_waits_while_expiring_and_reports_an_expiry() {
     );
 }
 
+fn standard_directories_hold(tools: &[&str]) -> bool {
+    tools.iter().all(|tool| {
+        ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+            .iter()
+            .any(|directory| Path::new(directory).join(tool).exists())
+    })
+}
+
 #[test]
 fn c38_a_heartbeat_with_a_bare_path_can_still_wait() {
+    if !standard_directories_hold(&["sleep"]) {
+        return;
+    }
     heartbeat_waits_for_the_verdict(Some(&[]), retract, "alive");
 }
 
@@ -2194,6 +2205,9 @@ fn tool_directory(scratch: &Scratch, name: &str, tools: &[&str]) -> PathBuf {
 }
 
 fn expires_with_server_path(tools: &[&str]) {
+    if !standard_directories_hold(&["sleep", "rm"]) {
+        return;
+    }
     let script = script_of_switch();
     let scratch = Scratch::new();
     let state = state_dir(&scratch);
