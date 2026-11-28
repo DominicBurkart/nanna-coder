@@ -354,6 +354,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_withheld_length_counts_characters_not_bytes() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let gate = gate_with(&seen);
+        let query = "deploy to production \u{e9}\u{e9}\u{e9}\u{e9}";
+        gate.audit(&caller(), query).await.unwrap_err();
+        let subtask = subtask_of(query);
+        assert_ne!(subtask.chars().count(), subtask.len());
+        let marker = format!("[query withheld; {} chars]", subtask.chars().count());
+        assert_eq!(seen.lock().unwrap()[0].request.subtask, marker);
+    }
+
+    #[tokio::test]
     async fn a_query_the_gate_allows_notifies_nobody() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let gate = gate_with(&seen);

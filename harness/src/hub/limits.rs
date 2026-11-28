@@ -239,18 +239,32 @@ impl QueryWindows {
             prune(times, now, SENDER_WINDOW_SECS);
             !times.is_empty()
         });
+        self.check(now, caller, root, limits)?;
+        self.callers
+            .entry(caller.clone())
+            .or_default()
+            .push_back(now);
+        *self.running.entry(root.clone()).or_default() += 1;
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        &self,
+        now: DateTime<Utc>,
+        caller: &SessionId,
+        root: &RootId,
+        limits: &QueryLimits,
+    ) -> Result<(), HubError> {
         let running = self.running.get(root).copied().unwrap_or(0);
         let busy = std::time::Duration::from_secs(CONCURRENT_RETRY_SECS);
         if running >= limits.concurrent_per_root {
             return Err(HubError::RateLimited(busy));
         }
-        let own = self.callers.entry(caller.clone()).or_default();
+        let own = live(self.callers.get(caller), now, SENDER_WINDOW_SECS);
         if own.len() >= limits.per_caller_per_10m as usize {
-            let wait = retry_after(own, now, SENDER_WINDOW_SECS);
+            let wait = retry_after(&own, now, SENDER_WINDOW_SECS);
             return Err(HubError::RateLimited(wait));
         }
-        own.push_back(now);
-        *self.running.entry(root.clone()).or_default() += 1;
         Ok(())
     }
 
@@ -359,6 +373,40 @@ mod tests {
         windows.release(&root);
         windows.release(&root);
         assert_eq!(windows.running(&root), 0);
+    }
+
+    #[test]
+    fn a_query_check_never_consumes_and_agrees_with_admit_at_every_step() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(2, 1);
+        let mut windows = QueryWindows::default();
+        for _ in 0..5 {
+            assert!(windows.check(at(0), &id("a"), &root, &limits).is_ok());
+        }
+        assert_eq!((windows.counted(&id("a")), windows.running(&root)), (0, 0));
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        let busy = windows.check(at(1), &id("b"), &root, &limits);
+        assert!(matches!(busy, Err(HubError::RateLimited(_))));
+        assert!(windows.admit(at(1), &id("b"), &root, &limits).is_err());
+        windows.release(&root);
+        windows.admit(at(2), &id("a"), &root, &limits).unwrap();
+        windows.release(&root);
+        let full = windows.check(at(3), &id("a"), &root, &limits);
+        assert!(matches!(full, Err(HubError::RateLimited(_))));
+        assert!(windows.admit(at(3), &id("a"), &root, &limits).is_err());
+        assert_eq!((windows.counted(&id("a")), windows.running(&root)), (2, 0));
+    }
+
+    #[test]
+    fn a_query_check_counts_only_the_live_window_and_reports_the_wait() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(1, 9);
+        let mut windows = QueryWindows::default();
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        let wait = std::time::Duration::from_secs(1);
+        let held = windows.check(at(599), &id("a"), &root, &limits);
+        assert!(matches!(held, Err(HubError::RateLimited(found)) if found == wait));
+        assert!(windows.check(at(600), &id("a"), &root, &limits).is_ok());
     }
 
     #[test]

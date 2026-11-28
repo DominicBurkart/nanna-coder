@@ -177,6 +177,14 @@ fn the_librarian_config_debug_names_the_model_and_nothing_else() {
 }
 
 #[test]
+fn a_hub_open_has_no_librarian_until_one_is_given() {
+    assert!(opening().librarian.is_none());
+    let seam: Arc<dyn Librarian> = Arc::new(UnavailableLibrarian);
+    let given = opening().with_session_librarian(config(Path::new("/x"), seam));
+    assert!(given.librarian.is_some());
+}
+
+#[test]
 fn the_librarian_model_is_the_first_usable_of_configured_default_and_auditor() {
     assert_eq!(librarian_model(Some("flag"), Some("def"), "aud"), "flag");
     assert_eq!(librarian_model(None, Some("def"), "aud"), "def");
@@ -252,9 +260,7 @@ async fn with_no_pi_route_a_query_fails_closed_and_costs_nothing() {
     assert!(matches!(failed, HubError::LibrarianFailed));
     assert!(rig.provider.requests.lock().unwrap().is_empty());
     assert!(rig.sink.escalations().is_empty());
-    assert!(std::fs::read_to_string(audit_file(&rig))
-        .unwrap()
-        .is_empty());
+    assert!(!audit_file(&rig).exists());
     let deploy = ask(&rig, &me, "how do I deploy to production")
         .await
         .unwrap_err();
@@ -291,7 +297,7 @@ async fn a_gate_that_cannot_be_built_leaves_the_hub_up_and_queries_failing_close
     let make = || {
         let log = blocked.clone();
         let seam: Arc<dyn Librarian> = script.clone();
-        let broken = LibrarianConfig::new("m", auditor_card(), log, seam);
+        let broken = LibrarianConfig::new("m", crate::identity::example(), log, seam);
         opening().with_session_librarian(broken)
     };
     let runtime = open_retrying(dir.path(), &make);
@@ -311,6 +317,36 @@ async fn a_gate_that_cannot_be_built_leaves_the_hub_up_and_queries_failing_close
     assert_eq!(rig.seam.runs.load(Ordering::SeqCst), 0);
     let logs = text(&buf);
     assert!(logs.contains("session librarian unavailable"), "{logs}");
+}
+
+#[tokio::test]
+async fn an_audit_log_that_cannot_be_written_fails_the_query_closed_before_the_librarian_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    let provider = MockProvider::replying(&[ALLOW]);
+    let sink = CapturingSink::new(false);
+    let script = Script::new();
+    let make = || {
+        let model: Arc<dyn ModelProvider> = provider.clone();
+        let seam: Arc<dyn Librarian> = script.clone();
+        let config = LibrarianConfig::new("m", auditor_card(), blocked.clone(), seam);
+        HubOpen::new(model, "auditor-model", plane(&sink)).with_session_librarian(config)
+    };
+    let runtime = open_retrying(dir.path(), &make);
+    let rig = Rig {
+        runtime,
+        provider,
+        sink,
+        seam: script,
+        dir,
+    };
+    let me = two_agents(&rig);
+    let failed = ask(&rig, &me, "which session edits the parser")
+        .await
+        .unwrap_err();
+    assert!(matches!(failed, HubError::LibrarianFailed));
+    assert_eq!(rig.seam.runs.load(Ordering::SeqCst), 0);
 }
 
 #[test]

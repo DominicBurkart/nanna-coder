@@ -4966,6 +4966,7 @@ mod identity_tests {
         let table = runtime.router_weak().upgrade().unwrap().table();
         let mut sorted_all: Vec<String> = crate::hub::tools::HUB_TOOLS
             .iter()
+            .filter(|n| **n != "sessions_query")
             .map(|n| n.to_string())
             .collect();
         sorted_all.sort();
@@ -11451,10 +11452,7 @@ mod session_registry_tests {
             let (rq, cx) = (review("sessions_query"), context_at());
             let q = gate.run_gate(&rq, &cx).await;
             let B { reasons } = q else { unreachable!() };
-            assert_eq!(
-                reasons[0].detail,
-                "message router does not handle this message tool"
-            );
+            assert_eq!(reasons[0].detail, "no session is bound to this call");
         }
 
         fn reaching_card() -> AgentIdentity {

@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const QUERY_FILE: &str = "hub/query_flow.rs";
+const TOOLS_FILE: &str = "hub/tools.rs";
 const SEAM_FILE: &str = "hub/librarian.rs";
 const TASK_FILE: &str = "task/librarian.rs";
 const RUNTIME_FILE: &str = "hub/runtime.rs";
@@ -111,10 +112,35 @@ fn files_using(tree: &BTreeMap<String, String>, word: &str) -> Vec<String> {
 }
 
 #[test]
-fn query_has_no_production_caller_because_only_its_own_file_names_the_request_type() {
+fn the_request_type_is_named_only_by_the_query_flow_and_the_hub_tools() {
     let tree = tree();
-    assert_eq!(files_using(&tree, "QueryRequest"), [QUERY_FILE]);
+    assert_eq!(files_using(&tree, "QueryRequest"), [QUERY_FILE, TOOLS_FILE]);
     assert_eq!(files_using(&tree, "QueryAnswer"), [QUERY_FILE]);
+}
+
+fn call_sites(tree: &BTreeMap<String, String>) -> Vec<String> {
+    let found: Vec<&String> = tree
+        .iter()
+        .filter(|(_, text)| text.contains("QueryRequest") && text.contains(".query("))
+        .map(|(file, _)| file)
+        .collect();
+    found.into_iter().cloned().collect()
+}
+
+#[test]
+fn message_hub_query_has_exactly_one_production_caller_the_hub_tools() {
+    let tree = tree();
+    assert_eq!(call_sites(&tree), [TOOLS_FILE]);
+}
+
+#[test]
+fn a_second_caller_of_message_hub_query_would_be_found_by_the_scan() {
+    let mut tree = tree();
+    tree.insert(
+        "hub/other.rs".to_string(),
+        "fn f() { hub.query(&who, &QueryRequest::new(q, 5)); }".to_string(),
+    );
+    assert_eq!(call_sites(&tree), ["hub/other.rs", TOOLS_FILE]);
 }
 
 #[test]

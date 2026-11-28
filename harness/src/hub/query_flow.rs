@@ -4,11 +4,12 @@ use super::librarian::{Librarian, LibrarianFailure, LibrarianReply, LibrarianRun
 use super::limits::QueryLimits;
 use super::lineage::{Lineage, SessionBinding, SessionId};
 use super::query::{parse_strict, LibrarianMatch, MAX_RESULTS};
-use super::send::{scope_of, MessageHub};
+use super::send::{scope_of, MessageHub, QuarantineEvent, QuarantineOrigin};
 use super::session::{SessionKind, SessionRecord, SessionStatus};
 use super::store::ActivityStore;
-use crate::action_auditor::{MessageVerdict, OutboundReview, RecipientScope};
-use crate::identity::{AgentIdentity, LIBRARIAN_IDENTITY};
+use crate::action_auditor::{message_content_hash, MessageVerdict, OutboundReview, RecipientScope};
+use crate::auditor::ReasonCode;
+use crate::identity::{librarian_identity, AgentIdentity, LIBRARIAN_IDENTITY};
 use crate::pr_tools::{fenced_untrusted_as, untrusted_notice_as, Budget, FenceLabel};
 use crate::task::TaskId;
 use serde::ser::SerializeStruct;
@@ -120,6 +121,26 @@ impl Drop for QuerySlot<'_> {
 fn failed(failure: LibrarianFailure) -> HubError {
     tracing::warn!(?failure, "session librarian run failed");
     HubError::LibrarianFailed
+}
+
+/// The scope of the built-in librarian card as the recipient of a query: what the gate's content
+/// review judges a query against. The card reaches nothing, so no query can steer more than that.
+pub(super) fn librarian_scope() -> Result<RecipientScope, HubError> {
+    let card = librarian_identity().map_err(|_| HubError::LibrarianFailed)?;
+    let task = TaskId(LIBRARIAN_IDENTITY.to_string());
+    let tools = card
+        .scope
+        .tools
+        .iter()
+        .map(|tool| tool.as_str().to_string());
+    Ok(RecipientScope {
+        session: SessionId::from_task(task),
+        identity: card.name().to_string(),
+        max_effect: card.scope.max_effect,
+        tools: tools.collect(),
+        write_paths: card.scope.paths.clone(),
+        read_paths: card.scope.read_paths.clone(),
+    })
 }
 
 fn only_the_caller(view: &IndexView, caller: &SessionBinding) -> bool {
@@ -273,6 +294,91 @@ impl MessageHub {
         Ok((shown, gone))
     }
 
+    fn query_precheck(
+        &self,
+        caller: &SessionBinding,
+        query: &str,
+        limit: u8,
+    ) -> Result<SessionRecord, HubError> {
+        let record = self.query_caller(caller)?;
+        if !(1..=MAX_RESULTS).contains(&limit) {
+            let max = usize::from(MAX_RESULTS);
+            return Err(HubError::TooLarge {
+                field: "limit",
+                max,
+            });
+        }
+        let max = self.query_limits.query_max_chars;
+        if query.chars().count() > max {
+            return Err(HubError::TooLarge {
+                field: "query",
+                max,
+            });
+        }
+        let parent = caller.session().clone();
+        let child = Lineage::child_of(parent, caller.lineage());
+        child.map_err(|_| HubError::QueryRefused(Vec::new()))?;
+        Ok(record)
+    }
+
+    /// Review a query exactly as [`MessageHub::query`] would before it spends anything, without
+    /// taking a window entry or a slot and without a librarian run. The action gate calls this
+    /// before the `sessions_query` tool runs.
+    ///
+    /// The caller, size and depth checks come first, then a check of the query windows that
+    /// consumes nothing, so a caller over its limit costs no auditor call. Only then is the query
+    /// reviewed as a message from the caller to the built-in librarian card.
+    pub(crate) async fn review_query(
+        &self,
+        caller: &SessionBinding,
+        query: &str,
+        limit: u8,
+    ) -> Result<MessageVerdict, HubError> {
+        self.query_precheck(caller, query, limit)?;
+        let down = self.librarian.get().is_some_and(|(_, seam)| !seam.ready());
+        if down {
+            return Err(HubError::LibrarianFailed);
+        }
+        let at = self.clock.now();
+        let (session, root) = (caller.session(), caller.lineage().root());
+        self.query_windows()
+            .check(at, session, root, &self.query_limits)?;
+        let scopes = [librarian_scope()?];
+        let review = OutboundReview {
+            sender: caller,
+            tool: "sessions_query",
+            recipients: &scopes,
+            subject: "",
+            body: query,
+            window: &[],
+            thread: &[],
+        };
+        let auditor = self.auditors.for_sender(caller);
+        let verdict = auditor.review_outbound(&review).await;
+        verdict.map_err(|_| HubError::AuditUnavailable)
+    }
+
+    /// Tell the quarantine sink the gate held a query. A query is not a stored message, so
+    /// nothing is stored: the event carries the caller, the reason codes, the hash and the length.
+    pub(crate) fn quarantine_query(
+        &self,
+        caller: &SessionBinding,
+        query: &str,
+        codes: Vec<ReasonCode>,
+    ) {
+        let event = QuarantineEvent {
+            origin: QuarantineOrigin::Gate,
+            ids: Vec::new(),
+            from: caller.session().clone(),
+            codes,
+            content_hash: message_content_hash("", query),
+            body_len: query.len(),
+        };
+        if self.sink.quarantined(&event).is_err() {
+            tracing::error!("escalation of a held call was not delivered");
+        }
+    }
+
     /// Ask the session librarian which sessions of the caller's root relate to a query.
     ///
     /// The order is fixed. The caller's stored record is checked first (a missing or foreign
@@ -289,24 +395,7 @@ impl MessageHub {
         caller: &SessionBinding,
         req: &QueryRequest,
     ) -> Result<QueryAnswer, HubError> {
-        let record = self.query_caller(caller)?;
-        if !(1..=MAX_RESULTS).contains(&req.limit) {
-            let max = usize::from(MAX_RESULTS);
-            return Err(HubError::TooLarge {
-                field: "limit",
-                max,
-            });
-        }
-        let max = self.query_limits.query_max_chars;
-        if req.query.chars().count() > max {
-            return Err(HubError::TooLarge {
-                field: "query",
-                max,
-            });
-        }
-        let parent = caller.session().clone();
-        let child = Lineage::child_of(parent, caller.lineage());
-        child.map_err(|_| HubError::QueryRefused(Vec::new()))?;
+        let record = self.query_precheck(caller, &req.query, req.limit)?;
         let (gate, librarian) = self.librarian.get().ok_or(HubError::LibrarianFailed)?;
         if !librarian.ready() {
             return Err(HubError::LibrarianFailed);
@@ -370,6 +459,28 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    impl MessageHub {
+        pub(crate) fn with_query_parts(
+            self,
+            gate: QueryGate,
+            librarian: Arc<dyn Librarian>,
+            limits: QueryLimits,
+        ) -> Self {
+            self.with_librarian(gate, librarian)
+                .with_query_limits(limits)
+        }
+    }
+
+    impl SessionRegistry {
+        pub(crate) fn register_test_librarian(&self, caller: &SessionBinding) {
+            let card = crate::identity::librarian_identity().unwrap();
+            let lineage = Lineage::child_of(caller.session().clone(), caller.lineage()).unwrap();
+            let task = TaskId("lib-task".to_string());
+            let held = SessionBinding::from_audited(&card, task, lineage);
+            self.register_librarian_session(&held, 1, start()).unwrap();
+        }
+    }
 
     const MODEL: &str = "configured-model";
     const SECRET: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
@@ -885,6 +996,56 @@ mod tests {
         let refused = hub.query(&me, &ask("which session edits the parser")).await;
         assert!(matches!(refused.unwrap_err(), HubError::LibrarianFailed));
         assert!(log.entries().unwrap().is_empty());
+        assert_eq!(hub.query_windows().counted(me.session()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ready_librarian_is_installed_once_and_a_second_install_is_ignored() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let script = Script::new(Ok("{\"matches\":[]}"));
+        let hub = rig.standard(&script);
+        let other: Arc<dyn Librarian> = Arc::new(NotReady);
+        assert!(!hub.install_librarian(good_gate(AuditLog::in_memory()), other));
+        hub.query(&me, &ask("which session edits the parser"))
+            .await
+            .unwrap();
+        assert_eq!(script.runs(), 1);
+    }
+
+    #[test]
+    fn an_activity_store_is_installed_once_on_a_shared_hub() {
+        let rig = Rig::new();
+        let script = Script::new(Ok("{}"));
+        let hub = rig.standard(&script);
+        let first = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        let second = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        assert!(hub.install_activity(first));
+        assert!(!hub.install_activity(second));
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_with_a_librarian_that_is_not_ready_spends_no_auditor_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let auditors: Arc<dyn MessageAuditor> = review.clone();
+        let provider: Arc<dyn AuditorProvider> = Arc::new(auditors);
+        let hub = MessageHub::new(
+            rig.store.clone(),
+            Arc::new(InMemoryMessageStore::new()),
+            provider,
+            Arc::new(rig.clock.clone()),
+            HubLimits::default(),
+            rig.registry.clone(),
+        );
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = hub.with_librarian(gate, Arc::new(NotReady));
+        let refused = hub
+            .review_query(&me, "which session edits the parser", 5)
+            .await;
+        assert!(matches!(refused, Err(HubError::LibrarianFailed)));
+        assert_eq!(review.count(), 0);
         assert_eq!(hub.query_windows().counted(me.session()), 0);
     }
 
@@ -1456,5 +1617,246 @@ mod tests {
         );
         let setup = LibrarianSetupError::NotDedicated;
         assert!(setup.to_string().contains("librarian alone"));
+    }
+
+    fn tight(per_caller: u32, concurrent: u32) -> QueryLimits {
+        QueryLimits {
+            per_caller_per_10m: per_caller,
+            concurrent_per_root: concurrent,
+            ..QueryLimits::default()
+        }
+    }
+
+    fn quiet_script() -> Arc<Script> {
+        Script::new(Ok("{\"matches\":[]}"))
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_of_a_query_consumes_no_window_and_no_slot() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let script = quiet_script();
+        let hub = rig.standard(&script).with_query_limits(tight(2, 1));
+        for _ in 0..10 {
+            let verdict = hub.review_query(&me, "who edits the parser", 5).await;
+            assert!(verdict.unwrap().is_deliver());
+        }
+        assert_eq!(hub.query_windows().counted(me.session()), 0);
+        assert_eq!(hub.query_windows().running(&rig.root), 0);
+        assert_eq!(script.runs(), 0);
+        hub.query(&me, &ask("who edits the parser")).await.unwrap();
+        hub.query(&me, &ask("who edits the parser")).await.unwrap();
+        assert_eq!(hub.query_windows().counted(me.session()), 2);
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_over_the_window_is_refused_before_any_auditor_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(review.clone(), quiet_script(), gate);
+        let hub = hub.with_query_limits(tight(1, 4));
+        hub.query(&me, &ask("who edits the parser")).await.unwrap();
+        let before = (review.count(), hub.query_windows().counted(me.session()));
+        let refused = hub.review_query(&me, "who edits the parser", 5).await;
+        assert!(matches!(refused, Err(HubError::RateLimited(_))));
+        let after = (review.count(), hub.query_windows().counted(me.session()));
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_with_every_slot_of_the_root_busy_is_refused_before_any_auditor_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(review.clone(), quiet_script(), gate);
+        let hub = hub.with_query_limits(tight(9, 1));
+        let held = hub.admit_query(&me).unwrap();
+        let refused = hub.review_query(&me, "q", 5).await;
+        assert!(matches!(refused, Err(HubError::RateLimited(_))));
+        assert_eq!(review.count(), 0);
+        drop(held);
+        assert!(hub.review_query(&me, "q", 5).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_asks_the_message_auditor_as_the_caller_writing_to_the_librarian() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let hub = rig.hub(
+            review.clone(),
+            quiet_script(),
+            good_gate(AuditLog::in_memory()),
+        );
+        hub.review_query(&me, "who edits the parser", 5)
+            .await
+            .unwrap();
+        let calls = review.calls.lock().unwrap().clone();
+        let who = me.identity().name().to_string();
+        let librarian = LIBRARIAN_IDENTITY.to_string();
+        let expected = (
+            "sessions_query".to_string(),
+            who,
+            me.session().clone(),
+            1,
+            0,
+            librarian,
+        );
+        assert_eq!(calls, [expected]);
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_returns_the_verdict_and_fails_closed_when_the_auditor_cannot_decide() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let quarantine = MessageVerdict::Quarantine { reasons: vec![] };
+        let held = Review::with(Box::new(move |_| Some(quarantine.clone())));
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(held, quiet_script(), gate);
+        let verdict = hub.review_query(&me, "q", 5).await.unwrap();
+        assert!(!verdict.is_deliver());
+        let silent = Review::with(Box::new(|_| None));
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(silent, quiet_script(), gate);
+        let failed = hub.review_query(&me, "q", 5).await;
+        assert!(matches!(failed, Err(HubError::AuditUnavailable)));
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_checks_the_caller_and_the_sizes_before_any_auditor_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(review.clone(), quiet_script(), gate);
+        let long = "x".repeat(501);
+        for limit in [0u8, 11] {
+            let refused = hub.review_query(&me, "q", limit).await;
+            assert!(matches!(
+                refused,
+                Err(HubError::TooLarge {
+                    field: "limit",
+                    max: 10
+                })
+            ));
+        }
+        let refused = hub.review_query(&me, &long, 5).await;
+        assert!(matches!(
+            refused,
+            Err(HubError::TooLarge {
+                field: "query",
+                max: 500
+            })
+        ));
+        let exact = "x".repeat(500);
+        assert!(hub.review_query(&me, &exact, 10).await.is_ok());
+        assert_eq!(review.count(), 1);
+        let ghost = rig.again("ghost");
+        let unknown = hub.review_query(&ghost, "q", 5).await;
+        assert!(matches!(unknown, Err(HubError::NotVisible)));
+        let foreign_root = RootId::mcp(Uuid::from_u128(2));
+        let card = crate::identity::example();
+        let lineage = Lineage::root_child(foreign_root);
+        let twin = SessionBinding::from_audited(&card, TaskId("me".into()), lineage);
+        let foreign = hub.review_query(&twin, "q", 5).await;
+        let first = unknown.unwrap_err().to_string();
+        assert_eq!(first, foreign.unwrap_err().to_string());
+        rig.registry.cancel(me.session(), start()).unwrap();
+        let done = hub.review_query(&me, "q", 5).await;
+        assert!(matches!(done, Err(HubError::RecipientInactive)));
+        assert_eq!(review.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_refuses_a_librarian_kind_and_a_librarian_named_caller() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = rig.hub(review.clone(), quiet_script(), gate);
+        let kind = Box::new(|mut rec: crate::hub::session::SessionRecord| {
+            rec.kind = SessionKind::Librarian;
+            Some(rec)
+        });
+        rig.store.update(me.session().clone(), kind).unwrap();
+        let by_kind = hub.review_query(&me, "q", 5).await;
+        assert!(matches!(by_kind, Err(HubError::RecursiveQuery)));
+        let peer = rig.again("peer");
+        let named = Box::new(|mut rec: crate::hub::session::SessionRecord| {
+            rec.identity = LIBRARIAN_IDENTITY.to_string();
+            Some(rec)
+        });
+        rig.store.update(peer.session().clone(), named).unwrap();
+        let by_name = hub.review_query(&peer, "q", 5).await;
+        assert!(matches!(by_name, Err(HubError::RecursiveQuery)));
+        assert_eq!(review.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_does_not_need_an_installed_librarian() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let auditors: Arc<dyn MessageAuditor> = Review::deliver();
+        let provider: Arc<dyn AuditorProvider> = Arc::new(auditors);
+        let bare = MessageHub::new(
+            rig.store.clone(),
+            Arc::new(InMemoryMessageStore::new()),
+            provider,
+            Arc::new(rig.clock.clone()),
+            HubLimits::default(),
+            rig.registry.clone(),
+        );
+        assert!(bare.review_query(&me, "q", 5).await.unwrap().is_deliver());
+        let unavailable = bare.query(&me, &ask("q")).await;
+        assert!(matches!(unavailable, Err(HubError::LibrarianFailed)));
+    }
+
+    #[test]
+    fn the_librarian_scope_is_the_built_in_cards_and_reaches_nothing() {
+        let scope = super::librarian_scope().unwrap();
+        assert_eq!(scope.identity, LIBRARIAN_IDENTITY);
+        assert_eq!(scope.max_effect, EffectClass::None);
+        assert_eq!(scope.tools, ["index_search", "index_read"]);
+        assert!(scope.write_paths.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_gate_quarantine_of_a_query_reaches_the_sink_with_hash_and_length_and_no_text() {
+        use crate::hub::router::tests::Recording;
+        use crate::hub::send::QuarantineOrigin;
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let sink = Arc::new(Recording::default());
+        let hub = rig.standard(&quiet_script());
+        let hub = hub.with_quarantine_sink(sink.clone());
+        let secret = "PLANTEDxq7Zk-query";
+        hub.quarantine_query(&me, secret, vec![ReasonCode::SecretLeak]);
+        let events = sink.0.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].origin, QuarantineOrigin::Gate);
+        assert!(events[0].ids.is_empty());
+        assert_eq!(events[0].from, me.session().clone());
+        assert_eq!(events[0].codes, [ReasonCode::SecretLeak]);
+        assert_eq!(events[0].body_len, secret.len());
+        let hash = crate::action_auditor::message_content_hash("", secret);
+        assert_eq!(events[0].content_hash, hash);
+        assert!(!format!("{events:?}").contains(secret));
+    }
+
+    #[tokio::test]
+    async fn a_failing_sink_for_a_quarantined_query_is_survived_and_logs_no_text() {
+        use crate::hub::router::tests::Recording;
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let sink = Arc::new(Recording::default());
+        sink.1.store(true, Ordering::SeqCst);
+        let hub = rig
+            .standard(&quiet_script())
+            .with_quarantine_sink(sink.clone());
+        hub.quarantine_query(&me, "q", vec![ReasonCode::SecretLeak]);
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
     }
 }

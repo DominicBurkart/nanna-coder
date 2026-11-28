@@ -1401,6 +1401,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unbound_seam_for_a_route_is_not_ready_until_its_manager_is_attached() {
+        let seam = LibrarianSeam::for_route(true);
+        assert!(!seam.librarian().ready());
+        let stub = Stub::new(Mode::Complete);
+        let manager = Arc::new(manager_with(&stub));
+        assert!(seam.attach(&manager));
+        assert!(seam.librarian().ready());
+    }
+
+    #[test]
     fn the_seam_for_a_host_is_bound_only_when_a_pi_route_exists() {
         let manager = Arc::new(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
         let routed = LibrarianSeam::for_route(true);

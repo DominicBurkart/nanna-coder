@@ -100,6 +100,10 @@ pub struct HubOpen {
     pub librarian: Option<LibrarianConfig>,
 }
 
+fn named(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
 /// The first of `configured` (the `--model` flag or `NANNA_MODEL`) and `resolved` (the resolved
 /// default model) that is not blank, else `auditor`, the name of the message auditor's model.
 /// This is the model the session librarian runs on; the built-in card's own model is only a
@@ -113,12 +117,10 @@ pub struct HubOpen {
 /// assert_eq!(librarian_model(Some(" "), None, "auditor"), "auditor");
 /// ```
 pub fn librarian_model(configured: Option<&str>, resolved: Option<&str>, auditor: &str) -> String {
-    let usable = |name: &&str| !name.trim().is_empty();
-    configured
-        .filter(usable)
-        .or(resolved.filter(usable))
-        .unwrap_or(auditor)
-        .to_string()
+    let first = named(configured);
+    let second = named(resolved);
+    let chosen = first.or(second).unwrap_or(auditor);
+    chosen.to_string()
 }
 
 /// What the host gives the hub to run a session librarian: the model it runs on, the auditor
@@ -181,7 +183,7 @@ impl LibrarianConfig {
         auditor_model: &str,
         plane: &EscalationPlane,
     ) -> Result<(QueryGate, Arc<dyn Librarian>), LibrarianSetupError> {
-        let log = AuditLog::private_file(&self.audit_log)?;
+        let log = AuditLog::private_file(&self.audit_log);
         let auditor: Box<dyn Auditor> =
             Box::new(FailClosedModelAuditor::new(provider, auditor_model));
         let hook = Box::new(plane.spawn_hook());
@@ -394,19 +396,19 @@ impl HubRuntime {
             Arc::new(auditors)
         });
         let runtime = HubRuntime::open_with(paths, factory, Arc::new(SystemClock), sink, doorbell);
-        if let (true, Some(config)) = (runtime.is_available(), librarian) {
-            let built = config.build(gate_provider, &auditor_model, &plane);
-            runtime.install_librarian(built);
-        }
+        runtime.install_librarian(librarian, gate_provider, &auditor_model, &plane);
         runtime
     }
 
     fn install_librarian(
         &self,
-        built: Result<(QueryGate, Arc<dyn Librarian>), LibrarianSetupError>,
+        config: Option<LibrarianConfig>,
+        provider: Arc<dyn ModelProvider>,
+        auditor_model: &str,
+        plane: &EscalationPlane,
     ) {
-        if let Some(hub) = self.hub() {
-            match built {
+        if let (Some(hub), Some(config)) = (self.hub(), config) {
+            match config.build(provider, auditor_model, plane) {
                 Ok((gate, seam)) => {
                     hub.install_librarian(gate, seam);
                 }
