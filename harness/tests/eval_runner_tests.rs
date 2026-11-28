@@ -269,7 +269,8 @@ JSON
                 .args(["--category", "nanna_solo", "--model", "m"])
                 .args(extra)
                 .env("NANNA_HARNESS_BIN", self.root.path().join("nanna"))
-                .env("NANNA_SWEBENCH_TEST_REPO_URL", &self.repo);
+                .env("NANNA_SWEBENCH_TEST_REPO_URL", &self.repo)
+                .env("NANNA_NO_ENSURE_POD", "1");
             if let Some(dir) = &self.extra_path {
                 let path = std::env::var("PATH").unwrap();
                 cmd.env("PATH", format!("{}:{path}", dir.display()));
@@ -500,5 +501,241 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
         );
         assert_eq!(run.state("i-1")["status"], "completed_diff");
         assert!(run.file("run/predictions/i-1.diff").contains("+b = 2"));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod process_tree {
+        use super::{Run, FINISH};
+        use std::path::{Path, PathBuf};
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        const SPAWN_DESCENDANTS: &str = r#"
+pids="$(dirname "$0")/pids"
+echo $$ >> "$pids"
+sleep 60 >/dev/null 2>&1 &
+echo $! >> "$pids"
+setsid sleep 60 >/dev/null 2>&1 &
+echo $! >> "$pids"
+( setsid bash -c 'sleep 60 & echo $! >> "$0"' "$pids" >/dev/null 2>&1 & )
+while [[ $(wc -l < "$pids") -lt 4 ]]; do sleep 0.05; done
+touch "$(dirname "$0")/ready"
+"#;
+
+        fn running(pid: i32) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+            })
+        }
+
+        struct Strays(PathBuf);
+
+        impl Strays {
+            fn pids(&self) -> Vec<i32> {
+                std::fs::read_to_string(&self.0)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(|l| l.parse().unwrap())
+                    .collect()
+            }
+
+            fn assert_all_stop(&self) {
+                let pids = self.pids();
+                assert_eq!(pids.len(), 4, "{pids:?}");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let alive: Vec<_> = pids.iter().copied().filter(|p| running(*p)).collect();
+                    if alive.is_empty() {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "still running: {alive:?}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        impl Drop for Strays {
+            fn drop(&mut self) {
+                for pid in self.pids() {
+                    if running(pid) {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        }
+
+        fn strays(root: &Path) -> Strays {
+            Strays(root.join("pids"))
+        }
+
+        #[test]
+        fn a_timeout_stops_every_process_the_agent_started() {
+            let run = Run::new(&["i-1"]);
+            run.agent(&format!("{SPAWN_DESCENDANTS}\nexec sleep 60"));
+            let strays = strays(run.root.path());
+
+            assert!(run.score(&["--timeout-secs", "3"]).status.success());
+
+            strays.assert_all_stop();
+        }
+
+        #[test]
+        fn a_finished_agent_leaves_no_process_behind() {
+            let run = Run::new(&["i-1"]);
+            run.agent(&format!("{SPAWN_DESCENDANTS}\n{FINISH}"));
+            let strays = strays(run.root.path());
+
+            assert!(run.score(&[]).status.success());
+            assert_eq!(run.state("i-1")["terminal_reason"], "agent_finished");
+
+            strays.assert_all_stop();
+        }
+
+        #[test]
+        fn signalling_only_harness_score_stops_the_agent_tree() {
+            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGKILL] {
+                let run = Run::new(&["i-1"]);
+                run.agent(&format!("{SPAWN_DESCENDANTS}\nexec sleep 60"));
+                let strays = strays(run.root.path());
+                let mut harness = run
+                    .command("run", &[])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !run.root.path().join("ready").exists() {
+                    assert!(Instant::now() < deadline, "agent never became ready");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+
+                unsafe { libc::kill(harness.id() as i32, signal) };
+                harness.wait().unwrap();
+
+                strays.assert_all_stop();
+            }
+        }
+
+        #[test]
+        fn the_agent_cannot_read_withheld_variables_from_its_parents() {
+            let run = Run::new(&["i-1"]);
+            run.agent(&format!(
+                "dir=\"$(dirname \"$0\")\"\n\
+                 grandparent=$(sed 's/.*) . //' /proc/$PPID/stat | cut -d' ' -f1)\n\
+                 for pid in $$ $PPID $grandparent; do\n\
+                 grep -qa sentinel-5c1e /proc/$pid/environ 2>/dev/null && echo $pid >> \"$dir/leaks\"\n\
+                 done\n\
+                 touch \"$dir/looked\"\n{FINISH}"
+            ));
+
+            let out = run
+                .command("run", &[])
+                .env("NANNA_DRIVER_SENTINEL", "sentinel-5c1e")
+                .output()
+                .unwrap();
+
+            assert!(out.status.success(), "{out:?}");
+            assert!(run.root.path().join("looked").exists());
+            assert!(!run.root.path().join("leaks").exists());
+        }
+    }
+
+    #[test]
+    fn a_supervised_agent_keeps_its_exit_status() {
+        let run = Run::new(&["i-1", "i-2"]);
+        run.agent(&format!(
+            "if [[ $(wc -l < '{}') -eq 1 ]]; then\n\
+             echo 'nanna: agent error: Maximum iterations exceeded after 1' >&2; exit 2\n\
+             fi\n\
+             kill -KILL $$",
+            run.root.path().join("calls").display()
+        ));
+
+        assert!(run.score(&[]).status.success());
+
+        assert_eq!(run.state("i-1")["terminal_reason"], "iteration_limit");
+        let error = run.state("i-2")["error"].to_string();
+        assert!(error.contains("signal: 9"), "{error}");
+    }
+
+    #[test]
+    fn an_agent_that_cannot_be_spawned_is_named_in_the_failure() {
+        let run = Run::new(&["i-1"]);
+        std::fs::write(run.root.path().join("nanna"), "not executable").unwrap();
+
+        assert!(run.score(&[]).status.success());
+
+        let error = run.state("i-1")["error"].to_string();
+        assert!(error.contains("could not spawn"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn score_with_a_pod_that_is_down(run: &Run, bring_up: &str) -> Option<Output> {
+        if ["/run/.containerenv", "/.dockerenv"]
+            .iter()
+            .any(|marker| Path::new(marker).exists())
+        {
+            return None;
+        }
+        let command = run.root.path().join("bring-up");
+        executable(&command, &format!("#!/usr/bin/env bash\n{bring_up}\n"));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("http://{closed}");
+        Some(
+            run.command("run", &["--ollama-url", &url, "--pod-timeout-secs", "1"])
+                .env_remove("NANNA_NO_ENSURE_POD")
+                .env_remove("container")
+                .env("NANNA_TEST_BRING_UP_CMD", command)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pod_that_cannot_come_up_stops_the_run_before_any_attempt() {
+        for bring_up in ["exit 1", "exec sleep 30"] {
+            let run = Run::new(&["i-1", "i-2"]);
+            run.agent(FINISH);
+            let started = std::time::Instant::now();
+
+            let Some(out) = score_with_a_pod_that_is_down(&run, bring_up) else {
+                return;
+            };
+
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("model server is not available"), "{stderr}");
+            assert_eq!(run.calls(), 0);
+            assert!(!run.root.path().join("run/state/i-1.json").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_supervised_agent_does_not_bring_up_the_pod_itself() {
+        let run = Run::new(&["i-1"]);
+        run.agent(FINISH);
+        let nanna = run.root.path().join("nanna");
+        let script = std::fs::read_to_string(&nanna).unwrap().replacen(
+            '\n',
+            "\necho \"$@\" > \"$(dirname \"$0\")/args\"\n",
+            1,
+        );
+        executable(&nanna, &script);
+
+        assert!(run.score(&[]).status.success());
+
+        assert!(
+            run.file("args").contains("--no-ensure-pod"),
+            "{}",
+            run.file("args")
+        );
     }
 }

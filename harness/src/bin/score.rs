@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::time::Duration;
 
 use clap::Parser;
 use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
@@ -19,8 +20,11 @@ use harness::eval::scoring::{
     verdict_without_evaluator, write_dataset_report, write_state, InstanceState, InstanceStatus,
     Scorecard, ScorecardCategory, ScorecardMetadata, StoredVerdict, TerminalReason,
 };
+#[cfg(unix)]
+use harness::eval::supervisor::{supervise, SUPERVISE_ARG};
 use harness::eval::swebench::{load_swebench_dataset, SWEBenchTask};
 use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
+use harness::pod::{ensure_running, EnsureConfig};
 
 fn parse_category(s: &str) -> Result<ScorecardCategory, String> {
     ScorecardCategory::from_str(s)
@@ -81,6 +85,12 @@ struct Args {
     run_id: Option<String>,
 
     #[arg(long)]
+    ollama_url: Option<String>,
+
+    #[arg(long, default_value_t = 900)]
+    pod_timeout_secs: u64,
+
+    #[arg(long)]
     finalize: bool,
 }
 
@@ -110,8 +120,36 @@ fn git_capture(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    #[cfg(unix)]
+    {
+        let mut raw = std::env::args_os().skip(1);
+        if raw.next().is_some_and(|first| first == SUPERVISE_ARG) {
+            let Some(program) = raw.next() else {
+                eprintln!("::error::{SUPERVISE_ARG} needs a program to run");
+                return ExitCode::from(2);
+            };
+            supervise(program, raw.collect());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) } != 0 {
+        eprintln!(
+            "::error::failed to hide this process from the agent: {}",
+            std::io::Error::last_os_error()
+        );
+        return ExitCode::from(2);
+    }
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(e) => {
+            eprintln!("::error::failed to start the runtime: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn run() -> ExitCode {
     let args = Args::parse();
     // `--orchestrator-model` is canonical; `--model` is the back-compat
     // alias, used only when the new flag is absent.
@@ -175,6 +213,7 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
 
     let mut attempted = 0usize;
     let mut infra_failed = 0usize;
+    let mut server_unavailable = false;
     for task in &queue {
         if let Some(cap) = args.max_instances {
             if attempted >= cap {
@@ -184,6 +223,14 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
                 );
                 break;
             }
+        }
+        if let Err(e) = ensure_model_server(args).await {
+            eprintln!(
+                "::error::model server is not available, stopping before {}: {e}",
+                task.instance_id
+            );
+            server_unavailable = true;
+            break;
         }
         attempted += 1;
         let label = format!("[{}/{}] {}", attempted, queue.len(), task.instance_id);
@@ -227,10 +274,23 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         "score-loop done: {attempted} instance(s) run in this invocation, \
          {infra_failed} infrastructure failure(s), {unreadable} unreadable state file(s)"
     );
-    if unreadable > 0 {
+    if unreadable > 0 || server_unavailable {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+async fn ensure_model_server(args: &Args) -> Result<(), String> {
+    let mut config = EnsureConfig::from_env_and_flag(false);
+    if let Some(url) = &args.ollama_url {
+        config.probe_url = format!("{}/api/tags", url.trim_end_matches('/'));
+    }
+    let budget = Duration::from_secs(args.pod_timeout_secs);
+    match tokio::time::timeout(budget, ensure_running(&config)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("bringing up the pod exceeded {budget:?}")),
     }
 }
 
@@ -246,8 +306,13 @@ async fn attempt_instance(
         .with_max_iterations(args.max_iterations)
         .with_swebench_skip_verify(true);
     config.swebench_dataset_path = Some(args.dataset.clone());
+    #[cfg(unix)]
+    {
+        config.supervisor = Some(std::env::current_exe()?);
+    }
     config.swebench_hf_dataset = args.dataset_name.clone();
     config.swebench_run_id = run_id.to_string();
+    config.model_base_url.clone_from(&args.ollama_url);
 
     let case_dir = args
         .dataset

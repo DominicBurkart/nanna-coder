@@ -15,6 +15,8 @@ pub mod report;
 pub mod runner;
 #[cfg(feature = "eval-runner")]
 pub mod scoring;
+#[cfg(all(unix, feature = "eval-runner"))]
+pub mod supervisor;
 pub mod swebench;
 pub mod swebench_report;
 pub mod swebench_results;

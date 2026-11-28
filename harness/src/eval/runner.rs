@@ -25,6 +25,8 @@
 
 use crate::agent::eval_case::{EvalCase, EvalCaseError};
 use crate::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport, AgentRunResult};
+#[cfg(unix)]
+use crate::eval::supervisor::{SPAWN_FAILED_EXIT, SUPERVISE_ARG};
 use crate::eval::swebench::{
     isolated_git, load_swebench_dataset, materialize, SWEBenchError, SWEBenchTask,
 };
@@ -45,6 +47,7 @@ use tracing::{info, warn};
 const SWEBENCH_TAG: &str = "swebench-verified";
 const DEFAULT_SWEBENCH_DATASET_REL: &str = "datasets/swebench-verified-sample.jsonl";
 const AGENT_STDERR_REASON_CHARS: usize = 4096;
+const SUPERVISOR_STOP_LIMIT: Duration = Duration::from_secs(30);
 const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -196,6 +199,7 @@ pub struct EvalRunnerConfig {
     /// where verification happens once across all instances after every
     /// agent has run, rather than per-instance.
     pub swebench_skip_verify: bool,
+    pub supervisor: Option<PathBuf>,
 }
 
 fn default_run_id_from(now: std::time::SystemTime) -> String {
@@ -216,6 +220,7 @@ impl Default for EvalRunnerConfig {
             swebench_hf_dataset: "princeton-nlp/SWE-bench_Verified".to_string(),
             swebench_run_id: run_id,
             swebench_skip_verify: false,
+            supervisor: None,
         }
     }
 }
@@ -512,7 +517,7 @@ async fn run_agent_subprocess(
     let report_path = report_dir.path().join("__nanna_agent_report.json");
     let max_iter = config.max_iterations.to_string();
 
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = agent_command(&bin, config.supervisor.as_deref());
     cmd.env_clear()
         .envs(agent_environment(std::env::vars_os()))
         .arg("agent")
@@ -535,11 +540,12 @@ async fn run_agent_subprocess(
     if let Some(url) = &config.model_base_url {
         cmd.arg("--ollama-url").arg(url);
     }
+    if config.supervisor.is_some() {
+        cmd.arg("--no-ensure-pod");
+    }
     let stderr_path = report_dir.path().join("__nanna_agent_stderr.log");
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&stderr_path)?)
-        .kill_on_drop(true);
+    cmd.stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path)?);
 
     info!(
         binary = %bin.display(),
@@ -550,10 +556,11 @@ async fn run_agent_subprocess(
     let mut child = cmd.spawn().map_err(|e| {
         EvalRunnerError::SubprocessSpawn(format!("could not spawn `{}`: {e}", bin.display()))
     })?;
+    let lifeline = child.stdin.take();
     let status = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(status) => status?,
         Err(_elapsed) => {
-            child.kill().await?;
+            stop_agent(&mut child, lifeline).await?;
             return Ok(SubprocessRun {
                 outcome: None,
                 stop: AgentStop::TimedOut,
@@ -561,6 +568,15 @@ async fn run_agent_subprocess(
             });
         }
     };
+
+    #[cfg(unix)]
+    if config.supervisor.is_some() && status.code() == Some(SPAWN_FAILED_EXIT) {
+        return Err(EvalRunnerError::SubprocessSpawn(format!(
+            "could not spawn `{}`: {}",
+            bin.display(),
+            String::from_utf8_lossy(&std::fs::read(&stderr_path)?).trim()
+        )));
+    }
 
     if !status.success() {
         let bytes = std::fs::read(&stderr_path)?;
@@ -604,6 +620,35 @@ async fn run_agent_subprocess(
         stop: AgentStop::Finished,
         failure: None,
     })
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn agent_command(bin: &Path, supervisor: Option<&Path>) -> tokio::process::Command {
+    #[cfg(unix)]
+    if let Some(supervisor) = supervisor {
+        let mut cmd = tokio::process::Command::new(supervisor);
+        cmd.arg(SUPERVISE_ARG)
+            .arg(bin)
+            .stdin(Stdio::piped())
+            .process_group(0);
+        return cmd;
+    }
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+async fn stop_agent(
+    child: &mut tokio::process::Child,
+    lifeline: Option<tokio::process::ChildStdin>,
+) -> std::io::Result<()> {
+    if let Some(lifeline) = lifeline {
+        drop(lifeline);
+        if let Ok(status) = tokio::time::timeout(SUPERVISOR_STOP_LIMIT, child.wait()).await {
+            return status.map(drop);
+        }
+    }
+    child.kill().await
 }
 
 fn classify_agent_exit(code: Option<i32>, stderr: &str) -> Option<AgentStop> {
