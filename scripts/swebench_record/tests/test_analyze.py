@@ -233,7 +233,7 @@ class Features(RunCase):
     def test_an_unreadable_transcript_does_not_stop_the_analysis(self):
         path = self.attempt("r__r-1")
         (path / "transcript.jsonl").write_bytes(b"{bad\n{}\n")
-        self.assertTrue(self.features("r__r-1")["transcript_error"])
+        self.assertIs(self.features("r__r-1")["transcript_incomplete"], True)
 
 
 class Report(RunCase):
@@ -308,6 +308,15 @@ class Report(RunCase):
             self.assertIn(line, text)
         self.assertIn("## Harness state without an agent attempt\n\n~~~text\n- z__z-9: materialize_error", text)
         self.assertEqual(len((out / "features.jsonl").read_text().splitlines()), 5)
+
+    def test_incomplete_transcripts_are_reported(self):
+        self.build()
+        (self.run_dir / "s__s-1" / "attempt-001" / "transcript.jsonl.incomplete").write_bytes(b"")
+        out = self.root / "out"
+        self.assertEqual(self.analyze(out).returncode, 0)
+        text = (out / "report.md").read_text()
+        self.assertIn("incomplete transcripts: 1\n", text)
+        self.assertIn("## Incomplete transcripts\n\n- s__s-1: `s__s-1/attempt-001/transcript.jsonl`", text)
 
     def test_output_is_deterministic(self):
         self.build()

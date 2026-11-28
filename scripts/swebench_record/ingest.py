@@ -43,7 +43,7 @@ def observed_seconds(attempt):
         return finish["wall_s"]
     try:
         events = transcript.read_events(path / "transcript.jsonl")
-    except (OSError, ValueError):
+    except OSError:
         return None
     return max((e["t"] for e in events), default=start["started_at"]) - start[
         "started_at"

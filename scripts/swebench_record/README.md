@@ -56,6 +56,8 @@ Nothing is overwritten: a changed file gets a numbered sibling. An instance is i
 
 One JSON event per line: `request`, `response_start`, `response_chunk` (streaming), `response`, `client_disconnect`, `upstream_error`, `client_write_error`. Requests are flushed and synced before they are forwarded; chunks are flushed but not synced one by one.
 
+A write that fails is cut back to the last whole line and leaves an empty `transcript.jsonl.incomplete` beside the transcript; the run continues, except that a request that cannot be recorded is refused. Reading skips damaged lines, and `transcript.reconstruct(events, broken)` collects the requests that can no longer be rebuilt instead of raising. The report counts and lists incomplete transcripts: a failed write, a damaged line, an unrebuildable request, missing response chunks, or a finished run with an unanswered request.
+
 A chat request stores only the messages after the prefix it shares with an earlier request (`base`, `prefix_len`, `prefix_sha256`) and stores the other body fields only when they change. `prefix_changed` marks rewritten history. `transcript.reconstruct(transcript.read_events(path))` rebuilds each request body and checks its sha256. When Python cannot re-serialise a body byte for byte, the original is stored as well. Request headers are not stored.
 
 ## Terminal reasons

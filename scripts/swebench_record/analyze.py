@@ -98,9 +98,36 @@ def argument(argv, name):
     return None
 
 
-def transcript_features(path, context_length, prompt):
-    events = transcript.read_events(path) if path.is_file() else []
-    sizes = {r.seq: len(r.body) for r in transcript.reconstruct(events)}
+def transcript_problems(path, events, corrupt, broken, finished):
+    problems = []
+    if not path.is_file():
+        problems.append("no transcript")
+    if transcript.incomplete_marker(path).exists():
+        problems.append("a write failed")
+    if corrupt:
+        problems.append(f"corrupt lines: {len(corrupt)}")
+    if broken:
+        problems.append(f"unrecoverable requests: {len(broken)}")
+    bodies = transcript.response_bodies(events)
+    if any(
+        transcript.sha256(bodies.get(e["seq"], b"")) != e["body_sha256"]
+        for e in events
+        if e["event"] == "response" and e.get("chunked")
+    ):
+        problems.append("response chunks missing")
+    if finished:
+        ends = ("response", "client_disconnect", "upstream_error")
+        answered = {e.get("seq") for e in events if e["event"] in ends}
+        if any(e["event"] == "request" and e["seq"] not in answered for e in events):
+            problems.append("requests without an outcome")
+    return problems
+
+
+def transcript_features(path, context_length, prompt, finished):
+    events, corrupt = transcript.read_log(path) if path.is_file() else ([], [])
+    broken = []
+    sizes = {r.seq: len(r.body) for r in transcript.reconstruct(events, broken)}
+    problems = transcript_problems(path, events, corrupt, broken, finished)
     requests = {
         e["seq"]: e
         for e in events
@@ -153,7 +180,7 @@ def transcript_features(path, context_length, prompt):
         counts = [t for t in tokens.values() if t is not None]
         overflow |= bool(counts) and max(counts) >= CONTEXT_FRACTION * context_length
         overflow |= any(
-            sizes[s] / BYTES_PER_TOKEN > context_length for s in requests
+            sizes.get(s, 0) / BYTES_PER_TOKEN > context_length for s in requests
         )
     http_errors = [e for e in responses.values() if e["status"] >= 400]
     overflow |= any(
@@ -162,6 +189,8 @@ def transcript_features(path, context_length, prompt):
     seconds = [e["elapsed_s"] for e in responses.values()]
     kinds = collections.Counter(e["event"] for e in events)
     return {
+        "transcript_incomplete": bool(problems),
+        "transcript_problems": problems,
         "prompt_sent": sent,
         "turns": len(requests),
         "responses": len(responses),
@@ -279,11 +308,14 @@ def instance_features(run, directory, gold):
         "pass_to_pass": p2p,
         "wall_s": finish.get("wall_s"),
         "transcript_error": None,
+        "transcript_incomplete": True,
     }
     try:
         prompt = argument(start.get("argv") or [], "--prompt")
         features.update(
-            transcript_features(log, finish.get("context_length"), prompt)
+            transcript_features(
+                log, finish.get("context_length"), prompt, bool(finish)
+            )
         )
     except (ValueError, KeyError, TypeError) as error:
         features["transcript_error"] = f"{type(error).__name__}: {error}"[:200]
@@ -401,6 +433,7 @@ def render(found, run, missing):
         f"- not scored: {tally[None]}",
         f"- never attempted: {len(missing)}",
         f"- unidentified attempts (not counted): {len(unidentified)}",
+        f"- incomplete transcripts: {sum(f['transcript_incomplete'] for f in found)}",
         "- task prompt never sent to the model: "
         f"{sum(f.get('prompt_sent') is False for f in found)}",
         "",
@@ -447,6 +480,11 @@ def render(found, run, missing):
             lines += fenced(excerpt(Path(run) / chosen["transcript"]))
         else:
             lines.append("No transcript was recorded.")
+    if incomplete := [f for f in found if f["transcript_incomplete"]]:
+        lines += ["", "## Incomplete transcripts", ""]
+        for f in incomplete:
+            why = ", ".join(f.get("transcript_problems") or [f["transcript_error"]])
+            lines.append(f"- {f['instance_id']}: `{f['transcript']}` ({why})")
     if unidentified:
         lines += ["", "## Unidentified attempts", ""]
         lines += [f"- {f['instance_id']}: `{f['transcript']}`" for f in unidentified]

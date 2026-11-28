@@ -26,23 +26,32 @@ class EventLogTest(TempCase):
             [e["event"] for e in transcript.read_events(path)], ["a", "b"]
         )
 
-    def test_appending_after_a_torn_line_starts_a_fresh_line(self):
+    def test_appending_after_a_torn_line_removes_the_fragment_and_marks_it(self):
         path = self.root / "t.jsonl"
-        path.write_bytes(b'{"event":')
+        path.write_bytes(b'{"event":"a"}\n{"event":')
         transcript.EventLog(path).append({"event": "b"})
-        self.assertEqual(path.read_bytes().split(b"\n")[0], b'{"event":')
-        self.assertIn(b'"event":"b"}\n', path.read_bytes().split(b"\n", 1)[1])
+        self.assertEqual(transcript.read_log(path)[1], [])
+        self.assertEqual([e["event"] for e in transcript.read_events(path)], ["a", "b"])
+        self.assertTrue(transcript.incomplete_marker(path).exists())
+
+    def test_appending_after_a_whole_event_without_newline_keeps_it(self):
+        path = self.root / "t.jsonl"
+        path.write_bytes(b'{"event":"a"}')
+        transcript.EventLog(path).append({"event": "b"})
+        self.assertEqual([e["event"] for e in transcript.read_events(path)], ["a", "b"])
+        self.assertFalse(transcript.incomplete_marker(path).exists())
 
     def test_a_torn_final_line_is_skipped(self):
         path = self.root / "t.jsonl"
         path.write_bytes(b'{"event":"a"}\n{"event":"b')
         self.assertEqual([e["event"] for e in transcript.read_events(path)], ["a"])
 
-    def test_corruption_before_the_end_is_an_error(self):
+    def test_corruption_before_the_end_is_skipped_and_reported(self):
         path = self.root / "t.jsonl"
-        path.write_bytes(b'{"ev\n{"event":"b"}\n')
-        with self.assertRaises(ValueError):
-            transcript.read_events(path)
+        path.write_bytes(b'{"ev\n{"event":"b"}\n[1]\n')
+        events, corrupt = transcript.read_log(path)
+        self.assertEqual([e["event"] for e in events], ["b"])
+        self.assertEqual(corrupt, [1, 3])
 
 
 class RequestEncodingTest(TempCase):

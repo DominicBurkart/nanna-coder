@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from collections import namedtuple
+from pathlib import Path
 
 Reconstructed = namedtuple("Reconstructed", "seq body byte_exact")
 MAX_HEADS = 16
@@ -16,6 +17,32 @@ def dumps(value):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def incomplete_marker(path):
+    return Path(f"{path}.incomplete")
+
+
+def mark_incomplete(path):
+    try:
+        incomplete_marker(path).touch()
+    except OSError:
+        pass
+
+
+def parse_event(line):
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) and "event" in value else None
+
+
+def write_at(handle, data, offset):
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(handle, view, offset)
+        view, offset = view[written:], offset + written
 
 
 class EventLog:
@@ -31,38 +58,62 @@ class EventLog:
             os.close(directory)
 
     def append(self, event, sync=True):
-        line = dumps({"t": round(time.time(), 3), **event}).encode(
-            "utf-8", "backslashreplace"
-        )
-        with self.lock, open(self.path, "a+b") as handle:
-            if handle.seek(0, os.SEEK_END):
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":
-                    line = b"\n" + line
-            handle.write(line + b"\n")
-            handle.flush()
-            if sync:
-                os.fsync(handle.fileno())
+        with self.lock:
+            try:
+                line = dumps({"t": round(time.time(), 3), **event})
+                self.write(line.encode("utf-8", "backslashreplace") + b"\n", sync)
+            except (OSError, ValueError):
+                mark_incomplete(self.path)
+                raise
+
+    def write(self, line, sync):
+        handle = os.open(self.path, os.O_RDWR)
+        try:
+            size = self.end_of_last_line(handle)
+            try:
+                write_at(handle, line, size)
+                if sync:
+                    os.fsync(handle)
+            except OSError:
+                os.ftruncate(handle, size)
+                raise
+        finally:
+            os.close(handle)
+
+    def end_of_last_line(self, handle):
+        size = os.fstat(handle).st_size
+        if not size or os.pread(handle, 1, size - 1) == b"\n":
+            return size
+        start, tail = size, b""
+        while start and b"\n" not in tail:
+            step = min(start, 1 << 16)
+            start -= step
+            tail = os.pread(handle, step, start) + tail
+        fragment = tail.rsplit(b"\n", 1)[-1]
+        if parse_event(fragment):
+            write_at(handle, b"\n", size)
+            return size + 1
+        mark_incomplete(self.path)
+        os.ftruncate(handle, size - len(fragment))
+        return size - len(fragment)
 
 
-def read_events(path):
+def read_log(path):
     with open(path, "rb") as handle:
         lines = handle.read().split(b"\n")
-    torn = lines.pop()
-    events = []
+    events, corrupt = [], []
     for number, line in enumerate(lines, 1):
         if not line:
             continue
-        try:
-            events.append(json.loads(line))
-        except ValueError as error:
-            raise ValueError(f"{path}: corrupt line {number}: {error}") from error
-    if torn:
-        try:
-            events.append(json.loads(torn))
-        except ValueError:
-            pass
-    return events
+        if event := parse_event(line):
+            events.append(event)
+        else:
+            corrupt.append(number)
+    return events, corrupt
+
+
+def read_events(path):
+    return read_log(path)[0]
 
 
 def encode_bytes(data):
@@ -153,35 +204,42 @@ class RequestEncoder:
         return encoded
 
 
-def reconstruct(events):
+def rebuild(event, histories, rests):
+    seq = event["seq"]
+    if event["kind"] == "raw":
+        body = decode_bytes(event)
+    else:
+        prefix = histories.get(event["base"], [])[: event["prefix_len"]]
+        if prefix_digest([dumps(m) for m in prefix]) != event["prefix_sha256"]:
+            raise ValueError(f"request {seq}: prefix does not match")
+        messages = prefix + event["messages"]
+        histories[seq] = messages
+        if "rest" in event:
+            rests[event["rest_sha256"]] = event["rest"]
+        rest = rests[event["rest_sha256"]]
+        value = {k: messages if k == "messages" else rest[k] for k in event["keys"]}
+        if event["byte_exact"]:
+            body = dumps(value).encode("utf-8")
+        else:
+            body = decode_bytes(event["verbatim"])
+            if json.loads(body) != value:
+                raise ValueError(f"request {seq}: stored messages differ")
+    if sha256(body) != event["body_sha256"]:
+        raise ValueError(f"request {seq}: body digest mismatch")
+    return Reconstructed(seq, body, event.get("byte_exact", True))
+
+
+def reconstruct(events, broken=None):
     histories, rests, found = {}, {}, []
     for event in events:
         if event.get("event") != "request":
             continue
-        seq = event["seq"]
-        if event["kind"] == "raw":
-            body = decode_bytes(event)
-        else:
-            prefix = histories.get(event["base"], [])[: event["prefix_len"]]
-            if prefix_digest([dumps(m) for m in prefix]) != event["prefix_sha256"]:
-                raise ValueError(f"request {seq}: prefix does not match")
-            messages = prefix + event["messages"]
-            histories[seq] = messages
-            if "rest" in event:
-                rests[event["rest_sha256"]] = event["rest"]
-            rest = rests[event["rest_sha256"]]
-            value = {
-                k: messages if k == "messages" else rest[k] for k in event["keys"]
-            }
-            if event["byte_exact"]:
-                body = dumps(value).encode("utf-8")
-            else:
-                body = decode_bytes(event["verbatim"])
-                if json.loads(body) != value:
-                    raise ValueError(f"request {seq}: stored messages differ")
-        if sha256(body) != event["body_sha256"]:
-            raise ValueError(f"request {seq}: body digest mismatch")
-        found.append(Reconstructed(seq, body, event.get("byte_exact", True)))
+        try:
+            found.append(rebuild(event, histories, rests))
+        except (ValueError, KeyError) as error:
+            if broken is None:
+                raise
+            broken.append((event.get("seq"), str(error)))
     return found
 
 
