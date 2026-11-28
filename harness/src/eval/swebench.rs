@@ -22,6 +22,7 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Deserializer};
 
@@ -65,8 +66,11 @@ pub enum SWEBenchError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("git operation failed: {0}")]
-    Git(#[from] git2::Error),
+    #[error("git {command} failed: {detail}")]
+    Git {
+        command: &'static str,
+        detail: String,
+    },
     #[error("invalid base_commit oid: {0}")]
     InvalidOid(String),
 }
@@ -179,17 +183,61 @@ pub(crate) fn materialize_from_url(
     base_commit: &str,
     workspace: &Path,
 ) -> Result<(), SWEBenchError> {
-    let repo = git2::Repository::clone(url, workspace)?;
-
-    let oid = git2::Oid::from_str(base_commit)
+    git2::Oid::from_str(base_commit)
         .map_err(|_| SWEBenchError::InvalidOid(base_commit.to_string()))?;
-    let obj = repo.find_object(oid, Some(git2::ObjectType::Commit))?;
-    let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.force();
-    repo.checkout_tree(&obj, Some(&mut checkout))?;
-    repo.set_head_detached(oid)?;
+    run_git(
+        "clone",
+        isolated_git()
+            .args(["clone", "--quiet", "--no-checkout", "--template=", "--"])
+            .arg(url)
+            .arg(workspace),
+    )?;
+    run_git(
+        "checkout",
+        isolated_git().arg("-C").arg(workspace).args([
+            "checkout",
+            "--quiet",
+            "--force",
+            "--detach",
+            base_commit,
+        ]),
+    )
+}
 
-    Ok(())
+pub(crate) fn isolated_git() -> Command {
+    let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove("SSH_ASKPASS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+        ])
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run_git(command: &'static str, cmd: &mut Command) -> Result<(), SWEBenchError> {
+    let output = cmd.output().map_err(|e| SWEBenchError::Git {
+        command,
+        detail: e.to_string(),
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(SWEBenchError::Git {
+        command,
+        detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
 }
 
 fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>

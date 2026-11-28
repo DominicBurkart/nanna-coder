@@ -25,7 +25,9 @@
 
 use crate::agent::eval_case::{EvalCase, EvalCaseError};
 use crate::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport, AgentRunResult};
-use crate::eval::swebench::{load_swebench_dataset, materialize, SWEBenchError, SWEBenchTask};
+use crate::eval::swebench::{
+    isolated_git, load_swebench_dataset, materialize, SWEBenchError, SWEBenchTask,
+};
 use crate::eval::swebench_verify::{
     verify_predictions, InstanceVerdict, Prediction, VerifyConfig, VerifyError,
 };
@@ -654,21 +656,7 @@ async fn capture_swebench_patch(
 }
 
 async fn git_in_checkout(work_dir: &Path, args: &[&str]) -> Result<Vec<u8>, EvalRunnerError> {
-    let mut cmd = tokio::process::Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(key);
-        }
-    }
-    let output = cmd
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-        ])
+    let output = tokio::process::Command::from(isolated_git())
         .args(args)
         .current_dir(work_dir)
         .output()
@@ -1981,6 +1969,54 @@ tags = ["{tag}"]
         );
         assert!(patch.contains("diff --git a/new.py b/new.py\n"), "{patch}");
         assert!(!patch.contains('\u{1b}'), "{patch}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn materialize_and_capture_agree_under_host_autocrlf() {
+        const HOST_HOME: &str = "NANNA_TEST_AUTOCRLF_HOME";
+        if std::env::var_os(HOST_HOME).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(
+                home.path().join(".gitconfig"),
+                "[core]\n\tautocrlf = true\n",
+            )
+            .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "eval::runner::tests::materialize_and_capture_agree_under_host_autocrlf",
+                ])
+                .env(HOST_HOME, home.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let seed = tempfile::tempdir().unwrap();
+        let base = patch_fixture(seed.path());
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("repo");
+        crate::eval::swebench::materialize_from_url(
+            seed.path().to_str().unwrap(),
+            &base,
+            &checkout,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(checkout.join("hello.py")).unwrap(),
+            b"print('hi')\n"
+        );
+        write_file_at(&checkout, "new.py", b"value = 2\n");
+
+        let patch = capture_swebench_patch(&checkout, &base).await.unwrap();
+
+        assert_eq!(patch.matches("diff --git ").count(), 1, "{patch}");
+        assert!(patch.contains("diff --git a/new.py b/new.py\n"), "{patch}");
     }
 
     #[cfg(unix)]
