@@ -36,6 +36,7 @@ use model::config::OllamaConfig;
 use model::ollama::OllamaProvider;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -43,6 +44,7 @@ use tracing::{info, warn};
 
 const SWEBENCH_TAG: &str = "swebench-verified";
 const DEFAULT_SWEBENCH_DATASET_REL: &str = "datasets/swebench-verified-sample.jsonl";
+const AGENT_STDERR_REASON_CHARS: usize = 4096;
 const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -107,6 +109,23 @@ pub enum EvalRunnerError {
     SubprocessSpawn(String),
     #[error("nanna subprocess wrote no output JSON to {0}: {1}")]
     SubprocessNoOutput(PathBuf, String),
+    #[error("Agent error: {0}")]
+    AgentExit(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStop {
+    Finished,
+    IterationLimit,
+    ActionEscalated,
+    TimedOut,
+}
+
+#[derive(Debug)]
+struct SubprocessRun {
+    outcome: Option<AgentOutcome>,
+    stop: AgentStop,
+    failure: Option<String>,
 }
 
 /// The agent execution outcome — either captured in-process (fixture
@@ -293,6 +312,7 @@ pub struct EvalRunResult {
     /// for happy-path fixtures. Set whether or not `swebench_skip_verify`
     /// is enabled, so callers can persist or batch-verify the patch later.
     pub swebench_patch: Option<String>,
+    pub agent_stop: Option<AgentStop>,
 }
 
 /// Run a single eval case end-to-end.
@@ -335,19 +355,33 @@ pub async fn run_eval(
     // excised from it. Fixture cases keep the in-process path so existing
     // happy-path tests stay fast and don't require an installed binary.
     let timeout = Duration::from_secs(eval_case.metadata.timeout_secs);
-    let agent_attempt = if is_swebench {
-        run_agent_subprocess(work_dir, eval_case, config, timeout).await
-    } else {
-        run_agent_in_process(work_dir, eval_case, config, timeout).await
-    };
+    if let Some(task) = &swebench_task {
+        let run = run_agent_subprocess(work_dir, eval_case, config, timeout).await?;
+        let failures = run
+            .failure
+            .into_iter()
+            .map(|f| format!("Agent error: {f}"))
+            .collect();
+        let mut result = finish_swebench(
+            eval_case,
+            task,
+            work_dir,
+            config,
+            start,
+            run.outcome,
+            failures,
+        )
+        .await?;
+        result.agent_stop = Some(run.stop);
+        return Ok(result);
+    }
+
+    let agent_attempt = run_agent_in_process(work_dir, eval_case, config, timeout).await;
 
     let (agent_result, mut failures) = match agent_attempt {
         Ok(Ok(outcome)) => (Some(outcome), Vec::new()),
         Ok(Err(soft)) => {
             let f = vec![format!("Agent error: {soft}")];
-            if let Some(task) = &swebench_task {
-                return finish_swebench(eval_case, task, work_dir, config, start, None, f).await;
-            }
             let verification =
                 run_verification(work_dir, &eval_case.expected, &eval_case.task.language).await;
             let execution_time = start.elapsed();
@@ -366,23 +400,11 @@ pub async fn run_eval(
                 failures: f,
                 agent_result: None,
                 swebench_patch: None,
+                agent_stop: None,
             });
         }
         Err(hard) => return Err(hard),
     };
-
-    if let Some(task) = &swebench_task {
-        return finish_swebench(
-            eval_case,
-            task,
-            work_dir,
-            config,
-            start,
-            agent_result,
-            failures,
-        )
-        .await;
-    }
 
     // --- 3. Verification ---
     let verification =
@@ -419,6 +441,7 @@ pub async fn run_eval(
         failures,
         agent_result,
         swebench_patch: None,
+        agent_stop: None,
     })
 }
 
@@ -474,18 +497,16 @@ async fn run_agent_in_process(
 
 /// Drive the installed `nanna` binary as a subprocess for SWE-bench cases.
 ///
-/// Same return shape as [`run_agent_in_process`]: hard infrastructure
-/// errors (binary missing, timeout, JSON shape unexpected) propagate as
-/// `Err(EvalRunnerError)`; binary-side soft failures (agent loop error
-/// surfaced as exit-non-zero with `Agent error: ...` on stderr) come back
-/// as `Ok(Err(msg))` so the caller can record them in `failures` without
-/// failing the whole run.
+/// A run that counts as an attempt (finished, iteration limit, action
+/// escalation or timeout) returns `Ok`, so the caller captures its patch.
+/// Everything else (binary missing, unrecognised non-zero exit, missing or
+/// invalid report) is an infrastructure failure and returns `Err`.
 async fn run_agent_subprocess(
     work_dir: &Path,
     eval_case: &EvalCase,
     config: &EvalRunnerConfig,
     timeout: Duration,
-) -> Result<Result<AgentOutcome, String>, EvalRunnerError> {
+) -> Result<SubprocessRun, EvalRunnerError> {
     let bin = locate_nanna_binary()?;
     let report_dir = tempfile::TempDir::new()?;
     let report_path = report_dir.path().join("__nanna_agent_report.json");
@@ -514,7 +535,11 @@ async fn run_agent_subprocess(
     if let Some(url) = &config.model_base_url {
         cmd.arg("--ollama-url").arg(url);
     }
-    cmd.kill_on_drop(true);
+    let stderr_path = report_dir.path().join("__nanna_agent_stderr.log");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path)?)
+        .kill_on_drop(true);
 
     info!(
         binary = %bin.display(),
@@ -522,29 +547,47 @@ async fn run_agent_subprocess(
         "spawning nanna agent subprocess"
     );
 
-    let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return Err(EvalRunnerError::SubprocessSpawn(format!(
-                "could not spawn `{}`: {e}",
-                bin.display()
-            )));
+    let mut child = cmd.spawn().map_err(|e| {
+        EvalRunnerError::SubprocessSpawn(format!("could not spawn `{}`: {e}", bin.display()))
+    })?;
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status?,
+        Err(_elapsed) => {
+            child.kill().await?;
+            return Ok(SubprocessRun {
+                outcome: None,
+                stop: AgentStop::TimedOut,
+                failure: Some(EvalRunnerError::Timeout(timeout).to_string()),
+            });
         }
-        Err(_elapsed) => return Err(EvalRunnerError::Timeout(timeout)),
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        warn!(status = %output.status, stderr = %stderr, "nanna subprocess non-zero exit");
-        return Ok(Err(format!(
-            "nanna exited {}: {}",
-            output.status,
-            if stderr.is_empty() {
+    if !status.success() {
+        let bytes = std::fs::read(&stderr_path)?;
+        let stderr = String::from_utf8_lossy(&bytes);
+        let stderr = stderr.trim();
+        warn!(status = %status, stderr = %stderr, "nanna subprocess non-zero exit");
+        let skipped = stderr
+            .chars()
+            .count()
+            .saturating_sub(AGENT_STDERR_REASON_CHARS);
+        let tail: String = stderr.chars().skip(skipped).collect();
+        let message = format!(
+            "nanna exited {status}: {}",
+            if tail.is_empty() {
                 "(no stderr)"
             } else {
-                &stderr
+                &tail
             }
-        )));
+        );
+        return match classify_agent_exit(status.code(), stderr) {
+            Some(stop) => Ok(SubprocessRun {
+                outcome: None,
+                stop,
+                failure: Some(message),
+            }),
+            None => Err(EvalRunnerError::AgentExit(message)),
+        };
     }
 
     if !report_path.exists() {
@@ -556,7 +599,27 @@ async fn run_agent_subprocess(
 
     let report = AgentRunReport::read_from_path(&report_path)
         .map_err(|e| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e.to_string()))?;
-    Ok(Ok(AgentOutcome::Subprocess(report)))
+    Ok(SubprocessRun {
+        outcome: Some(AgentOutcome::Subprocess(report)),
+        stop: AgentStop::Finished,
+        failure: None,
+    })
+}
+
+fn classify_agent_exit(code: Option<i32>, stderr: &str) -> Option<AgentStop> {
+    if code != Some(2) {
+        return None;
+    }
+    let error = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("nanna: agent error: "))?;
+    if error.starts_with("Maximum iterations exceeded after ") {
+        Some(AgentStop::IterationLimit)
+    } else if error.starts_with("Agent state error: action review escalated ") {
+        Some(AgentStop::ActionEscalated)
+    } else {
+        None
+    }
 }
 
 fn agent_environment(
@@ -883,6 +946,7 @@ where
         failures,
         agent_result,
         swebench_patch: Some(model_patch),
+        agent_stop: None,
     })
 }
 
@@ -1508,7 +1572,9 @@ JSON
         })
         .await;
 
-        let outcome = result.unwrap().unwrap();
+        let run = result.unwrap();
+        assert_eq!(run.stop, AgentStop::Finished);
+        let outcome = run.outcome.unwrap();
         assert_eq!(outcome.iterations(), 4);
         assert!(outcome.task_completed());
         assert_eq!(outcome.token_usage().unwrap().total_tokens, 3);
@@ -1532,14 +1598,14 @@ JSON
         })
         .await;
 
-        let msg = result.unwrap().unwrap_err();
+        let msg = result.unwrap_err().to_string();
         assert!(msg.contains("fake nanna error"), "got: {msg}");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env)]
-    async fn run_agent_subprocess_soft_error_with_empty_stderr() {
+    async fn run_agent_subprocess_error_with_empty_stderr() {
         // Cover the (no stderr) branch where the binary exits non-zero
         // without writing anything to stderr.
         let dir = tempfile::TempDir::new().unwrap();
@@ -1552,7 +1618,7 @@ JSON
         })
         .await;
 
-        let msg = result.unwrap().unwrap_err();
+        let msg = result.unwrap_err().to_string();
         assert!(msg.contains("(no stderr)"), "got: {msg}");
     }
 
@@ -1628,7 +1694,83 @@ echo "this is not json" > "$out"
         })
         .await;
 
-        assert!(matches!(result.unwrap_err(), EvalRunnerError::Timeout(_)));
+        let run = result.unwrap();
+        assert_eq!(run.stop, AgentStop::TimedOut);
+        assert!(run.outcome.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn run_agent_subprocess_counts_an_iteration_limit_as_an_attempt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = write_fake_nanna(
+            dir.path(),
+            "#!/usr/bin/env bash\necho 'nanna: agent error: Maximum iterations exceeded after 3 iterations' >&2\nexit 2\n",
+        );
+        let case = make_swebench_case("swebench-fake-limit");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+
+        assert_eq!(result.unwrap().stop, AgentStop::IterationLimit);
+    }
+
+    #[test]
+    fn classify_agent_exit_matches_the_agent_error_text() {
+        let printed = |error: crate::agent::AgentError| format!("nanna: agent error: {error}");
+        let limit = printed(crate::agent::AgentError::MaxIterationsExceeded {
+            iterations_completed: 3,
+            tool_calls_made: vec![],
+            conversation_snapshot: vec![],
+            last_agent_state: crate::agent::AgentState::Completed,
+        });
+        let state_error = |message: &str| {
+            printed(crate::agent::AgentError::StateError {
+                message: message.to_string(),
+                iterations_completed: 1,
+                tool_calls_made: vec![],
+                conversation_snapshot: vec![],
+                last_agent_state: crate::agent::AgentState::Completed,
+            })
+        };
+        let escalated = state_error(
+            "action review escalated `write_file`; see action_audit in the task result",
+        );
+        let unreachable = state_error("LLM call failed: connection refused");
+
+        assert_eq!(
+            classify_agent_exit(Some(2), &limit),
+            Some(AgentStop::IterationLimit)
+        );
+        assert_eq!(
+            classify_agent_exit(Some(2), &escalated),
+            Some(AgentStop::ActionEscalated)
+        );
+        assert_eq!(classify_agent_exit(Some(2), &unreachable), None);
+        assert_eq!(classify_agent_exit(Some(3), &limit), None);
+        assert_eq!(classify_agent_exit(None, &limit), None);
+        assert_eq!(
+            classify_agent_exit(Some(2), "nanna: pod ensure failed: x"),
+            None
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn only_exit_code_two_can_count_as_an_attempt(
+            code in proptest::option::of(-300i32..300),
+            stderr in ".*",
+        ) {
+            proptest::prop_assume!(code != Some(2));
+            let limit = format!(
+                "{stderr}\nnanna: agent error: Maximum iterations exceeded after 1 iterations"
+            );
+            proptest::prop_assert_eq!(classify_agent_exit(code, &limit), None);
+        }
     }
 
     #[cfg(unix)]
@@ -2223,7 +2365,7 @@ tags = ["{tag}"]
         })
         .await;
 
-        result.unwrap().unwrap();
+        result.unwrap();
         let reported = std::fs::read_to_string(work_dir.path().join("report_path")).unwrap();
         assert!(
             !std::path::Path::new(reported.trim()).starts_with(work_dir.path()),
@@ -2573,11 +2715,7 @@ tags = ["{}"]
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env, nanna_swebench_dataset_env)]
-    async fn run_eval_swebench_handles_subprocess_soft_error() {
-        // Same harness as above, but the fake nanna exits non-zero. The
-        // run_eval body should fall through to finish_swebench(None, ...)
-        // and still produce an EvalRunResult with the agent error in
-        // `failures`. Covers the Ok(Err(soft)) → swebench-task branch.
+    async fn run_eval_swebench_reports_a_failing_agent_as_an_error() {
         let seed = tempfile::tempdir().unwrap();
         let bare = tempfile::tempdir().unwrap();
         let oid = init_local_bare_repo(seed.path(), bare.path());
@@ -2650,16 +2788,12 @@ tags = ["{tag}"]
             }
         }
 
-        let result = result.expect("run_eval should still produce a structured result");
-        assert!(!result.success);
-        assert!(
-            result
-                .failures
-                .iter()
-                .any(|f| f.contains("Agent error") && f.contains("fake error")),
-            "expected an Agent error failure, got {:?}",
-            result.failures
-        );
+        match result.expect_err("a failing agent is not an attempt") {
+            EvalRunnerError::AgentExit(message) => {
+                assert!(message.contains("fake error"), "{message}")
+            }
+            other => panic!("expected AgentExit, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -3167,8 +3301,8 @@ timeout_secs = 5
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env)]
     async fn run_agent_subprocess_returns_subprocess_spawn_error() {
-        // Cover the `Ok(Err(e))` branch of run_agent_subprocess where
-        // `Command::output()` itself fails — typically a non-executable
+        // Cover the spawn-failure branch of run_agent_subprocess where
+        // `Command::spawn()` itself fails — typically a non-executable
         // file that passed the locate_nanna_binary `is_file()` gate.
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("not-executable");
@@ -3192,10 +3326,10 @@ timeout_secs = 5
             }
             // Some platforms return a non-zero exit instead of a spawn
             // error; accept either as long as we didn't crash.
-            Ok(Err(msg)) => {
-                eprintln!("non-spawn-error path; got soft error: {msg}");
+            Err(EvalRunnerError::AgentExit(msg)) => {
+                eprintln!("non-spawn-error path; got agent exit: {msg}");
             }
-            other => panic!("expected SubprocessSpawn or soft error, got {:?}", other),
+            other => panic!("expected SubprocessSpawn or AgentExit, got {:?}", other),
         }
     }
 
@@ -3643,6 +3777,7 @@ timeout_secs = 5
             failures: vec![],
             agent_result: None,
             swebench_patch: None,
+            agent_stop: None,
         };
         assert_eq!(result.case_id, "test-001");
         assert!(result.success);

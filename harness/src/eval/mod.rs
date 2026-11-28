@@ -35,11 +35,11 @@ pub use swebench_results::{
 #[cfg(feature = "eval-runner")]
 pub use claude_cli::{ClaudeCodeError, ClaudeCodeRun, ClaudeCodeRunner};
 #[cfg(feature = "eval-runner")]
-pub use runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+pub use runner::{run_eval, AgentStop, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 #[cfg(feature = "eval-runner")]
 pub use scoring::{
     aggregate_scorecard, AgentMetrics, InstanceState, InstanceStatus, Scorecard, ScorecardCategory,
-    ScorecardMetadata, StoredVerdict,
+    ScorecardMetadata, StateError, StoredVerdict, TerminalReason,
     INSTANCE_STATE_SCHEMA_VERSION as SCORING_INSTANCE_STATE_SCHEMA_VERSION,
     SCORECARD_SCHEMA_VERSION as SCORING_SCORECARD_SCHEMA_VERSION,
 };

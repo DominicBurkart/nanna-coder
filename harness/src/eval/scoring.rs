@@ -14,11 +14,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::eval_case::EvalCase;
+use crate::eval::runner::AgentStop;
+use crate::eval::swebench::{adapt_to_eval_case, SWEBenchTask};
 use crate::eval::swebench_verify::InstanceVerdict;
 
 /// Schema version for [`InstanceState`] state files. Bump on any breaking
 /// change to the on-disk per-instance JSON.
-pub const INSTANCE_STATE_SCHEMA_VERSION: u32 = 1;
+pub const INSTANCE_STATE_SCHEMA_VERSION: u32 = 2;
 
 /// Schema version for [`Scorecard`] rows in `evals/scorecards/index.jsonl`.
 ///
@@ -103,27 +106,42 @@ impl FromStr for ScorecardCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstanceStatus {
-    /// Materialize succeeded, agent ran, diff captured. Awaiting batch verify.
+    /// The agent attempted the instance and its diff was captured. Awaiting
+    /// batch verify.
     CompletedDiff,
-    /// Agent error or timeout. Diff is `None`.
-    AgentError,
-    /// Materialize failed (clone or checkout). Diff is `None`.
-    MaterializeError,
+    /// The instance was never attempted successfully (clone, model, pod or
+    /// agent process failure). Diff is `None`.
+    InfraFailure,
     /// Diff was passed to the upstream harness and a verdict was returned.
     Verified,
 }
 
 impl InstanceStatus {
     /// `true` when re-running the bin with the same state-dir should skip
-    /// this instance. `Verified` and `MaterializeError` are terminal in
-    /// both modes; `CompletedDiff` is terminal in the default mode and
-    /// gets re-read in `--finalize`; `AgentError` means we should not
-    /// retry until the user clears the state file.
+    /// this instance. `InfraFailure` is the only status that is retried.
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::CompletedDiff | Self::Verified | Self::MaterializeError | Self::AgentError
-        )
+        matches!(self, Self::CompletedDiff | Self::Verified)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalReason {
+    AgentFinished,
+    IterationLimit,
+    ActionEscalated,
+    Timeout,
+    InfraFailure,
+}
+
+impl From<AgentStop> for TerminalReason {
+    fn from(stop: AgentStop) -> Self {
+        match stop {
+            AgentStop::Finished => Self::AgentFinished,
+            AgentStop::IterationLimit => Self::IterationLimit,
+            AgentStop::ActionEscalated => Self::ActionEscalated,
+            AgentStop::TimedOut => Self::Timeout,
+        }
     }
 }
 
@@ -160,10 +178,11 @@ pub struct InstanceState {
     pub schema_version: u32,
     pub instance_id: String,
     pub status: InstanceStatus,
+    pub terminal_reason: TerminalReason,
     pub diff_path: Option<String>,
     pub agent_metrics: AgentMetrics,
     pub verdict: Option<StoredVerdict>,
-    /// Free-form error description for `agent_error` / `materialize_error`.
+    /// Free-form error description for `infra_failure`.
     pub error: Option<String>,
 }
 
@@ -177,6 +196,7 @@ impl InstanceState {
             schema_version: INSTANCE_STATE_SCHEMA_VERSION,
             instance_id: instance_id.into(),
             status: InstanceStatus::CompletedDiff,
+            terminal_reason: TerminalReason::AgentFinished,
             diff_path: Some(diff_path.into()),
             agent_metrics,
             verdict: None,
@@ -184,7 +204,7 @@ impl InstanceState {
         }
     }
 
-    pub fn agent_error(
+    pub fn infra_failure(
         instance_id: impl Into<String>,
         agent_metrics: AgentMetrics,
         error: impl Into<String>,
@@ -192,7 +212,8 @@ impl InstanceState {
         Self {
             schema_version: INSTANCE_STATE_SCHEMA_VERSION,
             instance_id: instance_id.into(),
-            status: InstanceStatus::AgentError,
+            status: InstanceStatus::InfraFailure,
+            terminal_reason: TerminalReason::InfraFailure,
             diff_path: None,
             agent_metrics,
             verdict: None,
@@ -200,16 +221,9 @@ impl InstanceState {
         }
     }
 
-    pub fn materialize_error(instance_id: impl Into<String>, error: impl Into<String>) -> Self {
-        Self {
-            schema_version: INSTANCE_STATE_SCHEMA_VERSION,
-            instance_id: instance_id.into(),
-            status: InstanceStatus::MaterializeError,
-            diff_path: None,
-            agent_metrics: AgentMetrics::default(),
-            verdict: None,
-            error: Some(error.into()),
-        }
+    pub fn with_terminal_reason(mut self, reason: TerminalReason) -> Self {
+        self.terminal_reason = reason;
+        self
     }
 
     pub fn with_verdict(mut self, verdict: StoredVerdict) -> Self {
@@ -261,8 +275,9 @@ pub struct Scorecard {
 /// Aggregate per-instance state files into a single [`Scorecard`].
 ///
 /// `instances_total` is the dataset's full instance count (e.g. 300 for
-/// SWE-bench Lite); `instances_attempted` is the number of state files
-/// supplied. `score_pct` is `100 * resolved / instances_total`, *not*
+/// SWE-bench Lite); `instances_attempted` counts the supplied states that
+/// are not infrastructure failures. `score_pct` is
+/// `100 * resolved / instances_total`, *not*
 /// `100 * resolved / attempted` — leaderboard parity requires the full
 /// denominator regardless of how many we got around to running.
 pub fn aggregate_scorecard(
@@ -270,7 +285,10 @@ pub fn aggregate_scorecard(
     instances_total: usize,
     metadata: ScorecardMetadata<'_>,
 ) -> Scorecard {
-    let attempted = states.len();
+    let attempted = states
+        .iter()
+        .filter(|s| s.status != InstanceStatus::InfraFailure)
+        .count();
     let resolved = states
         .iter()
         .filter(|s| {
@@ -299,7 +317,7 @@ pub fn aggregate_scorecard(
         instances_resolved: resolved,
         score_pct,
         is_complete: instances_total > 0
-            && attempted == instances_total
+            && states.len() == instances_total
             && states
                 .iter()
                 .all(|s| matches!(s.status, InstanceStatus::Verified)),
@@ -347,48 +365,84 @@ pub fn diff_path(state_dir: &Path, instance_id: &str) -> PathBuf {
     predictions_dir(state_dir).join(format!("{instance_id}.diff"))
 }
 
-/// Read and parse a state file. Returns `None` if the file is missing or
-/// malformed; the caller treats both as "no prior state".
-pub fn read_state(path: &Path) -> Option<InstanceState> {
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("cannot read state file: {0}")]
+    Unreadable(#[from] std::io::Error),
+    #[error("corrupt state file: {0}")]
+    Corrupt(#[from] serde_json::Error),
+    #[error("state file has schema_version {0}, expected {INSTANCE_STATE_SCHEMA_VERSION}")]
+    SchemaVersion(u64),
 }
 
-/// Write a state file under `<state-dir>/state/<instance_id>.json`,
-/// creating parent directories as needed.
-pub fn write_state(state_dir: &Path, state: &InstanceState) -> std::io::Result<()> {
-    let path = state_path(state_dir, &state.instance_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
-}
-
-/// Walk `<state-dir>/state/` and parse every `<id>.json`. Skips files that
-/// fail to parse rather than aborting — a corrupt single file should not
-/// prevent the rest of the run from finalising.
-pub fn load_all_states(state_dir: &Path) -> std::io::Result<Vec<InstanceState>> {
-    let dir = states_dir(state_dir);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
-        let is_json = entry.file_type()?.is_file()
-            && entry
-                .path()
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "json");
-        if is_json {
-            if let Some(s) = read_state(&entry.path()) {
-                out.push(s);
-            }
+/// Read and parse a state file. Returns `Ok(None)` only when the file does
+/// not exist.
+pub fn read_state(path: &Path) -> Result<Option<InstanceState>, StateError> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let value: serde_json::Value = serde_json::from_str(&content)?;
+    if let Some(version) = value.get("schema_version").and_then(|v| v.as_u64()) {
+        if version != u64::from(INSTANCE_STATE_SCHEMA_VERSION) {
+            return Err(StateError::SchemaVersion(version));
         }
     }
-    out.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+    Ok(Some(serde_json::from_value(value)?))
+}
+
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Atomically write a state file under `<state-dir>/state/<instance_id>.json`.
+pub fn write_state(state_dir: &Path, state: &InstanceState) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(state).map_err(std::io::Error::other)?;
+    write_atomic(&state_path(state_dir, &state.instance_id), json.as_bytes())
+}
+
+#[derive(Debug, Default)]
+pub struct LoadedStates {
+    pub states: Vec<InstanceState>,
+    pub unreadable: Vec<(PathBuf, StateError)>,
+}
+
+/// Walk `<state-dir>/state/` and parse every `<id>.json`. Files that cannot
+/// be used are returned in [`LoadedStates::unreadable`] so one bad file does
+/// not prevent the rest of the run from finalising.
+pub fn load_all_states(state_dir: &Path) -> std::io::Result<LoadedStates> {
+    let dir = states_dir(state_dir);
+    let mut out = LoadedStates::default();
+    if !dir.is_dir() {
+        return Ok(out);
+    }
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        match read_state(&path) {
+            Ok(Some(s)) => out.states.push(s),
+            Ok(None) => {}
+            Err(e) => out.unreadable.push((path, e)),
+        }
+    }
+    out.states.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
+    out.unreadable.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
 }
 
@@ -412,6 +466,30 @@ pub fn should_attempt(prior: Option<&InstanceState>) -> bool {
         None => true,
         Some(s) => !s.status.is_terminal(),
     }
+}
+
+pub fn fresh_before_retries<T>(
+    candidates: impl IntoIterator<Item = (T, Option<InstanceState>)>,
+) -> Vec<T> {
+    let (mut fresh, mut retries) = (Vec::new(), Vec::new());
+    for (candidate, prior) in candidates {
+        if should_attempt(prior.as_ref()) {
+            match prior {
+                None => fresh.push(candidate),
+                Some(_) => retries.push(candidate),
+            }
+        }
+    }
+    fresh.append(&mut retries);
+    fresh
+}
+
+pub fn eval_case_for(task: &SWEBenchTask, timeout_secs: Option<u64>) -> EvalCase {
+    let mut case = adapt_to_eval_case(task);
+    if let Some(secs) = timeout_secs {
+        case.metadata.timeout_secs = secs;
+    }
+    case
 }
 
 /// Resolve a model name from a CLI flag, then `NANNA_EVAL_MODEL`, then
@@ -440,12 +518,12 @@ pub fn sanitize_model_for_path(model: &str) -> String {
 /// unit-tested without spinning up an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptOutcome {
-    Success {
-        patch: Option<String>,
+    Attempted {
+        patch: String,
         metrics: AgentMetrics,
+        reason: TerminalReason,
     },
-    MaterializeError(String),
-    AgentError(String),
+    InfraFailure(String),
 }
 
 /// Translate the `Result` returned by `run_eval` into an [`AttemptOutcome`]
@@ -453,29 +531,28 @@ pub enum AttemptOutcome {
 pub fn outcome_from_run_eval(
     res: Result<crate::eval::runner::EvalRunResult, crate::eval::runner::EvalRunnerError>,
 ) -> AttemptOutcome {
-    use crate::eval::runner::EvalRunnerError;
     match res {
-        Ok(r) => AttemptOutcome::Success {
-            patch: r.swebench_patch,
-            metrics: AgentMetrics {
-                iterations: r.iterations,
-                prompt_tokens: r.token_usage.prompt_tokens as u64,
-                completion_tokens: r.token_usage.completion_tokens as u64,
-                wall_secs: 0,
+        Ok(r) => match r.swebench_patch {
+            Some(patch) => AttemptOutcome::Attempted {
+                patch,
+                metrics: AgentMetrics {
+                    iterations: r.iterations,
+                    prompt_tokens: r.token_usage.prompt_tokens as u64,
+                    completion_tokens: r.token_usage.completion_tokens as u64,
+                    wall_secs: 0,
+                },
+                reason: r.agent_stop.unwrap_or(AgentStop::Finished).into(),
             },
+            None => AttemptOutcome::InfraFailure(
+                "agent produced no swebench_patch (run_eval skipped swebench branch)".to_string(),
+            ),
         },
-        Err(EvalRunnerError::SwebenchMaterialize(e)) => {
-            AttemptOutcome::MaterializeError(e.to_string())
-        }
-        Err(EvalRunnerError::Timeout(d)) => {
-            AttemptOutcome::AgentError(format!("agent timeout after {d:?}"))
-        }
-        Err(other) => AttemptOutcome::AgentError(other.to_string()),
+        Err(e) => AttemptOutcome::InfraFailure(e.to_string()),
     }
 }
 
 /// Map an [`AttemptOutcome`] to the next state file. Side-effect: writes
-/// the diff file under `<state-dir>/predictions/<id>.diff` on success.
+/// the diff file under `<state-dir>/predictions/<id>.diff` for an attempt.
 pub fn instance_state_from_outcome(
     state_dir: &Path,
     instance_id: &str,
@@ -483,37 +560,21 @@ pub fn instance_state_from_outcome(
     wall_secs: u64,
 ) -> std::io::Result<InstanceState> {
     Ok(match outcome {
-        AttemptOutcome::Success {
-            patch: Some(patch),
+        AttemptOutcome::Attempted {
+            patch,
             metrics,
+            reason,
         } => {
             let dpath = diff_path(state_dir, instance_id);
-            if let Some(parent) = dpath.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&dpath, &patch)?;
+            write_atomic(&dpath, patch.as_bytes())?;
             let metrics = AgentMetrics {
                 wall_secs,
                 ..metrics
             };
             InstanceState::completed_diff(instance_id, dpath.display().to_string(), metrics)
+                .with_terminal_reason(reason)
         }
-        AttemptOutcome::Success {
-            patch: None,
-            metrics,
-        } => {
-            let metrics = AgentMetrics {
-                wall_secs,
-                ..metrics
-            };
-            InstanceState::agent_error(
-                instance_id,
-                metrics,
-                "agent produced no swebench_patch (run_eval skipped swebench branch)",
-            )
-        }
-        AttemptOutcome::MaterializeError(e) => InstanceState::materialize_error(instance_id, e),
-        AttemptOutcome::AgentError(e) => InstanceState::agent_error(
+        AttemptOutcome::InfraFailure(e) => InstanceState::infra_failure(
             instance_id,
             AgentMetrics {
                 wall_secs,
@@ -583,10 +644,11 @@ mod tests {
     fn aggregate_does_not_count_non_verified_as_resolved() {
         let states = vec![
             InstanceState::completed_diff("a", "predictions/a.diff", AgentMetrics::default()),
-            InstanceState::agent_error("b", AgentMetrics::default(), "timeout"),
-            InstanceState::materialize_error("c", "patch failed"),
+            InstanceState::infra_failure("b", AgentMetrics::default(), "model unreachable"),
+            InstanceState::infra_failure("c", AgentMetrics::default(), "fetch failed"),
         ];
         let card = aggregate_scorecard(&states, 3, meta());
+        assert_eq!(card.instances_attempted, 1);
         assert_eq!(card.instances_resolved, 0);
         assert!(!card.is_complete);
     }
@@ -602,8 +664,7 @@ mod tests {
     fn instance_status_terminal_set() {
         assert!(InstanceStatus::CompletedDiff.is_terminal());
         assert!(InstanceStatus::Verified.is_terminal());
-        assert!(InstanceStatus::MaterializeError.is_terminal());
-        assert!(InstanceStatus::AgentError.is_terminal());
+        assert!(!InstanceStatus::InfraFailure.is_terminal());
     }
 
     #[test]
@@ -663,21 +724,58 @@ mod tests {
             },
         );
         write_state(dir.path(), &s).unwrap();
-        let read = read_state(&state_path(dir.path(), "x")).unwrap();
+        let read = read_state(&state_path(dir.path(), "x")).unwrap().unwrap();
         assert_eq!(read, s);
     }
 
     #[test]
-    fn read_state_returns_none_for_missing_or_garbage() {
+    fn read_state_separates_missing_from_unusable() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_state(&dir.path().join("nope.json")).is_none());
+        assert!(matches!(
+            read_state(&dir.path().join("nope.json")),
+            Ok(None)
+        ));
         let garbage = dir.path().join("garbage.json");
         std::fs::write(&garbage, "{not json").unwrap();
-        assert!(read_state(&garbage).is_none());
+        assert!(matches!(read_state(&garbage), Err(StateError::Corrupt(_))));
+        std::fs::write(&garbage, "").unwrap();
+        assert!(matches!(read_state(&garbage), Err(StateError::Corrupt(_))));
+        std::fs::write(
+            &garbage,
+            r#"{"schema_version":1,"instance_id":"x","status":"agent_error"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_state(&garbage),
+            Err(StateError::SchemaVersion(1))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_state_replaces_the_file_instead_of_rewriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = InstanceState::infra_failure("x", AgentMetrics::default(), "first");
+        write_state(dir.path(), &first).unwrap();
+        let old = dir.path().join("old");
+        std::fs::hard_link(state_path(dir.path(), "x"), &old).unwrap();
+
+        let second = InstanceState::infra_failure("x", AgentMetrics::default(), "second");
+        write_state(dir.path(), &second).unwrap();
+
+        assert_eq!(read_state(&old).unwrap(), Some(first));
+        assert_eq!(
+            read_state(&state_path(dir.path(), "x")).unwrap(),
+            Some(second)
+        );
+        assert_eq!(
+            std::fs::read_dir(states_dir(dir.path())).unwrap().count(),
+            1
+        );
     }
 
     #[test]
-    fn load_all_states_skips_unparseable_files_and_sorts() {
+    fn load_all_states_reports_unparseable_files_and_sorts() {
         let dir = tempfile::tempdir().unwrap();
         let s_b = InstanceState::completed_diff("b", "p/b.diff", AgentMetrics::default());
         let s_a = InstanceState::completed_diff("a", "p/a.diff", AgentMetrics::default());
@@ -688,16 +786,18 @@ mod tests {
         let txt = states_dir(dir.path()).join("readme.txt");
         std::fs::write(&txt, "skipped").unwrap();
 
-        let states = load_all_states(dir.path()).unwrap();
-        let ids: Vec<_> = states.iter().map(|s| s.instance_id.clone()).collect();
-        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+        let loaded = load_all_states(dir.path()).unwrap();
+        let ids: Vec<_> = loaded.states.iter().map(|s| &s.instance_id).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(loaded.unreadable.len(), 1);
+        assert_eq!(loaded.unreadable[0].0, garbage);
     }
 
     #[test]
     fn load_all_states_returns_empty_when_dir_missing() {
         let dir = tempfile::tempdir().unwrap();
         let states = load_all_states(&dir.path().join("not-a-run")).unwrap();
-        assert!(states.is_empty());
+        assert!(states.states.is_empty() && states.unreadable.is_empty());
     }
 
     #[test]
@@ -711,14 +811,34 @@ mod tests {
     }
 
     #[test]
-    fn should_attempt_skips_terminal_runs() {
+    fn should_attempt_skips_attempts_and_retries_infra_failures() {
         assert!(should_attempt(None));
         let s = InstanceState::completed_diff("x", "p", AgentMetrics::default());
         assert!(!should_attempt(Some(&s)));
-        let m = InstanceState::materialize_error("x", "boom");
-        assert!(!should_attempt(Some(&m)));
-        let a = InstanceState::agent_error("x", AgentMetrics::default(), "timeout");
-        assert!(!should_attempt(Some(&a)));
+        assert!(!should_attempt(Some(&s.with_verdict(verdict(false)))));
+        let m = InstanceState::infra_failure("x", AgentMetrics::default(), "boom");
+        assert!(should_attempt(Some(&m)));
+    }
+
+    #[test]
+    fn fresh_instances_are_queued_before_retries() {
+        let infra = InstanceState::infra_failure("a", AgentMetrics::default(), "boom");
+        let done = InstanceState::completed_diff("b", "p", AgentMetrics::default());
+        let queue = fresh_before_retries([("a", Some(infra)), ("b", Some(done)), ("c", None)]);
+        assert_eq!(queue, ["c", "a"]);
+    }
+
+    #[test]
+    fn eval_case_for_applies_the_configured_budget_in_both_directions() {
+        let task: SWEBenchTask = serde_json::from_value(serde_json::json!({
+            "instance_id": "o__r-1", "repo": "o/r", "base_commit": "abc", "patch": "",
+            "test_patch": "", "problem_statement": "p",
+            "FAIL_TO_PASS": [], "PASS_TO_PASS": [],
+        }))
+        .unwrap();
+        assert_eq!(eval_case_for(&task, None).metadata.timeout_secs, 1800);
+        assert_eq!(eval_case_for(&task, Some(7200)).metadata.timeout_secs, 7200);
+        assert_eq!(eval_case_for(&task, Some(60)).metadata.timeout_secs, 60);
     }
 
     #[test]
@@ -762,68 +882,12 @@ mod tests {
         assert_eq!(sanitize_model_for_path("plain"), "plain");
     }
 
-    #[test]
-    fn outcome_success_with_patch_writes_diff_and_returns_completed_diff() {
-        let dir = tempfile::tempdir().unwrap();
-        let metrics = AgentMetrics {
-            iterations: 7,
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            wall_secs: 0,
-        };
-        let state = instance_state_from_outcome(
-            dir.path(),
-            "x",
-            AttemptOutcome::Success {
-                patch: Some("diff --git a b\n".to_string()),
-                metrics,
-            },
-            42,
-        )
-        .unwrap();
-        assert_eq!(state.status, InstanceStatus::CompletedDiff);
-        assert_eq!(state.agent_metrics.iterations, 7);
-        assert_eq!(state.agent_metrics.wall_secs, 42, "wall_secs is overridden");
-        let dpath = diff_path(dir.path(), "x");
-        assert!(dpath.is_file());
-        assert_eq!(std::fs::read_to_string(&dpath).unwrap(), "diff --git a b\n");
-    }
-
-    #[test]
-    fn outcome_success_with_no_patch_returns_agent_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = instance_state_from_outcome(
-            dir.path(),
-            "x",
-            AttemptOutcome::Success {
-                patch: None,
-                metrics: AgentMetrics::default(),
-            },
-            10,
-        )
-        .unwrap();
-        assert_eq!(state.status, InstanceStatus::AgentError);
-        assert_eq!(state.agent_metrics.wall_secs, 10);
-    }
-
-    #[test]
-    fn outcome_materialize_error_returns_materialize_error_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = instance_state_from_outcome(
-            dir.path(),
-            "x",
-            AttemptOutcome::MaterializeError("hunk did not apply".to_string()),
-            0,
-        )
-        .unwrap();
-        assert_eq!(state.status, InstanceStatus::MaterializeError);
-        assert_eq!(state.error.as_deref(), Some("hunk did not apply"));
-    }
-
-    #[test]
-    fn outcome_from_run_eval_maps_ok_to_success() {
+    fn run_result(
+        swebench_patch: Option<&str>,
+        agent_stop: Option<AgentStop>,
+    ) -> crate::eval::runner::EvalRunResult {
         use crate::eval::runner::{EvalRunResult, VerificationResult};
-        let result = EvalRunResult {
+        EvalRunResult {
             case_id: "x".to_string(),
             success: false,
             execution_time: std::time::Duration::from_secs(0),
@@ -843,57 +907,96 @@ mod tests {
             },
             failures: vec![],
             agent_result: None,
-            swebench_patch: Some("diff".to_string()),
+            swebench_patch: swebench_patch.map(str::to_string),
+            agent_stop,
+        }
+    }
+
+    #[test]
+    fn outcome_with_patch_writes_diff_and_returns_completed_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = AgentMetrics {
+            iterations: 7,
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            wall_secs: 0,
         };
-        let o = outcome_from_run_eval(Ok(result));
-        match o {
-            AttemptOutcome::Success { patch, metrics } => {
-                assert_eq!(patch.as_deref(), Some("diff"));
-                assert_eq!(metrics.iterations, 9);
-                assert_eq!(metrics.prompt_tokens, 11);
-                assert_eq!(metrics.completion_tokens, 22);
-            }
-            other => panic!("expected Success, got {other:?}"),
-        }
+        let state = instance_state_from_outcome(
+            dir.path(),
+            "x",
+            AttemptOutcome::Attempted {
+                patch: "diff --git a b\n".to_string(),
+                metrics,
+                reason: TerminalReason::Timeout,
+            },
+            42,
+        )
+        .unwrap();
+        assert_eq!(state.status, InstanceStatus::CompletedDiff);
+        assert_eq!(state.terminal_reason, TerminalReason::Timeout);
+        assert_eq!(state.agent_metrics.iterations, 7);
+        assert_eq!(state.agent_metrics.wall_secs, 42, "wall_secs is overridden");
+        let dpath = diff_path(dir.path(), "x");
+        assert_eq!(std::fs::read_to_string(&dpath).unwrap(), "diff --git a b\n");
     }
 
     #[test]
-    fn outcome_from_run_eval_maps_timeout_to_agent_error() {
-        use crate::eval::runner::EvalRunnerError;
-        let o = outcome_from_run_eval(Err(EvalRunnerError::Timeout(
-            std::time::Duration::from_secs(60),
-        )));
-        match o {
-            AttemptOutcome::AgentError(msg) => assert!(msg.contains("timeout")),
-            other => panic!("expected AgentError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn outcome_from_run_eval_maps_other_errors_to_agent_error() {
-        use crate::eval::runner::EvalRunnerError;
-        let o = outcome_from_run_eval(Err(EvalRunnerError::ModelProvider(
-            "ollama refused".to_string(),
-        )));
-        match o {
-            AttemptOutcome::AgentError(msg) => assert!(msg.contains("ollama refused")),
-            other => panic!("expected AgentError, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn outcome_agent_error_returns_agent_error_state_with_wall_secs() {
+    fn outcome_infra_failure_records_the_reason_and_writes_no_diff() {
         let dir = tempfile::tempdir().unwrap();
         let state = instance_state_from_outcome(
             dir.path(),
             "x",
-            AttemptOutcome::AgentError("timeout".to_string()),
+            AttemptOutcome::InfraFailure("model not found".to_string()),
             33,
         )
         .unwrap();
-        assert_eq!(state.status, InstanceStatus::AgentError);
+        assert_eq!(state.status, InstanceStatus::InfraFailure);
+        assert_eq!(state.terminal_reason, TerminalReason::InfraFailure);
         assert_eq!(state.agent_metrics.wall_secs, 33);
-        assert_eq!(state.error.as_deref(), Some("timeout"));
+        assert_eq!(state.error.as_deref(), Some("model not found"));
+        assert!(!diff_path(dir.path(), "x").exists());
+    }
+
+    #[test]
+    fn outcome_from_run_eval_carries_metrics_and_stop_reason() {
+        let o = outcome_from_run_eval(Ok(run_result(
+            Some("diff"),
+            Some(AgentStop::IterationLimit),
+        )));
+        match o {
+            AttemptOutcome::Attempted {
+                patch,
+                metrics,
+                reason,
+            } => {
+                assert_eq!(patch, "diff");
+                assert_eq!(reason, TerminalReason::IterationLimit);
+                assert_eq!(metrics.iterations, 9);
+                assert_eq!(metrics.prompt_tokens, 11);
+                assert_eq!(metrics.completion_tokens, 22);
+            }
+            other => panic!("expected Attempted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outcome_from_run_eval_without_a_patch_is_an_infra_failure() {
+        assert!(matches!(
+            outcome_from_run_eval(Ok(run_result(None, None))),
+            AttemptOutcome::InfraFailure(_)
+        ));
+    }
+
+    #[test]
+    fn outcome_from_run_eval_maps_errors_to_infra_failures() {
+        use crate::eval::runner::EvalRunnerError;
+        let o = outcome_from_run_eval(Err(EvalRunnerError::AgentExit(
+            "ollama refused".to_string(),
+        )));
+        match o {
+            AttemptOutcome::InfraFailure(msg) => assert!(msg.contains("ollama refused")),
+            other => panic!("expected InfraFailure, got {other:?}"),
+        }
     }
 
     // ---------------- ScorecardCategory + v2 schema ----------------

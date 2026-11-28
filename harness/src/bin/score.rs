@@ -9,17 +9,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
-use std::time::Duration;
 
 use clap::Parser;
 use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 use harness::eval::scoring::{
-    aggregate_scorecard, append_line, instance_state_from_outcome, load_all_states,
-    outcome_from_run_eval, predictions_dir, read_state, resolve_model, sanitize_model_for_path,
-    should_attempt, state_path, states_dir, write_state, InstanceState, InstanceStatus, Scorecard,
-    ScorecardCategory, ScorecardMetadata, StoredVerdict,
+    aggregate_scorecard, append_line, eval_case_for, fresh_before_retries,
+    instance_state_from_outcome, load_all_states, outcome_from_run_eval, predictions_dir,
+    read_state, resolve_model, sanitize_model_for_path, state_path, states_dir, write_state,
+    InstanceState, InstanceStatus, Scorecard, ScorecardCategory, ScorecardMetadata, StoredVerdict,
 };
-use harness::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
+use harness::eval::swebench::{load_swebench_dataset, SWEBenchTask};
 use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
 
 fn parse_category(s: &str) -> Result<ScorecardCategory, String> {
@@ -155,23 +154,38 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         args.dataset.display()
     );
 
-    let mut attempted = 0usize;
-    for (i, task) in tasks.iter().enumerate() {
-        let prior = read_state(&state_path(&args.state_dir, &task.instance_id));
-        if !should_attempt(prior.as_ref()) {
-            continue;
+    let mut unreadable = 0usize;
+    let mut candidates = Vec::with_capacity(tasks.len());
+    for task in &tasks {
+        let path = state_path(&args.state_dir, &task.instance_id);
+        match read_state(&path) {
+            Ok(prior) => candidates.push((task, prior)),
+            Err(e) => {
+                eprintln!(
+                    "::error::{}: {e}; not attempting {} until the file is repaired or removed",
+                    path.display(),
+                    task.instance_id
+                );
+                unreadable += 1;
+            }
         }
+    }
+    let queue = fresh_before_retries(candidates);
+
+    let mut attempted = 0usize;
+    let mut infra_failed = 0usize;
+    for task in &queue {
         if let Some(cap) = args.max_instances {
             if attempted >= cap {
                 println!(
-                    "reached --max-instances {cap}; stopping at {i}/{}",
-                    tasks.len()
+                    "reached --max-instances {cap}; {} instance(s) still queued",
+                    queue.len() - attempted
                 );
                 break;
             }
         }
         attempted += 1;
-        let label = format!("[{}/{}] {}", attempted, tasks.len(), task.instance_id);
+        let label = format!("[{}/{}] {}", attempted, queue.len(), task.instance_id);
         let started = std::time::Instant::now();
         let outcome = outcome_from_run_eval(attempt_instance(args, model, run_id, task).await);
         let wall = started.elapsed().as_secs();
@@ -194,11 +208,29 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
             );
             return ExitCode::from(2);
         }
-        println!("{label} → {:?} ({wall}s)", status);
+        println!(
+            "{label} → {:?}/{:?} ({wall}s)",
+            status, state.terminal_reason
+        );
+        if status == InstanceStatus::InfraFailure {
+            infra_failed += 1;
+            eprintln!(
+                "::warning::{}: {}",
+                task.instance_id,
+                state.error.as_deref().unwrap_or("unknown failure")
+            );
+        }
     }
 
-    println!("score-loop done: {attempted} instance(s) attempted in this invocation");
-    ExitCode::SUCCESS
+    println!(
+        "score-loop done: {attempted} instance(s) run in this invocation, \
+         {infra_failed} infrastructure failure(s), {unreadable} unreadable state file(s)"
+    );
+    if unreadable > 0 {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 async fn attempt_instance(
@@ -207,7 +239,7 @@ async fn attempt_instance(
     run_id: &str,
     task: &SWEBenchTask,
 ) -> Result<EvalRunResult, EvalRunnerError> {
-    let case = adapt_to_eval_case(task);
+    let case = eval_case_for(task, args.timeout_secs);
     let mut config = EvalRunnerConfig::default()
         .with_model(model)
         .with_max_iterations(args.max_iterations)
@@ -222,21 +254,21 @@ async fn attempt_instance(
         .map(|p| p.join("__synthetic"))
         .unwrap_or_else(|| std::path::PathBuf::from("__synthetic"));
 
-    let timeout = Duration::from_secs(args.timeout_secs.unwrap_or(case.metadata.timeout_secs));
-    match tokio::time::timeout(timeout, run_eval(&case, &case_dir, &config)).await {
-        Ok(inner) => inner,
-        Err(_) => Err(EvalRunnerError::Timeout(timeout)),
-    }
+    run_eval(&case, &case_dir, &config).await
 }
 
 async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
-    let states = match load_all_states(&args.state_dir) {
+    let loaded = match load_all_states(&args.state_dir) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("::error::failed to read state dir: {e}");
             return ExitCode::from(2);
         }
     };
+    for (path, error) in &loaded.unreadable {
+        eprintln!("::error::{}: {error}", path.display());
+    }
+    let states = loaded.states;
     if states.is_empty() {
         eprintln!("::error::no state files under {}", args.state_dir.display());
         return ExitCode::from(2);

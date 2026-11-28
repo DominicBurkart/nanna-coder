@@ -152,3 +152,206 @@ fn harness_score_defaults_to_swebench_verified() {
         "{help}"
     );
 }
+
+#[cfg(unix)]
+mod harness_score_driver {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const REPORT: &str = r#"
+out=""; work=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output-json) out="$2"; shift 2 ;;
+    --work-dir) work="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+"#;
+
+    const FINISH: &str = r#"
+cat > "$out" <<'JSON'
+{"schema_version":1,"task_completed":true,"iterations":1,"final_state":"Completed","result_summary":"done","token_usage":null,"tool_calls":[]}
+JSON
+"#;
+
+    fn scrubbed(program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd
+    }
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = scrubbed("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    fn executable(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    struct Run {
+        root: tempfile::TempDir,
+        repo: PathBuf,
+        extra_path: Option<PathBuf>,
+    }
+
+    impl Run {
+        fn new(ids: &[&str]) -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path().join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "--quiet"]);
+            std::fs::write(repo.join("a.py"), "a = 1\n").unwrap();
+            git(&repo, &["add", "-A"]);
+            git(&repo, &["commit", "--quiet", "--no-gpg-sign", "-m", "base"]);
+            let oid = git(&repo, &["rev-parse", "HEAD"]);
+            let dataset: String = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "{{\"instance_id\":\"{id}\",\"repo\":\"o/r\",\"base_commit\":\"{oid}\",\"patch\":\"\",\"test_patch\":\"\",\"problem_statement\":\"p\",\"FAIL_TO_PASS\":[],\"PASS_TO_PASS\":[]}}\n"
+                    )
+                })
+                .collect();
+            std::fs::write(root.path().join("dataset.jsonl"), dataset).unwrap();
+            Self {
+                root,
+                repo,
+                extra_path: None,
+            }
+        }
+
+        fn agent(&self, body: &str) {
+            let calls = self.root.path().join("calls");
+            executable(
+                &self.root.path().join("nanna"),
+                &format!(
+                    "#!/usr/bin/env bash\necho call >> '{}'\n{REPORT}\n{body}\n",
+                    calls.display()
+                ),
+            );
+        }
+
+        fn calls(&self) -> usize {
+            std::fs::read_to_string(self.root.path().join("calls")).map_or(0, |c| c.lines().count())
+        }
+
+        fn score(&self, extra: &[&str]) -> Output {
+            let mut cmd = scrubbed(env!("CARGO_BIN_EXE_harness-score"));
+            cmd.current_dir(self.root.path())
+                .args(["--dataset", "dataset.jsonl", "--state-dir", "run"])
+                .args(["--category", "nanna_solo", "--model", "m"])
+                .args(extra)
+                .env("NANNA_HARNESS_BIN", self.root.path().join("nanna"))
+                .env("NANNA_SWEBENCH_TEST_REPO_URL", &self.repo);
+            if let Some(dir) = &self.extra_path {
+                let path = std::env::var("PATH").unwrap();
+                cmd.env("PATH", format!("{}:{path}", dir.display()));
+            }
+            cmd.output().unwrap()
+        }
+
+        fn file(&self, relative: &str) -> String {
+            std::fs::read_to_string(self.root.path().join(relative))
+                .unwrap_or_else(|e| panic!("{relative}: {e}"))
+        }
+
+        fn state(&self, id: &str) -> serde_json::Value {
+            serde_json::from_str(&self.file(&format!("run/state/{id}.json"))).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_failing_agent_is_an_infrastructure_failure_and_is_retried() {
+        let run = Run::new(&["i-1"]);
+        run.agent("echo 'nanna: pod ensure failed: no pod' >&2\nexit 3");
+
+        assert!(run.score(&[]).status.success());
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert!(state["error"].as_str().unwrap().contains("no pod"));
+        assert!(!run.root.path().join("run/predictions/i-1.diff").exists());
+
+        assert!(run.score(&[]).status.success());
+        assert_eq!(run.calls(), 2);
+    }
+
+    #[test]
+    fn a_timed_out_instance_keeps_its_partial_diff() {
+        let run = Run::new(&["i-1"]);
+        run.agent("echo 'b = 2' > \"$work/partial.py\"\nexec sleep 60");
+
+        assert!(run.score(&["--timeout-secs", "3"]).status.success());
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "completed_diff", "{state}");
+        assert_eq!(state["terminal_reason"], "timeout", "{state}");
+        assert!(run.file("run/predictions/i-1.diff").contains("partial.py"));
+
+        assert!(run.score(&["--timeout-secs", "3"]).status.success());
+        assert_eq!(run.calls(), 1);
+    }
+
+    #[test]
+    fn fetching_the_base_commit_does_not_consume_the_agent_budget() {
+        let mut run = Run::new(&["i-1"]);
+        run.agent(FINISH);
+        let shim = run.root.path().join("shim");
+        std::fs::create_dir(&shim).unwrap();
+        let real = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        executable(
+            &shim.join("git"),
+            &format!(
+                "#!/usr/bin/env bash\nfor a in \"$@\"; do [[ $a == fetch ]] && sleep 5; done\nexec '{}' \"$@\"\n",
+                real.trim()
+            ),
+        );
+        run.extra_path = Some(shim);
+
+        assert!(run.score(&["--timeout-secs", "3"]).status.success());
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "completed_diff", "{state}");
+        assert_eq!(state["terminal_reason"], "agent_finished", "{state}");
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_reported_and_left_alone() {
+        let run = Run::new(&["i-1", "i-2"]);
+        run.agent(FINISH);
+        std::fs::create_dir_all(run.root.path().join("run/state")).unwrap();
+        std::fs::write(run.root.path().join("run/state/i-1.json"), "{trunc").unwrap();
+
+        let out = run.score(&[]);
+
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("i-1.json"), "{stderr}");
+        assert_eq!(run.file("run/state/i-1.json"), "{trunc");
+        assert_eq!(run.calls(), 1);
+        assert_eq!(run.state("i-2")["status"], "completed_diff");
+    }
+}
