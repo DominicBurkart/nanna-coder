@@ -1,0 +1,103 @@
+# SWE-bench run recording and failure analysis
+
+Records every model exchange of a nanna SWE-bench run, archives each attempt, and clusters the failures. Python standard library only; Linux only (`PR_SET_PDEATHSIG`).
+
+It changes nothing in nanna: it sits between `harness-score` and the `nanna` binary through `NANNA_HARNESS_BIN`, and between `nanna` and ollama through `--ollama-url`. It adds no timeout to model requests and does not limit turns.
+
+## Use
+
+    cd scripts/swebench_record
+    DATA=/path/outside/the/repo
+    python3 -I manifests.py subset --manifest manifests/lite-pilot-50.json \
+        --dataset "$DATA/lite.jsonl" --out "$DATA/pilot.jsonl"
+    python3 -I record.py prepare --out "$DATA/shim-pilot" --real-bin /abs/path/nanna \
+        --source-dir /abs/path/checkout-the-binary-was-built-from \
+        --bench swe-bench-lite-pilot --scenario nanna__x86_laptop --model gemma4:e4b \
+        --dataset "$DATA/pilot.jsonl" --dataset-id SWE-bench/SWE-bench_Lite \
+        --dataset-revision b0dde1093fe417d83b7184254edf8199c1f0dff5 \
+        --runner-timeout-secs SECONDS_YOU_PASS_TO_HARNESS_SCORE
+
+`prepare` prints the `export NANNA_HARNESS_BIN=...` line and the run directory. Then run `harness-score` as usual with `--dataset "$DATA/pilot.jsonl" --dataset-name SWE-bench/SWE-bench_Lite` (its default dataset name is Verified).
+
+After each `harness-score` sitting, after `--finalize`, and after any separate scorer run:
+
+    python3 -I record.py ingest --run RUN_DIR --state-dir STATE_DIR [--scorer-dir DIR]...
+    python3 -I analyze.py --run RUN_DIR --dataset "$DATA/pilot.jsonl" \
+        --manifest manifests/lite-pilot-50.json --out NEW_REPORT_DIR
+
+`--scorer-dir` is any directory holding `logs/run_evaluation/<run>/<model>/<instance>/`, such as one run directory of an external scoring script. `STATE_DIR/verify` is picked up automatically.
+
+Prepare a new shim for each new binary, dataset or setting. `--commit` and `--runner-timeout-secs` are recorded as declared; neither is checked.
+
+## Layout
+
+The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/share/nanna-swebench-runs`. The configuration lives in the shim directory, not in the environment, so a caller that clears the environment cannot redirect it.
+
+    <root>/<commit sha>/<bench>/<scenario>/
+      run.json                      commit, dirty flag, binary and dataset sha256, dataset revision,
+                                    model digest and parameters, ollama version, settings
+      <instance_id>/attempt-NNN/
+        attempt.json                argv, limits, binary sha256, model digest
+        transcript.jsonl            every request, response, error, disconnect, timing, token count
+        stdout.log  stderr.log
+        agent_report.json           only when nanna wrote one
+        finish.json                 exit code, terminal reason, wall time, loaded context length
+        patch.diff                  from the harness predictions (ingest)
+        harness/state.json          harness-score state; later versions are state-2.json, ...
+        scorer/<run>__<model>/      report.json, test_output.txt, run_instance.log, patch.diff
+      <instance_id>/unlinked/       harness or scorer output that matches no attempt
+      harness/  scorer-summaries/
+
+Nothing is overwritten: a changed file gets a numbered sibling. Instances whose prompt matches no dataset row are filed under `unidentified-<hash>`. If an attempt cannot be recorded before nanna starts, the shim exits 70 without running it.
+
+## Transcript format
+
+One JSON event per line: `request`, `response_start`, `response_chunk` (streaming), `response`, `client_disconnect`, `upstream_error`, `client_write_error`. Requests are flushed and synced before they are forwarded; chunks are flushed but not synced one by one.
+
+A chat request stores only the messages after the prefix it shares with an earlier request (`base`, `prefix_len`, `prefix_sha256`) and stores the other body fields only when they change. `prefix_changed` marks rewritten history. `transcript.reconstruct(transcript.read_events(path))` rebuilds each request body and checks its sha256. When Python cannot re-serialise a body byte for byte, the original is stored as well. Request headers are not stored.
+
+## Terminal reasons
+
+From the shim: `agent_finished`, `agent_incomplete`, `no_report`, `iteration_limit`, `action_escalated`, `model_request_timeout`, `model_error`, `agent_error`, `cli_error`, `pod_failure`, `exit_N`, `signal_NAME`. An attempt without `finish.json` was killed; analysis uses the harness `timeout` reason when the state has one, else `killed_before_finish`.
+
+## Analysis
+
+`analyze.py` writes `features.jsonl` (one row per instance, from its latest attempt), `clusters.json` and `report.md`. Instances not known to be resolved are grouped by outcome, terminal reason, patch (none, empty, nonempty), test pattern, most frequent tool error, whether one identical call was made 3 or more times, suspected context overflow, whether the client dropped a model request, and whether any request contained the task prompt. The representative is the member with the median turn count.
+
+Gold patches are read only to count how many gold files the agent's patch touches, and none of their content is written. The scorer's `eval.sh` is not archived because it embeds the gold test patch, but test output and scorer logs can quote test code. Keep the archive and the dataset where the agent cannot read them.
+
+## Limits
+
+- Context overflow is a guess: a drop in `prompt_eval_count` while a conversation grows, a count at 95% of the loaded context length, or a body larger than 4 bytes per context token. ollama can report only newly evaluated prompt tokens when it reuses its cache, which causes false positives.
+- nanna's HTTP client gives each model request 300 s and does not stream. When it gives up, the proxy closes the upstream connection, as a direct connection would, and records `client_disconnect`.
+- `harness-score` kills the agent on its own timeout. The transcript and logs survive; `finish.json` and the agent report do not exist, and a patch exists only if the harness captured one.
+- Linking harness state to an attempt uses the state file's modification time and `wall_secs`, then remembers the link. If several attempts exist and the first ingest happens after the state was rewritten, the state lands in `unlinked/`. Ingest after each sitting.
+- Scorer output is linked by identical patch text; with identical patches the latest attempt gets it.
+- Command output is recorded as nanna sent it to the model, so any truncation nanna applies is preserved.
+
+## Manifests
+
+| file | ids | dataset and revision |
+|---|---|---|
+| `manifests/lite-pilot-50.json` | 50 | `SWE-bench/SWE-bench_Lite` @ `b0dde1093fe417d83b7184254edf8199c1f0dff5` |
+| `manifests/lite.json` | 300 | same |
+| `manifests/verified.json` | 500 | `SWE-bench/SWE-bench_Verified` @ `78f471bf655a3137b2e8a75af1501690ec009ec3` |
+| `manifests/lite-verified-overlap.json` | 93 | ids in both |
+
+The pilot allocates 50 across repositories in proportion to Lite (largest remainder, ties by name) and takes the lowest `sha256(seed, id)` in each, so it does not depend on input order or Python version. Lite has 12 repositories; `pallets/flask` (3 instances) gets none.
+
+<https://www.swebench.com/lite.html> links both the `SWE-bench/` and `princeton-nlp/` Lite datasets. At `princeton-nlp` revision `6ec7bb89b9342f664a54a6e0a6ea6501d3437cc2` the 300 ids, patches, base commits and problem statements are the same; the test lists differ for `sympy__sympy-13177`. The 93 shared instances have identical patch, test patch, base commit, problem statement and test lists in the two pinned datasets.
+
+The pinned JSONL is the test parquet shard converted with pyarrow, one `json.dumps(row)` per line. `manifests.py` checks the resulting sha256:
+
+    python3 -I -c 'import json,sys,pyarrow.parquet as pq
+    open(sys.argv[2],"x").write("".join(json.dumps(r)+"\n" for r in pq.read_table(sys.argv[1]).to_pylist()))' \
+        test-00000-of-00001.parquet lite.jsonl
+
+To regenerate, run `manifests.py build` with the two JSONL files, ids, revisions and parquet hashes.
+
+## Tests
+
+    for t in tests/test_*.py; do python3 -I "$t"; done
+
+They use a fake ollama and a fake nanna on loopback. They are not wired into CI.

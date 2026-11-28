@@ -1,0 +1,158 @@
+import json
+from pathlib import Path
+
+import archive
+
+SCORER_FILES = ("report.json", "test_output.txt", "run_instance.log", "patch.diff")
+SLACK_SECONDS = 5
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def load_json(path):
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+
+
+def attempts_of(instance_dir):
+    found = []
+    for path in sorted(instance_dir.glob("attempt-*")):
+        start = load_json(path / "attempt.json")
+        if start:
+            found.append((path, start, load_json(path / "finish.json")))
+    return found
+
+
+def state_identity(state_dir, state):
+    return {
+        "state_dir": str(state_dir.resolve()),
+        "agent_metrics": state.get("agent_metrics"),
+    }
+
+
+def choose_attempt(attempts, identity, state, modified):
+    completed = state.get("status") in ("completed_diff", "verified")
+    free = []
+    for attempt in attempts:
+        links = [load_json(p) for p in attempt[0].glob("harness-link*.json")]
+        if completed and identity in links:
+            return attempt[0]
+        if not any(
+            link and link["state_dir"] == identity["state_dir"] for link in links
+        ) or (identity in links):
+            free.append(attempt)
+    wall = (state.get("agent_metrics") or {}).get("wall_secs") or 0
+    window = [
+        a
+        for a in free
+        if modified - wall - SLACK_SECONDS <= a[1]["started_at"] <= modified + 1
+    ]
+    if window:
+        return max(window, key=lambda a: a[1]["started_at"])[0]
+    if completed and len(attempts) == 1 and free:
+        finish = free[0][2]
+        if finish and finish["wall_s"] <= wall + SLACK_SECONDS:
+            return free[0][0]
+    return None
+
+
+def ingest_state_dir(run, state_dir, notes):
+    for path in sorted((state_dir / "state").glob("*.json")):
+        if not regular(path):
+            notes.append(f"skipped non-regular state file {path.name}")
+            continue
+        data = path.read_bytes()
+        try:
+            state = json.loads(data)
+            instance = archive.component(state["instance_id"])
+        except (ValueError, KeyError, TypeError):
+            notes.append(f"unreadable state file {path.name}")
+            archive.write_new(run / "harness" / "unreadable", path.name, data)
+            continue
+        instance_dir = run / instance
+        identity = state_identity(state_dir, state)
+        attempt = choose_attempt(
+            attempts_of(instance_dir), identity, state, path.stat().st_mtime
+        )
+        target = attempt or instance_dir / "unlinked"
+        archive.write_new(target / "harness", "state.json", data)
+        if attempt:
+            archive.write_new(
+                attempt, "harness-link.json", archive.json_bytes(identity)
+            )
+        else:
+            notes.append(f"{instance}: harness state not linked to an attempt")
+        diff = state_dir / "predictions" / f"{instance}.diff"
+        if state.get("diff_path") and regular(diff):
+            archive.write_new(target, "patch.diff", diff.read_bytes())
+    for name in ("predictions.jsonl", "instances.jsonl"):
+        if regular(state_dir / name):
+            archive.write_new(run / "harness", name, (state_dir / name).read_bytes())
+
+
+def matching_attempt(instance_dir, patch):
+    matches = [
+        path
+        for path, _, _ in attempts_of(instance_dir)
+        if regular(path / "patch.diff")
+        and (path / "patch.diff").read_bytes().rstrip(b"\n") == patch.rstrip(b"\n")
+    ]
+    return matches[-1] if matches else None
+
+
+def ingest_scorer_dir(run, scorer_dir, notes):
+    for logs in sorted(scorer_dir.rglob("run_evaluation")):
+        if logs.parent.name != "logs":
+            continue
+        for source in sorted(logs.glob("*/*/*")):
+            if not source.is_dir() or source.is_symlink():
+                continue
+            run_id, model, instance = source.relative_to(logs).parts
+            try:
+                slot = archive.component(f"{run_id}__{model}")
+                instance_dir = run / archive.component(instance)
+            except ValueError as error:
+                notes.append(str(error))
+                continue
+            patch = source / "patch.diff"
+            attempt = (
+                matching_attempt(instance_dir, patch.read_bytes())
+                if regular(patch)
+                else None
+            )
+            if not attempt:
+                notes.append(f"{instance}: scorer run {slot} matches no archived patch")
+            target = (attempt or instance_dir / "unlinked") / "scorer" / slot
+            for name in SCORER_FILES:
+                if regular(source / name):
+                    archive.write_new(target, name, (source / name).read_bytes())
+    for summary in sorted(scorer_dir.rglob("*.json")):
+        if "logs" in summary.relative_to(scorer_dir).parts or not regular(summary):
+            continue
+        value = load_json(summary)
+        if isinstance(value, dict) and "resolved_ids" in value:
+            archive.write_new(
+                run / "scorer-summaries", summary.name, summary.read_bytes()
+            )
+
+
+def ingest(run, state_dirs, scorer_dirs):
+    run = Path(run)
+    if not (run / "run.json").is_file():
+        raise SystemExit(f"{run} is not a prepared run directory")
+    notes = []
+    for state_dir in map(Path, state_dirs):
+        if not (state_dir / "state").is_dir():
+            raise SystemExit(f"{state_dir} has no state directory")
+        ingest_state_dir(run, state_dir, notes)
+        if (state_dir / "verify").is_dir():
+            ingest_scorer_dir(run, state_dir / "verify", notes)
+    for scorer_dir in map(Path, scorer_dirs):
+        if not scorer_dir.is_dir():
+            raise SystemExit(f"{scorer_dir} is not a directory")
+        ingest_scorer_dir(run, scorer_dir, notes)
+    return notes
