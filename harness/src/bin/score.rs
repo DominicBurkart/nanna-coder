@@ -13,10 +13,11 @@ use std::str::FromStr;
 use clap::Parser;
 use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 use harness::eval::scoring::{
-    aggregate_scorecard, append_line, eval_case_for, fresh_before_retries,
+    account_for_dataset, aggregate_scorecard, append_line, eval_case_for, fresh_before_retries,
     instance_state_from_outcome, load_all_states, outcome_from_run_eval, predictions_dir,
-    read_state, resolve_model, sanitize_model_for_path, state_path, states_dir, write_state,
-    InstanceState, InstanceStatus, Scorecard, ScorecardCategory, ScorecardMetadata, StoredVerdict,
+    read_state, resolve_model, sanitize_model_for_path, state_path, states_dir,
+    verdict_without_evaluator, write_dataset_report, write_state, InstanceState, InstanceStatus,
+    Scorecard, ScorecardCategory, ScorecardMetadata, StoredVerdict, TerminalReason,
 };
 use harness::eval::swebench::{load_swebench_dataset, SWEBenchTask};
 use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
@@ -258,6 +259,16 @@ async fn attempt_instance(
 }
 
 async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
+    let tasks = match load_swebench_dataset(&args.dataset) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!(
+                "::error::failed to load dataset {}: {e}",
+                args.dataset.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
     let loaded = match load_all_states(&args.state_dir) {
         Ok(s) => s,
         Err(e) => {
@@ -265,47 +276,64 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    for (path, error) in &loaded.unreadable {
-        eprintln!("::error::{}: {error}", path.display());
-    }
-    let states = loaded.states;
-    if states.is_empty() {
+    if loaded.states.is_empty() && loaded.unreadable.is_empty() {
         eprintln!("::error::no state files under {}", args.state_dir.display());
         return ExitCode::from(2);
     }
+    for (path, error) in &loaded.unreadable {
+        eprintln!("::error::{}: {error}", path.display());
+    }
 
-    let pending: Vec<&InstanceState> = states
-        .iter()
-        .filter(|s| s.status == InstanceStatus::CompletedDiff)
-        .collect();
+    let model_name_or_path = format!(
+        "{}__{}",
+        args.category.as_str(),
+        sanitize_model_for_path(model)
+    );
+    let accounts = account_for_dataset(tasks.iter().map(|t| t.instance_id.as_str()), &loaded);
+    if let Err(e) = write_dataset_report(&args.state_dir, &model_name_or_path, &accounts) {
+        eprintln!("::error::failed to write the dataset report: {e}");
+        return ExitCode::from(2);
+    }
+    let count = |reason| {
+        accounts
+            .iter()
+            .filter(|a| a.terminal_reason == reason)
+            .count()
+    };
+    let unreadable = count(TerminalReason::UnreadableState);
     println!(
-        "finalize: {} state file(s); {} awaiting verify",
-        states.len(),
-        pending.len()
+        "finalize: dataset={} missing={} infra_failed={} (missing includes {unreadable} \
+         unreadable)",
+        accounts.len(),
+        count(TerminalReason::NotAttempted) + unreadable,
+        count(TerminalReason::InfraFailure),
     );
 
-    let updated_states = if pending.is_empty() {
-        states.clone()
-    } else {
-        let mut predictions: Vec<Prediction> = Vec::with_capacity(pending.len());
-        for s in &pending {
-            let dpath = match &s.diff_path {
-                Some(p) => p,
-                None => continue,
-            };
-            let model_patch = match std::fs::read_to_string(dpath) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("::warning::failed to read diff for {}: {e}", s.instance_id);
-                    continue;
+    let mut states: Vec<InstanceState> = Vec::with_capacity(accounts.len());
+    let mut predictions: Vec<Prediction> = Vec::new();
+    for account in accounts {
+        let Some(mut state) = account.state else {
+            continue;
+        };
+        if state.status == InstanceStatus::CompletedDiff {
+            match verdict_without_evaluator(&account.model_patch) {
+                Some(verdict) => {
+                    state = state.with_verdict(verdict);
+                    if let Err(code) = save_state(args, &state) {
+                        return code;
+                    }
                 }
-            };
-            predictions.push(Prediction {
-                instance_id: s.instance_id.clone(),
-                model_patch,
-            });
+                None => predictions.push(Prediction {
+                    instance_id: account.instance_id,
+                    model_patch: account.model_patch,
+                }),
+            }
         }
+        states.push(state);
+    }
+    println!("finalize: {} patch(es) awaiting verify", predictions.len());
 
+    if !predictions.is_empty() {
         let verify_dir = args.state_dir.join("verify");
         if let Err(e) = std::fs::create_dir_all(&verify_dir) {
             eprintln!("::error::failed to create verify dir: {e}");
@@ -313,11 +341,7 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
         }
         let verify_config = VerifyConfig {
             dataset_name: args.dataset_name.clone(),
-            model_name_or_path: format!(
-                "{}__{}",
-                args.category.as_str(),
-                sanitize_model_for_path(model)
-            ),
+            model_name_or_path,
             run_id: run_id.to_string(),
             work_dir: verify_dir,
             max_workers: args.max_workers,
@@ -329,47 +353,24 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-
-        let mut verdict_by_id = std::collections::HashMap::new();
-        for v in &verdicts {
-            verdict_by_id.insert(v.instance_id.clone(), StoredVerdict::from(v));
-        }
-
-        let mut updated = Vec::with_capacity(states.len());
-        for s in states.into_iter() {
-            let next = if s.status == InstanceStatus::CompletedDiff {
-                let v = verdict_by_id
-                    .remove(&s.instance_id)
-                    .unwrap_or(StoredVerdict {
-                        resolved: false,
-                        error: Some("no upstream report".to_string()),
-                    });
-                s.with_verdict(v)
-            } else {
-                s
-            };
-            if let Err(e) = write_state(&args.state_dir, &next) {
-                eprintln!(
-                    "::error::failed to update state for {}: {e}",
-                    next.instance_id
-                );
-                return ExitCode::from(2);
+        for state in &mut states {
+            if state.status != InstanceStatus::CompletedDiff {
+                continue;
             }
-            updated.push(next);
+            match verdicts.iter().find(|v| v.instance_id == state.instance_id) {
+                Some(verdict) => {
+                    *state = state.clone().with_verdict(StoredVerdict::from(verdict));
+                    if let Err(code) = save_state(args, state) {
+                        return code;
+                    }
+                }
+                None => eprintln!(
+                    "::warning::no upstream report for {}; left unverified",
+                    state.instance_id
+                ),
+            }
         }
-        updated
-    };
-
-    let instances_total = match load_swebench_dataset(&args.dataset) {
-        Ok(t) => t.len(),
-        Err(e) => {
-            eprintln!(
-                "::error::failed to count instances in {}: {e}",
-                args.dataset.display()
-            );
-            return ExitCode::from(2);
-        }
-    };
+    }
 
     let commit = git_capture(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
     let branch = git_capture(&["rev-parse", "--abbrev-ref", "HEAD"]);
@@ -386,7 +387,7 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
         dataset: &args.dataset_name,
         state_dir: &state_dir_label,
     };
-    let card = aggregate_scorecard(&updated_states, instances_total, metadata);
+    let card = aggregate_scorecard(&states, tasks.len(), metadata);
     let line = match serde_json::to_string(&card) {
         Ok(s) => s,
         Err(e) => {
@@ -405,6 +406,16 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn save_state(args: &Args, state: &InstanceState) -> Result<(), ExitCode> {
+    write_state(&args.state_dir, state).map_err(|e| {
+        eprintln!(
+            "::error::failed to update state for {}: {e}",
+            state.instance_id
+        );
+        ExitCode::from(2)
+    })
+}
+
 fn print_summary(card: &Scorecard) {
     println!();
     println!("=== Scorecard ===");
@@ -417,6 +428,10 @@ fn print_summary(card: &Scorecard) {
     println!(
         "instances:          attempted={}, resolved={}, total={}",
         card.instances_attempted, card.instances_resolved, card.instances_total
+    );
+    println!(
+        "unaccounted:        missing={}, infra_failed={}, unverified={}",
+        card.instances_missing, card.instances_infra_failed, card.instances_unverified
     );
     println!("score_pct:          {:.2}", card.score_pct);
     println!(

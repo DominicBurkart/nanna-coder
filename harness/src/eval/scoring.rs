@@ -8,6 +8,8 @@
 //! Pure logic only: filesystem I/O is delegated to the binary so the
 //! state-machine transitions can be unit-tested against in-memory values.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -132,6 +134,8 @@ pub enum TerminalReason {
     ActionEscalated,
     Timeout,
     InfraFailure,
+    NotAttempted,
+    UnreadableState,
 }
 
 impl From<AgentStop> for TerminalReason {
@@ -267,6 +271,12 @@ pub struct Scorecard {
     pub instances_total: usize,
     pub instances_attempted: usize,
     pub instances_resolved: usize,
+    #[serde(default)]
+    pub instances_missing: usize,
+    #[serde(default)]
+    pub instances_infra_failed: usize,
+    #[serde(default)]
+    pub instances_unverified: usize,
     pub score_pct: f64,
     pub is_complete: bool,
     pub state_dir: String,
@@ -285,10 +295,10 @@ pub fn aggregate_scorecard(
     instances_total: usize,
     metadata: ScorecardMetadata<'_>,
 ) -> Scorecard {
-    let attempted = states
-        .iter()
-        .filter(|s| s.status != InstanceStatus::InfraFailure)
-        .count();
+    let with_status = |status| states.iter().filter(|s| s.status == status).count();
+    let infra_failed = with_status(InstanceStatus::InfraFailure);
+    let unverified = with_status(InstanceStatus::CompletedDiff);
+    let attempted = states.len() - infra_failed;
     let resolved = states
         .iter()
         .filter(|s| {
@@ -315,6 +325,9 @@ pub fn aggregate_scorecard(
         instances_total,
         instances_attempted: attempted,
         instances_resolved: resolved,
+        instances_missing: instances_total.saturating_sub(states.len()),
+        instances_infra_failed: infra_failed,
+        instances_unverified: unverified,
         score_pct,
         is_complete: instances_total > 0
             && states.len() == instances_total
@@ -506,6 +519,100 @@ pub fn resolve_model(cli: Option<&str>, default: &str) -> String {
 /// SWE-bench harness behaviour — `:` and `/` become `-`).
 pub fn sanitize_model_for_path(model: &str) -> String {
     model.replace([':', '/'], "-")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceAccount {
+    pub instance_id: String,
+    pub state: Option<InstanceState>,
+    pub model_patch: String,
+    pub terminal_reason: TerminalReason,
+    pub detail: Option<String>,
+}
+
+pub fn account_for_dataset<'a>(
+    instance_ids: impl IntoIterator<Item = &'a str>,
+    loaded: &LoadedStates,
+) -> Vec<InstanceAccount> {
+    let states: HashMap<&str, &InstanceState> = loaded
+        .states
+        .iter()
+        .map(|s| (s.instance_id.as_str(), s))
+        .collect();
+    let unreadable: HashMap<&OsStr, &StateError> = loaded
+        .unreadable
+        .iter()
+        .filter_map(|(path, error)| Some((path.file_stem()?, error)))
+        .collect();
+    instance_ids
+        .into_iter()
+        .map(|id| {
+            let unusable = |detail: String| InstanceAccount {
+                instance_id: id.to_string(),
+                state: None,
+                model_patch: String::new(),
+                terminal_reason: TerminalReason::UnreadableState,
+                detail: Some(detail),
+            };
+            if let Some(error) = unreadable.get(OsStr::new(id)) {
+                return unusable(error.to_string());
+            }
+            let Some(&state) = states.get(id) else {
+                return InstanceAccount {
+                    terminal_reason: TerminalReason::NotAttempted,
+                    detail: None,
+                    ..unusable(String::new())
+                };
+            };
+            let model_patch = match (&state.diff_path, state.status) {
+                (_, InstanceStatus::InfraFailure) => String::new(),
+                (Some(path), _) => match std::fs::read_to_string(path) {
+                    Ok(patch) => patch,
+                    Err(e) => return unusable(format!("cannot read diff {path}: {e}")),
+                },
+                (None, _) => return unusable("state names no diff file".to_string()),
+            };
+            InstanceAccount {
+                instance_id: id.to_string(),
+                state: Some(state.clone()),
+                model_patch,
+                terminal_reason: state.terminal_reason,
+                detail: state.error.clone(),
+            }
+        })
+        .collect()
+}
+
+pub fn write_dataset_report(
+    state_dir: &Path,
+    model_name_or_path: &str,
+    accounts: &[InstanceAccount],
+) -> std::io::Result<()> {
+    let mut predictions = String::new();
+    let mut reasons = String::new();
+    for account in accounts {
+        let prediction = serde_json::json!({
+            "instance_id": account.instance_id,
+            "model_name_or_path": model_name_or_path,
+            "model_patch": account.model_patch,
+        });
+        let reason = serde_json::json!({
+            "instance_id": account.instance_id,
+            "terminal_reason": account.terminal_reason,
+            "detail": account.detail,
+        });
+        predictions.push_str(&format!("{prediction}\n"));
+        reasons.push_str(&format!("{reason}\n"));
+    }
+    write_atomic(&state_dir.join("predictions.jsonl"), predictions.as_bytes())?;
+    write_atomic(&state_dir.join("instances.jsonl"), reasons.as_bytes())
+}
+
+pub fn verdict_without_evaluator(model_patch: &str) -> Option<StoredVerdict> {
+    model_patch.is_empty().then(|| StoredVerdict {
+        resolved: false,
+        error: Some("empty patch".to_string()),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1104,116 @@ mod tests {
             AttemptOutcome::InfraFailure(msg) => assert!(msg.contains("ollama refused")),
             other => panic!("expected InfraFailure, got {other:?}"),
         }
+    }
+
+    fn diff_state(dir: &Path, id: &str, patch: &str) -> InstanceState {
+        let path = diff_path(dir, id);
+        write_atomic(&path, patch.as_bytes()).unwrap();
+        InstanceState::completed_diff(id, path.display().to_string(), AgentMetrics::default())
+    }
+
+    #[test]
+    fn account_for_dataset_covers_every_kind_of_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        write_state(dir.path(), &diff_state(dir.path(), "done", "diff\n")).unwrap();
+        write_state(
+            dir.path(),
+            &InstanceState::infra_failure("infra", AgentMetrics::default(), "no model"),
+        )
+        .unwrap();
+        let lost = diff_state(dir.path(), "lost", "diff\n");
+        write_state(dir.path(), &lost).unwrap();
+        std::fs::remove_file(diff_path(dir.path(), "lost")).unwrap();
+        std::fs::write(state_path(dir.path(), "bad"), "{").unwrap();
+        write_state(dir.path(), &diff_state(dir.path(), "foreign", "diff\n")).unwrap();
+
+        let accounts = account_for_dataset(
+            ["done", "infra", "lost", "bad", "never"],
+            &load_all_states(dir.path()).unwrap(),
+        );
+
+        let summary: Vec<_> = accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.instance_id.as_str(),
+                    a.terminal_reason,
+                    a.state.is_some(),
+                    a.model_patch.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("done", TerminalReason::AgentFinished, true, "diff\n"),
+                ("infra", TerminalReason::InfraFailure, true, ""),
+                ("lost", TerminalReason::UnreadableState, false, ""),
+                ("bad", TerminalReason::UnreadableState, false, ""),
+                ("never", TerminalReason::NotAttempted, false, ""),
+            ]
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn every_dataset_instance_gets_one_prediction_line(
+            ids in proptest::collection::btree_set("[a-z]{1,8}", 0..20),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let accounts = account_for_dataset(
+                ids.iter().map(String::as_str),
+                &LoadedStates::default(),
+            );
+            write_dataset_report(dir.path(), "m", &accounts).unwrap();
+            for file in ["predictions.jsonl", "instances.jsonl"] {
+                let text = std::fs::read_to_string(dir.path().join(file)).unwrap();
+                let seen: Vec<String> = text
+                    .lines()
+                    .map(|l| {
+                        serde_json::from_str::<serde_json::Value>(l).unwrap()["instance_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_string()
+                    })
+                    .collect();
+                proptest::prop_assert_eq!(seen, ids.iter().cloned().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_counts_missing_infra_failed_and_unverified() {
+        let states = vec![
+            InstanceState::completed_diff("a", "p", AgentMetrics::default()),
+            InstanceState::infra_failure("b", AgentMetrics::default(), "x"),
+        ];
+        let card = aggregate_scorecard(&states, 5, meta());
+        assert_eq!(card.instances_attempted, 1);
+        assert_eq!(card.instances_missing, 3);
+        assert_eq!(card.instances_infra_failed, 1);
+        assert_eq!(card.instances_unverified, 1);
+    }
+
+    #[test]
+    fn scorecard_rows_without_the_accounting_counts_still_parse() {
+        let mut row = serde_json::to_value(aggregate_scorecard(&[], 1, meta())).unwrap();
+        let fields = row.as_object_mut().unwrap();
+        for key in [
+            "instances_missing",
+            "instances_infra_failed",
+            "instances_unverified",
+        ] {
+            assert!(fields.remove(key).is_some());
+        }
+        let parsed: Scorecard = serde_json::from_value(row).unwrap();
+        assert_eq!(parsed.instances_missing, 0);
+    }
+
+    #[test]
+    fn only_empty_patches_get_a_verdict_without_the_evaluator() {
+        assert!(!verdict_without_evaluator("").unwrap().resolved);
+        assert!(verdict_without_evaluator("diff\n").is_none());
     }
 
     // ---------------- ScorecardCategory + v2 schema ----------------

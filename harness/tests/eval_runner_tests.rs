@@ -354,4 +354,89 @@ JSON
         assert_eq!(run.calls(), 1);
         assert_eq!(run.state("i-2")["status"], "completed_diff");
     }
+
+    fn json_lines(text: &str) -> Vec<serde_json::Value> {
+        text.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn finalize_accounts_for_every_dataset_instance() {
+        let run = Run::new(&["i-1", "i-2", "i-3", "i-4"]);
+        run.agent(&format!(
+            "[[ $(wc -l < '{}') -ge 2 ]] && exit 3\n{FINISH}",
+            run.root.path().join("calls").display()
+        ));
+        std::fs::create_dir_all(run.root.path().join("run/state")).unwrap();
+        std::fs::write(run.root.path().join("run/state/i-4.json"), "{trunc").unwrap();
+        run.score(&["--max-instances", "2"]);
+
+        let out = run.score(&["--finalize"]);
+
+        assert!(out.status.success(), "{out:?}");
+        let predictions = json_lines(&run.file("run/predictions.jsonl"));
+        let ids: Vec<_> = predictions.iter().map(|p| &p["instance_id"]).collect();
+        assert_eq!(ids, ["i-1", "i-2", "i-3", "i-4"]);
+        for p in &predictions {
+            assert_eq!(p["model_patch"], "");
+            assert_eq!(p["model_name_or_path"], "nanna_solo__m");
+        }
+        let reasons: Vec<_> = json_lines(&run.file("run/instances.jsonl"))
+            .iter()
+            .map(|r| r["terminal_reason"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "agent_finished",
+                "infra_failure",
+                "not_attempted",
+                "unreadable_state"
+            ]
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("missing=2 infra_failed=1"), "{stdout}");
+        let card = &json_lines(&run.file("evals/scorecards/index.jsonl"))[0];
+        assert_eq!(card["instances_total"], 4);
+        assert_eq!(card["instances_attempted"], 1);
+        assert_eq!(card["instances_missing"], 2);
+        assert_eq!(card["instances_infra_failed"], 1);
+        assert_eq!(card["instances_unverified"], 0);
+        assert_eq!(card["is_complete"], false);
+        assert_eq!(run.state("i-1")["verdict"]["error"], "empty patch");
+    }
+
+    #[test]
+    fn an_instance_without_an_evaluator_report_stays_unverified() {
+        let mut run = Run::new(&["i-1", "i-2"]);
+        run.agent(&format!("echo 'b = 2' > \"$work/new.py\"\n{FINISH}"));
+        assert!(run.score(&[]).status.success());
+        let shim = run.root.path().join("shim");
+        std::fs::create_dir(&shim).unwrap();
+        executable(
+            &shim.join("python"),
+            r#"#!/usr/bin/env bash
+dir=logs/run_evaluation/rid/nanna_solo__m/i-1
+mkdir -p "$dir"
+echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_applied":true,"resolved":true}}' > "$dir/report.json"
+"#,
+        );
+        run.extra_path = Some(shim);
+
+        let out = run.score(&["--finalize", "--run-id", "rid"]);
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run.state("i-1")["status"], "verified");
+        assert_eq!(run.state("i-2")["status"], "completed_diff");
+        let card = &json_lines(&run.file("evals/scorecards/index.jsonl"))[0];
+        assert_eq!(card["instances_resolved"], 1);
+        assert_eq!(card["instances_unverified"], 1);
+        assert_eq!(card["is_complete"], false);
+        let predictions = json_lines(&run.file("run/predictions.jsonl"));
+        assert!(predictions[1]["model_patch"]
+            .as_str()
+            .unwrap()
+            .contains("new.py"));
+    }
 }
