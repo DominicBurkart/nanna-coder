@@ -2082,10 +2082,52 @@ tags = ["{}"]
         assert!(matches!(result, Err(EvalRunnerError::GitDiff(_))));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn git_fixtures_ignore_an_inherited_git_dir() {
+        let victim = tempfile::tempdir().unwrap();
+        let main = victim.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        patch_fixture(&main);
+        let linked = victim.path().join("linked");
+        git_ok(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let git_dir = main.join(".git/worktrees/linked");
+        let config = std::fs::read(main.join(".git/config")).unwrap();
+        let index = std::fs::read(git_dir.join("index")).unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "eval::runner::tests::capture_swebench_patch_errors_when_base_commit_is_invalid",
+            ])
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(main.join(".git/config")).unwrap()),
+            String::from_utf8_lossy(&config)
+        );
+        assert_eq!(std::fs::read(git_dir.join("index")).unwrap(), index);
+    }
+
     #[tokio::test]
     async fn capture_swebench_patch_errors_when_base_commit_is_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        scrubbed_git()
             .args(["init", "-q"])
             .current_dir(dir.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
