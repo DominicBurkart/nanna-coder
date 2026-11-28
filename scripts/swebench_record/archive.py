@@ -7,6 +7,7 @@ from pathlib import Path
 
 COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._+-]*")
 AGENT_ERROR = "nanna: agent error: "
+UNIDENTIFIED = "unidentified-"
 
 
 def default_root(env):

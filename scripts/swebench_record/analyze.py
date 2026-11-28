@@ -9,6 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import archive
 import transcript
 
 TOOL_ERRORS = (
@@ -258,6 +259,7 @@ def instance_features(run, directory, gold):
     log = attempt / "transcript.jsonl"
     features = {
         "instance_id": instance,
+        "identified": not instance.startswith(archive.UNIDENTIFIED),
         "attempts": len(attempts),
         "attempt": attempt.name,
         "transcript": log.relative_to(run).as_posix() if log.is_file() else None,
@@ -318,7 +320,7 @@ def signature(features):
 def cluster(found):
     groups = collections.defaultdict(list)
     for features in found:
-        if features["resolved"] is not True:
+        if features["identified"] and features["resolved"] is not True:
             key = json.dumps(signature(features), sort_keys=True)
             groups[key].append(features)
     clusters = []
@@ -377,6 +379,8 @@ def fenced(lines):
 
 
 def render(found, run, missing):
+    unidentified = [f for f in found if not f["identified"]]
+    found = [f for f in found if f["identified"]]
     clusters = cluster(found)
     tally = collections.Counter(f["resolved"] for f in found)
     lines = [
@@ -387,6 +391,7 @@ def render(found, run, missing):
         f"- unresolved: {tally[False]}",
         f"- not scored: {tally[None]}",
         f"- never attempted: {len(missing)}",
+        f"- unidentified attempts (not counted): {len(unidentified)}",
         "- task prompt never sent to the model: "
         f"{sum(f.get('prompt_sent') is False for f in found)}",
         "",
@@ -433,6 +438,9 @@ def render(found, run, missing):
             lines += fenced(excerpt(Path(run) / chosen["transcript"]))
         else:
             lines.append("No transcript was recorded.")
+    if unidentified:
+        lines += ["", "## Unidentified attempts", ""]
+        lines += [f"- {f['instance_id']}: `{f['transcript']}`" for f in unidentified]
     if missing:
         lines += ["", "## Never attempted", ""]
         lines += [f"- {instance}" for instance in missing]

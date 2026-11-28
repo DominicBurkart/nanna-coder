@@ -48,7 +48,7 @@ The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/
       <instance_id>/unlinked/       harness or scorer output that matches no attempt
       harness/  scorer-summaries/
 
-Nothing is overwritten: a changed file gets a numbered sibling. Instances whose prompt matches no dataset row are filed under `unidentified-<hash>`. If an attempt cannot be recorded before nanna starts, the shim exits 70 without running it.
+Nothing is overwritten: a changed file gets a numbered sibling. An instance is identified when `--prompt` equals a dataset row's `problem_statement`, alone or followed by a blank line, `Hints:` and its `hints_text` (both forms that `harness-score` builds). Other prompts are filed under `unidentified-<hash>`, listed in the report and left out of its counts and clusters. If an attempt cannot be recorded before nanna starts, the shim exits 70 without running it.
 
 ## Transcript format
 

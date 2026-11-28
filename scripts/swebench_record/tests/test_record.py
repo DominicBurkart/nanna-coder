@@ -205,6 +205,28 @@ class Wrapper(TempCase):
         digest = hashlib.sha256(b"mystery").hexdigest()[:12]
         self.assertTrue((self.scenario / f"unidentified-{digest}" / "attempt-001" / "finish.json").is_file())
 
+    def test_a_prompt_with_appended_hints_is_identified(self):
+        rows = [
+            {"instance_id": IID, "problem_statement": PROMPT, "hints_text": "", "base_commit": "0" * 40},
+            {"instance_id": "repo__repo-2", "problem_statement": "Gears slip.", "hints_text": "Look at é\nthe teeth.\n", "base_commit": "0" * 40},
+        ]
+        self.dataset.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for prompt in ("Gears slip.\n\nHints:\nLook at é\nthe teeth.\n", "Gears slip."):
+            self.assertEqual(self.run_shim("ok", prompt=prompt).returncode, 0)
+        self.assertEqual(
+            sorted(p.name for p in (self.scenario / "repo__repo-2").iterdir()),
+            ["attempt-001", "attempt-002"],
+        )
+        self.assertEqual(list(self.scenario.glob("unidentified-*")), [])
+
+    def test_only_the_exact_prompt_forms_are_identified(self):
+        rows = [{"instance_id": IID, "problem_statement": PROMPT, "hints_text": "h", "base_commit": "0" * 40}]
+        self.dataset.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for prompt in (PROMPT + "\n\nHints:\nother", PROMPT + "\n\nHints:\nh\n", PROMPT + " more"):
+            self.assertEqual(self.run_shim("ok", prompt=prompt).returncode, 0)
+        self.assertEqual(len(list(self.scenario.glob("unidentified-*"))), 3)
+        self.assertFalse((self.scenario / IID).exists())
+
     def test_other_subcommands_pass_straight_through(self):
         result = subprocess.run([str(self.shim), "models"], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.stdout, "passthrough models\n")

@@ -279,6 +279,19 @@ class Report(RunCase):
         self.assertIn("r__r-2/attempt-001/transcript.jsonl", text)
         self.assertEqual(len((out / "features.jsonl").read_text().splitlines()), 5)
 
+    def test_unidentified_attempts_are_listed_but_not_counted(self):
+        self.build()
+        self.attempt("unidentified-0123456789ab", finish="iteration_limit", patch="")
+        out = self.root / "out"
+        self.assertEqual(self.analyze(out).returncode, 0)
+        text = (out / "report.md").read_text()
+        self.assertIn("attempted: 5\n", text)
+        self.assertIn("unresolved: 4\n", text)
+        self.assertIn("unidentified attempts (not counted): 1", text)
+        self.assertIn("unidentified-0123456789ab/attempt-001/transcript.jsonl", text)
+        clusters = json.loads((out / "clusters.json").read_text())
+        self.assertEqual(sum(c["size"] for c in clusters), 4)
+
     def test_output_is_deterministic(self):
         self.build()
         self.analyze(self.root / "a")

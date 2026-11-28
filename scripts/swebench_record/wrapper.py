@@ -69,13 +69,19 @@ def head_of(work_dir):
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def prompt_forms(row):
+    statement = row["problem_statement"]
+    hints = row.get("hints_text")
+    return (statement, f"{statement}\n\nHints:\n{hints}") if hints else (statement,)
+
+
 def identify(dataset, prompt, work_dir):
     matches = []
     with open(dataset, encoding="utf-8") as handle:
         for line in handle:
             if line.strip():
                 row = json.loads(line)
-                if row["problem_statement"] == prompt:
+                if prompt in prompt_forms(row):
                     matches.append((row["instance_id"], row.get("base_commit")))
     head = head_of(work_dir) if work_dir else None
     if len(matches) > 1:
@@ -83,7 +89,7 @@ def identify(dataset, prompt, work_dir):
     if len(matches) == 1:
         return matches[0][0], head
     digest = hashlib.sha256(prompt.encode("utf-8", "surrogateescape")).hexdigest()
-    return f"unidentified-{digest[:12]}", head
+    return f"{archive.UNIDENTIFIED}{digest[:12]}", head
 
 
 def query(upstream, path, body=None):
