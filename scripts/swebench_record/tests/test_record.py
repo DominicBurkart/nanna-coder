@@ -244,7 +244,7 @@ class Wrapper(TempCase):
         def alive():
             try:
                 return Path(f"/proc/{nanna}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
                 return False
 
         while alive() and time.time() < deadline:

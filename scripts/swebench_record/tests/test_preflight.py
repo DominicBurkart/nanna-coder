@@ -63,7 +63,7 @@ class Preflight(TempCase):
     def alive(self, pid):
         try:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     def test_a_binary_that_sends_the_prompt_is_prepared_without_using_the_upstream_model(self):
