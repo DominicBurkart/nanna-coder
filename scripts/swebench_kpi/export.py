@@ -10,6 +10,7 @@ import resources
 import runs
 import sampler
 import scores
+import store
 
 HERE = Path(__file__).resolve().parent
 MANIFESTS = HERE.parent / "swebench_record" / "manifests"
@@ -17,6 +18,16 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 WINDOW_SLACK_S = 5
 TERMINAL = ("completed_diff", "verified")
 INTERRUPTED = "interrupted"
+REPEATING_CALLS = 3
+EVENT_TOTALS = (
+    ("model_retries_count", "model_retries_count"),
+    ("model_retry_pause_s", "model_retry_pause_total_s"),
+    ("truncated_replies_count", "truncated_replies_count"),
+    ("truncated_length_count", "truncated_length_count"),
+    ("truncated_empty_count", "truncated_empty_count"),
+    ("nudges_count", "nudges_count"),
+)
+LIMITS = ("limit_model_retries", "limit_model_connection_retries")
 FAMILIES = {"SWE-bench_Lite": "lite", "SWE-bench_Verified": "verified"}
 ATTEMPT_METRICS = (
     "samples",
@@ -79,6 +90,8 @@ class Inputs:
     allow_unmeasured: bool = False
     allow_unlinked_scores: bool = False
     allow_removal: bool = False
+    accept_ambiguous: bool = False
+    features: Path | None = None
     host: object = None
 
 
@@ -169,6 +182,105 @@ def total_seconds(attempts):
     return round(sum(a.duration_s or 0 for a in attempts), 3)
 
 
+def add_history(rows, rescored):
+    for instance, history in sorted(rescored.items()):
+        for number, scoring in enumerate(history, 1):
+            for metric, value in (
+                ("scoring_outcome", scoring.outcome),
+                ("scoring_superseded", scoring.superseded),
+                ("scoring_run", scoring.run),
+                ("scoring_s", scoring.seconds),
+            ):
+                rows.add(metric, value, "scorer", instance, number, "scoring")
+
+
+def add_events(rows, included):
+    logs = [a.agent_log for a in included if "model_retries_count" in a.agent_log]
+    if logs:
+        rows.add("agent_transcripts_count", len(logs), "agent_transcript")
+        for metric, name in EVENT_TOTALS:
+            rows.add(name, sum(log[metric] for log in logs), "agent_transcript")
+    waits = [a.upstream_retries for a in included if a.upstream_retries is not None]
+    if waits:
+        rows.add("upstream_retries_count", sum(w[0] for w in waits), "recorder")
+        rows.add(
+            "upstream_retry_pause_total_s", sum(w[1] for w in waits), "recorder"
+        )
+    for name in LIMITS:
+        seen = {a.report[name] for a in included if name in a.report}
+        if seen:
+            value = seen.pop() if len(seen) == 1 else "mixed"
+            rows.add(name, value, "agent_report")
+
+
+def add_state_counters(rows, states, bench_set):
+    totals = []
+    for instance in sorted(bench_set & states.keys()):
+        state = states[instance]
+        for key, metric in (
+            ("infra_failures", "harness_infra_failures_count"),
+            ("agent_attempts", "harness_agent_attempts_count"),
+        ):
+            rows.add(metric, state[key], "harness_state", instance)
+        if state["infra_failures"] is not None:
+            totals.append(state["infra_failures"])
+    if totals:
+        rows.add("harness_infra_failures_count", sum(totals), "harness_state")
+        rows.add(
+            "instances_with_harness_infra_failures",
+            sum(t > 0 for t in totals),
+            "harness_state",
+        )
+
+
+def feature_values(row):
+    errors = row.get("tool_errors")
+    sent = row.get("prompt_sent")
+    overflow = row.get("context_overflow")
+    return {
+        "context_overflow_suspected": None
+        if overflow is None
+        else overflow == "suspected",
+        "max_identical_calls_count": row.get("max_identical_calls"),
+        "client_disconnects_count": row.get("client_disconnects"),
+        "prompt_not_sent": None if sent is None else not sent,
+        "tool_errors_count": None if errors is None else sum(errors.values()),
+        "command_failures_count": row.get("command_failures"),
+    }
+
+
+def add_features(rows, path, recorded):
+    used, stale = {}, 0
+    for row in store.read(path):
+        instance = row.get("instance_id")
+        if instance not in recorded:
+            continue
+        if row.get("attempt") != f"attempt-{recorded[instance][-1].number:03d}":
+            stale += 1
+            continue
+        used[instance] = feature_values(row)
+    rows.add("instances_with_features", len(used), "features")
+    rows.add("instances_stale_features", stale, "features")
+    for instance, values in sorted(used.items()):
+        for metric, value in values.items():
+            rows.add(metric, value, "features", instance)
+    for metric, name, counted in (
+        ("context_overflow_suspected", "instances_context_overflow_suspected", bool),
+        (
+            "max_identical_calls_count",
+            "instances_repeating_calls",
+            lambda v: v >= REPEATING_CALLS,
+        ),
+        ("client_disconnects_count", "instances_model_disconnects", bool),
+        ("prompt_not_sent", "instances_prompt_not_sent", bool),
+        ("tool_errors_count", "tool_errors_count", int),
+        ("command_failures_count", "command_failures_count", int),
+    ):
+        known = [v[metric] for v in used.values() if v[metric] is not None]
+        if known:
+            rows.add(name, sum(counted(v) for v in known), "features")
+
+
 def check_scores(found, bench_set, attempts, allow_unlinked):
     outside = sorted(set(found.outcomes) - bench_set)
     if outside:
@@ -236,7 +348,9 @@ def collect(inputs):
     if inputs.scorer_dirs:
         if not inputs.scorer_version:
             raise ValueError("scores need a scorer version")
-        found = scores.read_reports(inputs.scorer_dirs, inputs.scorer_model)
+        found = scores.read_reports(
+            inputs.scorer_dirs, inputs.scorer_model, inputs.accept_ambiguous
+        )
         unlinked = check_scores(
             found, bench_set, attempts, inputs.allow_unlinked_scores
         )
@@ -246,8 +360,15 @@ def collect(inputs):
             raise ValueError("an audit needs the scorer reports it audited")
         audited, flagged = scores.read_audits(inputs.audits)
         resolved = {i for i, o in found.outcomes.items() if o == "resolved"}
-        if audited != len(resolved) or not set(flagged) <= resolved:
+        ever = [
+            instance
+            for instance, history in found.history.items()
+            for s in history
+            if s.category == "resolved"
+        ]
+        if not len(resolved) <= audited <= len(ever) or not set(flagged) <= set(ever):
             raise ValueError("the audit does not cover the same runs as the reports")
+        flagged = {i: why for i, why in flagged.items() if i in resolved}
     pulls, pulled_peak = scores.read_pulls(inputs.pulls)
     rows = Rows()
     fingerprint = hosts.fingerprint(facts)
@@ -279,6 +400,7 @@ def collect(inputs):
             "empty_patch",
             "scorer_error",
             "empty_not_scored",
+            *scores.FLAGGED,
         )
     }
     dataset_size = len(whole["instance_ids"])
@@ -291,7 +413,8 @@ def collect(inputs):
             "instances_empty_not_scored", count["empty_not_scored"], "harness_state"
         )
     if found:
-        scored = set(found.outcomes)
+        reported = set(found.outcomes)
+        scored = {i for i in reported if found.outcomes[i] not in scores.FLAGGED}
         resolved = {i for i in scored if found.outcomes[i] == "resolved"}
         rows.add("scorer_model_name", found.model, "scorer")
         rows.add("instances_scored", len(scored), "scorer")
@@ -300,9 +423,19 @@ def collect(inputs):
             ("unresolved", "instances_unresolved"),
             ("empty_patch", "instances_empty_patch"),
             ("scorer_error", "instances_scorer_error"),
+            (scores.INFRA, "instances_scorer_infra_failure"),
+            (scores.AMBIGUOUS, "instances_scorer_ambiguous_failure"),
         ):
             rows.add(metric, count[name], "scorer")
-        rows.add("instances_missing", dataset_size - len(scored), "scorer")
+        rows.add(
+            "instances_scorer_ambiguous_accepted",
+            len(found.accepted_ambiguous),
+            "scorer",
+        )
+        rescored = {i: h for i, h in found.history.items() if len(h) > 1}
+        rows.add("instances_rescored", len(rescored), "scorer")
+        add_history(rows, rescored)
+        rows.add("instances_missing", dataset_size - len(reported), "scorer")
         rows.add(
             "instances_unaccounted",
             len(bench_set) - len(scored) - count["empty_not_scored"],
@@ -362,6 +495,10 @@ def collect(inputs):
     ]
     if verdicts:
         rows.add("instances_agent_reported_infra", sum(verdicts), "agent_report")
+    add_events(rows, included)
+    add_state_counters(rows, states, bench_set)
+    if inputs.features:
+        add_features(rows, inputs.features, recorded)
     in_flight = resources.merged(pair for a in included for pair in a.in_flight)
     covered, spent = 0.0, 0.0
     for instance, mine in sorted(recorded.items()):
@@ -388,6 +525,9 @@ def collect(inputs):
             for metric, value in item.agent_log.items():
                 if metric not in item.report:
                     add(metric, value, "agent_transcript")
+            if item.upstream_retries is not None:
+                add("upstream_retries_count", item.upstream_retries[0], "recorder")
+                add("upstream_retry_pause_s", item.upstream_retries[1], "recorder")
             if item.finished_at is None:
                 continue
             window = (item.started_at, item.finished_at)
@@ -447,11 +587,7 @@ def collect(inputs):
                 "samples",
             )
     if found and found.score_s:
-        rows.add(
-            "scoring_instances_total_s",
-            round(sum(found.score_s.values()), 3),
-            "scorer",
-        )
+        rows.add("scoring_instances_total_s", round(found.total_s, 3), "scorer")
     if pulls:
         rows.add("image_pull_total_s", round(sum(pulls.values()), 3), "pull_times")
     add_resources(rows, inputs, sittings, agent, run, in_flight, pulled_peak)

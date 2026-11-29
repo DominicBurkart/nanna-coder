@@ -229,6 +229,9 @@ def score_tables(series):
                 view.count("instances_agent_reported_infra"),
                 view.count("instances_missing"),
                 view.count("instances_scorer_error"),
+                view.count("instances_scorer_infra_failure"),
+                view.count("instances_scorer_ambiguous_failure"),
+                view.count("instances_rescored"),
                 view.values.get("instances_audit_flagged", "not audited"),
                 view.contention,
                 view.meta["scorer_version"] or "n/a",
@@ -247,6 +250,9 @@ def score_tables(series):
         "agent-reported infra",
         "missing",
         "scorer errors",
+        "scorer infra",
+        "scorer ambiguous",
+        "rescored",
         "audit flagged",
         "contention",
         "scorer",
@@ -293,6 +299,34 @@ def time_table(series):
         "interrupted sittings",
     ]
     return table(header, rows)
+
+
+def behaviour_table(series):
+    columns = (
+        ("model retries", "model_retries_count", None),
+        ("retry wait h", "model_retry_pause_total_s", 3600),
+        ("proxy retries", "upstream_retries_count", None),
+        ("proxy wait h", "upstream_retry_pause_total_s", 3600),
+        ("cut-off or empty replies", "truncated_replies_count", None),
+        ("nudges", "nudges_count", None),
+        ("agent transcripts", "agent_transcripts_count", None),
+        ("harness infra failures", "harness_infra_failures_count", None),
+        ("context overflow suspected", "instances_context_overflow_suspected", None),
+        ("repeating calls", "instances_repeating_calls", None),
+        ("model disconnects", "instances_model_disconnects", None),
+        ("tool errors", "tool_errors_count", None),
+        ("model retry limit", "limit_model_retries", None),
+        ("connection retry limit", "limit_model_connection_retries", None),
+    )
+    rows = [
+        [series.labels[view.run_id]]
+        + [
+            view.count(name) if scale is None else cell(view.get(name, scale))
+            for _, name, scale in columns
+        ]
+        for view in series.views
+    ]
+    return table(["label", *(title for title, _, _ in columns)], rows)
 
 
 def footprint_tables(series):
@@ -507,6 +541,7 @@ def section(directory, out, device, series, base):
         )
         parts.append("orange line: median. lilac line: 90th percentile.")
     parts += figure(directory, out, device, series, base)
+    parts += ["##### Agent behaviour", behaviour_table(series)]
     parts += ["##### Developer footprint", footprint_tables(series)]
     for title, axis, name, scale in (
         ("peak agent memory", "GiB", "agent_memory_peak_bytes", GIB),

@@ -115,6 +115,12 @@ class AgentTranscript(TempCase):
                 "agent_run_end": True,
                 "turns": 2,
                 "model_time_s": 2.0,
+                "model_retries_count": 0,
+                "model_retry_pause_s": 0,
+                "truncated_replies_count": 0,
+                "truncated_length_count": 0,
+                "truncated_empty_count": 0,
+                "nudges_count": 0,
                 "prompt_tokens": 10,
                 "completion_tokens": 2,
                 "total_tokens": 12,
@@ -123,7 +129,44 @@ class AgentTranscript(TempCase):
 
     def test_a_missing_run_end_means_the_agent_was_killed(self):
         found = self.read({"type": "run_start"}, tail='{"type":"run_')
-        self.assertEqual(found, {"agent_run_end": False})
+        self.assertEqual(found["agent_run_end"], False)
+        self.assertNotIn("turns", found)
+
+    def test_retries_cut_off_replies_and_nudges_are_counted(self):
+        found = self.read(
+            {"seq": 0, "ts_ms": 1, "event": "model_retry", "pause_secs": 2},
+            {"event": "model_retry", "pause_secs": 4, "unforeseen": 1},
+            {"event": "model_retry"},
+            {"event": "truncated_reply", "reason": "length"},
+            {"event": "truncated_reply", "reason": "empty"},
+            {"event": "truncated_reply", "reason": "other"},
+            {"event": "nudge"},
+        )
+        self.assertEqual(
+            {k: v for k, v in found.items() if k != "agent_run_end"},
+            {
+                "model_retries_count": 3,
+                "model_retry_pause_s": 6,
+                "truncated_replies_count": 3,
+                "truncated_length_count": 1,
+                "truncated_empty_count": 1,
+                "nudges_count": 1,
+            },
+        )
+
+    def test_retry_limits_come_from_the_report_and_may_be_null(self):
+        import agent_report
+
+        found = agent_report.read(
+            json.dumps(
+                {"limits": {"model_retries": 3, "model_connection_retries": 10}}
+            )
+        )
+        self.assertEqual(
+            found,
+            {"limit_model_retries": 3, "limit_model_connection_retries": 10},
+        )
+        self.assertEqual(agent_report.read(b'{"limits": null}'), {})
 
     def test_an_unreadable_transcript_gives_nothing(self):
         self.assertEqual(self.read(tail="garbage\n[1]\n"), {})
@@ -166,9 +209,20 @@ class Attempts(TempCase):
         (path / "finish.json").write_text(json.dumps(finish))
         found = self.load()[0][0]
         self.assertEqual(
-            (found.agent_log, found.recorder_infrastructure_failure),
-            ({"agent_run_end": False, "turns": 1}, True),
+            (found.agent_log["turns"], found.recorder_infrastructure_failure),
+            (1, True),
         )
+
+    def test_the_proxys_waits_for_the_model_server_are_counted(self):
+        path = attempt(self.root, "r__r-1", 100, 30, requests=[(101, 110)])
+        with open(path / "transcript.jsonl", "a") as handle:
+            for pause in (1, 2):
+                handle.write(
+                    json.dumps({"t": 105, "event": "upstream_retry", "pause_s": pause})
+                    + "\n"
+                )
+        found = self.load()[0][0]
+        self.assertEqual(found.upstream_retries, (2, 3))
 
     def test_a_request_without_an_answer_stays_in_flight_until_the_end(self):
         attempt(self.root, "r__r-1", 100, 30, requests=[(101, None)])
@@ -211,10 +265,123 @@ class Scores(TempCase):
         self.assertAlmostEqual(found.score_s["r__r-1"], 20.5)
         self.assertEqual(found.patches["r__r-1"], b"diff --git a/x b/x\n")
 
-    def test_an_id_reported_twice_is_refused(self):
+    def history(self, found, instance="r__r-1"):
+        return [(s.run, s.outcome, s.superseded) for s in found.history[instance]]
+
+    def test_the_latest_scoring_wins_and_the_earlier_one_is_kept(self):
+        scorer_run(self.root, "pilot-001", unresolved=["r__r-1"], seconds=10)
+        scorer_run(self.root, "pilot-002", resolved=["r__r-1"], seconds=30)
+        found = self.read()
+        self.assertEqual(found.outcomes, {"r__r-1": "resolved"})
+        self.assertEqual(
+            self.history(found),
+            [("pilot-001", "unresolved", True), ("pilot-002", "resolved", False)],
+        )
+        self.assertAlmostEqual(found.score_s["r__r-1"], 30.5)
+        self.assertAlmostEqual(found.total_s, 41.0)
+
+    def test_batch_numbers_order_the_runs_and_not_their_names_or_logs(self):
+        scorer_run(self.root, "pilot-1000", resolved=["r__r-1"], hour=10)
+        scorer_run(self.root, "pilot-999", unresolved=["r__r-1"], hour=12)
+        self.assertEqual(self.read().outcomes, {"r__r-1": "resolved"})
+
+    def test_runs_without_a_shared_numbering_are_ordered_by_their_logs(self):
+        scorer_run(self.root, "redo", resolved=["r__r-1"], hour=12)
+        scorer_run(self.root, "pilot-001", unresolved=["r__r-1"], hour=10)
+        self.assertEqual(self.read().outcomes, {"r__r-1": "resolved"})
+
+    def test_scorings_that_cannot_be_ordered_are_refused(self):
         scorer_run(self.root, "a", resolved=["r__r-1"])
         scorer_run(self.root, "b", unresolved=["r__r-1"])
-        with self.assertRaisesRegex(ValueError, "more than once"):
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.read()
+
+    def test_a_clean_rescore_replaces_a_flagged_failure(self):
+        scorer_run(
+            self.root, "pilot-001", unresolved=["r__r-1"], infra=["r__r-1"]
+        )
+        scorer_run(self.root, "pilot-002", resolved=["r__r-1"])
+        found = self.read()
+        self.assertEqual(found.outcomes, {"r__r-1": "resolved"})
+        self.assertEqual(
+            self.history(found)[0],
+            ("pilot-001", "scorer_infra_failure", True),
+        )
+
+    def test_a_later_flagged_run_of_the_same_patch_does_not_undo_a_verdict(self):
+        scorer_run(self.root, "pilot-001", resolved=["r__r-1"])
+        scorer_run(self.root, "pilot-002", ambiguous=["r__r-1"])
+        found = self.read()
+        self.assertEqual(found.outcomes, {"r__r-1": "resolved"})
+        self.assertEqual(
+            self.history(found),
+            [
+                ("pilot-001", "resolved", False),
+                ("pilot-002", "scorer_ambiguous_failure", True),
+            ],
+        )
+
+    def test_a_verdict_on_an_older_patch_does_not_count(self):
+        scorer_run(self.root, "pilot-001", resolved=["r__r-1"])
+        scorer_run(
+            self.root,
+            "pilot-002",
+            infra=["r__r-1"],
+            patches={"r__r-1": "diff --git a/y b/y\n"},
+        )
+        found = self.read()
+        self.assertEqual(found.outcomes, {"r__r-1": "scorer_infra_failure"})
+        self.assertEqual(found.patches["r__r-1"], b"diff --git a/y b/y\n")
+
+    def test_flagged_ids_are_not_verdicts_and_infrastructure_comes_first(self):
+        scorer_run(
+            self.root,
+            "pilot-001",
+            error=["r__r-1"],
+            infra=["r__r-1"],
+            ambiguous=["r__r-1", "r__r-2"],
+        )
+        self.assertEqual(
+            self.read().outcomes,
+            {
+                "r__r-1": "scorer_infra_failure",
+                "r__r-2": "scorer_ambiguous_failure",
+            },
+        )
+
+    def test_ambiguous_verdicts_count_only_when_accepted(self):
+        scorer_run(
+            self.root,
+            "pilot-001",
+            resolved=["r__r-1", "r__r-2"],
+            ambiguous=["r__r-1"],
+            infra=["r__r-2"],
+        )
+        found = self.read(accept_ambiguous=True)
+        self.assertEqual(
+            found.outcomes,
+            {"r__r-1": "resolved", "r__r-2": "scorer_infra_failure"},
+        )
+        self.assertEqual(found.accepted_ambiguous, {"r__r-1"})
+
+    def test_failed_batches_and_adapter_inputs_are_left_out(self):
+        scorer_run(self.root, "pilot-001", unresolved=["r__r-1"])
+        failed = scorer_run(self.root, "pilot-002", resolved=["r__r-1"])
+        failed.rename(self.root / "failed-pilot-002")
+        write(self.root / "finalize-inputs" / "pilot-002.predictions.jsonl", "{}\n")
+        found = self.read()
+        self.assertEqual((found.model, found.outcomes), ("nanna", {"r__r-1": "unresolved"}))
+
+    def test_a_model_name_with_a_slash_finds_its_logs(self):
+        scorer_run(self.root, "pilot-001", resolved=["r__r-1"], model="org/m")
+        report = self.root / "pilot-001"
+        (report / "org").mkdir(exist_ok=True)
+        (report / "org" / "m.pilot-001.json").rename(report / "org__m.pilot-001.json")
+        self.assertIn("r__r-1", self.read().patches)
+
+    def test_one_report_naming_an_id_in_two_categories_is_refused(self):
+        scorer_run(self.root, "a", resolved=["r__r-1"], unresolved=["r__r-1"])
+        with self.assertRaisesRegex(ValueError, "two categories"):
             self.read()
 
     def test_two_models_are_refused_unless_one_is_chosen(self):
@@ -283,6 +450,18 @@ class Scores(TempCase):
         os.utime(old / "state" / "r__r-1.json", (1, 1))
         found = scores.read_states([new, old])["r__r-1"]
         self.assertEqual((found["status"], found["patch_empty"]), ("completed_diff", True))
+
+    def test_harness_state_counters_are_read_when_present(self):
+        import scores
+
+        harness_state(self.root / "s", "r__r-1", infra_failures=2, agent_attempts=3)
+        harness_state(self.root / "s", "r__r-2")
+        found = scores.read_states([self.root / "s"])
+        self.assertEqual(
+            (found["r__r-1"]["infra_failures"], found["r__r-1"]["agent_attempts"]),
+            (2, 3),
+        )
+        self.assertIsNone(found["r__r-2"]["infra_failures"])
 
 
 if __name__ == "__main__":

@@ -170,6 +170,217 @@ class Scores(Base):
             fixture.export(self.out, manifest=fixture.manifests / "verified.json")
 
 
+class Rescoring(Base):
+    def fixture(self):
+        import shutil
+
+        fixture = Fixture(self.root, ids=["r__r-1", "r__r-2", "r__r-3"], audit=False)
+        shutil.rmtree(fixture.scorer)
+        scorer_run(
+            fixture.scorer,
+            "run-001",
+            resolved=["r__r-1"],
+            unresolved=["r__r-2", "r__r-3"],
+            infra=["r__r-2"],
+            ambiguous=["r__r-3"],
+        )
+        return fixture
+
+    def scoring(self, instance, metric):
+        return self.instance(instance, metric, scope="scoring")
+
+    def test_flagged_failures_are_counted_apart_and_leave_the_run_unfinished(self):
+        self.fixture().export(self.out)
+        values = self.run_values()
+        self.assertEqual(values["instances_scored"], "1")
+        self.assertEqual(values["instances_scorer_infra_failure"], "1")
+        self.assertEqual(values["instances_scorer_ambiguous_failure"], "1")
+        self.assertEqual(values["instances_unresolved"], "0")
+        self.assertEqual(values["instances_missing"], "3")
+        self.assertEqual(values["instances_unaccounted"], "5")
+        self.assertEqual(values["instances_rescored"], "0")
+        self.assertEqual(
+            self.instance("r__r-2", "outcome"), ["scorer_infra_failure"]
+        )
+
+    def test_a_rescore_appends_a_revision_that_keeps_the_history(self):
+        fixture = self.fixture()
+        fixture.export(self.out)
+        scorer_run(fixture.scorer, "run-002", resolved=["r__r-2"], seconds=40)
+        self.assertEqual(fixture.export(self.out), ("appended", 2))
+        values = self.run_values()
+        self.assertEqual(values["instances_resolved"], "2")
+        self.assertEqual(values["instances_scorer_infra_failure"], "0")
+        self.assertEqual(values["instances_rescored"], "1")
+        self.assertEqual(
+            self.scoring("r__r-2", "scoring_outcome"),
+            ["scorer_infra_failure", "resolved"],
+        )
+        self.assertEqual(self.scoring("r__r-2", "scoring_superseded"), ["1", "0"])
+        self.assertEqual(
+            self.scoring("r__r-2", "scoring_run"), ["run-001", "run-002"]
+        )
+        self.assertAlmostEqual(float(values["scoring_instances_total_s"]), 102.0)
+
+    def test_accepted_ambiguous_verdicts_are_counted_and_marked(self):
+        self.fixture().export(self.out, accept_ambiguous=True)
+        values = self.run_values()
+        self.assertEqual(values["instances_unresolved"], "1")
+        self.assertEqual(values["instances_scorer_ambiguous_accepted"], "1")
+        self.assertEqual(values["instances_scorer_ambiguous_failure"], "0")
+
+    def test_an_audit_may_include_a_resolution_that_does_not_count(self):
+        fixture = self.fixture()
+        scorer_run(
+            fixture.scorer, "run-002", resolved=["r__r-2"], infra=["r__r-2"]
+        )
+        audit = self.root / "a.json"
+        audit.write_text(
+            json.dumps(
+                {
+                    "official_resolved": 2,
+                    "flagged": {"r__r-2": ["patch_needs_review"]},
+                }
+            )
+        )
+        fixture.export(self.out, audits=[audit])
+        values = self.run_values()
+        self.assertEqual(values["instances_resolved"], "1")
+        self.assertEqual(values["instances_audit_flagged"], "0")
+        self.assertEqual(values["instances_resolved_unflagged"], "1")
+
+
+class AgentBehaviour(Base):
+    def fixture(self):
+        fixture = Fixture(self.root, ids=["r__r-1", "r__r-2"])
+        path = attempt(
+            fixture.archive,
+            "r__r-1",
+            fixture.start + 10,
+            60,
+            requests=[(fixture.start + 11, fixture.start + 20)],
+            report={
+                "schema_version": 2,
+                "limits": {"model_retries": 3, "model_connection_retries": 10},
+            },
+        )
+        (path / "agent_transcript.jsonl").write_text(
+            '{"event":"model_retry","pause_secs":4}\n'
+            '{"event":"truncated_reply","reason":"length"}\n'
+            '{"event":"nudge"}\n{"event":"run_end"}\n'
+        )
+        with open(path / "transcript.jsonl", "a") as handle:
+            handle.write('{"t":1,"event":"upstream_retry","pause_s":8}\n')
+        harness_state(fixture.state, "r__r-1", infra_failures=2, agent_attempts=1)
+        harness_state(fixture.state, "r__r-2", infra_failures=0, agent_attempts=1)
+        return fixture
+
+    def test_retries_waits_and_harness_failures_are_totalled(self):
+        self.fixture().export(self.out)
+        values = self.run_values()
+        for metric, value in (
+            ("model_retries_count", "1"),
+            ("model_retry_pause_total_s", "4"),
+            ("upstream_retries_count", "1"),
+            ("upstream_retry_pause_total_s", "8"),
+            ("truncated_replies_count", "1"),
+            ("truncated_length_count", "1"),
+            ("nudges_count", "1"),
+            ("agent_transcripts_count", "1"),
+            ("harness_infra_failures_count", "2"),
+            ("instances_with_harness_infra_failures", "1"),
+            ("limit_model_retries", "3"),
+            ("limit_model_connection_retries", "10"),
+        ):
+            self.assertEqual(values[metric], value, metric)
+        self.assertEqual(
+            self.instance("r__r-1", "harness_infra_failures_count"), ["2"]
+        )
+        self.assertEqual(
+            self.instance("r__r-1", "model_retries_count", scope="attempt"), ["1"]
+        )
+        self.assertEqual(
+            self.instance("r__r-1", "upstream_retry_pause_s", scope="attempt"),
+            ["8"],
+        )
+
+    def test_without_transcripts_or_counters_nothing_is_claimed(self):
+        Fixture(self.root).export(self.out)
+        values = self.run_values()
+        self.assertNotIn("model_retries_count", values)
+        self.assertNotIn("harness_infra_failures_count", values)
+        self.assertNotIn("limit_model_retries", values)
+        self.assertNotIn("instances_context_overflow_suspected", values)
+
+    def test_differing_limits_are_reported_as_mixed(self):
+        fixture = self.fixture()
+        attempt(
+            fixture.archive,
+            "r__r-2",
+            fixture.start + 80,
+            120,
+            report={"limits": {"model_retries": 5}},
+        )
+        fixture.export(self.out)
+        self.assertEqual(self.run_values()["limit_model_retries"], "mixed")
+
+    def features(self, name, rows):
+        path = self.root / name
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return path
+
+    def test_recorder_features_of_the_latest_attempt_are_counted(self):
+        row = {
+            "instance_id": "r__r-1",
+            "attempt": "attempt-001",
+            "context_overflow": "suspected",
+            "max_identical_calls": 4,
+            "client_disconnects": 1,
+            "prompt_sent": False,
+            "tool_errors": {"not_found": 2, "denied": 1},
+            "command_failures": 5,
+            "files_in_patch": ["secret/path.py"],
+        }
+        quiet = {
+            "instance_id": "r__r-2",
+            "attempt": "attempt-001",
+            "context_overflow": "no",
+            "max_identical_calls": 1,
+            "client_disconnects": 0,
+            "prompt_sent": True,
+            "tool_errors": {},
+            "command_failures": 0,
+        }
+        Fixture(self.root, ids=["r__r-1", "r__r-2"]).export(
+            self.out, features=self.features("features.jsonl", [row, quiet])
+        )
+        values = self.run_values()
+        for metric, value in (
+            ("instances_context_overflow_suspected", "1"),
+            ("instances_repeating_calls", "1"),
+            ("instances_model_disconnects", "1"),
+            ("instances_prompt_not_sent", "1"),
+            ("instances_with_features", "2"),
+            ("tool_errors_count", "3"),
+            ("command_failures_count", "5"),
+        ):
+            self.assertEqual(values[metric], value, metric)
+        self.assertNotIn("secret", (self.out / "kpi-v1.csv").read_text())
+
+    def test_features_of_an_older_attempt_or_another_run_are_not_used(self):
+        rows = [
+            {"instance_id": "r__r-1", "attempt": "attempt-007"},
+            {"instance_id": "z__z-1", "attempt": "attempt-001"},
+        ]
+        Fixture(self.root, ids=["r__r-1"]).export(
+            self.out, features=self.features("features.jsonl", rows)
+        )
+        values = self.run_values()
+        self.assertEqual(values["instances_with_features"], "0")
+        self.assertEqual(values["instances_stale_features"], "1")
+        self.assertNotIn("instances_context_overflow_suspected", values)
+
+
 class Durations(Base):
     def test_final_and_total_over_attempts_and_whole_bench_time(self):
         fixture = Fixture(self.root, ids=["r__r-1"], wall=60)

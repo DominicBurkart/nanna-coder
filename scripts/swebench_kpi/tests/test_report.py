@@ -105,6 +105,13 @@ class Classification(Base):
         markdown = self.render()
         self.assertIn("| infra failed | agent-reported infra |", markdown)
 
+    def test_flagged_scorings_rescoring_and_retries_are_shown(self):
+        self.run_()
+        markdown = self.render()
+        self.assertIn("| scorer infra | scorer ambiguous | rescored |", markdown)
+        self.assertIn("##### Agent behaviour", markdown)
+        self.assertIn("| model retries | retry wait h |", markdown)
+
     def test_gaps_in_the_measurement_are_shown(self):
         self.run_()
         markdown = self.render()

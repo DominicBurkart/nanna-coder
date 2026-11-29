@@ -144,6 +144,8 @@ def run_export(args):
             "allow_unmeasured",
             "allow_unlinked_scores",
             "allow_removal",
+            "accept_ambiguous",
+            "features",
         )
     }
     inputs = export.Inputs(
@@ -216,9 +218,19 @@ def parser():
     sub.add_argument("--manifests-dir", default=export.MANIFESTS)
     for name in ("--state-dir", "--scorer-dir", "--audit", "--pull-times"):
         sub.add_argument(name, action="append", default=[])
-    for name in ("--scorer-version", "--scorer-model", "--device-label"):
+    for name in (
+        "--scorer-version",
+        "--scorer-model",
+        "--device-label",
+        "--features",
+    ):
         sub.add_argument(name)
-    for name in ("--allow-unmeasured", "--allow-unlinked-scores", "--allow-removal"):
+    for name in (
+        "--allow-unmeasured",
+        "--allow-unlinked-scores",
+        "--allow-removal",
+        "--accept-ambiguous",
+    ):
         sub.add_argument(name, action="store_true")
     about = "draw the charts and the Markdown section from the dataset"
     sub = commands.add_parser("report", help=about, description=about)

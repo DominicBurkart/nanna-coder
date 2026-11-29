@@ -26,6 +26,7 @@ class Attempt:
     in_flight: list
     agent_log: dict
     recorder_infrastructure_failure: bool | None
+    upstream_retries: tuple | None
 
 
 def load_json(path):
@@ -70,6 +71,9 @@ def load_attempt(path, instance, number):
         for e in events
         if e.get("event") == "request"
     ]
+    pauses = [
+        e.get("pause_s") or 0 for e in events if e.get("event") == "upstream_retry"
+    ]
     report = read_bytes(path / "agent_report.json")
     own = read_bytes(path / "agent_transcript.jsonl")
     return Attempt(
@@ -86,6 +90,7 @@ def load_attempt(path, instance, number):
         in_flight,
         agent_report.read_transcript(own) if own else {},
         (finish or {}).get("infrastructure_failure"),
+        (len(pauses), sum(pauses)) if events else None,
     )
 
 

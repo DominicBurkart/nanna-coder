@@ -394,9 +394,16 @@ def scorer_run(
     model="nanna",
     patches=None,
     seconds=20,
+    infra=(),
+    ambiguous=(),
+    hour=11,
 ):
     run = Path(root) / run_id
-    everything = [*resolved, *unresolved, *empty, *error]
+    everything = list(
+        dict.fromkeys(
+            [*resolved, *unresolved, *empty, *error, *infra, *ambiguous]
+        )
+    )
     write(
         run / f"{model}.{run_id}.json",
         json.dumps(
@@ -408,23 +415,37 @@ def scorer_run(
                 "unresolved_ids": list(unresolved),
                 "empty_patch_ids": list(empty),
                 "error_ids": list(error),
+                "infra_failure_ids": list(infra),
+                "ambiguous_failure_ids": list(ambiguous),
             }
         ),
     )
     for instance in everything:
-        logs = run / "logs" / "run_evaluation" / run_id / model / instance
+        logs = (
+            run
+            / "logs"
+            / "run_evaluation"
+            / run_id
+            / model.replace("/", "__")
+            / instance
+        )
         text = (patches or {}).get(instance, "diff --git a/x b/x\n")
         write(logs / "patch.diff", text)
         write(
             logs / "run_instance.log",
-            "2026-11-28 11:00:00,000 - INFO - start\nTraceback line\n"
-            f"2026-11-28 11:00:{seconds:02d},500 - INFO - removed\n",
+            f"2026-11-28 {hour}:00:00,000 - INFO - start\nTraceback line\n"
+            f"2026-11-28 {hour}:00:{seconds:02d},500 - INFO - removed\n",
         )
     return run
 
 
 def harness_state(
-    state_dir, instance, status="completed_diff", reason="agent_finished", patch="d\n"
+    state_dir,
+    instance,
+    status="completed_diff",
+    reason="agent_finished",
+    patch="d\n",
+    **counters,
 ):
     state_dir = Path(state_dir)
     write(
@@ -437,6 +458,7 @@ def harness_state(
                 "terminal_reason": reason,
                 "diff_path": str(state_dir / "predictions" / f"{instance}.diff"),
                 "agent_metrics": {"wall_secs": 3},
+                **counters,
             }
         ),
     )
