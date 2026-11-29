@@ -11,8 +11,8 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: u32 = 200;
-const MAX_LISTING_CHARS: usize = 5_000;
-const ENTRY_OVERHEAD_CHARS: usize = 6;
+const MAX_LISTING_CHARS: usize = 4_700;
+const ENTRY_OVERHEAD_CHARS: usize = "kind=file name=\n".len();
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -233,10 +233,28 @@ mod tests {
 
         let shown = names(&result);
         let chars: usize = shown.iter().map(|(name, _)| name.chars().count()).sum();
-        assert!(chars <= 5_000 - shown.len() * 6, "{chars}");
+        assert!(chars <= 5_000 - shown.len() * 16, "{chars}");
         assert!(!shown.is_empty());
         assert_eq!(result["data"]["total"], 150);
         assert_eq!(result["data"]["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn the_text_the_model_reads_stays_under_the_character_cap() {
+        for width in [1, 19, 120] {
+            let dir = TempDir::new().unwrap();
+            for index in 0..220 {
+                put(&dir, &format!("{index:03}{}", "n".repeat(width)), "");
+            }
+
+            let result = run(&tool(&dir, None), json!({})).await;
+
+            let outcome: crate::tool_contract::ToolOutcome =
+                serde_json::from_value(result).unwrap();
+            let shown = crate::agent::render::render_for_model(&outcome);
+            assert!(shown.chars().count() <= 5_000, "{width}: {}", shown.len());
+            assert!(shown.contains("truncated: true"));
+        }
     }
 
     #[tokio::test]
