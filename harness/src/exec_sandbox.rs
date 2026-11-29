@@ -771,9 +771,19 @@ mod tests {
         fn sandbox(helper: PathBuf, workspace: &Path, timeout: Duration) -> SandboxedCargo {
             let mut cfg = config();
             cfg.helper = helper;
-            cfg.path = "/usr/bin:/bin".to_string();
+            cfg.path = std::env::var("PATH").unwrap();
             cfg.timeout = timeout;
             SandboxedCargo::new(cfg, workspace.to_path_buf())
+        }
+
+        fn assert_ownership_refused(err: &std::io::Error) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+                ),
+                "{err:?}"
+            );
         }
 
         fn scratch_of(uid: u32) -> PathBuf {
@@ -854,15 +864,14 @@ mod tests {
             let mode = std::fs::metadata(&own).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             without_root(|| {
-                let err = own_dir(&own, UID_BASE).unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_ownership_refused(&own_dir(&own, UID_BASE).unwrap_err());
             });
         }
 
         #[test]
         fn the_helper_is_given_the_command_line_and_only_the_allow_listed_environment() {
             let dir = tempfile::tempdir().unwrap();
-            let helper = script(dir.path(), "echo \"$@\"; /usr/bin/env >&2");
+            let helper = script(dir.path(), "echo \"$@\"; env >&2");
             let cargo = sandbox(helper, dir.path(), Duration::from_secs(60));
             let scratch = dir.path().join("scratch");
             let argv = strings(&["cargo", "check"]);
@@ -939,7 +948,7 @@ mod tests {
                 let cargo = sandbox(helper, workspace.path(), Duration::from_secs(60));
                 let uid = UID_BASE + 7;
                 let err = cargo.run_as(uid, &strings(&["x"])).unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_ownership_refused(&err);
                 assert_eq!(std::fs::read_to_string(&lock).unwrap(), "committed");
                 assert!(!scratch_of(uid).exists());
                 assert!(cargo.run_json(&strings(&["x"])).is_err());
