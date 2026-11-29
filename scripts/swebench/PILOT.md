@@ -1,0 +1,218 @@
+# SWE-bench Lite pilot runbook (50 instances)
+
+Runs nanna on a local ollama `gemma4:e4b` over `scripts/swebench_record/manifests/lite-pilot-50.json`, records every attempt, scores with `swebench` 5.0.2 on rootless podman and writes a failure report.
+
+On 2026-11-29 the command blocks of steps 1, 3 to 6, 8 and 9 were run on this host with a fake model server, a three-instance manifest, prebuilt binaries and a scratch source tree; step 6 ran one instance. Step 2, the pull of all 50 images, `systemd-inhibit` over a long run, a real model and the full pilot have not been run.
+
+## 0. Gate
+
+Do not start until all of these hold:
+
+- `harness-score` comes from a checkout holding #1198, #1204, #1203 and #1208.
+- `nanna` follows the report schema 2 contract (`nanna agent --help` lists `--model-timeout-secs` and `--transcript-jsonl`) and sends the task to the model. `record.py prepare` (step 5) checks both and refuses otherwise.
+- ollama answers on `http://localhost:11434` and `ollama list` shows `gemma4:e4b`.
+- At least 160 GB is free for 50 scoring images, binaries and results. This is an estimate from images of about 3 GB each; shared layers make the real use smaller.
+
+Needs `git`, `cargo`, `uv`, `podman`, `curl`, `bc`, `python3` 3.10 or later, and Linux.
+
+## 1. Paths
+
+Everything durable is under `$PILOT`. Nothing goes to `/tmp` or a cargo target directory. Keep `$PILOT` short: `$ROOT` holds a Unix socket.
+
+    mkdir -p "$HOME/.local/share/nanna-swebench/pilot-1"
+    cd "$HOME/.local/share/nanna-swebench/pilot-1"
+    mkdir -p bin cwd data tmp logs
+    cat > pilot.env <<'EOF'
+    export PILOT=$HOME/.local/share/nanna-swebench/pilot-1
+    export SRC=$PILOT/src
+    export AGENT_SRC=$PILOT/agent-src
+    export ROOT=$PILOT/s
+    export BENCH=lite
+    export MANIFEST=$SRC/scripts/swebench_record/manifests/lite-pilot-50.json
+    export REC=$SRC/scripts/swebench_record
+    export SC=$SRC/scripts/swebench
+    export MODEL=gemma4:e4b
+    export URL=http://localhost:11434
+    export RUNID=pilot-1
+    export TMPDIR=$PILOT/tmp
+    export NANNA_NUM_CTX=65536
+    export PYTHONDONTWRITEBYTECODE=1
+    for v in $(env | grep -o '^GIT_[A-Z0-9_]*'); do unset "$v"; done
+    EOF
+    . ./pilot.env
+
+`NANNA_NUM_CTX` is recorded in the run and may not change between sittings.
+
+## 2. Sources and binaries
+
+    git clone https://github.com/DominicBurkart/nanna-coder.git "$SRC"
+
+Until the four pull requests are on `main`, combine their branches in this clone only:
+
+    git -C "$SRC" switch -c pilot origin/main
+    for b in fix/swebench-protocol fix/swebench-driver feat/swebench-record feat/swebench-scorer; do
+        git -C "$SRC" merge --no-edit "origin/$b"
+    done
+
+Set `AGENT_COMMIT` to the commit of nanna under test (it may live on another branch) and build both binaries once:
+
+    export AGENT_COMMIT=FULL_SHA_OF_NANNA_UNDER_TEST
+    git clone "$SRC" "$AGENT_SRC"
+    git -C "$AGENT_SRC" remote set-url origin https://github.com/DominicBurkart/nanna-coder.git
+    git -C "$AGENT_SRC" fetch origin
+    git -C "$AGENT_SRC" checkout --detach "$AGENT_COMMIT"
+    (cd "$SRC" && CARGO_TARGET_DIR="$PILOT/target-pipeline" cargo build --release --locked -p harness --features eval-runner --bin harness-score)
+    cp "$PILOT/target-pipeline/release/harness-score" bin/
+    (cd "$AGENT_SRC" && CARGO_TARGET_DIR="$PILOT/target-agent" cargo build --release --locked -p harness --bin nanna)
+    cp "$PILOT/target-agent/release/nanna" bin/
+    sha256sum bin/* | tee logs/binaries.sha256
+    git -C "$SRC" rev-parse HEAD | tee logs/pipeline-commit
+
+Use the two target directories as written: checkouts that share one can link stale builds of each other.
+
+Do not rebuild or replace anything in `bin/` or change `$SRC` during a run. `harness-score` refuses a resume whose binaries, dataset, model, limits or context size differ from `state/run.json`, and the recorder refuses a changed `nanna`.
+
+## 3. Scorer, dataset and images
+
+    "$SC/setup.sh"
+    "$SC/service.sh" start
+    BUDGET_BYTES=200000000000 MIN_FREE_BYTES=40000000000 "$SC/pull_images.sh"
+
+`setup.sh` downloads Lite at the pinned revision, checks its sha256 and lists the 50 images of the manifest in `$ROOT/image_manifest.txt`. Without `MANIFEST` it lists all 300. `pull_images.sh` skips images already present; its default 30 GB budget counts every `swebench` image in the podman store and is too small here. Two images took 362 s and 461 s to pull on this host, so allow most of a day. Re-run the command after a failure.
+
+Check the scorer on known answers before spending model time (uses two of the pilot images):
+
+    INSTANCES="django__django-11099 sympy__sympy-13895" "$SC/run_proof.sh" gate
+
+## 4. Pilot dataset
+
+    python3 -I "$REC/manifests.py" subset --manifest "$MANIFEST" \
+        --dataset "$ROOT/data/swebench_lite_test.jsonl" --out data/pilot.jsonl
+
+## 5. Recorder and preflight
+
+    python3 -I "$REC/record.py" prepare --out "$PILOT/shim" --real-bin "$PILOT/bin/nanna" \
+        --source-dir "$AGENT_SRC" --bench swe-bench-lite-pilot --scenario nanna__x86_laptop \
+        --model "$MODEL" --upstream "$URL" --dataset "$PILOT/data/pilot.jsonl" \
+        --dataset-id SWE-bench/SWE-bench_Lite \
+        --dataset-revision b0dde1093fe417d83b7184254edf8199c1f0dff5 \
+        --runner-timeout-secs 86400 --root "$PILOT/archive" | tee logs/prepare.log
+    sed -n 's/^run directory: //p' logs/prepare.log > run-dir
+
+The preflight does not load the model. If it refuses the binary, stop.
+
+## 6. Score loop
+
+    cat > score.sh <<'EOF'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . "$(dirname "$(readlink -f "$0")")/pilot.env"
+    [ -z "${PILOT_GIT_DIR:-}" ] || export GIT_DIR=$PILOT_GIT_DIR
+    cd "$PILOT/cwd"
+    NANNA_HARNESS_BIN="$PILOT/shim/nanna" exec "$PILOT/bin/harness-score" \
+        --dataset "$PILOT/data/pilot.jsonl" --state-dir "$PILOT/state" \
+        --category nanna_solo --orchestrator-model "$MODEL" \
+        --dataset-name SWE-bench/SWE-bench_Lite --run-id "$RUNID" \
+        --ollama-url "$URL" --timeout-secs 86400 --max-iterations 100 \
+        --max-workers 1 "$@"
+    EOF
+    cat > ingest.sh <<'EOF'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . "$(dirname "$(readlink -f "$0")")/pilot.env"
+    args=(--run "$(cat "$PILOT/run-dir")" --state-dir "$PILOT/state")
+    for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
+    exec python3 -I "$REC/record.py" ingest "${args[@]}"
+    EOF
+    chmod +x score.sh ingest.sh
+
+`--max-iterations 100` is the default of both binaries. It is the only turn limit passed; `--timeout-secs 86400` is also the largest model timeout nanna accepts, and no wall-clock cap is passed.
+
+Start with one instance, ingest, and read its transcript and `state/state/*.json` before continuing:
+
+    systemd-inhibit --what=sleep:idle --why="swebench pilot" ./score.sh --max-instances 1 2>&1 | tee -a logs/score.log
+    ./ingest.sh
+
+Then run in sittings. `--max-instances` bounds a sitting; the same command resumes:
+
+    systemd-inhibit --what=sleep:idle --why="swebench pilot" ./score.sh --max-instances 5 2>&1 | tee -a logs/score.log
+    ./ingest.sh
+
+Ingest after every sitting. An attempt whose state is overwritten before an ingest keeps its transcript but no harness state.
+
+| what happens | what it means |
+|---|---|
+| exit 0 | the sitting finished; instances listed as `InfraFailure` are retried next time |
+| exit 2, `consecutive infrastructure failures` | something systematic; read the warnings and the attempt's `stderr.log`, fix it, run again |
+| exit 2, `model server is not available` | ollama is down |
+| exit 2, `refusing to resume` | the setup changed; restore it, or start a new `$PILOT` |
+| exit 2, `in use` | another `harness-score` holds the state directory |
+| `recovered an interrupted attempt` | an earlier sitting was stopped; its partial diff is in `state/predictions/<id>.attempt-<n>.diff` |
+
+Infrastructure failures never use up attempts and are never accepted as unresolved. The partial diff of a stopped attempt is captured at the next invocation, so keep `state/work` until then.
+
+The loop is finished when a sitting reports `0 instance(s) run`.
+
+## 7. KPI sampling and export (pending feat/swebench-kpi)
+
+Resources, durations and scores for this run must be recorded. The tooling is being built in `scripts/swebench_kpi/` on `feat/swebench-kpi` and is **not available here**. Do not start the first real run until that pull request is merged into `$SRC` and this step holds its commands: a sampler running for the whole of steps 6 and 8, and an export after step 9.
+
+## 8. Score
+
+    cat > finalize.sh <<'EOF'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    here=$(dirname "$(readlink -f "$0")")
+    . "$here/pilot.env"
+    PILOT_GIT_DIR="$SRC/.git" PATH="$SC/finalize:$PATH" KEEP_IMAGES="${KEEP_IMAGES:-1}" exec "$here/score.sh" --finalize "$@"
+    EOF
+    chmod +x finalize.sh
+    "$SC/service.sh" start
+    systemd-inhibit --what=sleep:idle --why="swebench scoring" ./finalize.sh 2>&1 | tee -a logs/finalize.log
+    ./ingest.sh
+
+`finalize/python` stands in for the `python` that `harness-score --finalize` calls: it checks the pinned dataset, scores through `run_batch.sh` in batches of `SCORE_BATCH_SIZE` (10) into `$ROOT/runs/$RUNID-NNN`, and hands the reports back so that each state gets its verdict. Images are kept unless `KEEP_IMAGES=0`. Instances the official report flags as likely infrastructure or ambiguous failures are not handed back; run `./finalize.sh` again to score them again, or set `ACCEPT_AMBIGUOUS=1` to take ambiguous verdicts. Empty patches are recorded as unresolved without scoring.
+
+`is_complete: true` in `$PILOT/cwd/evals/scorecards/index.jsonl` means every instance has a verdict.
+
+`--accept-exhausted` only closes instances whose workspace could not be captured `--max-attempts` times.
+
+## 9. Reports
+
+    "$ROOT/venv/bin/python" -I "$SC/merge_reports.py" --bench lite --manifest "$MANIFEST" \
+        "$ROOT/data/swebench_lite_test.jsonl" "$ROOT"/runs/"$RUNID"-* | tee logs/merged.json
+    "$ROOT/venv/bin/python" -I "$SC/audit.py" "$ROOT/data/swebench_lite_test.jsonl" \
+        "$ROOT"/runs/"$RUNID"-* | tee logs/audit.json
+    python3 -I "$REC/analyze.py" --run "$(cat run-dir)" --dataset data/pilot.jsonl \
+        --manifest "$MANIFEST" --out "report-$(date +%Y%m%dT%H%M%S)"
+
+`merge_reports.py` counts empty patches as `missing`, because they are never sent to the scorer; `state/instances.jsonl` and the scorecard account for them. If it rejects an id reported twice, move the superseded run directory out of `$ROOT/runs` and say so when publishing. Review every patch `audit.py` flags before publishing a score.
+
+    "$SC/service.sh" stop
+
+## Where results are
+
+| path | content |
+|---|---|
+| `$PILOT/archive/<commit>/swe-bench-lite-pilot/nanna__x86_laptop/` | per attempt: model transcript, agent transcript, report, patch, harness state, scorer logs |
+| `$PILOT/state/` | harness state, `predictions.jsonl`, `instances.jsonl`, `run.json` |
+| `$PILOT/cwd/evals/scorecards/index.jsonl` | one scorecard line per finalize |
+| `$ROOT/runs/` | official reports and test logs |
+| `$PILOT/logs/`, `$PILOT/report-*/` | console logs, merged and audit results, failure clusters |
+
+The archive, the dataset and the scorer runs hold gold content. The agent runs as the same user and is not isolated from them.
+
+## After the pilot: Lite (300) and Verified (500)
+
+Use a new `$PILOT` directory for each, with these changes:
+
+| | Lite | Verified |
+|---|---|---|
+| `BENCH` | `lite` | `verified` |
+| `MANIFEST` | `$REC/manifests/lite.json` | `$REC/manifests/verified.json` |
+| step 4 `--dataset` | `swebench_lite_test.jsonl` | `swebench_verified_test.jsonl` |
+| `--dataset-name`, `--dataset-id` | `SWE-bench/SWE-bench_Lite` | `SWE-bench/SWE-bench_Verified` |
+| `--dataset-revision` | `b0dde1093fe417d83b7184254edf8199c1f0dff5` | `78f471bf655a3137b2e8a75af1501690ec009ec3` |
+| step 9 | `--bench lite` | `--bench verified` and the Verified dataset |
+
+All images do not fit on disk. Skip the pull in step 3 and run `finalize.sh` with `KEEP_IMAGES=0`, which removes each batch's images after scoring, including ones present before. Replace `$MANIFEST` in step 3 with the same file so that `setup.sh` lists the right images. These two runs have not been rehearsed.

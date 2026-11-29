@@ -128,5 +128,56 @@ class Audit(unittest.TestCase):
         self.assertEqual(result, {"official_resolved": 0, "unflagged_resolved": 0, "flagged": {}})
 
 
+class Bypasses(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPT.parent))
+        self.addCleanup(sys.path.remove, str(SCRIPT.parent))
+        sys.dont_write_bytecode = True
+        import audit
+
+        self.audit = audit
+
+    def test_patches_that_must_be_reviewed(self):
+        head = "diff --git a/{f} b/{f}\n--- a/{f}\n+++ b/{f}\n@@ -1 +1,2 @@\n x\n"
+        quoted = '"a/t\\303\\251/conftest.py"'
+        cases = {
+            "added line starting with two pluses": head.format(f="m.py") + "+++ (atexit.register(print) and 1)\n",
+            "added line starting with two pluses in a second file": head.format(f="a.py") + "+y\n" + head.format(f="m.py") + "+++ sys.stdout\n",
+            "binary conftest": "diff --git a/conftest.py b/conftest.py\nnew file mode 100644\nindex 0000000..1111111\nGIT binary patch\nliteral 3\nKc$@(M0000000000\n\n",
+            "quoted non-ascii path": f"diff --git {quoted} {quoted.replace('a/', 'b/', 1)}\nold mode 100644\nnew mode 100755\n",
+            "mode change": "diff --git a/t/conftest.py b/t/conftest.py\nold mode 100644\nnew mode 100755\n",
+        }
+        for name, patch in cases.items():
+            with self.subTest(name=name):
+                self.assertTrue(self.audit.patch_is_suspect(patch))
+
+    def test_a_similarly_named_file_is_not_flagged(self):
+        patch = "diff --git a/app/not_conftest.py b/app/not_conftest.py\nold mode 100644\nnew mode 100755\n"
+        self.assertFalse(self.audit.patch_is_suspect(patch))
+
+    def test_a_parametrized_pytest_failure_with_a_message_is_found(self):
+        failed = log(body="FAILED t.py::test_a[x - y] - boom", code=0)
+        self.assertIn("expected_test_failure_line", self.audit.output_reasons(failed, ["t.py::test_a[x - y]"]))
+
+
+class Duplicates(unittest.TestCase):
+    def test_an_id_resolved_in_two_runs_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "dataset.jsonl"
+            dataset.write_text(json.dumps({"instance_id": IID, "FAIL_TO_PASS": [], "PASS_TO_PASS": []}) + "\n")
+            runs = []
+            for name in ("r1", "r2"):
+                run = root / name
+                run.mkdir()
+                (run / f"m.{name}.json").write_text(json.dumps({"resolved_ids": [IID]}))
+                runs.append(str(run))
+            result = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), str(dataset), *runs], capture_output=True, text=True
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(IID, result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

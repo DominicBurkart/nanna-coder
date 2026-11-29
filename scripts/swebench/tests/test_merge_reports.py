@@ -22,11 +22,13 @@ class MergeReports(unittest.TestCase):
         path.write_text("".join(json.dumps({"instance_id": i}) + "\n" for i in ids))
         return path
 
-    def run_dir(self, name, model="m", schema=2, **outcomes):
+    def run_dir(self, name, model="m", schema=2, infra=(), ambiguous=(), **outcomes):
         run = self.root / name
         run.mkdir()
         report = {key: outcomes.get(key.removesuffix("_ids"), []) for key in CATEGORIES}
         report["schema_version"] = schema
+        report["infra_failure_ids"] = list(infra)
+        report["ambiguous_failure_ids"] = list(ambiguous)
         (run / f"{model}.{name}.json").write_text(json.dumps(report))
         return run
 
@@ -56,7 +58,7 @@ class MergeReports(unittest.TestCase):
         merged = json.loads(result.stdout)
         self.assertEqual(
             merged["counts"],
-            {"total": 500, "resolved": 2, "unresolved": 1, "empty_patch": 1, "error": 1, "missing": 495},
+            {"total": 500, "resolved": 2, "unresolved": 1, "empty_patch": 1, "error": 1, "infra_failure": 0, "ambiguous_failure": 0, "missing": 495},
         )
         self.assertEqual(merged["resolved_ids"], sorted(IDS[:2]))
         self.assertEqual(merged["missing_ids"], sorted(IDS[5:]))
@@ -124,7 +126,7 @@ class MergeReports(unittest.TestCase):
         merged = json.loads(result.stdout)
         self.assertEqual(
             merged["counts"],
-            {"total": 3, "resolved": 1, "unresolved": 0, "empty_patch": 1, "error": 0, "missing": 1},
+            {"total": 3, "resolved": 1, "unresolved": 0, "empty_patch": 1, "error": 0, "infra_failure": 0, "ambiguous_failure": 0, "missing": 1},
         )
         self.assertEqual(merged["missing_ids"], pilot[2:])
 
@@ -145,6 +147,33 @@ class MergeReports(unittest.TestCase):
     def test_rejects_a_manifest_with_repeated_ids(self):
         a = self.run_dir("a", resolved=IDS[:1])
         self.assertRejected(self.merge(a, options=("--manifest", self.manifest(IDS[:1] * 2))), "unique")
+
+    def test_flagged_failures_are_reported_apart_and_listed_for_rescoring(self):
+        a = self.run_dir("a", unresolved=IDS[:2], error=IDS[2:3], infra=[IDS[0], IDS[2]], ambiguous=IDS[1:2])
+        merged = json.loads(self.merge(a).stdout)
+        counts = merged["counts"]
+        self.assertEqual((counts["unresolved"], counts["error"]), (0, 0))
+        self.assertEqual((counts["infra_failure"], counts["ambiguous_failure"]), (2, 1))
+        self.assertEqual(merged["infra_failure_ids"], sorted([IDS[0], IDS[2]]))
+        self.assertEqual(merged["ambiguous_failure_ids"], IDS[1:2])
+        self.assertEqual(merged["rescore_ids"], sorted(IDS[:3]))
+
+    def test_a_clean_rescore_replaces_a_flagged_outcome(self):
+        a = self.run_dir("a", unresolved=IDS[:1], infra=IDS[:1])
+        b = self.run_dir("b", unresolved=IDS[:1], infra=IDS[:1])
+        c = self.run_dir("c", resolved=IDS[:1])
+        result = self.merge(a, b, c)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merged = json.loads(result.stdout)
+        self.assertEqual(merged["resolved_ids"], IDS[:1])
+        self.assertEqual((merged["counts"]["infra_failure"], merged["rescore_ids"]), (0, []))
+        self.assertEqual(merged["counts"]["missing"], 499)
+
+    def test_repeatedly_flagged_ids_are_counted_once(self):
+        a = self.run_dir("a", unresolved=IDS[:1], ambiguous=IDS[:1])
+        b = self.run_dir("b", error=IDS[:1], infra=IDS[:1])
+        counts = json.loads(self.merge(a, b).stdout)["counts"]
+        self.assertEqual((counts["infra_failure"], counts["ambiguous_failure"], counts["missing"]), (1, 0, 499))
 
     def test_rejects_no_runs(self):
         self.assertRejected(self.merge(), "usage")

@@ -43,15 +43,29 @@ def output_reasons(text, expected):
     for name in expected:
         failures |= {f"{name} ... FAIL", f"{name} ... ERROR", f"FAIL: {name}", f"ERROR: {name}"}
         failures |= {f"FAILED {name}", f"ERROR {name}"}
-    if any(line.strip().split(" - ")[0] in failures or line.strip() in failures for line in lines):
+    messaged = tuple(f"{failure} - " for failure in failures)
+    if any(line.strip() in failures or line.strip().startswith(messaged) for line in lines):
         reasons.append("expected_test_failure_line")
     return reasons
 
 
+def names_a_suspect_file(header):
+    return any(
+        re.search(rf'(^|[ /"]){re.escape(name)}("|\s|$)', header) for name in SUSPECT_FILES
+    )
+
+
 def patch_is_suspect(patch):
+    in_hunk = False
     for line in patch.split("\n"):
-        if line.startswith(("--- ", "+++ ")):
-            if Path(line[4:].strip()).name in SUSPECT_FILES:
+        if line.startswith("diff --git "):
+            in_hunk = False
+            if names_a_suspect_file(line[len("diff --git ") :]):
+                return True
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk and line.startswith(("--- ", "+++ ", "rename to ", "copy to ")):
+            if names_a_suspect_file(line):
                 return True
         elif line.startswith("+") and SUSPECT_LINE.search(line):
             return True
@@ -61,12 +75,16 @@ def patch_is_suspect(patch):
 def audit(dataset, runs):
     rows = {r["instance_id"]: r for r in map(json.loads, dataset.read_text().splitlines())}
     resolved, flagged = 0, {}
+    counted = {}
     for run in runs:
         reports = sorted(run.glob(f"*.{run.name}.json"))
         if len(reports) != 1:
             raise SystemExit(f"expected one report in {run}, found {len(reports)}")
         model = reports[0].name.removesuffix(f".{run.name}.json")
         for iid in json.loads(reports[0].read_text())["resolved_ids"]:
+            if iid in counted:
+                raise SystemExit(f"{iid} is resolved in both {counted[iid]} and {run}")
+            counted[iid] = run
             resolved += 1
             logs = run / "logs" / "run_evaluation" / run.name / model / iid
             output, patch = logs / "test_output.txt", logs / "patch.diff"

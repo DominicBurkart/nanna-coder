@@ -2,6 +2,8 @@
 
 Scores a predictions file against SWE-bench Verified (500 instances, the default) or Lite (300, `BENCH=lite`) with the official `swebench` harness on rootless podman. nanna is not involved: the input is a JSONL file of `instance_id`, `model_name_or_path`, `model_patch`.
 
+The exact commands of the 50-instance pilot are in [PILOT.md](PILOT.md).
+
 ## Read this before publishing a score
 
 **swebench 5.0.2 does not reject spoofed results.** A patch that fixes nothing can be graded `resolved`. Measured on 2026-11-28 on `django__django-15127` (`make_spoof.py`, `run_spoofs.sh`):
@@ -84,6 +86,8 @@ The report is `$RUNS/RUN_ID/<model>.RUN_ID.json`. The harness can exit 0 when in
 
 - `run_batch.sh` pulls a batch, scores the instances that have predictions, then removes **every image named in the batch file**, including ones that were present before. `KEEP_IMAGES=1` skips removal. A batch with no predicted instance does nothing and exits 0, and creates no run directory, so the glob above stays valid.
 - A failed pull or evaluation stops that batch and leaves its images in place. The loop above carries on; check every batch's exit status.
+- Ids the official report lists in `infra_failure_ids` or `ambiguous_failure_ids` are counted apart as `infra_failure` and `ambiguous_failure` and listed in `rescore_ids`; a later clean outcome replaces them.
+- `audit.py` refuses an id resolved in two runs.
 - `merge_reports.py` requires the full dataset of its `--bench` (500 ids by default, 300 for `lite`) unless `--manifest` names the expected ids, exactly one schema-2 report per run directory, and one model name. It exits non-zero if any id appears twice, and prints the counts of all four outcomes plus `missing` out of the expected total.
 - To rerun a batch, use a new run id and leave the old run directory out of the merge. Say so when publishing: choosing among reruns changes the score.
 
@@ -134,7 +138,7 @@ Against revision `c104f840cc67f8b6eec6f759ebc8b2693d585d4a`:
 - `PASS_TO_PASS` differs in two: `astropy__astropy-7606` has 240 tests instead of 241, `django__django-10097` has 1427 instead of 1432;
 - the new rows add `image`, `eval_script`, `eval_type`, `log_parser`; each `image` equals the name swebench 4.1.0 used.
 
-swebench 5.x cannot read the old rows. nanna's own `harness` code still names the `princeton-nlp` dataset by default; this directory does not change it.
+swebench 5.x cannot read the old rows.
 
 ## podman adaptations
 
@@ -149,7 +153,7 @@ The harness does not disable container networking, and neither does the shim.
 
     for t in tests/test_*.py; do python3 -I "$t"; done
 
-They cover the dataset pins, `env.sh`, `setup.sh`, `download_dataset.py`, `merge_reports.py`, `run_batch.sh` and `audit.py` with stubs and need no podman or network. They are not wired into CI.
+They cover the dataset pins, `env.sh`, `setup.sh`, `download_dataset.py`, `merge_reports.py`, `run_batch.sh`, `audit.py`, `service.sh` and the finalize adapter with stubs and need no podman or network. They are not wired into CI.
 
 ## Not verified
 
@@ -171,3 +175,4 @@ They cover the dataset pins, `env.sh`, `setup.sh`, `download_dataset.py`, `merge
 | `make_spoof.py`, `run_spoofs.sh` | spoof regression controls |
 | `hub_layers.py`, `estimate.py`, `make_batches.py`, `pull_images.sh`, `run_batch.sh` | planning and batch execution |
 | `merge_reports.py`, `audit.py` | combine and audit results |
+| `finalize/python`, `finalize_verify.py` | score what `harness-score --finalize` submits and hand the verdicts back |

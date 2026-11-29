@@ -12,7 +12,13 @@ case "${1:-}" in
     for _ in $(seq 50); do ping && { echo "started"; exit 0; }; sleep 0.2; done
     echo "service did not come up" >&2; exit 1 ;;
   stop)
-    if [ -f "$PIDFILE" ]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; rm -f "$PIDFILE" "$SOCK"; fi
+    if [ -f "$PIDFILE" ]; then
+      pid=$(cat "$PIDFILE")
+      if { tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null | grep -qF -- "system service --time=0 unix://$SOCK "; then
+        kill "$pid" 2>/dev/null || true
+      fi
+      rm -f "$PIDFILE" "$SOCK"
+    fi
     echo "stopped" ;;
   *) echo "usage: $0 start|stop" >&2; exit 2 ;;
 esac
