@@ -24,7 +24,8 @@ TOOL_ERRORS = (
     ("Production effects are held", "production_held"),
     ("Budget refused", "budget_refused"),
 )
-WRITE_TOOLS = {"write_file", "edit_file"}
+WRITE_TOOLS = {"write_file", "edit_file", "replace"}
+TYPED_ERROR = re.compile(r"error ([a-z]+(?:_[a-z]+)*): ")
 LOOP_THRESHOLD = 3
 CONTEXT_FRACTION = 0.95
 BYTES_PER_TOKEN = 4
@@ -60,6 +61,8 @@ def latest_state(directory):
 
 
 def error_code(content):
+    if typed := TYPED_ERROR.match(content):
+        return typed.group(1)
     if not content.startswith("Error: "):
         return None
     text = content.removeprefix("Error: ")
@@ -253,6 +256,40 @@ def patch_files(text):
     return sorted(set(re.findall(r"^diff --git a/.+? b/(.+)$", text, re.M)))
 
 
+def agent_events(attempt):
+    path = attempt / "agent_transcript.jsonl"
+    try:
+        lines = path.read_bytes().splitlines()
+    except OSError:
+        return None
+    events = []
+    for line in lines:
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("event"), str):
+            events.append(value)
+    return events
+
+
+def agent_features(attempt):
+    events = agent_events(attempt)
+    if events is None:
+        keys = ("agent_events", "model_retries", "truncated_replies", "run_ended")
+        return dict.fromkeys(keys)
+    kinds = collections.Counter(e["event"] for e in events)
+    truncated = collections.Counter(
+        str(e.get("reason")) for e in events if e["event"] == "truncated_reply"
+    )
+    return {
+        "agent_events": dict(sorted(kinds.items())),
+        "model_retries": kinds["model_retry"],
+        "truncated_replies": dict(sorted(truncated.items())),
+        "run_ended": kinds["run_end"] > 0,
+    }
+
+
 def summary_of(attempt):
     finish = load_json(attempt / "finish.json") or {}
     state = latest_state(attempt)
@@ -264,6 +301,7 @@ def summary_of(attempt):
         "infrastructure_failure": finish.get("infrastructure_failure"),
         "wall_s": finish.get("wall_s"),
         "unsubmitted_patch": latest(attempt, "unsubmitted", ".diff") is not None,
+        **agent_features(attempt),
     }
 
 
@@ -305,6 +343,7 @@ def instance_features(run, directory, gold):
         "identified": not instance.startswith(archive.UNIDENTIFIED),
         "attempts": len(attempts),
         "history": [summary_of(path) for path in attempts],
+        **agent_features(attempt),
         "attempt": attempt.name,
         "transcript": log.relative_to(run).as_posix() if log.is_file() else None,
         "terminal_reason": reason,
@@ -441,6 +480,9 @@ def render(found, run, missing):
     tally = collections.Counter(f["resolved"] for f in found)
     history = [a for f in found for a in f["history"]]
     broken = sum(a["infrastructure_failure"] is True for a in history)
+    events = collections.Counter()
+    for a in history:
+        events.update(a["agent_events"] or {})
     lines = [
         "# SWE-bench failure clusters",
         "",
@@ -450,6 +492,9 @@ def render(found, run, missing):
         f"- not scored: {tally[None]}",
         f"- never attempted: {len(missing)}",
         f"- attempts: {len(history)}, infrastructure failures: {broken}",
+        f"- model retries: {events['model_retry']}, "
+        f"truncated replies: {events['truncated_reply']}, "
+        f"nudges: {events['nudge']}",
         f"- unidentified attempts (not counted): {len(unidentified)}",
         f"- incomplete transcripts: {sum(f['transcript_incomplete'] for f in found)}",
         "- task prompt never sent to the model: "
