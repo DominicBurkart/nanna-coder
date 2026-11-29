@@ -121,6 +121,13 @@ def load(directory):
     return runs
 
 
+def bench_set(rows):
+    return next(
+        (r["value"] for r in rows if r["scope"] == "run" and r["metric"] == "bench_set"),
+        "",
+    )
+
+
 def series_path(directory, run_id, revision):
     return Path(directory) / "series" / f"{run_id}-r{revision}.csv"
 
@@ -157,8 +164,10 @@ def append(directory, run_id, meta, rows, series=(), allow_removal=False):
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = load(directory).get(run_id)
         if previous:
-            for name in IDENTITY:
-                if previous.meta[name] != meta[name]:
+            before = {**previous.meta, "bench_set": bench_set(previous.rows)}
+            now = {**meta, "bench_set": bench_set(cells)}
+            for name in (*IDENTITY, "bench_set", "run_date"):
+                if before[name] != now[name]:
                     raise ValueError(
                         f"{name} differs from the earlier export of this run id"
                     )

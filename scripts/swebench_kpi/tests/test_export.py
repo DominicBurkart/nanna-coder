@@ -611,6 +611,17 @@ class Dataset(Base):
         with self.assertRaisesRegex(ValueError, "model_digest"):
             fixture.export(self.out)
 
+    def test_a_run_id_cannot_be_reused_for_another_bench_set(self):
+        fixture = Fixture(self.root, bench="lite-pilot-3")
+        fixture.export(self.out)
+        with self.assertRaisesRegex(ValueError, "bench_set"):
+            fixture.export(self.out, manifest=fixture.manifests / "lite.json")
+
+    def test_a_run_id_cannot_be_reused_for_a_later_run(self):
+        Fixture(self.root / "first").export(self.out)
+        with self.assertRaisesRegex(ValueError, "run_date"):
+            Fixture(self.root / "second", day=3).export(self.out)
+
     def test_an_interrupted_append_is_ignored_and_does_not_block_the_next(self):
         import dataset
 
