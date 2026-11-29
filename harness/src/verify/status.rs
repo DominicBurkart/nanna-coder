@@ -135,6 +135,8 @@ fn diagnostics(
         conversation_snapshot: None,
         denials: Vec::new(),
         action_audit,
+        changes: None,
+        tools_unavailable: Vec::new(),
     }
 }
 
@@ -190,6 +192,8 @@ pub fn status_from_outcomes(
                 ..QaSummary::default()
             },
             budget,
+            changes: None,
+            tools_unavailable: Vec::new(),
         },
     }
 }

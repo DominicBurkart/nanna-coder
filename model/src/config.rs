@@ -1,11 +1,24 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+pub const DEFAULT_NUM_CTX: u32 = 16_384;
+pub const MIN_NUM_CTX: u32 = 2_048;
+pub const MAX_NUM_CTX: u32 = 131_072;
+pub const GEMMA4_E4B_MIN_NUM_CTX: u32 = 65_536;
+pub const MIN_MODEL_TIMEOUT_SECS: u64 = 10;
+pub const MAX_MODEL_TIMEOUT_SECS: u64 = 7_200;
+
+fn default_num_ctx() -> u32 {
+    DEFAULT_NUM_CTX
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OllamaConfig {
     pub base_url: String,
     pub timeout: Duration,
     pub default_context_length: u32,
+    #[serde(default = "default_num_ctx")]
+    pub num_ctx: u32,
     pub default_temperature: f32,
     pub default_max_tokens: Option<u32>,
 }
@@ -16,6 +29,7 @@ impl Default for OllamaConfig {
             base_url: "http://localhost:11434".to_string(),
             timeout: Duration::from_secs(300),
             default_context_length: 110_000,
+            num_ctx: DEFAULT_NUM_CTX,
             default_temperature: 0.7,
             default_max_tokens: None,
         }
@@ -23,6 +37,66 @@ impl Default for OllamaConfig {
 }
 
 impl OllamaConfig {
+    pub fn with_num_ctx(mut self, num_ctx: u32) -> Self {
+        self.num_ctx = num_ctx;
+        self
+    }
+
+    pub fn num_ctx_for(&self, model: &str) -> u32 {
+        let name = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .to_ascii_lowercase();
+        let is_gemma4_e4b = name
+            .strip_prefix("gemma4:e4b")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+        if is_gemma4_e4b {
+            self.num_ctx.max(GEMMA4_E4B_MIN_NUM_CTX)
+        } else {
+            self.num_ctx
+        }
+    }
+
+    pub fn num_ctx_from_env(value: Option<&str>) -> Result<Option<u32>, String> {
+        let Some(raw) = value else {
+            return Ok(None);
+        };
+        let parsed: u32 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("NANNA_NUM_CTX must be a whole number, got {raw:?}"))?;
+        if !(MIN_NUM_CTX..=MAX_NUM_CTX).contains(&parsed) {
+            return Err(format!(
+                "NANNA_NUM_CTX must be between {MIN_NUM_CTX} and {MAX_NUM_CTX}, got {parsed}"
+            ));
+        }
+        Ok(Some(parsed))
+    }
+
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut config = Self::default();
+        if let Some(num_ctx) = Self::num_ctx_from_env(get("NANNA_NUM_CTX").as_deref())? {
+            config = config.with_num_ctx(num_ctx);
+        }
+        if let Some(raw) = get("NANNA_MODEL_TIMEOUT_SECS") {
+            let secs: u64 = raw.trim().parse().map_err(|_| {
+                format!("NANNA_MODEL_TIMEOUT_SECS must be a whole number of seconds, got {raw:?}")
+            })?;
+            if !(MIN_MODEL_TIMEOUT_SECS..=MAX_MODEL_TIMEOUT_SECS).contains(&secs) {
+                return Err(format!(
+                    "NANNA_MODEL_TIMEOUT_SECS must be between {MIN_MODEL_TIMEOUT_SECS} and {MAX_MODEL_TIMEOUT_SECS}, got {secs}"
+                ));
+            }
+            config = config.with_timeout(Duration::from_secs(secs));
+        }
+        Ok(config)
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -63,6 +137,12 @@ impl OllamaConfig {
 
         if self.default_context_length == 0 {
             return Err("Context length must be greater than 0".to_string());
+        }
+
+        if !(MIN_NUM_CTX..=MAX_NUM_CTX).contains(&self.num_ctx) {
+            return Err(format!(
+                "num_ctx must be between {MIN_NUM_CTX} and {MAX_NUM_CTX}"
+            ));
         }
 
         if !(0.0..=2.0).contains(&self.default_temperature) {
@@ -172,6 +252,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn num_ctx_defaults_to_a_window_that_holds_a_real_task_and_is_validated() {
+        let config = OllamaConfig::default();
+        assert_eq!(config.num_ctx, 16_384);
+        assert_eq!(config.clone().with_num_ctx(8_192).num_ctx, 8_192);
+        assert!(config.clone().with_num_ctx(2_047).validate().is_err());
+        assert!(config.clone().with_num_ctx(131_073).validate().is_err());
+        assert!(config.clone().with_num_ctx(2_048).validate().is_ok());
+        assert!(config.with_num_ctx(131_072).validate().is_ok());
+    }
+
+    #[test]
+    fn num_ctx_from_env_accepts_a_whole_number_in_range_and_names_the_variable_otherwise() {
+        assert_eq!(OllamaConfig::num_ctx_from_env(None), Ok(None));
+        assert_eq!(
+            OllamaConfig::num_ctx_from_env(Some("32768")),
+            Ok(Some(32_768))
+        );
+        assert_eq!(
+            OllamaConfig::num_ctx_from_env(Some(" 8192 ")),
+            Ok(Some(8_192))
+        );
+        for bad in ["abc", "", "-5", "1.5", "100", "999999"] {
+            let error = OllamaConfig::num_ctx_from_env(Some(bad)).unwrap_err();
+            assert!(error.contains("NANNA_NUM_CTX"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn from_lookup_applies_the_window_and_timeout_overrides_and_rejects_bad_values() {
+        let none = OllamaConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(none.num_ctx, 16_384);
+        assert_eq!(none.timeout, Duration::from_secs(300));
+
+        let set = OllamaConfig::from_lookup(|key| match key {
+            "NANNA_NUM_CTX" => Some("8192".to_string()),
+            "NANNA_MODEL_TIMEOUT_SECS" => Some("1200".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(set.num_ctx, 8_192);
+        assert_eq!(set.timeout, Duration::from_secs(1_200));
+
+        for bad in ["abc", "", "5", "0", "7201", "-1"] {
+            let error = OllamaConfig::from_lookup(|key| {
+                (key == "NANNA_MODEL_TIMEOUT_SECS").then(|| bad.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains("NANNA_MODEL_TIMEOUT_SECS"), "{bad}: {error}");
+        }
+        assert!(OllamaConfig::from_lookup(|key| {
+            (key == "NANNA_NUM_CTX").then(|| "nope".to_string())
+        })
+        .unwrap_err()
+        .contains("NANNA_NUM_CTX"));
+    }
+
+    #[test]
+    fn gemma4_e4b_never_gets_a_window_below_65536() {
+        let configured = |num_ctx| OllamaConfig::default().with_num_ctx(num_ctx);
+        for name in [
+            "gemma4:e4b",
+            "Gemma4:E4B",
+            "gemma4:e4b-it-q4_K_M",
+            "registry.ollama.ai/library/gemma4:e4b",
+        ] {
+            assert_eq!(OllamaConfig::default().num_ctx_for(name), 65_536, "{name}");
+            assert_eq!(configured(8_192).num_ctx_for(name), 65_536, "{name}");
+            assert_eq!(configured(131_072).num_ctx_for(name), 131_072, "{name}");
+        }
+        let overridden =
+            OllamaConfig::from_lookup(|key| (key == "NANNA_NUM_CTX").then(|| "8192".to_string()))
+                .unwrap();
+        assert_eq!(overridden.num_ctx_for("gemma4:e4b"), 65_536);
+    }
+
+    #[test]
+    fn other_models_keep_the_configured_window() {
+        for name in [
+            "gemma4:26b",
+            "gemma4:e4bx",
+            "my-gemma4:e4b",
+            "gemma4",
+            "qwen2.5:0.5b",
+            "",
+        ] {
+            assert_eq!(OllamaConfig::default().num_ctx_for(name), 16_384, "{name}");
+            assert_eq!(
+                OllamaConfig::default()
+                    .with_num_ctx(8_192)
+                    .num_ctx_for(name),
+                8_192,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_config_without_num_ctx_still_loads_with_the_default() {
+        let stored = serde_json::json!({
+            "base_url": "http://localhost:11434",
+            "timeout": {"secs": 300, "nanos": 0},
+            "default_context_length": 110000,
+            "default_temperature": 0.7,
+            "default_max_tokens": null
+        });
+        let config: OllamaConfig = serde_json::from_value(stored).unwrap();
+        assert_eq!(config.num_ctx, 16_384);
+    }
+
+    #[test]
     fn test_default_config() {
         let config = OllamaConfig::default();
         assert_eq!(config.base_url, "http://localhost:11434");
@@ -231,6 +421,28 @@ mod tests {
         assert_eq!(
             config.default_context_length,
             deserialized.default_context_length
+        );
+    }
+
+    #[test]
+    fn a_model_timeout_outside_the_accepted_range_is_refused_by_name() {
+        for secs in [MIN_MODEL_TIMEOUT_SECS - 1, MAX_MODEL_TIMEOUT_SECS + 1] {
+            let error = OllamaConfig::from_lookup(|key| {
+                (key == "NANNA_MODEL_TIMEOUT_SECS").then(|| secs.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains("NANNA_MODEL_TIMEOUT_SECS"), "{error}");
+            assert!(error.ends_with(&format!("got {secs}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_environment_constructor_reads_the_process_environment() {
+        let expected = OllamaConfig::from_lookup(|key| std::env::var(key).ok());
+        let actual = OllamaConfig::from_env();
+        assert_eq!(
+            actual.map(|c| (c.num_ctx, c.timeout)),
+            expected.map(|c| (c.num_ctx, c.timeout))
         );
     }
 }

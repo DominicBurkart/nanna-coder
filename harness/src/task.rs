@@ -107,6 +107,43 @@ fn build_task_system_prompt(
     }
 }
 
+fn task_prompt_preamble(identity: Option<&AgentIdentity>, tool_names: &[&str]) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(identity) = identity {
+        match identity.system_prompt_text() {
+            Ok(text) if !text.trim().is_empty() => sections.push(text.trim().to_string()),
+            Ok(_) => {}
+            Err(e) => tracing::error!(
+                error = %e,
+                "Failed to read the identity prompt for task; continuing without it"
+            ),
+        }
+    }
+    let mut names: Vec<&str> = tool_names.to_vec();
+    names.sort_unstable();
+    names.dedup();
+    sections.push(format!(
+        "Tools you may call: {}. Never call a tool that is not listed; an unknown name is an error.\n\
+         File paths are relative to the repository root, which is your working directory. \
+         If you are unsure of a path, call list_directory on `.` first.\n\
+         read_file shows a header line, then the file's text exactly as it is, without line numbers. \
+         Copy old_string from that text, leaving out the header and any bracketed hint after it.\n\
+         Change one thing at a time and read the tool result: an `Error:` result means the change did not happen. \
+         When the task is done, reply with a short summary of what you changed. \
+         If it cannot be done, reply with one sentence starting with `CANNOT:` that says why.",
+        names.join(", ")
+    ));
+    sections.join("\n\n")
+}
+
+fn compose_task_system_prompt(preamble: &str, base: &str) -> String {
+    if preamble.is_empty() {
+        base.to_string()
+    } else {
+        format!("{preamble}\n\n{base}")
+    }
+}
+
 /// Per-repo-path build lock map: prevents concurrent image builds for the same repo.
 type BuildLocks = Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>;
 
@@ -156,6 +193,10 @@ pub struct TaskResult {
     pub qa_summary: QaSummary,
     #[serde(default)]
     pub budget: BudgetReport,
+    #[serde(skip)]
+    pub changes: Option<crate::changes::ChangeCapture>,
+    #[serde(default)]
+    pub tools_unavailable: Vec<crate::exec_capabilities::ToolsUnavailable>,
 }
 
 impl TaskResult {
@@ -209,6 +250,10 @@ pub struct FailureDiagnostics {
     /// failed, allowed or not, in order.
     #[serde(default)]
     pub action_audit: Vec<ActionAuditLogEntry>,
+    #[serde(skip)]
+    pub changes: Option<crate::changes::ChangeCapture>,
+    #[serde(default)]
+    pub tools_unavailable: Vec<crate::exec_capabilities::ToolsUnavailable>,
 }
 
 impl FailureDiagnostics {
@@ -252,6 +297,8 @@ fn protected_failure(
     }
     denials.push(denial);
     let diagnostics = FailureDiagnostics {
+        changes: None,
+        tools_unavailable: vec![],
         error_type: "ProtectedPathViolation".to_string(),
         iterations_completed,
         last_tool_call: tool_call_history.last().cloned(),
@@ -268,6 +315,11 @@ fn protected_failure(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum TaskStatus {
+    /// Accepted and persisted, with the spawn audit not yet settled. The run
+    /// reviews the request through the spawn gate before it creates a
+    /// worktree, calls a tool or calls a model; a refusal ends the task as
+    /// `Failed` without any of those having happened.
+    Auditing,
     /// Accepted and queued (possibly parked) until the scheduler starts it.
     Pending,
     Running {
@@ -371,18 +423,37 @@ struct TaskRunner {
     /// Identities bound to one task at submission; they take precedence over
     /// the shared catalog and are consumed when the task starts.
     bound: RwLock<HashMap<TaskId, BoundIdentity>>,
+    pending_audits: RwLock<HashMap<TaskId, PendingAudit>>,
+    client_refs: RwLock<HashMap<(String, String), TaskId>>,
+    intake: Mutex<()>,
     /// Incident holds the tool registries of started tasks enforce.
     escalations: std::sync::RwLock<Arc<EscalationLog>>,
     action_gate: std::sync::RwLock<Arc<ActionGate>>,
+    inactivity: std::sync::RwLock<Option<std::time::Duration>>,
     escalator: std::sync::RwLock<Option<Arc<crate::escalation::Escalator>>>,
     sink: Arc<dyn crate::escalation::EscalationSink>,
     cost_accountant: std::sync::RwLock<Arc<CostAccountant>>,
     ci_client: std::sync::RwLock<Option<Arc<dyn crate::backlog::GithubActionsClient>>>,
+    results: std::sync::RwLock<Option<Arc<crate::result_store::ResultStore>>>,
     pi_route: std::sync::RwLock<Option<Arc<crate::harness_adapter::PiRoute>>>,
     check_runner: std::sync::RwLock<Option<Arc<dyn crate::verify::CheckRunner>>>,
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
+}
+
+/// What [`TaskManager::submit_for_audit`] did with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    /// The registered task, or the earlier task the `client_ref` names.
+    pub task_id: TaskId,
+    /// `false` when the `client_ref` matched an existing task.
+    pub created: bool,
+}
+
+struct PendingAudit {
+    gate: Arc<SpawnGate>,
+    request: crate::auditor::SpawnRequest,
 }
 
 const DEFAULT_ACTION_LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
@@ -683,19 +754,52 @@ async fn audit_restored(
     let gate = gate
         .for_repo(&queued.repo_path)
         .map_err(RestoreRefused::Overrides)?;
-    let request = gate.request(
-        TaskSummary::new(
-            format!("restore-{}", queued.id.0),
-            queued.description.clone(),
-            repo,
-        ),
-        hint,
+    let summary = TaskSummary::new(
+        format!("restore-{}", queued.id.0),
         queued.description.clone(),
+        repo,
     );
+    let request = match (queued.requested_effect, queued.dev_loop) {
+        (None, None) => gate.request(summary, hint, queued.description.clone()),
+        (effect, dev_loop) => {
+            gate.request_with_caller(summary, hint, queued.description.clone(), effect, dev_loop)
+        }
+    };
     Ok(AuditedIdentity::split(gate.check(request).await?, &|_| None).1)
 }
 
 pub const RESTORE_AUDIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const AUDIT_TIMEOUT_ENV: &str = "NANNA_AUDIT_TIMEOUT_SECS";
+const ERROR_SPAWN_REFUSED: &str = "SpawnRefused";
+const ERROR_SPAWN_AUDIT_FAILED: &str = "SpawnAuditFailed";
+const AUDIT_TIMEOUT_RANGE_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+
+pub fn audit_timeout_from(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::time::Duration, String> {
+    let Some(raw) = lookup(AUDIT_TIMEOUT_ENV) else {
+        return Ok(crate::auditor::MODEL_AUDIT_TIMEOUT);
+    };
+    raw.to_str()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|secs| AUDIT_TIMEOUT_RANGE_SECS.contains(secs))
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "{AUDIT_TIMEOUT_ENV} must be a whole number of seconds between {} and {}, got {:?}",
+                AUDIT_TIMEOUT_RANGE_SECS.start(),
+                AUDIT_TIMEOUT_RANGE_SECS.end(),
+                raw
+            )
+        })
+}
+
+pub(crate) fn restore_deadline_from(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::time::Duration {
+    audit_timeout_from(lookup).unwrap_or(RESTORE_AUDIT_DEADLINE)
+}
 
 /// Everything a restore needs except the audit deadline and the session registry.
 pub struct RestoreParts<'a> {
@@ -745,6 +849,8 @@ impl<'a> RestoreAudit<'a> {
 pub struct TaskManager {
     runner: Arc<TaskRunner>,
     dispatcher: Arc<Dispatcher<Arc<TaskRunner>>>,
+    closes: std::sync::RwLock<HashMap<TaskId, String>>,
+    changes_lost: std::sync::RwLock<std::collections::HashSet<TaskId>>,
 }
 
 impl TaskManager {
@@ -855,7 +961,7 @@ impl TaskManager {
             escalations,
             action_gate,
             spawn_gate,
-            RESTORE_AUDIT_DEADLINE,
+            restore_deadline_from(&|key| std::env::var_os(key)),
         )
         .await
     }
@@ -990,6 +1096,9 @@ impl TaskManager {
         let deadline_at = tokio::time::Instant::now() + deadline;
         let (mut parked, mut deferred) = (0usize, 0usize);
         for queued in self.dispatcher.queued().await {
+            self.runner
+                .set_status(&queued.id, TaskStatus::Auditing)
+                .await;
             let audited = tokio::time::timeout_at(deadline_at, audit_restored(gate, &queued)).await;
             match audited {
                 Err(_) => {
@@ -1017,7 +1126,10 @@ impl TaskManager {
                         .bound
                         .write()
                         .await
-                        .insert(queued.id, BoundIdentity::Audited(identity));
+                        .insert(queued.id.clone(), BoundIdentity::Audited(identity));
+                    self.runner
+                        .set_status(&queued.id, TaskStatus::Pending)
+                        .await;
                 }
                 Ok(Err(refused)) if refused.is_infrastructure() => {
                     parked += 1;
@@ -1093,12 +1205,17 @@ impl TaskManager {
             identities: RwLock::new(HashMap::new()),
             audit: std::sync::Mutex::new(None),
             bound: RwLock::new(HashMap::new()),
+            pending_audits: RwLock::new(HashMap::new()),
+            client_refs: RwLock::new(HashMap::new()),
+            intake: Mutex::new(()),
             escalations: std::sync::RwLock::new(escalations),
             action_gate: std::sync::RwLock::new(action_gate),
+            inactivity: std::sync::RwLock::new(None),
             escalator: std::sync::RwLock::new(None),
             sink,
             cost_accountant: std::sync::RwLock::new(cost_accountant),
             ci_client: std::sync::RwLock::new(None),
+            results: std::sync::RwLock::new(None),
             pi_route: std::sync::RwLock::new(None),
             check_runner: std::sync::RwLock::new(None),
             sessions: std::sync::RwLock::new(None),
@@ -1107,7 +1224,12 @@ impl TaskManager {
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
-        Ok(Self { runner, dispatcher })
+        Ok(Self {
+            runner,
+            dispatcher,
+            closes: std::sync::RwLock::new(HashMap::new()),
+            changes_lost: std::sync::RwLock::new(std::collections::HashSet::new()),
+        })
     }
 
     /// Record every audited spawn as a hub session in `registry`. Without a registry no
@@ -1154,6 +1276,11 @@ impl TaskManager {
     /// acquires is released with the rest of a task's leases only when it
     /// shares the same store this manager's [`TaskManager::cancel`] and
     /// terminal-transition handling release from.
+    pub fn with_inactivity_window(self, window: Option<std::time::Duration>) -> Self {
+        *self.runner.inactivity.write().unwrap() = window;
+        self
+    }
+
     pub fn with_action_gate(self, gate: Arc<ActionGate>) -> Self {
         *self.runner.action_gate.write().unwrap() = gate;
         self
@@ -1551,6 +1678,68 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         .map_err(|_| SpawnRefused::SessionRegistry)
     }
 
+    /// Accept a spawn request for asynchronous audit and return at once.
+    ///
+    /// The request is validated for lineage, registered as an
+    /// [`TaskStatus::Auditing`] task and persisted to the queue store; no
+    /// [`Allowed`] proof exists yet and none is needed to register. The proof
+    /// is minted inside the run (`TaskRunner::audit_pending`) before the
+    /// worktree, any tool or any model is touched, and a refusal ends the task
+    /// as `Failed`. A `client_ref` already used with the same identity
+    /// returns the existing task and registers nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_for_audit(
+        &self,
+        gate: Arc<SpawnGate>,
+        request: crate::auditor::SpawnRequest,
+        repo_path: PathBuf,
+        branch: String,
+        model: String,
+        max_iterations: usize,
+        client_ref: Option<String>,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Result<Submission, LineageError> {
+        let lineage = {
+            let tasks = self.runner.tasks.read().await;
+            derive_lineage(&request.parent_task.id, &|id| {
+                tasks.get(id).and_then(|t| t.lineage.clone())
+            })?
+        };
+        let identity = request.identity.clone();
+        let _intake = self.runner.intake.lock().await;
+        if let Some(existing) = match client_ref.as_deref() {
+            Some(key) => self.runner.find_by_client_ref(&identity, key).await,
+            None => None,
+        } {
+            return Ok(Submission {
+                task_id: existing,
+                created: false,
+            });
+        }
+        let queued = QueuedTask::new(
+            request.subtask.clone(),
+            repo_path,
+            branch,
+            model,
+            max_iterations,
+        )
+        .with_identity_hint(Some(identity))
+        .with_lineage(lineage)
+        .with_client_ref(client_ref)
+        .with_audited_request(Some(request.requested_effect), Some(request.dev_loop));
+        let task_id = queued.id.clone();
+        self.runner
+            .pending_audits
+            .write()
+            .await
+            .insert(task_id.clone(), PendingAudit { gate, request });
+        let task_id = self.submit_task(queued, provider).await;
+        Ok(Submission {
+            task_id,
+            created: true,
+        })
+    }
+
     /// Submit a task that, when `identity` is present, runs under exactly that
     /// identity, bound to this task alone: it is neither added to nor looked
     /// up in the shared catalog, so no other task can change what it runs as.
@@ -1706,6 +1895,49 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         Some(task)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn finish_for_test(&self, task_id: &TaskId, status: TaskStatus) {
+        self.runner.set_status(task_id, status).await;
+    }
+
+    pub fn set_closes(&self, task_id: &TaskId, closes: String) {
+        if let Some(store) = self
+            .runner
+            .results
+            .read()
+            .expect("result store lock poisoned")
+            .clone()
+        {
+            store.set_closes(task_id, closes.clone());
+        }
+        if let Ok(mut map) = self.closes.write() {
+            map.insert(task_id.clone(), closes);
+        }
+    }
+
+    pub fn changes_not_retained(&self, task_id: &TaskId) -> bool {
+        self.changes_lost
+            .read()
+            .map(|lost| lost.contains(task_id))
+            .unwrap_or(false)
+    }
+
+    pub fn closes(&self, task_id: &TaskId) -> Option<String> {
+        self.closes.read().ok()?.get(task_id).cloned()
+    }
+
+    pub async fn captured_changes(
+        &self,
+        task_id: &TaskId,
+    ) -> Option<crate::changes::ChangeCapture> {
+        let tasks = self.runner.tasks.read().await;
+        match &tasks.get(task_id)?.status {
+            TaskStatus::Completed { result, .. } => result.changes.clone(),
+            TaskStatus::Failed { diagnostics, .. } => diagnostics.changes.clone(),
+            _ => None,
+        }
+    }
+
     pub async fn get_result(&self, task_id: &TaskId) -> Option<TaskResult> {
         let tasks = self.runner.tasks.read().await;
         tasks.get(task_id).and_then(|t| {
@@ -1717,9 +1949,121 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         })
     }
 
+    pub async fn attach_result_store(&self, store: Arc<crate::result_store::ResultStore>) -> usize {
+        let pruner = Arc::clone(&store);
+        let removed =
+            tokio::task::spawn_blocking(move || pruner.prune(std::time::SystemTime::now()))
+                .await
+                .unwrap_or(0);
+        if removed > 0 {
+            tracing::info!(removed, "Pruned expired task results");
+        }
+        let reader = Arc::clone(&store);
+        let persisted = tokio::task::spawn_blocking(move || reader.load_all_records())
+            .await
+            .unwrap_or_default();
+        *self
+            .runner
+            .results
+            .write()
+            .expect("result store lock poisoned") = Some(store);
+        let mut loaded = 0;
+        for record in persisted {
+            let crate::result_store::LoadedRecord {
+                mut task,
+                closes,
+                changes_lost,
+            } = record;
+            if self.runner.tasks.read().await.contains_key(&task.id) {
+                continue;
+            }
+            if let Some(closes) = closes {
+                if let Ok(mut map) = self.closes.write() {
+                    map.insert(task.id.clone(), closes);
+                }
+            }
+            if changes_lost {
+                if let Ok(mut lost) = self.changes_lost.write() {
+                    lost.insert(task.id.clone());
+                }
+            }
+            let interrupted = matches!(task.status, TaskStatus::Running { .. });
+            if interrupted {
+                let iterations = match task.status {
+                    TaskStatus::Running { iterations, .. } => iterations,
+                    _ => 0,
+                };
+                let now = Utc::now();
+                task.status = crate::result_store::daemon_restarted_status(now, iterations);
+                task.last_updated_at = now;
+            }
+            if !task.status.is_terminal() {
+                continue;
+            }
+            let (tx, rx) = watch::channel(task.status.clone());
+            self.runner
+                .status_senders
+                .write()
+                .await
+                .insert(task.id.clone(), (tx, rx));
+            let id = task.id.clone();
+            self.runner.tasks.write().await.insert(id.clone(), task);
+            if interrupted {
+                self.runner.persist_snapshot(&id).await;
+            }
+            loaded += 1;
+        }
+        loaded
+    }
+
+    pub async fn prune_results(&self) -> usize {
+        self.prune_results_at(std::time::SystemTime::now()).await
+    }
+
+    pub(crate) async fn prune_results_at(&self, now: std::time::SystemTime) -> usize {
+        let Some(store) = self
+            .runner
+            .results
+            .read()
+            .expect("result store lock poisoned")
+            .clone()
+        else {
+            return 0;
+        };
+        let retention = store.retention();
+        let on_disk = tokio::task::spawn_blocking(move || store.prune(now))
+            .await
+            .unwrap_or(0);
+        let now: DateTime<Utc> = now.into();
+        let keep = chrono::Duration::from_std(retention).unwrap_or(chrono::Duration::MAX);
+        let expired: Vec<TaskId> = self
+            .runner
+            .tasks
+            .read()
+            .await
+            .values()
+            .filter(|task| task.status.is_terminal() && now - task.last_updated_at > keep)
+            .map(|task| task.id.clone())
+            .collect();
+        for id in &expired {
+            self.runner.tasks.write().await.remove(id);
+            self.runner.status_senders.write().await.remove(id);
+        }
+        on_disk.max(expired.len())
+    }
+
     pub async fn list(&self) -> Vec<Task> {
         let tasks = self.runner.tasks.read().await;
         tasks.values().cloned().collect()
+    }
+
+    pub async fn list_for_identity(&self, identity: &str) -> Vec<Task> {
+        let tasks = self.runner.tasks.read().await;
+        tasks
+            .values()
+            .filter(|t| t.identity_hint.as_deref() == Some(identity))
+            .cloned()
+            .collect()
     }
 
     /// Cancel a queued or running task. A queued task leaves the queue and
@@ -1776,6 +2120,8 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         if dequeued {
             self.runner.bound.write().await.remove(task_id);
         }
+        self.runner.pending_audits.write().await.remove(task_id);
+        self.runner.persist_snapshot(task_id).await;
 
         // Broadcast the terminal transition to any `wait_terminal` subscribers.
         {
@@ -1884,13 +2230,18 @@ impl TaskRunner {
     /// Record a queued entry as a `Pending` task and open its status watch.
     /// The receiver is retained as a keep-alive (see `StatusSenders`).
     async fn register(&self, queued: &QueuedTask, provider: Option<Arc<dyn ModelProvider>>) {
+        let initial = if self.pending_audits.read().await.contains_key(&queued.id) {
+            TaskStatus::Auditing
+        } else {
+            TaskStatus::Pending
+        };
         let task = Task {
             id: queued.id.clone(),
             description: queued.description.clone(),
             repo_path: queued.repo_path.clone(),
             branch: queued.branch.clone(),
             model: queued.model.clone(),
-            status: TaskStatus::Pending,
+            status: initial.clone(),
             created_at: queued.submitted_at,
             last_updated_at: queued.submitted_at,
             ttl_ms: None,
@@ -1899,8 +2250,14 @@ impl TaskRunner {
             origin: queued.origin.clone(),
             lineage: Some(final_lineage(queued)),
         };
+        if let (Some(identity), Some(client_ref)) = (&queued.identity_hint, &queued.client_ref) {
+            self.client_refs
+                .write()
+                .await
+                .insert((identity.clone(), client_ref.clone()), queued.id.clone());
+        }
         self.tasks.write().await.insert(queued.id.clone(), task);
-        let (tx, rx) = watch::channel(TaskStatus::Pending);
+        let (tx, rx) = watch::channel(initial);
         self.status_senders
             .write()
             .await
@@ -1928,13 +2285,104 @@ impl TaskRunner {
         if status.is_terminal() {
             self.release_leases(task_id);
             self.bound.write().await.remove(task_id);
+            self.pending_audits.write().await.remove(task_id);
             self.take_tools(task_id);
         }
         self.mirror_session(task_id, &status);
+        self.persist_snapshot(task_id).await;
         let senders = self.status_senders.read().await;
         if let Some((tx, _keepalive)) = senders.get(task_id) {
             let _ = tx.send(status);
         }
+    }
+
+    async fn persist_snapshot(&self, task_id: &TaskId) {
+        fn durable(task: &&Task) -> bool {
+            task.identity_hint.as_deref() != Some(crate::identity::LIBRARIAN_IDENTITY)
+        }
+        let Some(store) = self
+            .results
+            .read()
+            .expect("result store lock poisoned")
+            .clone()
+        else {
+            return;
+        };
+        let tasks = Arc::clone(&self.tasks);
+        let id = task_id.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            store.persist_latest(|| tasks.blocking_read().get(&id).filter(durable).cloned())
+        })
+        .await;
+        match written {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::error!(task_id = %task_id, %error, "Failed to persist the task result")
+            }
+            Err(error) => {
+                tracing::error!(task_id = %task_id, %error, "Result persistence task failed")
+            }
+        }
+    }
+
+    async fn find_by_client_ref(&self, identity: &str, client_ref: &str) -> Option<TaskId> {
+        self.client_refs
+            .read()
+            .await
+            .get(&(identity.to_string(), client_ref.to_string()))
+            .cloned()
+    }
+
+    async fn audit_pending(&self, queued: &QueuedTask) -> Result<(), (String, &'static str)> {
+        let Some(PendingAudit { gate, request }) =
+            self.pending_audits.write().await.remove(&queued.id)
+        else {
+            return Ok(());
+        };
+        let repo_gate = gate.for_repo(&queued.repo_path).map_err(|e| {
+            (
+                format!("repo-local identity overrides rejected: {e}"),
+                ERROR_SPAWN_REFUSED,
+            )
+        })?;
+        let allowed = repo_gate.check(request).await.map_err(|refused| {
+            let kind = match refused {
+                Refused::AuditFailed(_) => ERROR_SPAWN_AUDIT_FAILED,
+                Refused::Verdict { .. } => ERROR_SPAWN_REFUSED,
+            };
+            (refused.to_string(), kind)
+        })?;
+        if !crate::scope::names_repo(allowed.repo(), &queued.repo_path) {
+            let refused = SpawnRefused::RepoMismatch {
+                audited: allowed.repo().to_string(),
+                target: queued.repo_path.display().to_string(),
+            };
+            return Err((refused.to_string(), ERROR_SPAWN_REFUSED));
+        }
+        if queued.model != allowed.model() {
+            let refused = SpawnRefused::ModelMismatch {
+                audited: allowed.model().to_string(),
+                requested: queued.model.clone(),
+            };
+            return Err((refused.to_string(), ERROR_SPAWN_REFUSED));
+        }
+        crate::scope::check_repo(allowed.identity(), &queued.repo_path)
+            .map_err(|e| (e.to_string(), ERROR_SPAWN_REFUSED))?;
+        let (_, identity, _) = {
+            let tasks = self.tasks.read().await;
+            AuditedIdentity::split(allowed, &|id| tasks.get(id).and_then(|t| t.lineage.clone()))
+        };
+        if self.enroll(queued, &identity, false).is_err() {
+            return Err((
+                "the session registry could not record the spawn".to_string(),
+                "SessionRegistryFailed",
+            ));
+        }
+        self.bound
+            .write()
+            .await
+            .insert(queued.id.clone(), BoundIdentity::Audited(identity));
+        Ok(())
     }
 
     fn hub_binding(&self, task_id: &TaskId) -> Option<crate::hub::tools::HubBinding> {
@@ -1997,7 +2445,7 @@ impl TaskRunner {
         }
         let now = Utc::now();
         let outcome = match status {
-            TaskStatus::Pending => Ok(()),
+            TaskStatus::Auditing | TaskStatus::Pending => Ok(()),
             TaskStatus::Running { .. } => registry.set_status(&id, SessionStatus::Running, now),
             TaskStatus::Completed { result, .. } => {
                 let paths = touched_paths(&result.files_modified, &result.tool_calls_made);
@@ -2101,6 +2549,8 @@ impl TaskRunner {
                 finished_at: Utc::now(),
                 error,
                 diagnostics: FailureDiagnostics {
+                    changes: None,
+                    tools_unavailable: vec![],
                     error_type: error_type.to_string(),
                     iterations_completed: 0,
                     last_tool_call: None,
@@ -2159,6 +2609,10 @@ impl TaskRunner {
             .await;
             return;
         };
+        if let Err((error, error_type)) = self.audit_pending(&queued).await {
+            self.fail(&task_id, error, error_type).await;
+            return;
+        }
         let bound = match self
             .resolve_identity(&task_id, queued.identity_hint.as_deref(), &queued.repo_path)
             .await
@@ -2368,8 +2822,8 @@ impl TaskRunner {
             }
         };
         let entity_store = InMemoryEntityStore::new();
-        let agent_config = AgentConfig {
-            max_iterations: queued.max_iterations,
+        let mut agent_config = AgentConfig {
+            max_iterations: effective_max_iterations(queued.max_iterations, identity.as_ref()),
             verbose: false,
             system_prompt: build_task_system_prompt(
                 &workspace.workspace_path,
@@ -2379,6 +2833,9 @@ impl TaskRunner {
                     .any(|(name, _)| name == crate::sidecar::DATABASE_URL_VAR),
             ),
             model_name: queued.model.clone(),
+            max_inactivity: *self.inactivity.read().unwrap(),
+            context_budget_chars: Some(crate::agent::context_budget_chars_from_env(&queued.model)),
+            ..Default::default()
         };
         let context = AgentContext {
             user_prompt: queued.description.clone(),
@@ -2386,8 +2843,10 @@ impl TaskRunner {
             app_state_id: task_id.0.clone(),
         };
 
+        let tools_unavailable;
         let (mut run_result, action_audit) = match prepared {
             Prepared::Pi(route, parts) => {
+                tools_unavailable = Vec::new();
                 let (agent, bound) = *parts;
                 let container_name = crate::harness_adapter::pi_container_name(&task_id.0);
                 let guard = crate::harness_adapter::PiContainerGuard::arm(container_name);
@@ -2408,10 +2867,21 @@ impl TaskRunner {
                 (outcome.result, outcome.action_audit)
             }
             Prepared::Loop(tool_registry) => {
+                tools_unavailable = tool_registry.tools_unavailable().to_vec();
+                agent_config.system_prompt = compose_task_system_prompt(
+                    &task_prompt_preamble(identity.as_ref(), &tool_registry.list_tools()),
+                    &agent_config.system_prompt,
+                );
                 let mut agent =
                     AgentLoop::with_tools(agent_config, entity_store, provider, *tool_registry);
                 agent.set_progress_counter(Arc::clone(&progress_counter));
-                let run_result = agent.run(context).await;
+                let run_result = match wall_clock_limit(identity.as_ref()) {
+                    Some(limit) => match tokio::time::timeout(limit, agent.run(context)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(agent.wall_clock_exceeded(limit.as_secs())),
+                    },
+                    None => agent.run(context).await,
+                };
                 let action_audit = agent
                     .tool_registry()
                     .map(crate::tools::ToolRegistry::action_reviews)
@@ -2448,7 +2918,17 @@ impl TaskRunner {
             _ => None,
         };
 
-        let changes_patch = raw_patch.and_then(bound_patch);
+        let (changes_patch, patch_original_bytes) = match raw_patch {
+            Some(patch) => bound_patch_to(patch, MAX_DIFF_BYTES),
+            None => (None, None),
+        };
+        let capture = match &extracted {
+            Ok(_) => crate::changes::capture_staged(&workspace.workspace_path).map(|mut c| {
+                c.patch_original_bytes = patch_original_bytes;
+                c
+            }),
+            Err(_) => None,
+        };
 
         let format_patch = match &extracted {
             Err(WorkspaceError::ProtectedPath(_)) => None,
@@ -2466,8 +2946,9 @@ impl TaskRunner {
 
         if let Err(WorkspaceError::ProtectedPath(violation)) = extracted {
             let name = identity.as_ref().map(|i| i.name());
-            let (error, diagnostics) =
+            let (error, mut diagnostics) =
                 protected_failure(violation, name, &run_result, action_audit);
+            diagnostics.tools_unavailable = tools_unavailable;
             let finished_at = Utc::now();
             let status = TaskStatus::Failed {
                 finished_at,
@@ -2494,6 +2975,8 @@ impl TaskRunner {
                     blast_radius,
                     qa_summary,
                     budget,
+                    changes: capture,
+                    tools_unavailable,
                 };
                 self.set_status(
                     &task_id,
@@ -2522,6 +3005,8 @@ impl TaskRunner {
                     conversation_snapshot: Some(conversation_snapshot),
                     denials: vec![],
                     action_audit,
+                    changes: capture,
+                    tools_unavailable,
                 };
                 self.set_status(
                     &task_id,
@@ -2535,6 +3020,16 @@ impl TaskRunner {
             }
         }
     }
+}
+
+fn effective_max_iterations(requested: usize, identity: Option<&AgentIdentity>) -> usize {
+    identity.map_or(requested, |identity| {
+        requested.min(identity.limits.max_iterations)
+    })
+}
+
+fn wall_clock_limit(identity: Option<&AgentIdentity>) -> Option<std::time::Duration> {
+    identity.map(|identity| std::time::Duration::from_secs(identity.limits.max_wall_clock_secs))
 }
 
 /// The network policy a task's dev container gets: the identity's ceiling
@@ -2634,6 +3129,8 @@ fn agent_error_type(error: &AgentError) -> &'static str {
         AgentError::MaxIterationsExceeded { .. } => "MaxIterationsExceeded",
         AgentError::StateError { .. } => "StateError",
         AgentError::TaskCheckFailed { .. } => "TaskCheckFailed",
+        AgentError::WallClockExceeded { .. } => "WallClockExceeded",
+        AgentError::NoProgress { .. } => "NoProgress",
     }
 }
 
@@ -2657,14 +3154,20 @@ fn impact_required(
     has_impact && run_succeeded && !matches!(extracted, Err(WorkspaceError::ProtectedPath(_)))
 }
 
-fn bound_patch(patch: String) -> Option<String> {
+fn bound_patch_to(patch: String, limit: usize) -> (Option<String>, Option<usize>) {
     if patch.is_empty() {
-        None
-    } else if patch.len() > MAX_DIFF_BYTES {
-        Some(patch[..MAX_DIFF_BYTES].to_string())
-    } else {
-        Some(patch)
+        return (None, None);
     }
+    if patch.len() <= limit {
+        return (Some(patch), None);
+    }
+    let original = patch.len();
+    let mut cut = limit;
+    while !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let bounded = patch[..cut].to_string();
+    ((!bounded.is_empty()).then_some(bounded), Some(original))
 }
 
 pub(crate) const UNSCOPED_ACTION_CEILING: EffectClass = EffectClass::None;
@@ -2924,6 +3427,8 @@ max_concurrent = 1
     #[test]
     fn test_task_result_to_json() {
         let result = TaskResult {
+            changes: None,
+            tools_unavailable: vec![],
             result_summary: "Done".to_string(),
             changes_patch: Some("diff --git a/foo".to_string()),
             format_patch: Some("From abc Mon Sep 17 00:00:00 2001\n".to_string()),
@@ -2990,6 +3495,8 @@ max_concurrent = 1
     #[test]
     fn test_failure_diagnostics_to_json() {
         let diag = FailureDiagnostics {
+            changes: None,
+            tools_unavailable: vec![],
             error_type: "MaxIterationsExceeded".to_string(),
             iterations_completed: 100,
             last_tool_call: None,
@@ -3022,6 +3529,8 @@ max_concurrent = 1
             effect: Some(crate::effects::EffectRecord::new(EffectClass::None)),
         };
         let diag = FailureDiagnostics {
+            changes: None,
+            tools_unavailable: vec![],
             error_type: "StateError".to_string(),
             iterations_completed: 5,
             last_tool_call: Some(tool_call.clone()),
@@ -3054,6 +3563,8 @@ max_concurrent = 1
 
     fn result_with_calls(tool_calls_made: Vec<ToolCallRecord>) -> TaskResult {
         TaskResult {
+            changes: None,
+            tools_unavailable: vec![],
             result_summary: "done".to_string(),
             changes_patch: None,
             format_patch: None,
@@ -3166,11 +3677,31 @@ max_concurrent = 1
     }
 
     #[test]
+    fn test_bound_patch_cuts_on_a_character_boundary_and_reports_the_original_size() {
+        let patch = format!("{}\u{00e9}tail", "a".repeat(9));
+        assert_eq!(patch.len(), 15);
+        let (bounded, original) = bound_patch_to(patch.clone(), 10);
+        assert_eq!(bounded.as_deref(), Some("aaaaaaaaa"));
+        assert_eq!(original, Some(15));
+        let (whole, none) = bound_patch_to(patch.clone(), 15);
+        assert_eq!(whole.as_deref(), Some(patch.as_str()));
+        assert_eq!(none, None);
+        let (empty, none) = bound_patch_to(String::new(), 10);
+        assert_eq!((empty, none), (None, None));
+        let emoji = "\u{1F600}".repeat(4);
+        for limit in 0..=16 {
+            let (cut, _) = bound_patch_to(emoji.clone(), limit);
+            assert!(cut.as_deref().unwrap_or("").len() <= limit);
+        }
+    }
+
+    #[test]
     fn test_bound_patch_drops_empty_and_truncates_large() {
-        assert_eq!(bound_patch(String::new()), None);
-        assert_eq!(bound_patch("+x".to_string()).as_deref(), Some("+x"));
+        let bound = |patch: String| bound_patch_to(patch, MAX_DIFF_BYTES).0;
+        assert_eq!(bound(String::new()), None);
+        assert_eq!(bound("+x".to_string()).as_deref(), Some("+x"));
         let huge = "a".repeat(MAX_DIFF_BYTES + 10);
-        assert_eq!(bound_patch(huge).unwrap().len(), MAX_DIFF_BYTES);
+        assert_eq!(bound(huge).unwrap().len(), MAX_DIFF_BYTES);
     }
 
     #[test]
@@ -3571,6 +4102,60 @@ max_concurrent = 1
         });
     }
 
+    #[tokio::test]
+    async fn test_the_inactivity_window_is_off_until_a_manager_sets_it() {
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        assert_eq!(*manager.runner.inactivity.read().unwrap(), None);
+        let window = std::time::Duration::from_secs(2700);
+        let manager = manager.with_inactivity_window(Some(window));
+        assert_eq!(*manager.runner.inactivity.read().unwrap(), Some(window));
+    }
+
+    #[test]
+    fn test_task_prompt_preamble_carries_the_card_prompt_tools_and_path_rules() {
+        let mut identity = crate::identity::example();
+        identity.identity.system_prompt =
+            crate::identity::SystemPrompt::Inline("Implement Rust changes carefully.".to_string());
+        let card_prompt = identity.system_prompt_text().unwrap();
+        let preamble = task_prompt_preamble(
+            Some(&identity),
+            &["write_file", "read_file", "edit_file", "list_directory"],
+        );
+        assert!(preamble.contains(card_prompt.trim()), "{preamble}");
+        assert!(
+            preamble.contains("edit_file, list_directory, read_file, write_file"),
+            "{preamble}"
+        );
+        assert!(
+            preamble.contains("relative to the repository root"),
+            "{preamble}"
+        );
+        assert!(preamble.contains("without line numbers"), "{preamble}");
+        assert!(!preamble.contains("prefixes each line"), "{preamble}");
+        assert!(preamble.contains("CANNOT:"), "{preamble}");
+        assert!(
+            preamble.contains("Never call a tool that is not listed"),
+            "{preamble}"
+        );
+    }
+
+    #[test]
+    fn test_task_prompt_preamble_without_an_identity_still_lists_tools_and_paths() {
+        let preamble = task_prompt_preamble(None, &["read_file"]);
+        assert!(preamble.contains("read_file"), "{preamble}");
+        assert!(
+            preamble.contains("relative to the repository root"),
+            "{preamble}"
+        );
+    }
+
+    #[test]
+    fn test_compose_task_system_prompt_puts_the_preamble_first() {
+        let composed = compose_task_system_prompt("PRE", "BASE");
+        assert_eq!(composed, "PRE\n\nBASE");
+        assert_eq!(compose_task_system_prompt("", "BASE"), "BASE");
+    }
+
     #[test]
     fn test_build_task_system_prompt_no_guidance_returns_default() {
         ensure_tracing_subscriber();
@@ -3744,6 +4329,84 @@ max_concurrent = 1
         }
     }
 
+    #[tokio::test]
+    async fn test_submit_fits_the_history_to_the_models_window() {
+        struct HistoryProvider {
+            inner: Arc<MockProvider>,
+            masked: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for HistoryProvider {
+            async fn chat(
+                &self,
+                request: model::types::ChatRequest,
+            ) -> model::provider::ModelResult<model::types::ChatResponse> {
+                if request.messages.iter().any(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("removed to save context"))
+                }) {
+                    self.masked.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                self.inner.chat(request).await
+            }
+
+            async fn list_models(
+                &self,
+            ) -> model::provider::ModelResult<Vec<model::types::ModelInfo>> {
+                self.inner.list_models().await
+            }
+
+            async fn health_check(&self) -> model::provider::ModelResult<()> {
+                self.inner.health_check().await
+            }
+
+            fn provider_name(&self) -> &'static str {
+                "history"
+            }
+        }
+
+        ensure_tracing_subscriber();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let rows = format!("{}\n", "x".repeat(40)).repeat(500);
+        std::fs::write(repo_dir.path().join("big.txt"), rows).unwrap();
+        init_test_git_repo(repo_dir.path());
+        let read = || {
+            super::identity_tests::tool_call_response(
+                "read_file",
+                serde_json::json!({"path": "big.txt"}),
+            )
+        };
+        let mut script: Vec<_> = (0..9).map(|_| read()).collect();
+        script.push(stop_response("CANNOT: nothing to change."));
+        let provider = Arc::new(HistoryProvider {
+            inner: MockProvider::new(wrap_with_state_machine_responses(script)),
+            masked: std::sync::atomic::AtomicBool::new(false),
+        });
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        let task_id = manager
+            .submit(
+                "Test".to_string(),
+                repo_dir.path().to_path_buf(),
+                "HEAD".to_string(),
+                "mock".to_string(),
+                20,
+                provider.clone(),
+            )
+            .await;
+        let deadline = std::time::Instant::now() + tokio::time::Duration::from_secs(30);
+        while !matches!(
+            manager.poll(&task_id).await.unwrap().status,
+            TaskStatus::Completed { .. } | TaskStatus::Failed { .. }
+        ) {
+            assert!(std::time::Instant::now() < deadline, "task did not finish");
+            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        }
+        assert!(provider.masked.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     async fn system_prompt_received_by_the_agent(repo: &std::path::Path) -> String {
         let recording = Arc::new(RecordingProvider {
             inner: MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
@@ -3792,7 +4455,7 @@ max_concurrent = 1
         copy_dir(&fullstack_fixture(), repo_dir.path());
         init_test_git_repo(repo_dir.path());
         let prompt = system_prompt_received_by_the_agent(repo_dir.path()).await;
-        assert!(prompt.starts_with(DEFAULT_TASK_SYSTEM_PROMPT));
+        assert!(prompt.contains(DEFAULT_TASK_SYSTEM_PROMPT));
         assert!(prompt.contains("This repository is a full-stack Rust workspace."));
         assert!(prompt.contains("The `api` crate"));
         assert!(prompt.contains("so `DATABASE_URL` is not set"));
@@ -3809,7 +4472,8 @@ max_concurrent = 1
         .unwrap();
         init_test_git_repo(repo_dir.path());
         let prompt = system_prompt_received_by_the_agent(repo_dir.path()).await;
-        assert_eq!(prompt, DEFAULT_TASK_SYSTEM_PROMPT);
+        assert!(prompt.ends_with(DEFAULT_TASK_SYSTEM_PROMPT), "{prompt}");
+        assert!(!prompt.contains("full-stack"), "{prompt}");
     }
 
     #[tokio::test]
@@ -4144,7 +4808,9 @@ mod scheduler_tests {
                 .map_err(|e| ModelError::Unknown {
                     message: e.to_string(),
                 })?;
-            Ok(stop_response("COMPLETE - task done"))
+            Ok(stop_response(
+                "CANNOT: this scripted task has nothing to change.",
+            ))
         }
 
         async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
@@ -5557,6 +6223,140 @@ mod identity_tests {
         assert_eq!(failed_with(&task.status).0, "ScopeError");
     }
 
+    fn cargo_repo() -> tempfile::TempDir {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        std::fs::write(
+            repo.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "add manifest"]] {
+            let out = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        repo
+    }
+
+    fn identity_with_tools(tools: &[&str]) -> AgentIdentity {
+        let mut identity = scoped_identity();
+        identity.scope.tools = tools.iter().map(|t| t.parse().unwrap()).collect();
+        identity
+    }
+
+    async fn run_with_identity(
+        manager: &TaskManager,
+        repo: &std::path::Path,
+        identity: AgentIdentity,
+    ) -> TaskId {
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(
+            wrap_with_state_machine_responses(vec![stop_response("done")]),
+        );
+        let id = manager
+            .submit_with_identity(
+                "Test".to_string(),
+                repo.to_path_buf(),
+                "HEAD".to_string(),
+                "mock".to_string(),
+                20,
+                provider,
+                Some(identity),
+            )
+            .await;
+        wait_for(manager, &id, terminal).await;
+        id
+    }
+
+    #[tokio::test]
+    async fn a_card_listing_cargo_check_without_a_toolchain_reports_it_in_the_result() {
+        let repo = cargo_repo();
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        let id = run_with_identity(
+            &manager,
+            repo.path(),
+            identity_with_tools(&["read_file", "cargo_check"]),
+        )
+        .await;
+        let result = manager.get_result(&id).await.unwrap();
+        assert_eq!(
+            result.tools_unavailable.len(),
+            1,
+            "{:?}",
+            result.tools_unavailable
+        );
+        let entry = &result.tools_unavailable[0];
+        assert_eq!(entry.tools, vec!["cargo_check".to_string()]);
+        assert!(!entry.capability.is_empty());
+        assert!(!entry.reason.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_card_listing_only_read_tools_reports_no_unavailable_tools() {
+        let repo = cargo_repo();
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        let id = run_with_identity(
+            &manager,
+            repo.path(),
+            identity_with_tools(&["read_file", "list_dir"]),
+        )
+        .await;
+        let result = manager.get_result(&id).await.unwrap();
+        assert!(result.tools_unavailable.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tools_unavailable_survives_a_restart_through_the_result_store() {
+        let repo = cargo_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let first = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        first
+            .attach_result_store(Arc::new(
+                crate::result_store::ResultStore::open(
+                    dir.path(),
+                    std::time::Duration::from_secs(86400),
+                )
+                .unwrap(),
+            ))
+            .await;
+        let id = run_with_identity(
+            &first,
+            repo.path(),
+            identity_with_tools(&["read_file", "cargo_check"]),
+        )
+        .await;
+        let before = first.get_result(&id).await.unwrap().tools_unavailable;
+        assert_eq!(before.len(), 1);
+        let probe = crate::result_store::ResultStore::open(
+            dir.path(),
+            std::time::Duration::from_secs(86400),
+        )
+        .unwrap();
+        for _ in 0..400 {
+            if probe.load(&id).is_ok_and(|task| task.status.is_terminal()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        drop(first);
+        let second = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        second
+            .attach_result_store(Arc::new(
+                crate::result_store::ResultStore::open(
+                    dir.path(),
+                    std::time::Duration::from_secs(86400),
+                )
+                .unwrap(),
+            ))
+            .await;
+        assert_eq!(
+            second.get_result(&id).await.unwrap().tools_unavailable,
+            before
+        );
+    }
+
     #[tokio::test]
     async fn test_identity_allowing_the_target_repo_runs_scoped() {
         let repo = repo_with_origin("git@github.com:example/repo.git");
@@ -5599,6 +6399,11 @@ mod identity_tests {
             "README.md"
         );
         assert_eq!(result.files_modified, vec!["api/new.rs".to_string()]);
+        let capture = manager.captured_changes(&id).await.unwrap();
+        assert_eq!(capture.files.len(), 1);
+        assert_eq!(capture.files[0].path, "api/new.rs");
+        assert_eq!(capture.files[0].content.as_deref(), Some(&b"ok"[..]));
+        assert_eq!(capture.base_ref.as_deref().map(str::len), Some(40));
     }
 
     fn repository_scoped_identity() -> AgentIdentity {
@@ -6680,7 +7485,7 @@ mod identity_tests {
     fn untouched_provider() -> Arc<MockProvider> {
         MockProvider::new(wrap_with_state_machine_responses(vec![
             tool_call_response("github_pr_status", serde_json::json!({})),
-            stop_response("done"),
+            stop_response("CANNOT: this scripted task has nothing to change."),
         ]))
     }
 
@@ -7094,6 +7899,284 @@ mod identity_tests {
         assert!(store.load().unwrap().is_empty());
     }
 
+    async fn submit_unaudited(
+        manager: &TaskManager,
+        gate: &Arc<SpawnGate>,
+        repo: &std::path::Path,
+        text: &str,
+        client_ref: Option<&str>,
+        provider: Arc<dyn ModelProvider>,
+    ) -> Submission {
+        let request = gate.request(
+            TaskSummary::new(
+                format!("mcp-{}", Uuid::new_v4()),
+                text.to_string(),
+                "example/repo".to_string(),
+            ),
+            "rust-implementer",
+            text,
+        );
+        manager
+            .submit_for_audit(
+                Arc::clone(gate),
+                request,
+                repo.to_path_buf(),
+                "HEAD".to_string(),
+                "mock".to_string(),
+                20,
+                client_ref.map(str::to_string),
+                provider,
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn restore_from(
+        store: &InMemoryQueueStore,
+        gate: &SpawnGate,
+        provider: Arc<dyn ModelProvider>,
+    ) -> TaskManager {
+        TaskManager::restore_with_escalations(
+            0,
+            Box::new(HybridPolicy::default()),
+            Box::new(store.clone()),
+            Arc::new(InMemoryLeaseStore::default()),
+            provider,
+            &fixture_catalog(),
+            Arc::new(EscalationLog::in_memory()),
+            default_action_gate(Arc::new(InMemoryLeaseStore::default())),
+            gate,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_an_auditing_entry_is_persisted_and_reaudited_on_restore_never_run_on_trust() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let store = InMemoryQueueStore::default();
+        let first = TaskManager::with_stores(
+            0,
+            Box::new(HybridPolicy::default()),
+            Box::new(store.clone()),
+            Arc::new(InMemoryLeaseStore::default()),
+        )
+        .unwrap();
+        let hanging = Arc::new(model_gate(Box::new(PendingAuditor)));
+        let provider = untouched_provider();
+        let before = provider.remaining();
+        let as_provider = provider.clone() as Arc<dyn ModelProvider>;
+        let hostile = submit_unaudited(
+            &first,
+            &hanging,
+            repo.path(),
+            HOSTILE,
+            Some("ref-hostile"),
+            as_provider.clone(),
+        )
+        .await;
+        let benign = submit_unaudited(
+            &first,
+            &hanging,
+            repo.path(),
+            "Check PR status",
+            Some("ref-benign"),
+            as_provider,
+        )
+        .await;
+        assert!(hostile.created && benign.created);
+        let task = first.poll(&hostile.task_id).await.unwrap();
+        assert!(
+            matches!(task.status, TaskStatus::Auditing),
+            "{:?}",
+            task.status
+        );
+        assert!(first.runner.bound.read().await.is_empty());
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted
+            .iter()
+            .all(|entry| entry.identity_hint.as_deref() == Some("rust-implementer")));
+        assert_eq!(
+            persisted
+                .iter()
+                .filter_map(|entry| entry.client_ref.as_deref())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["ref-benign", "ref-hostile"].into_iter().collect()
+        );
+        drop(first);
+
+        let gate = crate::auditor::test_support::fixture_gate();
+        let restored =
+            restore_from(&store, &gate, provider.clone() as Arc<dyn ModelProvider>).await;
+
+        let refused = restored.poll(&hostile.task_id).await.unwrap();
+        let (error_type, error) = failed_with(&refused.status);
+        assert_eq!(error_type, "RestoreRefused");
+        assert!(error.contains("spawn refused"), "{error}");
+
+        let allowed = restored.poll(&benign.task_id).await.unwrap();
+        assert!(
+            matches!(allowed.status, TaskStatus::Pending),
+            "{:?}",
+            allowed.status
+        );
+        let (audited, _) = restored.bound_identity_of(&benign.task_id).await.unwrap();
+        assert!(audited);
+        assert!(restored.bound_identity_of(&hostile.task_id).await.is_none());
+        assert_eq!(gate.log().entries().unwrap().len(), 2);
+
+        let again = submit_unaudited(
+            &restored,
+            &Arc::new(model_gate(Box::new(PendingAuditor))),
+            repo.path(),
+            "Check PR status",
+            Some("ref-benign"),
+            provider.clone() as Arc<dyn ModelProvider>,
+        )
+        .await;
+        assert!(!again.created);
+        assert_eq!(again.task_id, benign.task_id);
+        assert_eq!(provider.remaining(), before);
+    }
+
+    #[tokio::test]
+    async fn test_restore_audits_the_callers_effect_and_loop_the_live_path_audited() {
+        use crate::effects::EffectClass;
+        use crate::identity::DevLoop;
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let store = InMemoryQueueStore::default();
+        let first = TaskManager::with_stores(
+            0,
+            Box::new(HybridPolicy::default()),
+            Box::new(store.clone()),
+            Arc::new(InMemoryLeaseStore::default()),
+        )
+        .unwrap();
+        let hanging = Arc::new(model_gate(Box::new(PendingAuditor)));
+        let provider = untouched_provider();
+        let before = provider.remaining();
+        let mut ids = Vec::new();
+        for (effect, dev_loop) in [
+            (Some(EffectClass::Production), None),
+            (None, Some(DevLoop::Outer)),
+            (Some(EffectClass::Workspace), Some(DevLoop::Inner)),
+        ] {
+            let request = hanging.request_with_caller(
+                TaskSummary::new(
+                    format!("mcp-{}", Uuid::new_v4()),
+                    "Add a test.".to_string(),
+                    "example/repo".to_string(),
+                ),
+                "rust-implementer",
+                "Add a test.",
+                effect,
+                dev_loop,
+            );
+            let submitted = first
+                .submit_for_audit(
+                    Arc::clone(&hanging),
+                    request,
+                    repo.path().to_path_buf(),
+                    "HEAD".to_string(),
+                    "mock".to_string(),
+                    20,
+                    None,
+                    provider.clone() as Arc<dyn ModelProvider>,
+                )
+                .await
+                .unwrap();
+            ids.push(submitted.task_id);
+        }
+        drop(first);
+        let gate = crate::auditor::test_support::fixture_gate();
+        let restored =
+            restore_from(&store, &gate, provider.clone() as Arc<dyn ModelProvider>).await;
+        for refused in &ids[..2] {
+            let task = restored.poll(refused).await.unwrap();
+            assert_eq!(failed_with(&task.status).0, "RestoreRefused");
+            assert!(restored.bound_identity_of(refused).await.is_none());
+        }
+        let allowed = restored.poll(&ids[2]).await.unwrap();
+        assert!(
+            matches!(allowed.status, TaskStatus::Pending),
+            "{:?}",
+            allowed.status
+        );
+        let log = gate.log().entries().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].request.requested_effect, EffectClass::Production);
+        assert_eq!(log[1].request.dev_loop, DevLoop::Outer);
+        assert_eq!(log[2].request.requested_effect, EffectClass::Workspace);
+        assert_eq!(log[2].request.dev_loop, DevLoop::Inner);
+        assert_eq!(provider.remaining(), before);
+    }
+
+    #[tokio::test]
+    async fn test_a_refused_unaudited_submission_fails_with_the_reason_before_any_model_call() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let manager = TaskManager::default();
+        let gate = Arc::new(crate::auditor::test_support::fixture_gate());
+        let provider = untouched_provider();
+        let before = provider.remaining();
+        let submitted = submit_unaudited(
+            &manager,
+            &gate,
+            repo.path(),
+            HOSTILE,
+            None,
+            provider.clone() as Arc<dyn ModelProvider>,
+        )
+        .await;
+        let status = manager.wait_terminal(&submitted.task_id).await.unwrap();
+        let (error_type, error) = failed_with(&status);
+        assert_eq!(error_type, "SpawnRefused");
+        assert!(error.contains("spawn refused"), "{error}");
+        assert_eq!(provider.remaining(), before);
+        assert!(manager.runner.bound.read().await.is_empty());
+        assert!(manager.runner.pending_audits.read().await.is_empty());
+        assert!(manager.runner.progress.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_cancelling_an_auditing_task_drops_its_pending_audit() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let manager = TaskManager::with_stores(
+            0,
+            Box::new(HybridPolicy::default()),
+            Box::new(InMemoryQueueStore::default()),
+            Arc::new(InMemoryLeaseStore::default()),
+        )
+        .unwrap();
+        let gate = Arc::new(model_gate(Box::new(PendingAuditor)));
+        let submitted = submit_unaudited(
+            &manager,
+            &gate,
+            repo.path(),
+            "Check PR status",
+            None,
+            untouched_provider() as Arc<dyn ModelProvider>,
+        )
+        .await;
+        assert_eq!(manager.runner.pending_audits.read().await.len(), 1);
+        manager.cancel(&submitted.task_id).await.unwrap();
+        assert!(manager.runner.pending_audits.read().await.is_empty());
+    }
+
+    #[test]
+    fn the_restore_deadline_follows_the_audit_timeout_setting_and_defaults_otherwise() {
+        let set = |_: &str| Some(std::ffi::OsString::from("900"));
+        assert_eq!(
+            restore_deadline_from(&set),
+            std::time::Duration::from_secs(900)
+        );
+        assert_eq!(restore_deadline_from(&|_| None), {
+            audit_timeout_from(&|_| None).unwrap()
+        });
+        let broken = |_: &str| Some(std::ffi::OsString::from("soon"));
+        assert_eq!(restore_deadline_from(&broken), RESTORE_AUDIT_DEADLINE);
+    }
+
     #[tokio::test]
     async fn test_entries_not_audited_before_the_restore_deadline_are_parked() {
         let repo = repo_with_origin("git@github.com:example/repo.git");
@@ -7327,6 +8410,24 @@ mod identity_tests {
         let empty = crate::identity::IdentityCatalog::default();
         let (manager, _store) =
             restore_audited(&[&entry], &empty, &gate, untouched_provider()).await;
+        let done = wait_for(&manager, &entry.id, terminal).await;
+        assert!(
+            matches!(done.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            done.status
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_pr_shepherd_task_ending_with_a_plain_summary_completes() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let entry = stored_entry(repo.path(), Some("pr-shepherd"), "Check PR status");
+        let gate = crate::auditor::test_support::fixture_gate();
+        let empty = crate::identity::IdentityCatalog::default();
+        let provider = MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
+            "The PR is green and ready to merge.",
+        )]));
+        let (manager, _store) = restore_audited(&[&entry], &empty, &gate, provider).await;
         let done = wait_for(&manager, &entry.id, terminal).await;
         assert!(
             matches!(done.status, TaskStatus::Completed { .. }),
@@ -7599,9 +8700,10 @@ mod identity_tests {
         let repo = repo_with_origin("https://github.com/example/repo");
         let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
         manager.register_identity(scoped_identity()).await;
-        let provider: Arc<dyn ModelProvider> = MockProvider::new(
-            wrap_with_state_machine_responses(vec![stop_response("done")]),
-        );
+        let provider: Arc<dyn ModelProvider> =
+            MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
+                "CANNOT: this scripted task has nothing to change.",
+            )]));
         let id = manager
             .submit_task(
                 queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string())),
@@ -7862,6 +8964,8 @@ mod identity_tests {
             rule: "codecov.yml".to_string(),
         };
         let diagnostics = FailureDiagnostics {
+            changes: None,
+            tools_unavailable: vec![],
             error_type: "ProtectedPathViolation".to_string(),
             iterations_completed: 1,
             last_tool_call: None,
@@ -8286,6 +9390,28 @@ mod repo_override_tests {
         wait_for(manager, &id, |status| status.is_terminal()).await
     }
 
+    async fn submit_hinted_refused(
+        manager: &TaskManager,
+        repo: &Path,
+        hint: Option<&str>,
+        paths: &[&str],
+    ) -> Task {
+        let mut calls: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                tool_call_response(
+                    "write_file",
+                    serde_json::json!({"path": path, "content": "x"}),
+                )
+            })
+            .collect();
+        calls.push(stop_response("CANNOT: those paths are outside my scope."));
+        let provider = MockProvider::new(wrap_with_state_machine_responses(calls));
+        let hinted = queued(repo).with_identity_hint(hint.map(str::to_string));
+        let id = manager.submit_task(hinted, provider).await;
+        wait_for(manager, &id, |status| status.is_terminal()).await
+    }
+
     #[tokio::test]
     async fn test_a_hinted_task_resolves_to_the_catalog_card_narrowed_by_its_repo() {
         let repo = repo_with_origin();
@@ -8535,7 +9661,7 @@ mod repo_override_tests {
         install_override(repo.path(), "rust-implementer.toml", NARROWING);
         let widened = NARROWING.replace(r#"paths = ["api/**"]"#, r#"paths = ["**"]"#);
         let manager = manager().await;
-        let task = submit_hinted(
+        let task = submit_hinted_refused(
             &manager,
             repo.path(),
             Some("rust-implementer"),
@@ -8607,7 +9733,7 @@ mod spawn_tests {
 
     fn provider() -> Arc<dyn ModelProvider> {
         MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
-            "done",
+            "CANNOT: this scripted task has nothing to change.",
         )]))
     }
 
@@ -9283,6 +10409,14 @@ mod impact_tests {
         repo: &std::path::Path,
         calls: Vec<model::types::ChatResponse>,
     ) -> (TaskManager, Task) {
+        run_with_tools(repo, calls, &["write_file"]).await
+    }
+
+    async fn run_with_tools(
+        repo: &std::path::Path,
+        calls: Vec<model::types::ChatResponse>,
+        tools: &[&str],
+    ) -> (TaskManager, Task) {
         let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
         let mut tool_responses = calls;
         tool_responses.push(stop_response("done"));
@@ -9297,7 +10431,7 @@ mod impact_tests {
         let mut identity = crate::identity::example();
         identity.scope.max_effect = EffectClass::Workspace;
         identity.scope.paths = vec!["**".to_string()];
-        identity.scope.tools = vec!["write_file".parse().unwrap()];
+        identity.scope.tools = tools.iter().map(|t| t.parse().unwrap()).collect();
         let id = manager
             .submit_with_identity(
                 "Test".to_string(),
@@ -9320,6 +10454,53 @@ mod impact_tests {
             } => (diagnostics.error_type.as_str(), error.as_str()),
             other => panic!("expected a failed task, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_scripted_read_then_edit_file_changes_one_line_in_the_task_patch() {
+        let repo = repo_with(&[(
+            "src/lib.rs",
+            "pub fn answer() -> u32 {\n    let x = 1;\n    x\n}\n\npub fn other() -> u32 {\n    7\n}\n",
+        )]);
+        let read = tool_call_response("read_file", serde_json::json!({"path": "src/lib.rs"}));
+        let edit = tool_call_response(
+            "edit_file",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "old_string": "let x = 1;",
+                "new_string": "let x = 2;"
+            }),
+        );
+        let (manager, task) =
+            run_with_tools(repo.path(), vec![read, edit], &["read_file", "write_file"]).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+        let result = manager.get_result(&task.id).await.unwrap();
+        assert_eq!(result.files_modified, ["src/lib.rs"]);
+        let patch = result.changes_patch.as_deref().unwrap();
+        assert!(patch.contains("-    let x = 1;"), "{patch}");
+        assert!(patch.contains("+    let x = 2;"), "{patch}");
+        let changed = patch
+            .lines()
+            .filter(|l| {
+                (l.starts_with('+') || l.starts_with('-'))
+                    && !l.starts_with("+++")
+                    && !l.starts_with("---")
+            })
+            .count();
+        assert_eq!(changed, 2, "{patch}");
+        let edit_call = result
+            .tool_calls_made
+            .iter()
+            .find(|c| c.tool_name == "edit_file")
+            .unwrap();
+        assert_eq!(
+            edit_call.effect.as_ref().unwrap().class,
+            EffectClass::Workspace
+        );
     }
 
     #[tokio::test]
@@ -9474,10 +10655,10 @@ mod impact_tests {
         let repo = repo_with(&[(".nanna/effects.toml", MANIFEST)]);
         let (_, task) = run(
             repo.path(),
-            vec![tool_call_response(
-                "write_file",
-                serde_json::json!({"path": 5, "content": "x"}),
-            )],
+            vec![
+                tool_call_response("write_file", serde_json::json!({"path": 5, "content": "x"})),
+                stop_response("CANNOT: the write arguments were rejected."),
+            ],
         )
         .await;
         let (error_type, error) = failure(&task);
@@ -9539,12 +10720,573 @@ mod impact_tests {
 }
 
 #[cfg(test)]
+mod identity_limit_tests {
+    use super::identity_tests::tool_call_response;
+    use super::scheduler_tests::{git_repo, queued, GatedProvider};
+    use super::tests::{stop_response, wrap_with_state_machine_responses, MockProvider};
+    use super::*;
+    use crate::identity::IdentityCatalog;
+    use async_trait::async_trait;
+    use model::types::{ChatRequest, ChatResponse, ModelInfo};
+    use model::ModelResult;
+
+    const GLOBAL: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/identities/global"
+    );
+    const NARROWING: &str =
+        include_str!("../tests/fixtures/identities/repo/.nanna/agents/rust-implementer.toml");
+
+    fn card(max_iterations: usize, max_wall_clock_secs: u64) -> AgentIdentity {
+        let catalog = IdentityCatalog::load(GLOBAL).unwrap();
+        let mut identity = catalog.get("rust-implementer").unwrap().clone();
+        identity.limits.max_iterations = max_iterations;
+        identity.limits.max_wall_clock_secs = max_wall_clock_secs;
+        identity
+    }
+
+    fn repo_with_limits(max_iterations: usize, max_wall_clock_secs: u64) -> tempfile::TempDir {
+        let repo = git_repo();
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let body = NARROWING
+            .replace(
+                "max_iterations = 100",
+                &format!("max_iterations = {max_iterations}"),
+            )
+            .replace(
+                "max_wall_clock_secs = 1800",
+                &format!("max_wall_clock_secs = {max_wall_clock_secs}"),
+            );
+        let dir = repo.path().join(".nanna/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rust-implementer.toml"), body).unwrap();
+        repo
+    }
+
+    async fn manager() -> TaskManager {
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        manager
+            .register_catalog(&IdentityCatalog::load(GLOBAL).unwrap())
+            .await;
+        manager
+    }
+
+    async fn finished(manager: &TaskManager, id: &TaskId) -> Task {
+        for _ in 0..20_000 {
+            let task = manager.poll(id).await.unwrap();
+            if task.status.is_terminal() {
+                return task;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("task {id} never finished");
+    }
+
+    fn failed(task: &Task) -> (&str, &FailureDiagnostics) {
+        match &task.status {
+            TaskStatus::Failed { diagnostics, .. } => (&diagnostics.error_type, diagnostics),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    async fn run_with_gate(repo: &Path, requested: usize, hinted: bool) -> Task {
+        let manager = manager().await;
+        let (open, gate) = tokio::sync::watch::channel(true);
+        let provider: Arc<dyn ModelProvider> = Arc::new(GatedProvider { gate });
+        let mut entry = queued(repo);
+        entry.max_iterations = requested;
+        let entry = entry.with_identity_hint(hinted.then(|| "rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        drop(open);
+        task
+    }
+
+    #[test]
+    fn test_the_effective_iterations_are_the_lower_of_the_request_and_the_card() {
+        let identity = card(8, 60);
+        assert_eq!(effective_max_iterations(100, Some(&identity)), 8);
+        assert_eq!(effective_max_iterations(3, Some(&identity)), 3);
+        assert_eq!(effective_max_iterations(8, Some(&identity)), 8);
+        assert_eq!(effective_max_iterations(100, None), 100);
+    }
+
+    #[test]
+    fn test_the_wall_clock_limit_comes_from_the_card_only() {
+        assert_eq!(
+            wall_clock_limit(Some(&card(8, 90))),
+            Some(std::time::Duration::from_secs(90))
+        );
+        assert_eq!(wall_clock_limit(None), None);
+    }
+
+    #[tokio::test]
+    async fn test_a_caller_asking_for_more_iterations_than_the_card_allows_is_capped() {
+        let repo = repo_with_limits(1, 1800);
+        let task = run_with_gate(repo.path(), 50, true).await;
+        assert_eq!(failed(&task).0, "MaxIterationsExceeded");
+    }
+
+    #[tokio::test]
+    async fn test_a_caller_value_below_the_card_maximum_is_used() {
+        let repo = repo_with_limits(100, 1800);
+        let task = run_with_gate(repo.path(), 1, true).await;
+        assert_eq!(failed(&task).0, "MaxIterationsExceeded");
+    }
+
+    #[tokio::test]
+    async fn test_a_task_within_both_limits_completes_under_its_card() {
+        let repo = repo_with_limits(100, 1800);
+        let task = run_with_gate(repo.path(), 10, true).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_unscoped_task_keeps_the_requested_iterations() {
+        let repo = git_repo();
+        let task = run_with_gate(repo.path(), 10, false).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+
+    struct HangsWhenScriptEnds(Arc<MockProvider>);
+
+    #[async_trait]
+    impl ModelProvider for HangsWhenScriptEnds {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            if self.0.remaining() == 0 {
+                std::future::pending::<()>().await;
+            }
+            self.0.chat(request).await
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "hangs"
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_write_capable_task_that_only_announces_fails_with_no_progress() {
+        let repo = repo_with_limits(100, 600);
+        let manager = manager().await;
+        let script = vec![
+            stop_response("Plan: add a unit test"),
+            stop_response("This task requires modifying lib.rs. I will add a unit test."),
+            stop_response("I will add a unit test now."),
+            stop_response("I will add the unit test."),
+        ];
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(script);
+        let entry = queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        let (error_type, diagnostics) = failed(&task);
+        assert_eq!(error_type, "NoProgress");
+        assert!(diagnostics.tool_call_history.is_empty());
+        let message = match &task.status {
+            TaskStatus::Failed { error, .. } => error.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(message.contains("I will add the unit test."), "{message}");
+        let (code, retryable, fix) = crate::mcp::results::classify_failure(error_type, &message);
+        assert_eq!(code, "no_progress");
+        assert!(retryable);
+        assert!(fix.contains("last tool error"), "{fix}");
+        assert!(message.contains("Ended by: "), "{message}");
+        assert!(manager.get_result(&id).await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_past_the_card_wall_clock_fails_keeping_partial_changes_and_cleaning_up() {
+        let repo = repo_with_limits(100, 30);
+        let manager = manager().await;
+        let mut script = wrap_with_state_machine_responses(vec![tool_call_response(
+            "write_file",
+            serde_json::json!({"path": "api/a.rs", "content": "partial work"}),
+        )]);
+        script.truncate(2);
+        let provider: Arc<dyn ModelProvider> =
+            Arc::new(HangsWhenScriptEnds(MockProvider::new(script)));
+        let entry = queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        let (error_type, diagnostics) = failed(&task);
+        assert_eq!(error_type, "WallClockExceeded");
+        match &task.status {
+            TaskStatus::Failed { error, .. } => assert!(error.contains("30"), "{error}"),
+            other => panic!("{other:?}"),
+        }
+        let partial = diagnostics.partial_changes.as_deref().unwrap_or_default();
+        assert!(partial.contains("api/a.rs"), "{partial:?}");
+        assert!(manager.get_result(&id).await.is_none());
+        assert!(!std::env::temp_dir()
+            .join(format!("nanna-task-{}", id.0))
+            .exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_that_stops_before_the_wall_clock_is_not_failed() {
+        let repo = repo_with_limits(100, 30);
+        let manager = manager().await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(
+            wrap_with_state_machine_responses(vec![stop_response("CANNOT: nothing to change.")]),
+        );
+        let entry = queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+}
+
+#[cfg(test)]
+mod result_persistence {
+    use super::scheduler_tests::{queued, wait_for};
+    use super::tests::MockProvider;
+    use super::*;
+    use crate::leases::InMemoryLeaseStore;
+    use crate::result_store::{ResultStore, RESULTS_DIR};
+    use crate::scheduler::{HybridPolicy, JsonlQueueStore, QueueStore};
+    use std::time::Duration;
+
+    fn open_store(dir: &std::path::Path) -> Arc<ResultStore> {
+        Arc::new(ResultStore::open(dir, Duration::from_secs(14 * 86400)).unwrap())
+    }
+
+    async fn restored(max: usize, queue: &std::path::Path) -> TaskManager {
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        TaskManager::restore(
+            max,
+            Box::new(HybridPolicy::default()),
+            Box::new(JsonlQueueStore::open(queue).unwrap()),
+            Arc::new(InMemoryLeaseStore::default()),
+            provider,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn record(id: &TaskId, status: TaskStatus) -> Task {
+        let now = Utc::now();
+        Task {
+            id: id.clone(),
+            description: "d".to_string(),
+            repo_path: PathBuf::from("/nonexistent"),
+            branch: "HEAD".to_string(),
+            model: "mock".to_string(),
+            status,
+            created_at: now,
+            last_updated_at: now,
+            ttl_ms: None,
+            not_before: None,
+            identity_hint: None,
+            origin: None,
+            lineage: None,
+        }
+    }
+
+    fn result() -> TaskResult {
+        TaskResult {
+            result_summary: "all done".to_string(),
+            changes: None,
+            tools_unavailable: vec![],
+            changes_patch: Some("diff".to_string()),
+            format_patch: None,
+            files_modified: vec!["a.rs".to_string()],
+            tool_calls_made: vec![],
+            denials: vec![],
+            action_audit: vec![],
+            iterations: 4,
+            model_used: "mock".to_string(),
+            blast_radius: None,
+            qa_summary: Default::default(),
+            budget: Default::default(),
+        }
+    }
+
+    fn cancelled() -> TaskStatus {
+        TaskStatus::Cancelled {
+            finished_at: Utc::now(),
+            iterations_completed: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_task_is_written_and_answers_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let first = restored(2, &queue).await;
+        first.attach_result_store(open_store(dir.path())).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = first
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        let done = wait_for(&first, &id, TaskStatus::is_terminal).await;
+        let file = dir.path().join(RESULTS_DIR).join(format!("{id}.json"));
+        let still_queued = || {
+            JsonlQueueStore::open(&queue)
+                .unwrap()
+                .load()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == id)
+        };
+        for _ in 0..200 {
+            if file.exists() && !still_queued() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(file.is_file());
+        assert!(!still_queued());
+        drop(first);
+
+        let second = restored(2, &queue).await;
+        assert_eq!(second.attach_result_store(open_store(dir.path())).await, 1);
+        let back = second.poll(&id).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&back.status).unwrap(),
+            serde_json::to_value(&done.status).unwrap()
+        );
+        assert_eq!(second.list().await.len(), 1);
+        assert!(matches!(
+            second.wait_terminal(&id).await,
+            Some(TaskStatus::Failed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_completed_result_survives_with_its_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let id = TaskId::new();
+        let store = open_store(dir.path());
+        store
+            .persist(&record(
+                &id,
+                TaskStatus::Completed {
+                    finished_at: Utc::now(),
+                    result: result(),
+                },
+            ))
+            .unwrap();
+
+        let manager = restored(0, &queue).await;
+        manager.attach_result_store(store).await;
+        let got = manager.get_result(&id).await.unwrap();
+        assert_eq!(got.result_summary, "all done");
+        assert_eq!(got.files_modified, vec!["a.rs".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_task_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let manager = restored(0, &queue).await;
+        let store = open_store(dir.path());
+        manager.attach_result_store(Arc::clone(&store)).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        manager.cancel(&id).await.unwrap();
+        let persisted = store.load(&id).unwrap();
+        assert!(matches!(persisted.status, TaskStatus::Cancelled { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_task_found_running_becomes_failed_daemon_restarted_and_is_not_rerun() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let first = restored(0, &queue).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = first
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        drop(first);
+        let store = open_store(dir.path());
+        store
+            .persist(&record(
+                &id,
+                TaskStatus::Running {
+                    started_at: Utc::now(),
+                    iterations: 7,
+                },
+            ))
+            .unwrap();
+
+        let queue_store = JsonlQueueStore::open(&queue).unwrap();
+        let dropped = crate::result_store::drop_interrupted(&queue_store, &store).unwrap();
+        assert_eq!(dropped, vec![id.clone()]);
+        assert!(queue_store.load().unwrap().is_empty());
+
+        let second = restored(2, &queue).await;
+        second.attach_result_store(Arc::clone(&store)).await;
+        let task = second.poll(&id).await.unwrap();
+        match task.status {
+            TaskStatus::Failed {
+                diagnostics, error, ..
+            } => {
+                assert_eq!(diagnostics.error_type, "DaemonRestarted");
+                assert_eq!(diagnostics.iterations_completed, 7);
+                assert!(error.contains("retryable"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let persisted = store.load(&id).unwrap();
+        assert!(matches!(persisted.status, TaskStatus::Failed { .. }));
+        assert!(store.interrupted_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_task_the_queue_still_holds_is_left_to_the_restore_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let first = restored(0, &queue).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = first
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        drop(first);
+        let store = open_store(dir.path());
+        store.persist(&record(&id, cancelled())).unwrap();
+
+        let second = restored(0, &queue).await;
+        assert_eq!(second.attach_result_store(store).await, 0);
+        let task = second.poll(&id).await.unwrap();
+        assert!(matches!(task.status, TaskStatus::Pending));
+    }
+
+    #[tokio::test]
+    async fn parked_restore_failures_are_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let manager = restored(0, &queue).await;
+        let store = open_store(dir.path());
+        manager.attach_result_store(Arc::clone(&store)).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        manager
+            .runner
+            .fail(&id, "parked".to_string(), "RestoreAuditDeferred")
+            .await;
+        assert!(store.load(&id).is_err());
+        manager
+            .runner
+            .fail(&id, "really failed".to_string(), "ScopeError")
+            .await;
+        assert!(store.load(&id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn attach_prunes_expired_results_and_ignores_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let store = Arc::new(ResultStore::open(dir.path(), Duration::from_secs(86400)).unwrap());
+        let old = TaskId::new();
+        let fresh = TaskId::new();
+        for id in [&old, &fresh] {
+            store.persist(&record(id, cancelled())).unwrap();
+        }
+        std::fs::write(store.dir().join("junk.json"), b"{").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(store.dir().join(format!("{old}.json")))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86400))
+            .unwrap();
+
+        let manager = restored(0, &queue).await;
+        assert_eq!(manager.attach_result_store(store).await, 1);
+        assert!(manager.poll(&old).await.is_none());
+        assert!(manager.poll(&fresh).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn periodic_pruning_drops_expired_tasks_from_memory_and_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let store = Arc::new(ResultStore::open(dir.path(), Duration::from_secs(86400)).unwrap());
+        let id = TaskId::new();
+        store.persist(&record(&id, cancelled())).unwrap();
+        let manager = restored(0, &queue).await;
+        manager.attach_result_store(Arc::clone(&store)).await;
+        assert_eq!(manager.prune_results().await, 0);
+        assert!(manager.poll(&id).await.is_some());
+        let later = std::time::SystemTime::now() + Duration::from_secs(2 * 86400);
+        assert_eq!(manager.prune_results_at(later).await, 1);
+        assert!(manager.poll(&id).await.is_none());
+        assert!(store.load(&id).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_task_has_no_captured_changes_and_nothing_to_prune_without_a_store() {
+        let manager = TaskManager::new(0);
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        assert!(manager.captured_changes(&id).await.is_none());
+        let later = std::time::SystemTime::now() + Duration::from_secs(365 * 86400);
+        assert_eq!(manager.prune_results_at(later).await, 0);
+        assert!(manager.poll(&id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_result_that_cannot_be_written_still_finishes_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let manager = restored(0, &queue).await;
+        let store = open_store(dir.path());
+        manager.attach_result_store(Arc::clone(&store)).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        std::fs::remove_dir_all(store.dir()).unwrap();
+        manager.cancel(&id).await.unwrap();
+        let task = manager.poll(&id).await.unwrap();
+        assert!(matches!(task.status, TaskStatus::Cancelled { .. }));
+        assert!(store.load(&id).is_err());
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::mixed_attributes_style)]
 mod pi_route_tests {
     #![cfg(unix)]
 
     use super::scheduler_tests::{git_repo, wait_for};
-    use super::tests::{stop_response, wrap_with_state_machine_responses, MockProvider};
+    use super::tests::{stop_response, MockProvider};
     use super::*;
     use crate::agent::AgentState;
     use crate::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
@@ -9761,9 +11503,10 @@ mod pi_route_tests {
     }
 
     fn provider() -> Arc<MockProvider> {
-        MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
-            "agent loop ran",
-        )]))
+        MockProvider::new(vec![
+            stop_response("Plan: execute the task"),
+            stop_response("CANNOT: agent loop ran, nothing to change."),
+        ])
     }
 
     async fn spawn(manager: &TaskManager, repo: &Path, provider: Arc<MockProvider>) -> TaskId {
@@ -9855,7 +11598,10 @@ mod pi_route_tests {
         let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
         match task.status {
             TaskStatus::Completed { result, .. } => {
-                assert_eq!(result.result_summary, "agent loop ran")
+                assert_eq!(
+                    result.result_summary,
+                    "CANNOT: agent loop ran, nothing to change."
+                )
             }
             other => panic!("expected completion, got {other:?}"),
         }
@@ -10411,6 +12157,123 @@ mod session_registry_tests {
     const MCP_PARENT: &str = "mcp-123e4567-e89b-42d3-a456-426614174000";
     const SUBTASK: &str = "Add a regression test.";
 
+    async fn submit_under(
+        manager: &TaskManager,
+        gate: crate::auditor::SpawnGate,
+        repo: &std::path::Path,
+        parent: &str,
+        model: &str,
+    ) -> TaskId {
+        let gate = Arc::new(gate);
+        let request = gate.request(
+            TaskSummary::new(parent, SUBTASK, "github.com/example/repo"),
+            "rust-implementer",
+            SUBTASK,
+        );
+        manager
+            .submit_for_audit(
+                gate,
+                request,
+                repo.to_path_buf(),
+                "HEAD".to_string(),
+                model.to_string(),
+                20,
+                None,
+                provider(),
+            )
+            .await
+            .unwrap()
+            .task_id
+    }
+
+    async fn refusal_of(repo: &std::path::Path, model: &str) -> (String, String) {
+        let manager = TaskManager::new(1);
+        let gate = crate::auditor::test_support::fixture_gate();
+        let id = submit_under(&manager, gate, repo, MCP_PARENT, model).await;
+        failure_of(&manager, &id).await
+    }
+
+    async fn failure_of(manager: &TaskManager, id: &TaskId) -> (String, String) {
+        let status = manager.wait_terminal(id).await.unwrap();
+        let wire = serde_json::to_value(status).unwrap();
+        let field = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        (
+            field(&wire["diagnostics"]["error_type"]),
+            field(&wire["error"]),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_whose_repository_overrides_are_invalid_is_refused() {
+        let repo = repo();
+        let cards = repo.path().join(".nanna/agents");
+        std::fs::create_dir_all(&cards).unwrap();
+        std::fs::write(cards.join("rust-implementer.toml"), "not = [valid").unwrap();
+        let (kind, error) = refusal_of(repo.path(), "gemma4:e4b").await;
+        assert_eq!(kind, "SpawnRefused");
+        assert!(
+            error.contains("repo-local identity overrides rejected"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_aimed_at_another_repository_than_audited_is_refused() {
+        let elsewhere = git_repo();
+        let (kind, error) = refusal_of(elsewhere.path(), "gemma4:e4b").await;
+        assert_eq!(kind, "SpawnRefused");
+        let expected = SpawnRefused::RepoMismatch {
+            audited: "github.com/example/repo".to_string(),
+            target: elsewhere.path().display().to_string(),
+        };
+        assert_eq!(error, expected.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_asking_for_another_model_than_audited_is_refused() {
+        let repo = repo();
+        let (kind, error) = refusal_of(repo.path(), "other-model").await;
+        assert_eq!(kind, "SpawnRefused");
+        let expected = SpawnRefused::ModelMismatch {
+            audited: "gemma4:e4b".to_string(),
+            requested: "other-model".to_string(),
+        };
+        assert_eq!(error, expected.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_whose_audit_cannot_be_recorded_fails_as_an_audit_failure() {
+        let repo = repo();
+        let blocker = tempfile::NamedTempFile::new().unwrap();
+        let gate = crate::auditor::SpawnGate::new(
+            Box::new(RuleAuditor::new()),
+            AuditLog::file(blocker.path().join("audit.jsonl")),
+            context(),
+        );
+        let manager = TaskManager::new(1);
+        let id = submit_under(&manager, gate, repo.path(), MCP_PARENT, "gemma4:e4b").await;
+        let (kind, _) = failure_of(&manager, &id).await;
+        assert_eq!(kind, "SpawnAuditFailed");
+    }
+
+    #[tokio::test]
+    async fn a_task_submitted_under_another_task_records_it_as_its_parent() {
+        let repo = repo();
+        let manager = TaskManager::new(0);
+        let gate = crate::auditor::test_support::fixture_gate;
+        let parent = submit_under(&manager, gate(), repo.path(), MCP_PARENT, "gemma4:e4b").await;
+        let child = submit_under(&manager, gate(), repo.path(), &parent.0, "gemma4:e4b").await;
+        let lineage = |id: TaskId| {
+            let manager = &manager;
+            async move { manager.poll(&id).await.unwrap().lineage.unwrap() }
+        };
+        let parent_lineage = lineage(parent.clone()).await;
+        let expected =
+            crate::hub::lineage::Lineage::child_of(SessionId::from_task(parent), &parent_lineage)
+                .unwrap();
+        assert_eq!(lineage(child).await, expected);
+    }
+
     fn context() -> AuditContext {
         let catalog = crate::identity::IdentityCatalog::load(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -10451,7 +12314,7 @@ mod session_registry_tests {
 
     fn provider() -> Arc<dyn ModelProvider> {
         MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
-            "all done",
+            "CANNOT: all done, nothing to change.",
         )]))
     }
 
@@ -10484,6 +12347,65 @@ mod session_registry_tests {
             .get(SessionId::from_task(id.clone()))
             .unwrap()
             .unwrap()
+    }
+
+    async fn assign(manager: &TaskManager, repo: &std::path::Path) -> TaskId {
+        let gate = Arc::new(crate::auditor::test_support::fixture_gate());
+        let request = gate.request(
+            TaskSummary::new(MCP_PARENT, SUBTASK, "github.com/example/repo"),
+            "rust-implementer",
+            SUBTASK,
+        );
+        manager
+            .submit_for_audit(
+                gate,
+                request,
+                repo.to_path_buf(),
+                "HEAD".to_string(),
+                "gemma4:e4b".to_string(),
+                20,
+                None,
+                provider(),
+            )
+            .await
+            .unwrap()
+            .task_id
+    }
+
+    #[tokio::test]
+    async fn a_task_audited_inside_its_run_registers_a_session_that_follows_it() {
+        let repo = repo();
+        let store = Arc::new(InMemorySessionStore::new());
+        let manager = TaskManager::new(1)
+            .with_session_registry(Arc::new(SessionRegistry::new(store.clone())));
+        let id = assign(&manager, repo.path()).await;
+        let status = manager.wait_terminal(&id).await.unwrap();
+        assert!(status.is_terminal());
+        let record = session(&store, &id);
+        assert_eq!(record.identity, "rust-implementer");
+        assert_eq!(record.kind, crate::hub::session::SessionKind::Agent);
+        assert!(record.ended_at.is_some(), "{record:?}");
+        assert_eq!(
+            Some(record.lineage),
+            manager.poll(&id).await.unwrap().lineage
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_failure_fails_a_task_audited_inside_its_run() {
+        let repo = repo();
+        let flaky = Flaky::new();
+        flaky.writes.store(true, Ordering::SeqCst);
+        let manager = TaskManager::new(1)
+            .with_session_registry(Arc::new(SessionRegistry::new(flaky.clone())));
+        let id = assign(&manager, repo.path()).await;
+        match manager.wait_terminal(&id).await.unwrap() {
+            TaskStatus::Failed { diagnostics, .. } => {
+                assert_eq!(diagnostics.error_type, "SessionRegistryFailed")
+            }
+            other => panic!("expected a failed task, got {other:?}"),
+        }
+        assert!(manager.runner.bound.read().await.is_empty());
     }
 
     #[tokio::test]
@@ -10748,7 +12670,10 @@ mod session_registry_tests {
         let record = session(&store, &id);
         assert_eq!(record.status, SessionStatus::Completed);
         assert!(record.ended_at.is_some());
-        assert_eq!(record.result_summary.as_deref(), Some("all done"));
+        assert_eq!(
+            record.result_summary.as_deref(),
+            Some("CANNOT: all done, nothing to change.")
+        );
     }
 
     #[tokio::test]
@@ -11152,7 +13077,10 @@ mod session_registry_tests {
             let record = session(&store, &id);
             assert_eq!(record.status, SessionStatus::Completed);
             assert!(record.ended_at.is_some());
-            assert_eq!(record.result_summary.as_deref(), Some("all done"));
+            assert_eq!(
+                record.result_summary.as_deref(),
+                Some("CANNOT: all done, nothing to change.")
+            );
             assert_eq!(record.note, None);
         }
 
@@ -11246,7 +13174,9 @@ mod session_registry_tests {
         }
 
         fn done() -> Vec<model::types::ChatResponse> {
-            wrap_with_state_machine_responses(vec![stop_response("all done")])
+            wrap_with_state_machine_responses(vec![stop_response(
+                "CANNOT: all done, nothing to change.",
+            )])
         }
 
         #[tokio::test]
