@@ -17,6 +17,7 @@ import transcript
 
 CLIENT_TIMEOUT_SECONDS = 300
 METADATA_TIMEOUT_SECONDS = 10
+CONNECT_WAIT_SECONDS = 600
 STDERR_TAIL_BYTES = 1 << 16
 PR_SET_PDEATHSIG = 1
 NO_RECORD_EXIT = 70
@@ -72,6 +73,11 @@ def with_option(argv, name, value):
         out.append(f"{name}={value}" if item.startswith(name + "=") else item)
         index += 1
     return out
+
+
+def connect_wait(argv):
+    off = option(argv, "--model-connection-retries") == "0"
+    return 0 if off else CONNECT_WAIT_SECONDS
 
 
 def head_of(work_dir):
@@ -192,7 +198,7 @@ def record_run(config, argv):
     instance, head = identify(config["dataset"], prompt, work_dir)
     attempt = archive.new_attempt(Path(config["scenario_dir"]) / instance)
     log = transcript.EventLog(attempt / "transcript.jsonl")
-    server = proxy.RecordingProxy(upstream, log)
+    server = proxy.RecordingProxy(upstream, log, connect_wait=connect_wait(argv))
     max_iterations = option(argv, "--max-iterations")
     model_timeout = option(argv, "--model-timeout-secs")
     requested = option(argv, "--transcript-jsonl")
