@@ -177,6 +177,7 @@ pub fn status_from_outcomes(
     TaskStatus::Completed {
         finished_at,
         result: TaskResult {
+            build_check: None,
             result_summary: passed_summary(&outcomes),
             changes_patch: None,
             format_patch: None,

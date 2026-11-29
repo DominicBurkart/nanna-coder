@@ -1311,6 +1311,7 @@ mod tests {
 
     fn finished_result() -> crate::task::TaskResult {
         crate::task::TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "done".to_string(),

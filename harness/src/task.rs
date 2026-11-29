@@ -37,8 +37,11 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
+mod build_check;
 mod librarian;
 pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
+
+pub use build_check::BuildCheck;
 
 const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 8;
@@ -197,6 +200,8 @@ pub struct TaskResult {
     pub changes: Option<crate::changes::ChangeCapture>,
     #[serde(default)]
     pub tools_unavailable: Vec<crate::exec_capabilities::ToolsUnavailable>,
+    #[serde(default)]
+    pub build_check: Option<BuildCheck>,
 }
 
 impl TaskResult {
@@ -231,6 +236,7 @@ impl TaskResult {
             "blast_radius": self.blast_radius,
             "qa_summary": self.qa_summary.to_json(),
             "budget": self.budget.to_json(),
+            "build_check": self.build_check,
         })
     }
 }
@@ -437,6 +443,7 @@ struct TaskRunner {
     results: std::sync::RwLock<Option<Arc<crate::result_store::ResultStore>>>,
     pi_route: std::sync::RwLock<Option<Arc<crate::harness_adapter::PiRoute>>>,
     check_runner: std::sync::RwLock<Option<Arc<dyn crate::verify::CheckRunner>>>,
+    build_checker: std::sync::RwLock<Option<Arc<dyn build_check::BuildChecker>>>,
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
@@ -1218,6 +1225,7 @@ impl TaskManager {
             results: std::sync::RwLock::new(None),
             pi_route: std::sync::RwLock::new(None),
             check_runner: std::sync::RwLock::new(None),
+            build_checker: std::sync::RwLock::new(None),
             sessions: std::sync::RwLock::new(None),
             hub: std::sync::RwLock::new(None),
             librarian_tools: std::sync::Mutex::new(HashMap::new()),
@@ -1423,6 +1431,12 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
     #[cfg(test)]
     pub(crate) fn with_check_runner(self, runner: Arc<dyn crate::verify::CheckRunner>) -> Self {
         *self.runner.check_runner.write().unwrap() = Some(runner);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_build_checker(self, checker: Arc<dyn build_check::BuildChecker>) -> Self {
+        *self.runner.build_checker.write().unwrap() = Some(checker);
         self
     }
 
@@ -2844,6 +2858,8 @@ impl TaskRunner {
         };
 
         let tools_unavailable;
+        let injected = self.build_checker.read().unwrap().clone();
+        let mut baseline = None;
         let (mut run_result, action_audit) = match prepared {
             Prepared::Pi(route, parts) => {
                 tools_unavailable = Vec::new();
@@ -2872,6 +2888,12 @@ impl TaskRunner {
                     &task_prompt_preamble(identity.as_ref(), &tool_registry.list_tools()),
                     &agent_config.system_prompt,
                 );
+                let before = match build_check::select(injected.as_deref(), Some(&tool_registry)) {
+                    Some(checker) if workspace.workspace_path.join("Cargo.toml").is_file() => {
+                        Some(checker.check().await)
+                    }
+                    _ => None,
+                };
                 let mut agent =
                     AgentLoop::with_tools(agent_config, entity_store, provider, *tool_registry);
                 agent.set_progress_counter(Arc::clone(&progress_counter));
@@ -2886,6 +2908,7 @@ impl TaskRunner {
                     .tool_registry()
                     .map(crate::tools::ToolRegistry::action_reviews)
                     .unwrap_or_default();
+                baseline = before.map(|before| (before, agent));
                 (run_result, action_audit)
             }
         };
@@ -2939,6 +2962,15 @@ impl TaskRunner {
             .cost_accountant()
             .task_summary(identity.as_ref().map_or("", |i| i.name()), &task_id.0);
 
+        let build_verdict = match baseline {
+            Some((before, agent)) if run_result.is_ok() => {
+                let has_changes = extracted.as_ref().is_ok_and(|patch| !patch.is_empty());
+                let after = build_check::select(injected.as_deref(), agent.tool_registry());
+                build_check::settle(before, has_changes, after).await
+            }
+            _ => Ok(None),
+        };
+
         let _ = workspace.cleanup();
         escalating.deliver_pending().await;
 
@@ -2961,8 +2993,37 @@ impl TaskRunner {
 
         match run_result {
             Ok(result) => {
+                let build_check = match build_verdict {
+                    Ok(build_check) => build_check,
+                    Err(errors) => {
+                        let diagnostics = FailureDiagnostics {
+                            error_type: "BuildRegressed".to_string(),
+                            iterations_completed: result.iterations,
+                            last_tool_call: result.tool_calls_made.last().cloned(),
+                            partial_changes: changes_patch,
+                            tool_call_history: result.tool_calls_made,
+                            last_agent_state: None,
+                            conversation_snapshot: None,
+                            denials: result.denials,
+                            action_audit,
+                            changes: capture,
+                            tools_unavailable,
+                        };
+                        self.set_status(
+                            &task_id,
+                            TaskStatus::Failed {
+                                finished_at: Utc::now(),
+                                error: build_check::regression_message(&errors),
+                                diagnostics,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                };
                 let files_modified = parse_modified_files(changes_patch.as_deref());
                 let task_result = TaskResult {
+                    build_check,
                     result_summary: result.result_summary,
                     changes_patch,
                     format_patch,
@@ -3427,6 +3488,7 @@ max_concurrent = 1
     #[test]
     fn test_task_result_to_json() {
         let result = TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "Done".to_string(),
@@ -3563,6 +3625,7 @@ max_concurrent = 1
 
     fn result_with_calls(tool_calls_made: Vec<ToolCallRecord>) -> TaskResult {
         TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "done".to_string(),
@@ -11014,6 +11077,7 @@ mod result_persistence {
 
     fn result() -> TaskResult {
         TaskResult {
+            build_check: None,
             result_summary: "all done".to_string(),
             changes: None,
             tools_unavailable: vec![],

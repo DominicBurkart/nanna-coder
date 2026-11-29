@@ -757,6 +757,7 @@ mod tests {
 
     fn result(files: &[&str], effect: Option<EffectClass>) -> TaskResult {
         TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "done".to_string(),

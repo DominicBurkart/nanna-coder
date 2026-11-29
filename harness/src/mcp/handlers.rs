@@ -522,6 +522,7 @@ mod tests {
 
     fn sample_result() -> TaskResult {
         TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "did the thing".to_string(),

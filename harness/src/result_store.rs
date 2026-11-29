@@ -953,6 +953,7 @@ mod tests {
         TaskStatus::Completed {
             finished_at: Utc::now(),
             result: crate::task::TaskResult {
+                build_check: None,
                 result_summary: "done".into(),
                 changes_patch: None,
                 format_patch: None,

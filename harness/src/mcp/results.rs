@@ -153,6 +153,11 @@ pub fn classify_failure(error_type: &str, message: &str) -> (String, bool, Strin
             true,
             "The agent changed no files. The message says which limit ended the task, how many edits failed and the last tool error; address that error before retrying, and call get_task_result with detail=full to see every call.".to_string(),
         ),
+        "BuildRegressed" => (
+            "build_regressed".to_string(),
+            true,
+            "The build passed before the task and fails after it. Read the compiler errors in the message and the files with get_task_changes, then submit again with a new client_ref and a smaller task that names the change to make.".to_string(),
+        ),
         "ProtectedPathViolation" => (
             error_type.to_string(),
             false,
@@ -352,6 +357,9 @@ pub fn compact_result(inputs: &ResultInputs<'_>) -> Value {
                         )
                     },
                 });
+                if let Some(build_check) = &result.build_check {
+                    value["build_check"] = json!(build_check);
+                }
                 build_common(&mut value);
                 value
             });
@@ -670,6 +678,7 @@ mod tests {
             effect: None,
         };
         TaskResult {
+            build_check: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: format!("{}\u{0001}", "summary \u{0001}\"".repeat(20_000)),
@@ -982,6 +991,43 @@ mod tests {
             tools: vec!["cargo_check".to_string()],
             reason: "CARGO_NET_OFFLINE=true is not set for the harness".to_string(),
         }]
+    }
+
+    #[tokio::test]
+    async fn both_result_views_report_the_build_check_only_when_one_ran() {
+        let server = server();
+        let mut with = big_result();
+        with.build_check = Some(crate::task::BuildCheck::Inconclusive {
+            reason: "before the task: cargo check timed out".to_string(),
+        });
+        let flagged = finished(&server, completed(with), None).await;
+        let plain = finished(&server, completed(big_result()), None).await;
+        let expected = json!({
+            "status": "inconclusive",
+            "reason": "before the task: cargo check timed out",
+        });
+        let view = body(&fetch(&server, "get_task_result", json!({"task_id": flagged.0})).await);
+        assert_eq!(view["build_check"], expected);
+        let view = body(&fetch(&server, "get_task_result", json!({"task_id": plain.0})).await);
+        assert!(view.get("build_check").is_none());
+        let full = json!({"task_id": flagged.0, "detail": "full"});
+        let view = body(&fetch(&server, "get_task_result", full).await);
+        assert_eq!(view["build_check"], expected);
+    }
+
+    #[test]
+    fn a_regressed_build_is_a_retryable_failure_that_points_at_the_changes() {
+        let (code, retryable, fix) = classify_failure("BuildRegressed", "the build broke");
+        assert_eq!((code.as_str(), retryable), ("build_regressed", true));
+        assert!(fix.contains("get_task_changes"), "{fix}");
+    }
+
+    #[test]
+    fn a_stored_result_without_a_build_check_still_loads() {
+        let mut stored = serde_json::to_value(big_result()).unwrap();
+        stored.as_object_mut().unwrap().remove("build_check");
+        let loaded: TaskResult = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded.build_check, None);
     }
 
     #[tokio::test]

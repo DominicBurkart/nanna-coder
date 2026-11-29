@@ -228,6 +228,7 @@ impl TaskRunner {
                     .cost_accountant()
                     .task_summary(agent.name(), &task_id.0);
                 let result = TaskResult {
+                    build_check: None,
                     result_summary: result.result_summary,
                     changes_patch: None,
                     format_patch: None,

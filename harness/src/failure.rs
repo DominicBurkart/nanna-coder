@@ -49,6 +49,7 @@ assert!(FailureKind::ALL.contains(&FailureKind::SpawnRefused));
     InvalidRequest => "invalid_request",
     WallClockExceeded => "wall_clock_exceeded",
     NoProgress => "no_progress",
+    BuildRegressed => "build_regressed",
     DaemonRestarted => "daemon_restarted",
     Cancelled => "cancelled",
     Unclassified => "unclassified",
@@ -67,6 +68,7 @@ impl FailureKind {
             }
             "WallClockExceeded" => FailureKind::WallClockExceeded,
             "NoProgress" => FailureKind::NoProgress,
+            "BuildRegressed" => FailureKind::BuildRegressed,
             "DaemonRestarted" => FailureKind::DaemonRestarted,
             "IdentityUnavailable" => FailureKind::IdentityUnavailable,
             "NoProvider" => FailureKind::ModelUnavailable,
@@ -111,6 +113,7 @@ mod tests {
         ("SpawnAuditFailed", FailureKind::SpawnRefused),
         ("WallClockExceeded", FailureKind::WallClockExceeded),
         ("NoProgress", FailureKind::NoProgress),
+        ("BuildRegressed", FailureKind::BuildRegressed),
         ("DaemonRestarted", FailureKind::DaemonRestarted),
         ("IdentityUnavailable", FailureKind::IdentityUnavailable),
         ("NoProvider", FailureKind::ModelUnavailable),
