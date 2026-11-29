@@ -135,6 +135,10 @@ pub enum TerminalReason {
     AttemptsExhausted,
     NotAttempted,
     UnreadableState,
+    Blocked,
+    NoProgress,
+    InactivityTimeout,
+    WallClockExceeded,
 }
 
 impl From<AgentStop> for TerminalReason {
@@ -145,6 +149,10 @@ impl From<AgentStop> for TerminalReason {
             AgentStop::ActionEscalated => Self::ActionEscalated,
             AgentStop::TimedOut => Self::Timeout,
             AgentStop::Failed => Self::InfraFailure,
+            AgentStop::Blocked => Self::Blocked,
+            AgentStop::NoProgress => Self::NoProgress,
+            AgentStop::InactivityTimeout => Self::InactivityTimeout,
+            AgentStop::WallClockExceeded => Self::WallClockExceeded,
         }
     }
 }
@@ -190,6 +198,8 @@ pub struct InstanceState {
     pub error: Option<String>,
     #[serde(default)]
     pub agent_attempts: u32,
+    #[serde(default)]
+    pub infra_failures: u32,
 }
 
 impl InstanceState {
@@ -208,6 +218,7 @@ impl InstanceState {
             verdict: None,
             error: None,
             agent_attempts: 0,
+            infra_failures: 0,
         }
     }
 
@@ -226,6 +237,7 @@ impl InstanceState {
             verdict: None,
             error: Some(error.into()),
             agent_attempts: 0,
+            infra_failures: 0,
         }
     }
 
@@ -346,7 +358,10 @@ pub fn aggregate_scorecard(
             && states.len() == instances_total
             && states
                 .iter()
-                .all(|s| matches!(s.status, InstanceStatus::Verified)),
+                .all(|s| matches!(s.status, InstanceStatus::Verified))
+            && states.iter().any(|s| {
+                s.diff_path.is_some() || s.terminal_reason != TerminalReason::AttemptsExhausted
+            }),
         state_dir: metadata.state_dir.to_string(),
     }
 }
@@ -677,6 +692,11 @@ pub enum AttemptOutcome {
         error: String,
     },
     InfraFailure(String),
+    Broken {
+        patch: String,
+        metrics: AgentMetrics,
+        error: String,
+    },
 }
 
 /// Translate the `Result` returned by `run_eval` into an [`AttemptOutcome`]
@@ -702,7 +722,7 @@ pub fn outcome_from_run_eval(
             let stop = r.agent_stop.unwrap_or(AgentStop::Finished);
             let timed_out_empty = stop == AgentStop::TimedOut && patch.is_empty();
             if stop == AgentStop::Failed || timed_out_empty {
-                return AttemptOutcome::AgentFailed {
+                return AttemptOutcome::Broken {
                     patch,
                     metrics,
                     error: r.failures.first().cloned().unwrap_or_default(),
@@ -727,6 +747,7 @@ pub fn outcome_from_run_eval(
 pub struct AttemptBudget {
     pub used: u32,
     pub max: u32,
+    pub infra: u32,
 }
 
 /// Map an [`AttemptOutcome`] to the next state file. Side-effect: writes
@@ -751,6 +772,14 @@ pub fn instance_state_from_outcome(
             timed(metrics),
         ))
     };
+    let keep = |patch: &str| -> std::io::Result<()> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let attempt = budget.used + budget.infra + 1;
+        let kept = predictions_dir(state_dir).join(format!("{instance_id}.attempt-{attempt}.diff"));
+        write_atomic(&kept, patch.as_bytes())
+    };
     Ok(match outcome {
         AttemptOutcome::Attempted {
             patch,
@@ -758,6 +787,7 @@ pub fn instance_state_from_outcome(
             reason,
         } => InstanceState {
             agent_attempts: budget.used + 1,
+            infra_failures: budget.infra,
             ..complete(&patch, metrics)?.with_terminal_reason(reason)
         },
         AttemptOutcome::AgentFailed {
@@ -767,11 +797,7 @@ pub fn instance_state_from_outcome(
         } => {
             let attempt = budget.used + 1;
             let exhausted = attempt >= budget.max;
-            if !patch.is_empty() {
-                let kept = predictions_dir(state_dir)
-                    .join(format!("{instance_id}.attempt-{attempt}.diff"));
-                write_atomic(&kept, patch.as_bytes())?;
-            }
+            keep(&patch)?;
             let state = if exhausted && !patch.is_empty() {
                 InstanceState {
                     error: Some(error),
@@ -787,13 +813,27 @@ pub fn instance_state_from_outcome(
             };
             InstanceState {
                 agent_attempts: attempt,
+                infra_failures: budget.infra,
                 ..state.with_terminal_reason(reason)
             }
         }
         AttemptOutcome::InfraFailure(e) => InstanceState {
             agent_attempts: budget.used,
+            infra_failures: budget.infra + 1,
             ..InstanceState::infra_failure(instance_id, timed(AgentMetrics::default()), e)
         },
+        AttemptOutcome::Broken {
+            patch,
+            metrics,
+            error,
+        } => {
+            keep(&patch)?;
+            InstanceState {
+                agent_attempts: budget.used,
+                infra_failures: budget.infra + 1,
+                ..InstanceState::infra_failure(instance_id, timed(metrics), error)
+            }
+        }
     })
 }
 
@@ -815,7 +855,11 @@ mod tests {
         }
     }
 
-    const BUDGET: AttemptBudget = AttemptBudget { used: 0, max: 3 };
+    const BUDGET: AttemptBudget = AttemptBudget {
+        used: 0,
+        max: 3,
+        infra: 0,
+    };
 
     fn verdict(resolved: bool) -> StoredVerdict {
         StoredVerdict {
@@ -865,6 +909,23 @@ mod tests {
         assert_eq!(card.instances_attempted, 1);
         assert_eq!(card.instances_resolved, 0);
         assert!(!card.is_complete);
+    }
+
+    #[test]
+    fn a_run_made_only_of_accepted_exhaustions_is_never_complete() {
+        let accepted = |id: &str| {
+            InstanceState::infra_failure(id, AgentMetrics::default(), "capture failed")
+                .with_verdict(verdict(false))
+                .with_terminal_reason(TerminalReason::AttemptsExhausted)
+        };
+        let card = aggregate_scorecard(&[accepted("a"), accepted("b")], 2, meta());
+        assert!(!card.is_complete);
+
+        let real =
+            InstanceState::completed_diff("c", "predictions/c.diff", AgentMetrics::default())
+                .with_verdict(verdict(false));
+        let card = aggregate_scorecard(&[accepted("a"), real], 2, meta());
+        assert!(card.is_complete);
     }
 
     #[test]
@@ -1246,6 +1307,7 @@ mod tests {
                 let budget = AttemptBudget {
                     used: prior.as_ref().map_or(0, |s| s.agent_attempts),
                     max,
+                    infra: prior.as_ref().map_or(0, |s| s.infra_failures),
                 };
                 let state =
                     instance_state_from_outcome(dir.path(), "x", outcome, 0, budget).unwrap();

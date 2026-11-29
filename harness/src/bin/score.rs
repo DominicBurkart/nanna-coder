@@ -13,7 +13,9 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::Parser;
-use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+use harness::eval::runner::{
+    agent_supports_report_contract, run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError,
+};
 use harness::eval::scoring::{
     accept_exhausted, account_for_dataset, aggregate_scorecard, append_line, attempts_exhausted,
     eval_case_for, fresh_before_retries, instance_state_from_outcome, load_all_states,
@@ -74,13 +76,13 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     max_workers: usize,
 
-    #[arg(long)]
-    timeout_secs: Option<u64>,
+    #[arg(long, default_value_t = 86400)]
+    timeout_secs: u64,
 
     #[arg(long, default_value_t = 100)]
     max_iterations: usize,
 
-    #[arg(long, default_value = "princeton-nlp/SWE-bench_Verified")]
+    #[arg(long, default_value = "SWE-bench/SWE-bench_Verified")]
     dataset_name: String,
 
     #[arg(long)]
@@ -94,6 +96,9 @@ struct Args {
 
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
     max_attempts: u32,
+
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+    max_consecutive_infra_failures: u32,
 
     #[arg(long)]
     finalize: bool,
@@ -223,11 +228,30 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
             Some((task.instance_id.as_str(), prior.as_ref()?.agent_attempts))
         })
         .collect();
+    let infra: HashMap<&str, u32> = candidates
+        .iter()
+        .filter_map(|(task, prior)| {
+            Some((task.instance_id.as_str(), prior.as_ref()?.infra_failures))
+        })
+        .collect();
     let queue = fresh_before_retries(candidates, args.max_attempts);
 
+    let contract = match agent_supports_report_contract().await {
+        Ok(contract) => contract,
+        Err(e) => {
+            eprintln!("::error::cannot tell what the agent supports: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    println!(
+        "agent report contract (from `agent --help`): {}",
+        if contract { "yes" } else { "no" }
+    );
     let mut attempted = 0usize;
     let mut infra_failed = 0usize;
     let mut server_unavailable = false;
+    let mut consecutive = 0u32;
+    let mut tripped = false;
     for task in &queue {
         if let Some(cap) = args.max_instances {
             if attempted >= cap {
@@ -249,11 +273,21 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         attempted += 1;
         let label = format!("[{}/{}] {}", attempted, queue.len(), task.instance_id);
         let started = std::time::Instant::now();
-        let outcome = outcome_from_run_eval(attempt_instance(args, model, run_id, task).await);
+        let transcript = match contract.then(|| transcript_path(args, &task.instance_id)) {
+            Some(Ok(path)) => Some(path),
+            Some(Err(e)) => {
+                eprintln!("::error::failed to prepare the transcript directory: {e}");
+                return ExitCode::from(2);
+            }
+            None => None,
+        };
+        let outcome =
+            outcome_from_run_eval(attempt_instance(args, model, run_id, task, transcript).await);
         let wall = started.elapsed().as_secs();
         let budget = AttemptBudget {
             used: used.get(task.instance_id.as_str()).copied().unwrap_or(0),
             max: args.max_attempts,
+            infra: infra.get(task.instance_id.as_str()).copied().unwrap_or(0),
         };
         let state = match instance_state_from_outcome(
             &args.state_dir,
@@ -290,6 +324,17 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
                 task.instance_id,
                 state.error.as_deref().unwrap_or("unknown failure")
             );
+            consecutive += 1;
+        } else {
+            consecutive = 0;
+        }
+        if consecutive >= args.max_consecutive_infra_failures {
+            eprintln!(
+                "::error::{consecutive} consecutive infrastructure failures, stopping; \
+                 fix the cause and run the same command again"
+            );
+            tripped = true;
+            break;
         }
     }
 
@@ -297,11 +342,21 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         "score-loop done: {attempted} instance(s) run in this invocation, \
          {infra_failed} infrastructure failure(s), {unreadable} unreadable state file(s)"
     );
-    if unreadable > 0 || server_unavailable {
+    if unreadable > 0 || server_unavailable || tripped {
         ExitCode::from(2)
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn transcript_path(args: &Args, instance_id: &str) -> std::io::Result<PathBuf> {
+    let directory = std::path::absolute(args.state_dir.join("transcripts"))?;
+    std::fs::create_dir_all(&directory)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(directory.join(format!("{instance_id}.{nanos}.jsonl")))
 }
 
 async fn ensure_model_server(args: &Args) -> Result<(), String> {
@@ -322,13 +377,15 @@ async fn attempt_instance(
     model: &str,
     run_id: &str,
     task: &SWEBenchTask,
+    transcript: Option<PathBuf>,
 ) -> Result<EvalRunResult, EvalRunnerError> {
-    let case = eval_case_for(task, args.timeout_secs);
+    let case = eval_case_for(task, Some(args.timeout_secs));
     let mut config = EvalRunnerConfig::default()
         .with_model(model)
         .with_max_iterations(args.max_iterations)
         .with_swebench_skip_verify(true);
     config.swebench_dataset_path = Some(args.dataset.clone());
+    config.agent_transcript = transcript;
     #[cfg(unix)]
     {
         config.supervisor = Some(std::env::current_exe()?);

@@ -25,6 +25,7 @@
 
 use crate::agent::eval_case::{EvalCase, EvalCaseError};
 use crate::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport, AgentRunResult};
+use crate::eval::report_contract;
 #[cfg(unix)]
 use crate::eval::supervisor::{SPAWN_FAILED_EXIT, SUPERVISE_ARG};
 use crate::eval::swebench::{
@@ -48,6 +49,10 @@ const SWEBENCH_TAG: &str = "swebench-verified";
 const DEFAULT_SWEBENCH_DATASET_REL: &str = "datasets/swebench-verified-sample.jsonl";
 const AGENT_STDERR_REASON_CHARS: usize = 4096;
 const SUPERVISOR_STOP_LIMIT: Duration = Duration::from_secs(30);
+const AGENT_HELP_LIMIT: Duration = Duration::from_secs(60);
+const AGENT_MODEL_TIMEOUT_SECS: &str = "86400";
+const AGENT_DEFAULT_NUM_CTX: &str = "65536";
+const AGENT_CONTRACT_FLAGS: &[&str] = &["--model-timeout-secs", "--transcript-jsonl"];
 const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -74,6 +79,7 @@ const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "NANNA_CONFIG_DIR",
     "NANNA_POD_CONFIG",
     "NANNA_AGENT_SESSION",
+    "NANNA_NUM_CTX",
     "container",
 ];
 
@@ -123,6 +129,10 @@ pub enum AgentStop {
     ActionEscalated,
     TimedOut,
     Failed,
+    Blocked,
+    NoProgress,
+    InactivityTimeout,
+    WallClockExceeded,
 }
 
 #[derive(Debug)]
@@ -211,6 +221,7 @@ pub struct EvalRunnerConfig {
     /// agent has run, rather than per-instance.
     pub swebench_skip_verify: bool,
     pub supervisor: Option<PathBuf>,
+    pub agent_transcript: Option<PathBuf>,
 }
 
 fn default_run_id_from(now: std::time::SystemTime) -> String {
@@ -228,10 +239,11 @@ impl Default for EvalRunnerConfig {
             verbose: false,
             max_iterations: 100,
             swebench_dataset_path: None,
-            swebench_hf_dataset: "princeton-nlp/SWE-bench_Verified".to_string(),
+            swebench_hf_dataset: "SWE-bench/SWE-bench_Verified".to_string(),
             swebench_run_id: run_id,
             swebench_skip_verify: false,
             supervisor: None,
+            agent_transcript: None,
         }
     }
 }
@@ -563,6 +575,16 @@ async fn run_agent_subprocess(
     if config.supervisor.is_some() {
         cmd.arg("--no-ensure-pod");
     }
+    if let Some(transcript) = &config.agent_transcript {
+        cmd.env("NANNA_MAX_INACTIVITY_SECS", "0")
+            .arg("--model-timeout-secs")
+            .arg(AGENT_MODEL_TIMEOUT_SECS)
+            .arg("--transcript-jsonl")
+            .arg(transcript);
+        if std::env::var_os("NANNA_NUM_CTX").is_none() {
+            cmd.env("NANNA_NUM_CTX", AGENT_DEFAULT_NUM_CTX);
+        }
+    }
     let stderr_path = report_dir.path().join("__nanna_agent_stderr.log");
     cmd.stdout(Stdio::null())
         .stderr(std::fs::File::create(&stderr_path)?);
@@ -616,7 +638,12 @@ async fn run_agent_subprocess(
                 &tail
             }
         );
-        return match classify_agent_exit(status.code(), stderr) {
+        let stop = config
+            .agent_transcript
+            .is_none()
+            .then(|| classify_agent_exit(status.code(), stderr))
+            .flatten();
+        return match stop {
             Some(stop) => Ok(SubprocessRun {
                 outcome: None,
                 stop,
@@ -633,13 +660,42 @@ async fn run_agent_subprocess(
         ));
     }
 
-    let report = AgentRunReport::read_from_path(&report_path)
-        .map_err(|e| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e.to_string()))?;
+    let unreadable = |e: String| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e);
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&report_path)?)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let report = report_contract::summary(&raw).map_err(|e| unreadable(e.to_string()))?;
+    let (stop, failure) = report_contract::assess(&raw);
     Ok(SubprocessRun {
         outcome: Some(AgentOutcome::Subprocess(report)),
-        stop: AgentStop::Finished,
-        failure: None,
+        stop,
+        failure,
     })
+}
+
+pub async fn agent_supports_report_contract() -> Result<bool, EvalRunnerError> {
+    let Ok(bin) = locate_nanna_binary() else {
+        return Ok(false);
+    };
+    let help = tokio::process::Command::new(&bin)
+        .args(["agent", "--help"])
+        .env_clear()
+        .envs(agent_environment(std::env::vars_os()))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(AGENT_HELP_LIMIT, help).await {
+        Ok(Ok(output)) => {
+            let listed = String::from_utf8_lossy(&output.stdout);
+            Ok(AGENT_CONTRACT_FLAGS
+                .iter()
+                .all(|flag| listed.contains(flag)))
+        }
+        Ok(Err(_)) => Ok(false),
+        Err(_) => Err(EvalRunnerError::SubprocessSpawn(format!(
+            "`{} agent --help` did not finish within {AGENT_HELP_LIMIT:?}",
+            bin.display()
+        ))),
+    }
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]

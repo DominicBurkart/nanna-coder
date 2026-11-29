@@ -140,6 +140,25 @@ async fn test_discover_and_run_all_cases() {
 }
 
 #[test]
+fn harness_score_does_not_cap_an_instance_below_a_day_by_default() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_harness-score"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("[default: 86400]"), "{help}");
+}
+
+#[test]
+fn the_runner_defaults_to_the_verified_dataset_swebench_can_read() {
+    assert_eq!(
+        EvalRunnerConfig::default().swebench_hf_dataset,
+        "SWE-bench/SWE-bench_Verified"
+    );
+}
+
+#[test]
 fn harness_score_defaults_to_swebench_verified() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_harness-score"))
         .arg("--help")
@@ -148,7 +167,7 @@ fn harness_score_defaults_to_swebench_verified() {
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(
-        help.contains("[default: princeton-nlp/SWE-bench_Verified]"),
+        help.contains("[default: SWE-bench/SWE-bench_Verified]"),
         "{help}"
     );
 }
@@ -244,7 +263,7 @@ JSON
             executable(
                 &self.root.path().join("nanna"),
                 &format!(
-                    "#!/usr/bin/env bash\necho call >> '{}'\n{REPORT}\n{body}\n",
+                    "#!/usr/bin/env bash\n[[ $2 == --help ]] && exit 0\necho call >> '{}'\n{REPORT}\n{body}\n",
                     calls.display()
                 ),
             );
@@ -301,6 +320,216 @@ JSON
 
         assert!(run.score(&[]).status.success());
         assert_eq!(run.calls(), 2);
+    }
+
+    const EDIT: &str = "echo 'b = 2' > \"$work/partial.py\"";
+
+    fn report_two(reason: &str, completed: bool, infrastructure: bool) -> String {
+        format!(
+            r#"cat > "$out" <<'JSON'
+{{"schema_version":2,"task_completed":{completed},"iterations":4,"final_state":"x","result_summary":"s","token_usage":{{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}},"tool_calls":[],"terminal_reason":"{reason}","infrastructure_failure":{infrastructure},"error_detail":"detail-{reason}","wall_time_ms":5,"model":"m","limits":{{"max_iterations":100,"max_wall_clock_secs":null,"max_inactivity_secs":null,"context_budget_chars":1}},"effects_audit":{{"verdict":"flagged","findings":[{{"code":"c","severity":"high","detail":"d"}}]}}}}
+JSON
+"#
+        )
+    }
+
+    impl Run {
+        fn contract_agent(&self, body: &str) {
+            let calls = self.root.path().join("calls");
+            let seen = self.root.path().join("seen");
+            executable(
+                &self.root.path().join("nanna"),
+                &format!(
+                    "#!/usr/bin/env bash\nif [[ $2 == --help ]]; then echo '--model-timeout-secs --transcript-jsonl'; exit 0; fi\necho call >> '{}'\nprintf '%s\\n' \"$@\" > '{seen}'\necho \"inactivity=${{NANNA_MAX_INACTIVITY_SECS-unset}}\" >> '{seen}'\n{REPORT}\n{body}\n",
+                    calls.display(),
+                    seen = seen.display()
+                ),
+            );
+        }
+
+        fn argument(&self, name: &str) -> Option<String> {
+            let seen = self.file("seen");
+            let mut lines = seen.lines().skip_while(|line| *line != name);
+            lines.next()?;
+            lines.next().map(str::to_string)
+        }
+    }
+
+    #[test]
+    fn a_report_that_did_not_complete_is_never_a_finished_attempt() {
+        let run = Run::new(&["i-1"]);
+        run.agent(&format!(
+            "{EDIT}\ncat > \"$out\" <<'JSON'\n{{\"schema_version\":1,\"task_completed\":false,\"iterations\":1,\"final_state\":\"Error\",\"result_summary\":\"LLM went away\",\"token_usage\":null,\"tool_calls\":[]}}\nJSON"
+        ));
+
+        assert!(run.score(&[]).status.success());
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert!(
+            state["error"].as_str().unwrap().contains("LLM went away"),
+            "{state}"
+        );
+        assert!(run
+            .file("run/predictions/i-1.attempt-1.diff")
+            .contains("partial.py"));
+        assert!(!run.root.path().join("run/predictions/i-1.diff").exists());
+
+        assert!(run.score(&[]).status.success());
+        assert_eq!(run.calls(), 2);
+    }
+
+    #[test]
+    fn an_agent_with_the_report_contract_gets_uncapped_model_requests_and_a_transcript() {
+        let run = Run::new(&["i-1"]);
+        run.contract_agent(&report_two("completed", true, false));
+
+        assert!(run.score(&[]).status.success());
+
+        assert_eq!(
+            run.argument("--model-timeout-secs").as_deref(),
+            Some("86400")
+        );
+        let transcript = PathBuf::from(run.argument("--transcript-jsonl").unwrap());
+        assert!(transcript.is_absolute(), "{transcript:?}");
+        assert!(transcript.parent().unwrap().is_dir(), "{transcript:?}");
+        assert!(transcript.starts_with(run.root.path().canonicalize().unwrap().join("run")));
+        let work = PathBuf::from(run.argument("--work-dir").unwrap());
+        assert!(!transcript.starts_with(work));
+        assert!(run.file("seen").contains("inactivity=0"));
+        assert_eq!(run.argument("--max-wall-clock-secs"), None);
+        let state = run.state("i-1");
+        assert_eq!(state["terminal_reason"], "agent_finished", "{state}");
+        assert_eq!(state["agent_metrics"]["prompt_tokens"], 11, "{state}");
+    }
+
+    #[test]
+    fn an_agent_without_the_report_contract_is_not_given_its_flags() {
+        let run = Run::new(&["i-1"]);
+        let seen = run.root.path().join("seen");
+        run.agent(&format!("echo \"$@\" > '{}'\n{FINISH}", seen.display()));
+
+        assert!(run.score(&[]).status.success());
+
+        let seen = run.file("seen");
+        assert!(!seen.contains("--model-timeout-secs"), "{seen}");
+        assert!(!seen.contains("--transcript-jsonl"), "{seen}");
+        assert_eq!(run.state("i-1")["status"], "completed_diff");
+    }
+
+    #[test]
+    fn a_genuine_attempt_that_did_not_complete_still_submits_its_patch() {
+        for (reason, recorded) in [
+            ("blocked", "blocked"),
+            ("no_progress", "no_progress"),
+            ("inactivity_timeout", "inactivity_timeout"),
+            ("wall_clock_exceeded", "wall_clock_exceeded"),
+            ("max_iterations", "iteration_limit"),
+            ("escalated", "action_escalated"),
+        ] {
+            let run = Run::new(&["i-1"]);
+            run.contract_agent(&format!("{EDIT}\n{}", report_two(reason, false, false)));
+
+            assert!(run.score(&[]).status.success());
+            let state = run.state("i-1");
+            assert_eq!(state["status"], "completed_diff", "{reason}: {state}");
+            assert_eq!(state["terminal_reason"], recorded, "{reason}: {state}");
+            assert!(run.file("run/predictions/i-1.diff").contains("partial.py"));
+            assert!(run.score(&[]).status.success());
+            assert_eq!(run.calls(), 1, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_report_that_is_not_a_genuine_attempt_is_retried_and_not_submitted() {
+        for (reason, completed, infrastructure) in [
+            ("model_unreachable", false, true),
+            ("model_not_found", false, true),
+            ("model_request_timeout", false, true),
+            ("model_error", false, true),
+            ("setup_error", false, true),
+            ("model_error", false, false),
+            ("some_new_reason", false, false),
+            ("completed", false, false),
+            ("completed", true, true),
+            ("blocked", true, false),
+        ] {
+            let run = Run::new(&["i-1"]);
+            run.contract_agent(&format!(
+                "{EDIT}\n{}",
+                report_two(reason, completed, infrastructure)
+            ));
+
+            assert!(run.score(&[]).status.success());
+            let state = run.state("i-1");
+            let case = format!("{reason} {completed} {infrastructure}: {state}");
+            assert_eq!(state["status"], "infra_failure", "{case}");
+            assert_eq!(state["agent_attempts"], 0, "{case}");
+            assert!(state["error"].as_str().unwrap().contains(reason), "{case}");
+            assert!(!run.root.path().join("run/predictions/i-1.diff").exists());
+            assert!(run
+                .root
+                .path()
+                .join("run/predictions/i-1.attempt-1.diff")
+                .exists());
+        }
+    }
+
+    #[test]
+    fn a_report_with_tool_calls_in_the_contract_shape_is_read() {
+        let run = Run::new(&["i-1"]);
+        let calls = r#""tool_calls":[{"tool_name":"edit_file","call_id":"c1","arguments":{"path":"a.py"},"result":"ok","effect":{"unheard_of_shape":true},"seq":1,"ok":false,"error_code":"invalid_arguments"}]"#;
+        run.contract_agent(&format!(
+            "{EDIT}\n{}",
+            report_two("completed", true, false).replace(r#""tool_calls":[]"#, calls)
+        ));
+
+        assert!(run.score(&[]).status.success());
+
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "completed_diff", "{state}");
+        assert_eq!(state["agent_metrics"]["iterations"], 4, "{state}");
+        assert_eq!(state["agent_metrics"]["completion_tokens"], 7, "{state}");
+    }
+
+    #[test]
+    fn a_contract_agent_is_given_the_context_size_and_no_inactivity_limit() {
+        for (parent, expected) in [(None, "65536"), (Some("32768"), "32768")] {
+            let run = Run::new(&["i-1"]);
+            let seen = run.root.path().join("environment");
+            run.contract_agent(&format!(
+                "env > '{}'\n{}",
+                seen.display(),
+                report_two("completed", true, false)
+            ));
+            let mut command = run.command("run", &[]);
+            command.env_remove("NANNA_NUM_CTX");
+            command.env("NANNA_MAX_INACTIVITY_SECS", "600");
+            if let Some(value) = parent {
+                command.env("NANNA_NUM_CTX", value);
+            }
+
+            assert!(command.output().unwrap().status.success());
+
+            let seen = run.file("environment");
+            let wanted = format!("NANNA_NUM_CTX={expected}");
+            assert!(seen.lines().any(|l| l == wanted), "{seen}");
+            assert!(
+                seen.lines().any(|l| l == "NANNA_MAX_INACTIVITY_SECS=0"),
+                "{seen}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_contract_agent_is_not_classified_from_its_exit_status_or_stderr() {
+        let run = Run::new(&["i-1"]);
+        run.contract_agent(&format!(
+            "{EDIT}\necho 'nanna: agent error: Maximum iterations exceeded after 1 iterations' >&2\nexit 2"
+        ));
+
+        assert!(run.score(&[]).status.success());
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
     }
 
     #[test]
@@ -447,6 +676,34 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
             .as_str()
             .unwrap()
             .contains("new.py"));
+    }
+
+    #[test]
+    fn finalize_gives_the_evaluator_a_predictions_path_it_can_open() {
+        let mut run = Run::new(&["i-1"]);
+        run.agent(&format!("echo 'b = 2' > \"$work/new.py\"\n{FINISH}"));
+        assert!(run.score(&[]).status.success());
+        let shim = run.root.path().join("shim");
+        std::fs::create_dir(&shim).unwrap();
+        executable(
+            &shim.join("python"),
+            r#"#!/usr/bin/env bash
+while [[ $# -gt 0 ]]; do
+  [[ $1 == --predictions_path ]] && predictions=$2
+  shift
+done
+[[ -f $predictions ]] || { echo "cannot open $predictions" >&2; exit 9; }
+dir=logs/run_evaluation/rid/nanna_solo__m/i-1
+mkdir -p "$dir"
+echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_applied":true,"resolved":true}}' > "$dir/report.json"
+"#,
+        );
+        run.extra_path = Some(shim);
+
+        let out = run.score(&["--finalize", "--run-id", "rid"]);
+
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run.state("i-1")["status"], "verified");
     }
 
     #[test]
@@ -739,12 +996,8 @@ touch "$(dirname "$0")/ready"
         );
     }
 
-    fn card(run: &Run, row: usize) -> serde_json::Value {
-        json_lines(&run.file("evals/scorecards/index.jsonl"))[row].clone()
-    }
-
     #[test]
-    fn an_agent_that_never_produces_work_is_retried_to_a_cap_and_stays_incomplete() {
+    fn a_hang_with_no_work_is_retried_without_using_attempts_and_stays_incomplete() {
         let run = Run::new(&["i-1"]);
         run.agent("exec sleep 60");
         let flags = ["--timeout-secs", "1", "--max-attempts", "2"];
@@ -753,29 +1006,21 @@ touch "$(dirname "$0")/ready"
             assert!(run.score(&flags).status.success());
         }
 
-        assert_eq!(run.calls(), 2);
+        assert_eq!(run.calls(), 3);
         let state = run.state("i-1");
         assert_eq!(state["status"], "infra_failure", "{state}");
-        assert_eq!(state["terminal_reason"], "attempts_exhausted", "{state}");
-        assert_eq!(state["agent_attempts"], 2, "{state}");
-        assert!(run
-            .score(&["--finalize", "--max-attempts", "2"])
-            .status
-            .success());
-        assert_eq!(card(&run, 0)["is_complete"], false);
-        assert_eq!(card(&run, 0)["instances_exhausted"], 1);
-
+        assert_eq!(state["agent_attempts"], 0, "{state}");
+        assert_eq!(state["infra_failures"], 3, "{state}");
         let out = run.score(&["--finalize", "--max-attempts", "2", "--accept-exhausted"]);
-
         assert!(out.status.success(), "{out:?}");
-        assert_eq!(card(&run, 1)["is_complete"], true);
-        assert_eq!(card(&run, 1)["instances_exhausted"], 1);
-        assert_eq!(card(&run, 1)["instances_resolved"], 0);
-        assert_eq!(run.state("i-1")["verdict"]["resolved"], false);
+        assert_eq!(run.state("i-1")["status"], "infra_failure");
+        let card = &json_lines(&run.file("evals/scorecards/index.jsonl"))[0];
+        assert_eq!(card["is_complete"], false);
+        assert_eq!(card["instances_infra_failed"], 1);
     }
 
     #[test]
-    fn a_failure_after_edits_keeps_each_patch_and_submits_the_last_one_at_the_cap() {
+    fn an_infrastructure_failure_after_edits_keeps_each_patch_and_submits_none() {
         let run = Run::new(&["i-1"]);
         run.agent(&format!(
             "n=$(wc -l < '{}')\n\
@@ -785,30 +1030,66 @@ touch "$(dirname "$0")/ready"
             run.root.path().join("calls").display()
         ));
 
-        assert!(run.score(&["--max-attempts", "2"]).status.success());
-
-        let state = run.state("i-1");
-        assert_eq!(state["status"], "infra_failure", "{state}");
-        assert_eq!(state["agent_attempts"], 1, "{state}");
-        assert!(state["error"].as_str().unwrap().contains("Request timeout"));
-        assert!(run
-            .file("run/predictions/i-1.attempt-1.diff")
-            .contains("+attempt = 1"));
-
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert!(run.score(&["--max-attempts", "2"]).status.success());
         }
 
-        assert_eq!(run.calls(), 2);
+        assert_eq!(run.calls(), 3);
         let state = run.state("i-1");
-        assert_eq!(state["status"], "completed_diff", "{state}");
-        assert_eq!(state["terminal_reason"], "attempts_exhausted", "{state}");
-        assert!(run
-            .file("run/predictions/i-1.diff")
-            .contains("+attempt = 2"));
-        assert!(run
-            .file("run/predictions/i-1.attempt-1.diff")
-            .contains("+attempt = 1"));
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert_eq!(state["agent_attempts"], 0, "{state}");
+        assert!(state["error"].as_str().unwrap().contains("Request timeout"));
+        for n in 1..=3 {
+            assert!(run
+                .file(&format!("run/predictions/i-1.attempt-{n}.diff"))
+                .contains(&format!("+attempt = {n}")));
+        }
+        assert!(!run.root.path().join("run/predictions/i-1.diff").exists());
+    }
+
+    #[test]
+    fn a_systematic_fault_trips_the_breaker_and_never_completes_the_run() {
+        let run = Run::new(&["i-1", "i-2", "i-3", "i-4"]);
+        run.agent("echo 'swebench-record: cannot record this run' >&2\nexit 70");
+
+        for sitting in 1..=4 {
+            let out = run.score(&[]);
+            assert_eq!(out.status.code(), Some(2), "{sitting}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("3 consecutive infrastructure failures"),
+                "{stderr}"
+            );
+        }
+
+        assert_eq!(run.calls(), 12);
+        let out = run.score(&["--finalize", "--accept-exhausted"]);
+        assert!(out.status.success(), "{out:?}");
+        let card = &json_lines(&run.file("evals/scorecards/index.jsonl"))[0];
+        assert_eq!(card["is_complete"], false);
+        assert_eq!(card["instances_attempted"], 0);
+        for id in ["i-1", "i-2", "i-3"] {
+            assert_eq!(run.state(id)["status"], "infra_failure");
+            assert_eq!(run.state(id)["agent_attempts"], 0);
+        }
+    }
+
+    #[test]
+    fn the_breaker_counts_only_consecutive_failures_and_its_limit_is_adjustable() {
+        let run = Run::new(&["i-1", "i-2", "i-3", "i-4"]);
+        run.agent(&format!(
+            "if (( $(wc -l < '{}') % 2 )); then exit 70; fi\n{FINISH}",
+            run.root.path().join("calls").display()
+        ));
+        let out = run.score(&["--max-consecutive-infra-failures", "2"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(run.calls(), 4);
+
+        let run = Run::new(&["i-1", "i-2"]);
+        run.agent("exit 70");
+        let out = run.score(&["--max-consecutive-infra-failures", "1"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(run.calls(), 1);
     }
 
     #[test]

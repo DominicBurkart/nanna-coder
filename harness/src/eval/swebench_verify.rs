@@ -21,7 +21,7 @@
 //!     model_patch: "diff --git ...".to_string(),
 //! }];
 //! let config = VerifyConfig {
-//!     dataset_name: "princeton-nlp/SWE-bench_Verified".to_string(),
+//!     dataset_name: "SWE-bench/SWE-bench_Verified".to_string(),
 //!     model_name_or_path: "nanna__gemma4-e4b".to_string(),
 //!     run_id: "run-001".to_string(),
 //!     work_dir: PathBuf::from("/tmp/swe-verify"),
@@ -51,7 +51,7 @@ pub struct Prediction {
 /// Configuration for a verification run.
 #[derive(Debug, Clone)]
 pub struct VerifyConfig {
-    /// HuggingFace dataset name (e.g. `princeton-nlp/SWE-bench_Verified`).
+    /// HuggingFace dataset name (e.g. `SWE-bench/SWE-bench_Verified`).
     pub dataset_name: String,
     /// Model identifier embedded in the predictions and the upstream output
     /// directory layout. Forward slashes are replaced with `__` by the
@@ -274,7 +274,11 @@ pub async fn verify_predictions(
     predictions: &[Prediction],
     config: &VerifyConfig,
 ) -> Result<Vec<InstanceVerdict>, VerifyError> {
-    let preds_path = write_predictions(predictions, config)?;
+    let written = write_predictions(predictions, config)?;
+    let preds_path = std::path::absolute(&written).map_err(|source| VerifyError::Io {
+        path: written.clone(),
+        source,
+    })?;
 
     let status = tokio::process::Command::new("python")
         .arg("-m")
@@ -328,7 +332,7 @@ mod tests {
 
     fn sample_config(work_dir: &Path) -> VerifyConfig {
         VerifyConfig {
-            dataset_name: "princeton-nlp/SWE-bench_Verified".to_string(),
+            dataset_name: "SWE-bench/SWE-bench_Verified".to_string(),
             model_name_or_path: "nanna/gemma4-e4b".to_string(),
             run_id: "test-run-001".to_string(),
             work_dir: work_dir.to_path_buf(),
