@@ -11,6 +11,8 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: u32 = 200;
+const MAX_LISTING_CHARS: usize = 5_000;
+const ENTRY_OVERHEAD_CHARS: usize = 6;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -92,8 +94,17 @@ impl TypedTool for ListDirectoryTool {
         }
         entries.sort();
         let total = entries.len();
-        let truncated = total > limit as usize;
         entries.truncate(limit as usize);
+        let mut used = 0;
+        let fitting = entries
+            .iter()
+            .take_while(|(name, _)| {
+                used += name.chars().count() + ENTRY_OVERHEAD_CHARS;
+                used <= MAX_LISTING_CHARS
+            })
+            .count();
+        entries.truncate(fitting);
+        let truncated = total > entries.len();
         let entries: Vec<_> = entries
             .into_iter()
             .map(|(name, kind)| json!({"name": name, "kind": kind}))
@@ -209,6 +220,23 @@ mod tests {
             assert_eq!(result["data"]["total"], 300);
             assert_eq!(result["data"]["truncated"], true);
         }
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_long_names_stays_under_the_character_cap() {
+        let dir = TempDir::new().unwrap();
+        for index in 0..150 {
+            put(&dir, &format!("{index:03}_{}", "n".repeat(120)), "");
+        }
+
+        let result = run(&tool(&dir, None), json!({})).await;
+
+        let shown = names(&result);
+        let chars: usize = shown.iter().map(|(name, _)| name.chars().count()).sum();
+        assert!(chars <= 5_000 - shown.len() * 6, "{chars}");
+        assert!(!shown.is_empty());
+        assert_eq!(result["data"]["total"], 150);
+        assert_eq!(result["data"]["truncated"], true);
     }
 
     #[tokio::test]

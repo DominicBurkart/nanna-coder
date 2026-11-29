@@ -32,7 +32,7 @@ impl TypedTool for FinishTool {
     }
 
     fn description(&self) -> &str {
-        "Declare the task complete with a short summary of what changed and which files were touched. Call this once, after your edits build and pass."
+        "Declare the task complete with a short summary of what changed and which files were touched. Call this once, when your edits are made."
     }
 
     fn effect_class(&self) -> EffectClass {
@@ -120,5 +120,15 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert!(result["message"].as_str().unwrap().contains("status"));
+    }
+
+    #[test]
+    fn the_description_does_not_demand_a_build_that_may_not_exist() {
+        let slot = FinishSlot::default();
+
+        let description = TypedTool::description(&FinishTool::new(slot)).to_string();
+
+        assert!(!description.contains("build"), "{description}");
+        assert!(!description.contains("pass"), "{description}");
     }
 }

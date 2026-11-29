@@ -47,8 +47,27 @@ impl ReplaceTool {
     }
 }
 
-fn start_line(content: &str, byte: usize) -> usize {
-    content[..byte].matches('\n').count() + 1
+const LISTED_LINES: usize = 20;
+
+fn start_lines(content: &str, positions: &[usize]) -> Vec<usize> {
+    let mut line = 1;
+    let mut counted = 0;
+    positions
+        .iter()
+        .map(|&position| {
+            line += content[counted..position].matches('\n').count();
+            counted = position;
+            line
+        })
+        .collect()
+}
+
+fn some_lines(lines: &[usize]) -> String {
+    let shown = line_list(&lines[..lines.len().min(LISTED_LINES)]);
+    match lines.len().checked_sub(LISTED_LINES) {
+        Some(more) if more > 0 => format!("{shown} and {more} more"),
+        _ => shown,
+    }
 }
 
 fn looks_like_gutter(old: &str) -> bool {
@@ -185,10 +204,7 @@ impl TypedTool for ReplaceTool {
         if positions.is_empty() {
             return no_match(&args.path, &content, &args.old);
         }
-        let lines: Vec<usize> = positions
-            .iter()
-            .map(|position| start_line(&content, *position))
-            .collect();
+        let lines = start_lines(&content, &positions);
         let chosen = match args.line {
             None if positions.len() == 1 => 0,
             None => {
@@ -198,7 +214,7 @@ impl TypedTool for ReplaceTool {
                         "old matched {} times in {} (starting at {}). It must match exactly once.",
                         positions.len(),
                         args.path,
-                        line_list(&lines)
+                        some_lines(&lines)
                     ),
                 )
                 .with_hint("pass line set to the start line of the occurrence to replace, or add surrounding text to old so it is unique")
@@ -219,7 +235,7 @@ impl TypedTool for ReplaceTool {
                             format!(
                                 "no occurrence of old starts on line {wanted} of {}; occurrences start at {}",
                                 args.path,
-                                line_list(&lines)
+                                some_lines(&lines)
                             ),
                         )
                         .with_hint("set line to one of the listed start lines")
@@ -650,5 +666,51 @@ mod tests {
         ));
 
         assert_eq!(tool.effect_class(), crate::effects::EffectClass::Workspace);
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_hundred_thousand_matches_is_handled_quickly_and_briefly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "ab\n".repeat(100_000)).unwrap();
+        let tool = crate::tool_contract::Typed(ReplaceTool::new(
+            dir.path().to_path_buf(),
+            None,
+            ProtectedPaths::for_repo(dir.path()),
+        ));
+        let started = std::time::Instant::now();
+
+        let ambiguous = crate::tools::Tool::execute(
+            &tool,
+            serde_json::json!({"path": "a.txt", "old": "ab", "new": "cd"}),
+        )
+        .await
+        .unwrap();
+        let missed = crate::tools::Tool::execute(
+            &tool,
+            serde_json::json!({"path": "a.txt", "old": "ab", "new": "cd", "line": 200_000}),
+        )
+        .await
+        .unwrap();
+        let chosen = crate::tools::Tool::execute(
+            &tool,
+            serde_json::json!({"path": "a.txt", "old": "ab", "new": "cd", "line": 90_000}),
+        )
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        for failed in [&ambiguous, &missed] {
+            let message = failed["message"].as_str().unwrap();
+            assert!(message.chars().count() < 600, "{}", message.len());
+            assert!(message.contains("99980 more"), "{message}");
+        }
+        assert!(ambiguous["message"]
+            .as_str()
+            .unwrap()
+            .contains("100000 times"));
+        assert_eq!(chosen["ok"], true);
+        let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+        assert_eq!(text.lines().nth(89_999), Some("cd"));
+        assert_eq!(text.matches("cd").count(), 1);
     }
 }
