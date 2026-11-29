@@ -67,18 +67,38 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def classify_exit(code, stderr, report):
+def schema_two(report):
+    return (
+        isinstance(report, dict)
+        and report.get("schema_version") == 2
+        and isinstance(report.get("terminal_reason"), str)
+    )
+
+
+def infrastructure_failure(report, contract):
+    if schema_two(report):
+        flag = report.get("infrastructure_failure")
+        return flag if isinstance(flag, bool) else True
+    return True if contract else None
+
+
+def classify_exit(code, stderr, report, contract=False):
+    if code == 0 and schema_two(report):
+        return report["terminal_reason"]
     if code < 0:
         try:
             return f"signal_{signal.Signals(-code).name}"
         except ValueError:
             return f"signal_{-code}"
+    if contract:
+        names = {0: "no_report", 2: "no_report", 3: "pod_failure"}
+        return names.get(code, f"exit_{code}")
+    if code == 3 and "nanna: pod ensure failed" in stderr:
+        return "pod_failure"
     if code == 0:
         if report is None:
             return "no_report"
         return "agent_finished" if report.get("task_completed") else "agent_incomplete"
-    if code == 3 and "nanna: pod ensure failed" in stderr:
-        return "pod_failure"
     if code != 2:
         return f"exit_{code}"
     for line in stderr.splitlines():

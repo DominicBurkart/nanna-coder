@@ -24,6 +24,9 @@ args = sys.argv[1:]
 if args[:1] != ["agent"]:
     print("passthrough " + " ".join(args))
     sys.exit(0)
+if "--help" in args:
+    print("--model-timeout-secs --transcript-jsonl")
+    sys.exit(0)
 opt = lambda name: args[args.index(name) + 1]
 mode = os.path.basename(opt("--work-dir"))
 url = opt("--ollama-url")

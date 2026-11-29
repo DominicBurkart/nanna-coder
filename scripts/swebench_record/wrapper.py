@@ -35,7 +35,15 @@ def with_ollama_url(argv, url):
     out, replaced, index = [], False, 0
     while index < len(argv):
         item = argv[index]
-        if item in ("--prompt", "-p", "--model", "-m", "--work-dir", "--output-json"):
+        if item in (
+            "--prompt",
+            "-p",
+            "--model",
+            "-m",
+            "--work-dir",
+            "--output-json",
+            "--transcript-jsonl",
+        ):
             out += argv[index : index + 2]
             index += 2
             continue
@@ -51,6 +59,19 @@ def with_ollama_url(argv, url):
             out.append(item)
         index += 1
     return out if replaced else out + ["--ollama-url", url]
+
+
+def with_option(argv, name, value):
+    out, index = [], 0
+    while index < len(argv):
+        item = argv[index]
+        if item == name and index + 1 < len(argv):
+            out += [item, value]
+            index += 2
+            continue
+        out.append(f"{name}={value}" if item.startswith(name + "=") else item)
+        index += 1
+    return out
 
 
 def head_of(work_dir):
@@ -170,6 +191,13 @@ def record_run(config, argv):
     log = transcript.EventLog(attempt / "transcript.jsonl")
     server = proxy.RecordingProxy(upstream, log)
     max_iterations = option(argv, "--max-iterations")
+    model_timeout = option(argv, "--model-timeout-secs")
+    requested = option(argv, "--transcript-jsonl")
+    contract = model_timeout is not None or requested is not None
+    passed = argv
+    if requested is not None:
+        agent_log = attempt / "agent_transcript.jsonl"
+        passed = with_option(argv, "--transcript-jsonl", str(agent_log))
     started = time.time()
     start = {
         "instance_id": instance,
@@ -184,7 +212,9 @@ def record_run(config, argv):
         "limits": {
             "max_iterations": int(max_iterations) if max_iterations else None,
             "runner_timeout_secs": config.get("runner_timeout_secs"),
-            "client_request_timeout_secs": CLIENT_TIMEOUT_SECONDS,
+            "client_request_timeout_secs": int(
+                model_timeout or CLIENT_TIMEOUT_SECONDS
+            ),
         },
         **model_facts(upstream, model),
     }
@@ -194,7 +224,7 @@ def record_run(config, argv):
         attempt / "stderr.log", "xb"
     ) as err:
         child = subprocess.Popen(
-            [real, *with_ollama_url(argv, server.url)],
+            [real, *with_ollama_url(passed, server.url)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             preexec_fn=die_with_parent(os.getpid()),
@@ -219,14 +249,23 @@ def record_run(config, argv):
         for pump in pumps:
             pump.join(10)
         server.stop()
+    if requested is not None and agent_log.is_file():
+        try:
+            Path(requested).write_bytes(agent_log.read_bytes())
+        except OSError as error:
+            proxy.warn(f"could not deliver the agent transcript: {error}")
     try:
-        record_finish(attempt, upstream, model, output, code, received, began)
+        record_finish(
+            attempt, upstream, model, output, code, received, began, contract
+        )
     except OSError as error:
         proxy.warn(f"could not record the end of this run: {error}")
     return code
 
 
-def record_finish(attempt, upstream, model, output, code, received, began):
+def record_finish(
+    attempt, upstream, model, output, code, received, began, contract
+):
     report = None
     if output and Path(output).is_file():
         data = Path(output).read_bytes()
@@ -239,8 +278,9 @@ def record_finish(attempt, upstream, model, output, code, received, began):
     finish = {
         "exit_code": code,
         "terminal_reason": archive.classify_exit(
-            code, tail(attempt / "stderr.log"), report
+            code, tail(attempt / "stderr.log"), report, contract
         ),
+        "infrastructure_failure": archive.infrastructure_failure(report, contract),
         "signals_received": received,
         "wall_s": round(time.monotonic() - began, 3),
         "finished_at": time.time(),
@@ -251,7 +291,9 @@ def record_finish(attempt, upstream, model, output, code, received, began):
 
 def run(config_path, argv):
     config = json.loads(Path(config_path).read_bytes())
-    if argv[:1] != ["agent"]:
+    if argv[:1] != ["agent"] or (
+        option(argv, "--prompt") is None and option(argv, "-p") is None
+    ):
         os.execv(config["real_bin"], [config["real_bin"], *argv])
     try:
         code = record_run(config, argv)

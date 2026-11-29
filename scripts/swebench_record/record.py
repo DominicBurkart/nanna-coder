@@ -65,7 +65,7 @@ def prepare(args):
         "upstream": args.upstream,
         "model": args.model,
         **wrapper.model_facts(args.upstream, args.model),
-        "client_request_timeout_secs": wrapper.CLIENT_TIMEOUT_SECONDS,
+        "default_client_request_timeout_secs": wrapper.CLIENT_TIMEOUT_SECONDS,
         "runner_timeout_secs": args.runner_timeout_secs,
         "settings": dict(item.split("=", 1) for item in args.setting),
     }

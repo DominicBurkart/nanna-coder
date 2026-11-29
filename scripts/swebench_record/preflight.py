@@ -11,6 +11,9 @@ from pathlib import Path
 SENTINEL = "swebench-record preflight: this task prompt must reach the model"
 TIMEOUT_SECONDS = 600
 TAIL_CHARS = 2000
+HELP_TIMEOUT_SECONDS = 60
+CONTRACT_FLAGS = ("--model-timeout-secs", "--transcript-jsonl")
+MODEL_TIMEOUT_SECONDS = 86400
 REPLY = {
     "model": "preflight",
     "created_at": "1970-01-01T00:00:00Z",
@@ -108,6 +111,10 @@ def observe(real_bin, model, timeout, scratch, capture):
         "--output-json",
         str(scratch / "report.json"),
         "--tools",
+        "--model-timeout-secs",
+        str(MODEL_TIMEOUT_SECONDS),
+        "--transcript-jsonl",
+        str(scratch / "agent_transcript.jsonl"),
         "--ollama-url",
         capture.url,
     ]
@@ -140,7 +147,29 @@ def observe(real_bin, model, timeout, scratch, capture):
     return f"it made no model request ({ended}):\n{output}"
 
 
+def contract_problem(real_bin):
+    try:
+        result = subprocess.run(
+            [str(real_bin), "agent", "--help"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env={**without_git_variables(), "NANNA_NO_ENSURE_POD": "1"},
+            timeout=HELP_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"`agent --help` could not be run: {error}"
+    listed = result.stdout.decode("utf-8", "replace")
+    if missing := [flag for flag in CONTRACT_FLAGS if flag not in listed]:
+        return (
+            "it predates the report schema 2 agent contract: `agent --help` "
+            f"(exit code {result.returncode}) does not list {', '.join(missing)}"
+        )
+    return None
+
+
 def check(real_bin, model, timeout=TIMEOUT_SECONDS):
+    if problem := contract_problem(real_bin):
+        raise SystemExit(f"preflight refused {real_bin}: {problem}")
     with tempfile.TemporaryDirectory() as scratch, Capture() as capture:
         problem = observe(real_bin, model, timeout, Path(scratch), capture)
     if problem:

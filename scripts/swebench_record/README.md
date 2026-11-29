@@ -6,9 +6,10 @@ It changes nothing in nanna: it sits between `harness-score` and the `nanna` bin
 
 ## Before a run
 
-- `prepare` first runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
+- `prepare` refuses a binary whose `agent --help` does not list `--model-timeout-secs` and `--transcript-jsonl` (the report schema 2 agent contract).
+- `prepare` then runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
 - `nanna` from `main` at `d04ead83` does not put the prompt in any request, so `prepare` refuses it. Fixing that is outside this directory and blocks the pilot.
-- `nanna`'s model client gives each request 300 s and the agent does not retry, so one slow turn ends the instance. Nothing here can lift a client-side limit. On hardware where turns can exceed 300 s this also blocks the pilot.
+- `nanna`'s model client gives each request 300 s by default and the agent does not retry. The shim passes through whatever `--model-timeout-secs` the caller sends and records it per attempt.
 - Pass `--timeout-secs` to `harness-score` explicitly: without it each instance gets 1800 s. Give `prepare` the same value as `--runner-timeout-secs`.
 
 ## Use
@@ -47,6 +48,7 @@ The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/
                                     model digest and parameters, ollama version, settings
       <instance_id>/attempt-NNN/
         attempt.json                argv, limits, binary sha256, model digest
+      agent_transcript.jsonl      the agent's own --transcript-jsonl, when requested
         transcript.jsonl            every request, response, error, disconnect, timing, token count
         stdout.log  stderr.log
         agent_report.json           only when nanna wrote one
@@ -69,7 +71,7 @@ A chat request stores only the messages after the prefix it shares with an earli
 
 ## Terminal reasons
 
-From the shim: `agent_finished`, `agent_incomplete`, `no_report`, `iteration_limit`, `action_escalated`, `model_request_timeout`, `model_error`, `agent_error`, `cli_error`, `pod_failure`, `exit_N`, `signal_NAME`. An attempt without `finish.json` was killed; analysis uses the harness `timeout` reason when the state has one, else `killed_before_finish`.
+With a schema 2 report and exit 0 the reason is the report's `terminal_reason`, and `finish.json` records its `infrastructure_failure`. A run asked to follow the contract that leaves no such report is `no_report`, `pod_failure`, `exit_N` or `signal_NAME`; stderr is not interpreted. A run without the contract flags is classified from exit code and stderr: `agent_finished`, `agent_incomplete`, `no_report`, `iteration_limit`, `action_escalated`, `model_request_timeout`, `model_error`, `agent_error`, `cli_error`, `pod_failure`, `exit_N`, `signal_NAME`. An attempt without `finish.json` was killed; analysis uses the harness `timeout` reason when the state has one, else `killed_before_finish`.
 
 ## Analysis
 
@@ -80,7 +82,7 @@ Gold patches are read only to count how many gold files the agent's patch touche
 ## Limits
 
 - Context overflow is a guess: a drop in `prompt_eval_count` while a conversation grows, a count at 95% of the loaded context length, or a body larger than 4 bytes per context token. ollama can report only newly evaluated prompt tokens when it reuses its cache, which causes false positives.
-- nanna's HTTP client gives each model request 300 s and does not stream. When it gives up, the proxy closes the upstream connection, as a direct connection would, and records `client_disconnect`.
+- nanna's HTTP client does not stream. When it gives up on a request, the proxy closes the upstream connection, as a direct connection would, and records `client_disconnect`.
 - `harness-score` kills the agent on its own timeout. The transcript and logs survive; `finish.json` and the agent report do not exist, and a patch exists only if the harness captured one.
 - A harness state is linked to an attempt once and then recognised by its state directory and metrics, so later rewrites (for example by `--finalize`) stay with that attempt. On first sight the state file's modification time and `wall_secs` choose the attempt. If the file was rewritten before the first ingest, the state is linked only when the instance has a single attempt that is consistent with it: a finished run for a completed state, a killed run for a timeout, a nonzero exit for another failure, none of them longer than `wall_secs`. With several attempts it lands in `unlinked/` and the report may show `killed_before_finish` for a harness timeout. A harness failure that followed a zero exit, or that records `wall_secs` 0, also stays unlinked in that case. Ingest after each sitting.
 - Scorer output is linked by identical patch text; with identical patches the latest attempt gets it.

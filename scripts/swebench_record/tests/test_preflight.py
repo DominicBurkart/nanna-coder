@@ -13,6 +13,9 @@ from support import PACKAGE, FakeOllama, TempCase, clean_env
 FAKE = r"""
 import json, os, sys, time, urllib.request
 args = sys.argv[1:]
+if "--help" in args:
+    print(HELP)
+    sys.exit(0)
 opt = lambda name: args[args.index(name) + 1]
 prompt = opt("--prompt")
 mode = MODE
@@ -31,12 +34,14 @@ time.sleep(60)
 
 
 class Preflight(TempCase):
+    help = "      --model-timeout-secs <SECS>\n      --transcript-jsonl <PATH>\n"
+
     def prepare(self, mode, *extra):
         self.fake = FakeOllama()
         self.addCleanup(self.fake.close)
         self.seen = self.root / "seen.json"
         binary = self.root / "nanna-real"
-        code = FAKE.replace("MODE", repr(mode)).replace("SEEN", repr(str(self.seen)))
+        code = FAKE.replace("HELP", repr(self.help)).replace("MODE", repr(mode)).replace("SEEN", repr(str(self.seen)))
         binary.write_text(f"#!{sys.executable}\n{code}")
         binary.chmod(0o755)
         dataset = self.root / "data.jsonl"
@@ -75,6 +80,7 @@ class Preflight(TempCase):
         seen = json.loads(self.seen.read_text())
         self.assertEqual((seen["no_pod"], seen["git"]), ("1", True))
         self.assertIn("--tools", seen["argv"])
+        self.assertEqual(seen["argv"][seen["argv"].index("--model-timeout-secs") + 1], "86400")
         self.assertFalse(self.alive(seen["pid"]))
         self.assertEqual(seen["git_env"], [])
 

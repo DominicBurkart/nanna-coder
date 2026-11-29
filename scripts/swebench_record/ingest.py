@@ -59,7 +59,10 @@ def could_have_produced(attempt, state):
         ).startswith("agent timeout after ")
         if not wall or state.get("status") == "materialize_error":
             return False
-        if timed_out == bool(finish) or (finish and finish["exit_code"] == 0):
+        succeeded = finish and finish["exit_code"] == 0
+        if timed_out == bool(finish) or (
+            succeeded and not finish.get("infrastructure_failure")
+        ):
             return False
     elif not finish:
         return False
