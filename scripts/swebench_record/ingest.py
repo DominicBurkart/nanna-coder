@@ -31,9 +31,11 @@ def attempts_of(instance_dir):
 
 
 def state_identity(state_dir, state):
+    counters = ("agent_attempts", "infra_failures")
     return {
         "state_dir": str(state_dir.resolve()),
         "agent_metrics": state.get("agent_metrics"),
+        **{key: state[key] for key in counters if key in state},
     }
 
 
@@ -80,17 +82,19 @@ def choose_attempt(attempts, identity, state, modified):
             link and link["state_dir"] == identity["state_dir"] for link in links
         ):
             unclaimed.append(attempt)
+    wall = (state.get("agent_metrics") or {}).get("wall_secs") or 0
+
+    def in_window(attempt):
+        started = attempt[1]["started_at"]
+        return modified - wall - SLACK_SECONDS <= started <= modified + 1
+
     if linked:
         latest = max(a[1]["started_at"] for a in linked)
+        newer = [a for a in unclaimed if a[1]["started_at"] > latest]
         completed = state.get("status") in ("completed_diff", "verified")
-        if completed or not any(a[1]["started_at"] > latest for a in unclaimed):
+        if not any(map(in_window, newer)) and (completed or not newer):
             return max(linked, key=lambda a: a[1]["started_at"])[0]
-    wall = (state.get("agent_metrics") or {}).get("wall_secs") or 0
-    window = [
-        a
-        for a in linked + unclaimed
-        if modified - wall - SLACK_SECONDS <= a[1]["started_at"] <= modified + 1
-    ]
+    window = [a for a in linked + unclaimed if in_window(a)]
     if window:
         return max(window, key=lambda a: a[1]["started_at"])[0]
     if len(attempts) == 1 and unclaimed and could_have_produced(unclaimed[0], state):
@@ -98,7 +102,30 @@ def choose_attempt(attempts, identity, state, modified):
     return None
 
 
+def ingest_attempt_diffs(run, state_dir, notes):
+    for path in sorted((state_dir / "predictions").glob("*.attempt-*.diff")):
+        if not regular(path):
+            notes.append(f"skipped non-regular attempt diff {path.name}")
+            continue
+        try:
+            instance = archive.component(path.name.rsplit(".attempt-", 1)[0])
+        except ValueError as error:
+            notes.append(str(error))
+            continue
+        kept = run / instance / "harness" / "attempt-diffs"
+        archive.write_new(kept, path.name, path.read_bytes())
+
+
+def unsubmitted_diff(state_dir, instance, state):
+    if state.get("status") != "infra_failure":
+        return None
+    ordinal = state.get("agent_attempts", 0) + state.get("infra_failures", 0)
+    path = state_dir / "predictions" / f"{instance}.attempt-{ordinal}.diff"
+    return path if regular(path) else None
+
+
 def ingest_state_dir(run, state_dir, notes):
+    ingest_attempt_diffs(run, state_dir, notes)
     for path in sorted((state_dir / "state").glob("*.json")):
         if not regular(path):
             notes.append(f"skipped non-regular state file {path.name}")
@@ -122,6 +149,8 @@ def ingest_state_dir(run, state_dir, notes):
             archive.write_new(
                 attempt, "harness-link.json", archive.json_bytes(identity)
             )
+            if partial := unsubmitted_diff(state_dir, instance, state):
+                archive.write_new(attempt, "unsubmitted.diff", partial.read_bytes())
         else:
             notes.append(f"{instance}: harness state not linked to an attempt")
         diff = state_dir / "predictions" / f"{instance}.diff"

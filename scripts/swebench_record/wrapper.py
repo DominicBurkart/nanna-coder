@@ -186,6 +186,9 @@ def record_run(config, argv):
     work_dir = option(argv, "--work-dir")
     output = option(argv, "--output-json")
     upstream = option(argv, "--ollama-url") or config["upstream"]
+    binary = archive.file_sha256(real)
+    if binary != config.get("binary_sha256", binary):
+        raise ValueError(f"{real} changed since prepare; prepare a new shim")
     instance, head = identify(config["dataset"], prompt, work_dir)
     attempt = archive.new_attempt(Path(config["scenario_dir"]) / instance)
     log = transcript.EventLog(attempt / "transcript.jsonl")
@@ -208,7 +211,7 @@ def record_run(config, argv):
         "upstream": upstream,
         "work_dir_head": head,
         "real_bin": real,
-        "binary_sha256": archive.file_sha256(real),
+        "binary_sha256": binary,
         "limits": {
             "max_iterations": int(max_iterations) if max_iterations else None,
             "runner_timeout_secs": config.get("runner_timeout_secs"),

@@ -253,6 +253,20 @@ def patch_files(text):
     return sorted(set(re.findall(r"^diff --git a/.+? b/(.+)$", text, re.M)))
 
 
+def summary_of(attempt):
+    finish = load_json(attempt / "finish.json") or {}
+    state = latest_state(attempt)
+    return {
+        "attempt": attempt.name,
+        "terminal_reason": finish.get("terminal_reason")
+        or state.get("terminal_reason")
+        or "killed_before_finish",
+        "infrastructure_failure": finish.get("infrastructure_failure"),
+        "wall_s": finish.get("wall_s"),
+        "unsubmitted_patch": latest(attempt, "unsubmitted", ".diff") is not None,
+    }
+
+
 def instance_features(run, directory, gold):
     instance = directory.name
     attempts = sorted(
@@ -290,6 +304,7 @@ def instance_features(run, directory, gold):
         "instance_id": instance,
         "identified": not instance.startswith(archive.UNIDENTIFIED),
         "attempts": len(attempts),
+        "history": [summary_of(path) for path in attempts],
         "attempt": attempt.name,
         "transcript": log.relative_to(run).as_posix() if log.is_file() else None,
         "terminal_reason": reason,
@@ -424,6 +439,8 @@ def render(found, run, missing):
     found = [f for f in found if f["identified"]]
     clusters = cluster(found)
     tally = collections.Counter(f["resolved"] for f in found)
+    history = [a for f in found for a in f["history"]]
+    broken = sum(a["infrastructure_failure"] is True for a in history)
     lines = [
         "# SWE-bench failure clusters",
         "",
@@ -432,6 +449,7 @@ def render(found, run, missing):
         f"- unresolved: {tally[False]}",
         f"- not scored: {tally[None]}",
         f"- never attempted: {len(missing)}",
+        f"- attempts: {len(history)}, infrastructure failures: {broken}",
         f"- unidentified attempts (not counted): {len(unidentified)}",
         f"- incomplete transcripts: {sum(f['transcript_incomplete'] for f in found)}",
         "- task prompt never sent to the model: "
@@ -480,6 +498,18 @@ def render(found, run, missing):
             lines += fenced(excerpt(Path(run) / chosen["transcript"]))
         else:
             lines.append("No transcript was recorded.")
+    if retried := [f for f in found if f["attempts"] > 1]:
+        entries = []
+        for f in retried:
+            for a in f["history"]:
+                kind = " (infrastructure)" if a["infrastructure_failure"] else ""
+                kept = ", partial patch kept" if a["unsubmitted_patch"] else ""
+                entries.append(
+                    f"- {f['instance_id']} {a['attempt']}: "
+                    f"{a['terminal_reason']}{kind}, {a['wall_s']} s{kept}"
+                )
+        lines += ["", "## Earlier attempts", ""]
+        lines += fenced(entries)
     if incomplete := [f for f in found if f["transcript_incomplete"]]:
         lines += ["", "## Incomplete transcripts", ""]
         for f in incomplete:

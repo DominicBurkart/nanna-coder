@@ -37,7 +37,7 @@ After each `harness-score` sitting, after `--finalize`, and after any separate s
 
 Runs whose model directory is `gold`, and their `gold.*.json` summaries, are control runs: nothing is copied from them. Output for any other model is copied in full only when its patch equals an archived attempt's patch; otherwise only `report.json` is kept, because the patch and the scorer logs could hold gold content. The originals stay in the scorer directory. Nothing under `unlinked/` counts as an attempt or a result.
 
-Prepare a new shim for each new binary, dataset or setting. `--commit` and `--runner-timeout-secs` are recorded as declared; neither is checked.
+Prepare a new shim for each new binary, dataset or setting; the shim exits 70 without running a binary that changed since `prepare`. `--commit` and `--runner-timeout-secs` are recorded as declared; neither is checked.
 
 ## Layout
 
@@ -52,11 +52,13 @@ The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/
         transcript.jsonl            every request, response, error, disconnect, timing, token count
         stdout.log  stderr.log
         agent_report.json           only when nanna wrote one
+      unsubmitted.diff            partial patch of an attempt the harness did not submit (ingest)
         finish.json                 exit code, terminal reason, wall time, loaded context length
         patch.diff                  from the harness predictions (ingest)
         harness/state.json          harness-score state; later versions are state-2.json, ...
         scorer/<run>__<model>/      report.json, test_output.txt, run_instance.log, patch.diff
       <instance_id>/unlinked/       harness output, or a scorer report, that matches no attempt
+      <instance_id>/harness/attempt-diffs/   every <id>.attempt-N.diff of the state directory
       harness/  scorer-summaries/
 
 Nothing is overwritten: a changed file gets a numbered sibling. An instance is identified when `--prompt` equals a dataset row's `problem_statement`, alone or followed by a blank line, `Hints:` and its `hints_text` (both forms that `harness-score` builds). Other prompts are filed under `unidentified-<hash>`, listed in the report and left out of its counts and clusters. If an attempt cannot be recorded before nanna starts, the shim exits 70 without running it.

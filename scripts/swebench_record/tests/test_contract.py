@@ -70,6 +70,11 @@ class SchemaTwoWrapper(Wrapper):
     def setUp(self):
         super().setUp()
         self.bin.write_text(f"#!{sys.executable}\n{AGENT}")
+        config = self.shim_dir / "config.json"
+        value = json.loads(config.read_text())
+        if "binary_sha256" in value:
+            value["binary_sha256"] = archive.file_sha256(self.bin)
+            config.write_text(json.dumps(value))
 
     def flags(self, mode):
         return ("--model-timeout-secs", "86400", "--transcript-jsonl", str(self.root / f"{mode}.agent.jsonl"))
@@ -107,6 +112,14 @@ class SchemaTwoWrapper(Wrapper):
             time.sleep(0.05)
         child.send_signal(signal.SIGKILL)
         child.wait()
+
+    def test_a_binary_changed_after_prepare_is_not_run(self):
+        self.bin.write_text(self.bin.read_text() + "\n")
+        result = self.run_shim("ok", extra=self.flags("ok"))
+        self.assertEqual(result.returncode, 70, result.stderr)
+        self.assertIn("changed since prepare", result.stderr)
+        self.assertFalse((self.scenario / IID).exists())
+        self.assertNotIn("/api/chat", [r["path"] for r in self.fake.requests])
 
     def test_a_probe_without_a_prompt_records_nothing(self):
         result = self.cli_shim("agent", "--help")

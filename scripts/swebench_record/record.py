@@ -48,6 +48,7 @@ def prepare(args):
     scenario = archive.scenario_dir(root, commit, args.bench, args.scenario)
     config = {
         "real_bin": str(real),
+        "binary_sha256": archive.file_sha256(real),
         "dataset": str(dataset),
         "scenario_dir": str(scenario),
         "upstream": args.upstream,
