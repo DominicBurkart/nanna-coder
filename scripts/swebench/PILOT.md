@@ -4,6 +4,8 @@ Runs nanna on a local ollama `gemma4:e4b` over `scripts/swebench_record/manifest
 
 On 2026-11-29 the command blocks of steps 1, 3 to 6, 8 and 9 were run on this host with a fake model server, a three-instance manifest, prebuilt binaries and a scratch source tree; step 6 ran one instance. Step 2, the pull of all 50 images, `systemd-inhibit` over a long run, a real model and the full pilot have not been run.
 
+On 2026-11-29 `matplotlib` scoring was run on this host with `pull_images.sh`, `run_batch.sh` and the finalize adapter, called as `harness-score --finalize` calls it but not by `harness-score`: gold patches of matplotlib 18869 and 23964 and of pytest 7490 were resolved, a wrong patch for 18869 was unresolved, and `merge_reports.py`, `audit.py` and the report reader of `kpi.py` read the run directories.
+
 The KPI parts were added later. On 2026-11-29 the `sample.sh` and `kpi-export.sh` blocks of steps 1 and 10 were run, with paths, model and server address substituted, against stand-ins for `pull_images.sh`, `score.sh`, `finalize.sh`, `nanna` and the model server, and a hand-written scorer report and audit. They have not been run with `harness-score` or the scorer, and the `watch` command of step 7 has not been run.
 
 ## 0. Gate
@@ -14,8 +16,10 @@ Do not start until all of these hold:
 - `nanna` follows the report schema 2 contract (`nanna agent --help` lists `--model-timeout-secs` and `--transcript-jsonl`) and sends the task to the model. `record.py prepare` (step 5) checks both and refuses otherwise.
 - ollama answers on `http://localhost:11434` and `ollama list` shows `gemma4:e4b`.
 - At least 160 GB is free for 50 scoring images, binaries and results. This is an estimate from images of about 3 GB each; shared layers make the real use smaller.
+- About 20 GB of memory is available while a `matplotlib` instance is scored (the image is held in `/dev/shm`, see step 8).
+- On btrfs, `btrfs filesystem usage /` shows free metadata or unallocated space. Unpacking images can exhaust metadata while `df` still shows free space.
 
-Needs `git`, `cargo`, `uv`, `podman`, `curl`, `bc`, `python3` 3.10 or later, and Linux.
+Needs `git`, `cargo`, `uv`, `podman`, `skopeo`, `flock`, `curl`, `bc`, `python3` 3.10 or later, and Linux.
 
 ## 1. Paths
 
@@ -98,6 +102,8 @@ Do not rebuild or replace anything in `bin/` or change `$SRC` during a run. `har
     BUDGET_BYTES=200000000000 MIN_FREE_BYTES=40000000000 ./sample.sh download "$SC/pull_images.sh"
 
 `setup.sh` downloads Lite at the pinned revision, checks its sha256 and lists the 50 images of the manifest in `$ROOT/image_manifest.txt`. Without `MANIFEST` it lists all 300. `pull_images.sh` skips images already present; its default 30 GB budget counts every `swebench` image in the podman store and is too small here. Two images took 362 s and 461 s to pull on this host, so allow most of a day. Re-run the command after a failure.
+
+`matplotlib` images cannot be pulled into a rootless store whose user has 65536 subordinate ids. `pull_images.sh` downloads them instead into `~/.cache/nanna-swebench/oci` (`ISOLATED_CACHE`), about 8 GB for the four of the pilot, and records their download times in the same file. The cache is not part of the results: delete it at any time and it is downloaded again.
 
 Check the scorer on known answers before spending model time (uses two of the pilot images):
 
@@ -198,6 +204,8 @@ Other work on this host during a run labels it contended.
 
 `finalize/python` stands in for the `python` that `harness-score --finalize` calls: it checks the pinned dataset, scores through `run_batch.sh` in batches of `SCORE_BATCH_SIZE` (10) into `$ROOT/runs/$RUNID-NNN`, and hands the reports back so that each state gets its verdict. Images are kept unless `KEEP_IMAGES=0`. Instances the official report flags as likely infrastructure or ambiguous failures are not handed back; run the command above again to score them again, or set `ACCEPT_AMBIGUOUS=1` to take ambiguous verdicts. Empty patches are recorded as unresolved without scoring.
 
+Instances whose id starts with one of `ISOLATED_PREFIXES` (`matplotlib__`) are scored after the others, each in a batch and a run directory of its own, through `isolated.sh`: it loads the image from the cache into a second podman store in `/dev/shm/nanna-swebench-$(id -u)`, scores it there with a service of its own, and removes the store. One such instance is scored at a time. Nothing in the user's podman configuration or default store changes. If it fails for lack of memory, free some and run the command again. After a killed run, `"$SC/isolated.sh" purge` removes what is left; the next scoring does so too.
+
 `is_complete: true` in `$PILOT/cwd/evals/scorecards/index.jsonl` means every instance has a verdict.
 
 `--accept-exhausted` only closes instances whose workspace could not be captured `--max-attempts` times.
@@ -238,6 +246,8 @@ Run after step 9, a few seconds or more after the last sitting ended.
     chmod +x kpi-export.sh
     ./kpi-export.sh
 
+The KPI sampler reads the default podman store, so the memory, CPU and image-size figures of the scorer do not include the `matplotlib` instances.
+
 Pass `ACCEPT_AMBIGUOUS=1` to this script if it was passed to `finalize.sh`. Arguments of the script are passed on to `export`.
 
 After a rescore, repeat steps 9 and 10: the latest scoring of each instance wins, earlier ones are kept as history, and a new revision of the run is appended. If step 9 needed a superseded run directory moved out of `$ROOT/runs`, keep its name and give it to the export with `./kpi-export.sh --scorer-dir /its/new/path`, so that its history stays; an export that would lose earlier values is refused.
@@ -252,6 +262,7 @@ After a rescore, repeat steps 9 and 10: the latest scoring of each instance wins
 | `$PILOT/state/` | harness state, `predictions.jsonl`, `instances.jsonl`, `run.json` |
 | `$PILOT/cwd/evals/scorecards/index.jsonl` | one scorecard line per finalize |
 | `$ROOT/runs/` | official reports and test logs |
+| `~/.cache/nanna-swebench/oci` | downloaded `matplotlib` images; can be deleted |
 | `$PILOT/kpi/`, `$KPI_DATASET` | raw resource samples; the append-only KPI dataset |
 | `$PILOT/logs/`, `$PILOT/report-*/` | console logs, merged and audit results, failure clusters |
 
@@ -271,4 +282,4 @@ Use a new `$PILOT` directory for each, with these changes:
 | `--dataset-revision` | `b0dde1093fe417d83b7184254edf8199c1f0dff5` | `78f471bf655a3137b2e8a75af1501690ec009ec3` |
 | step 9 | `--bench lite` | `--bench verified` and the Verified dataset |
 
-All images do not fit on disk. Skip the pull in step 3 and run `finalize.sh` with `KEEP_IMAGES=0`, which removes each batch's images after scoring, including ones present before. Replace `$MANIFEST` in step 3 with the same file so that `setup.sh` lists the right images. These two runs have not been rehearsed.
+All images do not fit on disk. Skip the pull in step 3 and run `finalize.sh` with `KEEP_IMAGES=0`, which removes each batch's images after scoring, including ones present before, and the download cache after each `matplotlib` instance. Replace `$MANIFEST` in step 3 with the same file so that `setup.sh` lists the right images. These two runs have not been rehearsed.

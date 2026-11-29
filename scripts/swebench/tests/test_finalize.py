@@ -10,6 +10,7 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 IDS = ["a__a-1", "b__b-2", "c__c-3"]
+MPL = ["matplotlib__matplotlib-5", "matplotlib__matplotlib-6"]
 MODULE = ["-m", "swebench.harness.run_evaluation"]
 RUN_BATCH = r"""
 import json, os, sys
@@ -54,7 +55,7 @@ class Finalize(unittest.TestCase):
         self.dataset.write_text(
             "".join(
                 json.dumps({"instance_id": i, "image": f"swebench/sweb.eval.x86_64.{i.replace('__', '_1776_')}:latest"}) + "\n"
-                for i in IDS
+                for i in [*IDS, *MPL]
             )
         )
         table = self.scorer / "benchmarks.py"
@@ -108,6 +109,16 @@ class Finalize(unittest.TestCase):
             ],
         )
         self.assertEqual(self.delivered(), {IDS[0]: "pilot-001", IDS[1]: "pilot-001", IDS[2]: "pilot-002"})
+
+    def test_each_isolated_instance_is_its_own_numbered_batch_after_the_others(self):
+        ids = [MPL[0], *IDS, MPL[1]]
+        result = self.finalize({i: "p\n" for i in ids})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [(c["run"], c["ids"]) for c in self.recorded()],
+            [("pilot-001", IDS[:2]), ("pilot-002", IDS[2:]), ("pilot-003", MPL[:1]), ("pilot-004", MPL[1:])],
+        )
+        self.assertEqual(sorted(self.delivered()), sorted(ids))
 
     def test_a_failed_batch_fails_the_call_and_a_rerun_scores_only_the_rest(self):
         patches = {i: "p\n" for i in IDS}

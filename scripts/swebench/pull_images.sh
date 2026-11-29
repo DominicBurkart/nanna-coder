@@ -9,6 +9,10 @@ mkdir -p "$(dirname "$OUT")"
 total() { podman_api images --filter 'reference=docker.io/swebench/*' --format json | "$VENV/bin/python" -I -c 'import json,sys; print(sum(i["Size"] for i in json.load(sys.stdin)))'; }
 while read -r key; do
   ref=docker.io/$key
+  if is_isolated "$(instance_of "$key")"; then
+    OUT=$OUT "$SCORER/isolated.sh" fetch "$key" </dev/null
+    continue
+  fi
   if podman_api image exists "$ref"; then echo "present $ref"; continue; fi
   [ "$(total)" -lt "$BUDGET_BYTES" ] || { echo "image budget reached" >&2; exit 1; }
   [ "$(df -B1 --output=avail "$ROOT" | tail -1)" -gt "$MIN_FREE_BYTES" ] || { echo "free disk below floor" >&2; exit 1; }

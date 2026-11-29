@@ -89,6 +89,15 @@ def score(runs, run_id, batch, images):
     return name
 
 
+def batches(pending, size, isolated):
+    shared = [p for p in pending if not p["instance_id"].startswith(isolated)]
+    for start in range(0, len(shared), size):
+        yield shared[start : start + size]
+    for prediction in pending:
+        if prediction["instance_id"].startswith(isolated):
+            yield [prediction]
+
+
 def main(argv):
     if argv[:2] != MODULE:
         raise SystemExit(f"this stand-in for python only handles {' '.join(MODULE)}")
@@ -119,8 +128,7 @@ def main(argv):
     size = int(os.environ.get("SCORE_BATCH_SIZE", "10"))
     os.environ["MAX_WORKERS"] = str(args.max_workers)
     os.environ.setdefault("KEEP_IMAGES", "1")
-    for start in range(0, len(pending), size):
-        batch = pending[start : start + size]
+    for batch in batches(pending, size, tuple(os.environ["ISOLATED_PREFIXES"].split())):
         name = score(runs, args.run_id, batch, images)
         for prediction in batch:
             directory = report_directory(

@@ -14,8 +14,18 @@ esac
 export DATASET=${DATASET:-$DATA/swebench_${BENCH}_test.jsonl}
 export SOCK=${SOCK:-$ROOT/podman.sock}
 export DOCKER_HOST=unix://$SOCK
+export PIDFILE=${PIDFILE:-$ROOT/podman-service.pid}
+export ISOLATED_PREFIXES=${ISOLATED_PREFIXES-matplotlib__}
 export HF_HOME=${HF_HOME:-$DATA/hf}
 export HF_HUB_DISABLE_TELEMETRY=1
 export UV_CACHE_DIR=${UV_CACHE_DIR:-$ROOT/uv-cache}
 export INSTANCES=${INSTANCES:-$default_instances}
 podman_api() { podman --remote --url "unix://$SOCK" "$@"; }
+instance_of() { sed -E 's#^.*sweb\.eval\.x86_64\.##; s#:latest$##; s#_1776_#__#' <<<"$1"; }
+is_isolated() {
+  local prefix
+  for prefix in $ISOLATED_PREFIXES; do
+    [[ $1 != "$prefix"* ]] || return 0
+  done
+  return 1
+}

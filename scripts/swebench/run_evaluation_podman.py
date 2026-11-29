@@ -12,7 +12,7 @@ def score(pid):
 
 
 def floor():
-    pidfile = Path(os.environ["ROOT"]) / "podman-service.pid"
+    pidfile = Path(os.environ["PIDFILE"])
     try:
         return max(score("self"), score(int(pidfile.read_text())))
     except (OSError, ValueError):

@@ -45,6 +45,20 @@ class Stop(unittest.TestCase):
         self.assertEqual(self.stop().returncode, 0)
         child.wait(5)
 
+    def test_another_pid_file_and_socket_can_be_named(self):
+        self.pidfile = self.root / "other.pid"
+        socket = f"{self.root}/other.sock"
+        child = self.process("system", "service", "--time=0", f"unix://{socket}")
+        result = subprocess.run(
+            [str(SCRIPTS / "service.sh"), "stop"],
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ["PATH"], "ROOT": str(self.root), "SOCK": socket, "PIDFILE": str(self.pidfile)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        child.wait(5)
+        self.assertFalse(self.pidfile.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
