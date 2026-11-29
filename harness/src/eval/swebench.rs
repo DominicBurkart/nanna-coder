@@ -169,8 +169,17 @@ pub fn materialize(task: &SWEBenchTask, workspace: &Path) -> Result<(), SWEBench
     // repo (file://… or absolute path) instead of forcing an actual clone
     // of github.com/<owner>/<name>.git. Production never sets this env
     // var, so the default branch is the only one users hit.
-    let url = match std::env::var("NANNA_SWEBENCH_TEST_REPO_URL") {
-        Ok(u) if !u.is_empty() => u,
+    let override_url = std::env::var("NANNA_SWEBENCH_TEST_REPO_URL").ok();
+    materialize_with_override(task, override_url, workspace)
+}
+
+fn materialize_with_override(
+    task: &SWEBenchTask,
+    override_url: Option<String>,
+    workspace: &Path,
+) -> Result<(), SWEBenchError> {
+    let url = match override_url {
+        Some(u) if !u.is_empty() => u,
         _ => format!("https://github.com/{}.git", task.repo),
     };
     materialize_from_url(&url, &task.base_commit, workspace)
@@ -655,7 +664,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(nanna_swebench_dataset_env)]
     fn materialize_leaves_the_checkout_at_base_commit_without_the_test_patch() {
         let seed = tempdir().unwrap();
         let bare = tempdir().unwrap();
@@ -675,15 +683,8 @@ mod tests {
         )
         .to_string();
 
-        let key = "NANNA_SWEBENCH_TEST_REPO_URL";
-        let prior = std::env::var_os(key);
-        std::env::set_var(key, path_to_file_url(bare.path()));
-        let outcome = materialize(&task, &target);
-        match prior {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
-        }
-        outcome.unwrap();
+        let override_url = Some(path_to_file_url(bare.path()));
+        materialize_with_override(&task, override_url, &target).unwrap();
 
         assert!(!target.join("test_new.py").exists());
         let mut status = Command::new("git");
