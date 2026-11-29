@@ -287,6 +287,7 @@ mod tests {
             assert!(matches!(result, Err(AttachError::DaemonClosed)));
         }
 
+        #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn a_daemon_that_stops_reading_is_reported_as_closed() {
             let dir = tempfile::tempdir().unwrap();

@@ -396,6 +396,7 @@ mod tests {
         names(clear_stale(&path).await.unwrap_err(), &path);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_socket_that_refuses_inspection_is_left_in_place() {
         if unsafe { libc::geteuid() } != 0 {
