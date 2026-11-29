@@ -1,12 +1,12 @@
 use super::{is_refusal, DEFAULT_MODEL, FILE_EDIT_TOOLS};
 use crate::action_auditor::ActionDenied;
-use crate::agent::context_window::{fit_context, DEFAULT_CONTEXT_CHARS};
+use crate::agent::context_window::{conversation_chars, fit_context, DEFAULT_CONTEXT_CHARS};
 use crate::agent::render::render_for_model;
 use crate::effects::EffectRecord;
 use crate::entities::context::types::ToolCallRecord;
 use crate::tool_contract::{EditObserver, ErrorCode, FinishClaim, FinishSlot, ToolOutcome};
 use crate::tools::{ToolError, ToolRegistry};
-use model::provider::ModelProvider;
+use model::provider::{ModelError, ModelProvider};
 use model::types::{ChatMessage, ChatRequest, ToolCall, Usage};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -37,6 +37,8 @@ pub fn resolve_inactivity(
     effective.map(Duration::from_secs)
 }
 
+const COMPACTION_TARGET_TENTHS: usize = 6;
+
 pub fn no_progress_classification(elapsed: Duration, window: Duration) -> String {
     format!(
         "no file edit succeeded and the build state did not improve for {}s (inactivity window {}s). \
@@ -54,6 +56,7 @@ pub struct LoopLimits {
     pub max_iterations: usize,
     pub max_inactivity: Option<Duration>,
     pub max_context_chars: usize,
+    pub max_wall_clock: Option<Duration>,
 }
 
 impl Default for LoopLimits {
@@ -61,6 +64,7 @@ impl Default for LoopLimits {
         Self {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
+            max_wall_clock: None,
             max_inactivity: resolve_inactivity(
                 None,
                 std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
@@ -83,6 +87,14 @@ pub enum LoopOutcome {
         window: Duration,
     },
     MaxIterations,
+    WallClockExceeded {
+        elapsed: Duration,
+        limit: Duration,
+    },
+    ModelFailed {
+        failure: ModelFailure,
+        detail: String,
+    },
     Escalated {
         tool: String,
     },
@@ -94,15 +106,42 @@ pub struct SweRun {
     pub ledger: Vec<ToolCallRecord>,
     pub iterations: usize,
     pub conversation: Vec<ChatMessage>,
-    pub usage: Usage,
+    pub usage: Option<Usage>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SweError {
-    #[error("LLM call failed: {0}")]
-    Model(String),
-    #[error("Empty response from model")]
-    EmptyResponse,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFailure {
+    Unreachable,
+    NotFound,
+    RequestTimeout,
+    Setup,
+    Other,
+}
+
+pub fn classify_model_error(error: &ModelError) -> ModelFailure {
+    match error {
+        ModelError::Network(network) if network.is_timeout() => ModelFailure::RequestTimeout,
+        ModelError::Network(_) => ModelFailure::Unreachable,
+        ModelError::ModelNotFound { .. } => ModelFailure::NotFound,
+        ModelError::InvalidConfig { .. } => ModelFailure::Setup,
+        ModelError::ServiceUnavailable { message } => {
+            if message.to_ascii_lowercase().contains("timeout") {
+                ModelFailure::RequestTimeout
+            } else {
+                ModelFailure::Unreachable
+            }
+        }
+        ModelError::Unknown { message }
+            if message.contains("404") && message.contains("not found") =>
+        {
+            ModelFailure::NotFound
+        }
+        _ => ModelFailure::Other,
+    }
+}
+
+pub trait TranscriptSink: Send + Sync {
+    fn record(&self, event: &str, data: Value);
 }
 
 pub struct SweLoop {
@@ -113,6 +152,7 @@ pub struct SweLoop {
     observer: Option<Arc<dyn EditObserver>>,
     limits: LoopLimits,
     model_name: String,
+    transcript: Option<Arc<dyn TranscriptSink>>,
 }
 
 struct TurnEntry {
@@ -125,19 +165,24 @@ enum TurnEnd {
     Continue,
     Finished(FinishClaim),
     Escalated(String),
-    Inactive,
+    TimedOut,
 }
 
 struct Clock {
     window: Option<Duration>,
+    wall: Option<Duration>,
+    started: Instant,
     last_progress: Instant,
 }
 
 impl Clock {
-    fn new(window: Option<Duration>) -> Self {
+    fn new(window: Option<Duration>, wall: Option<Duration>) -> Self {
+        let now = Instant::now();
         Self {
             window,
-            last_progress: Instant::now(),
+            wall,
+            started: now,
+            last_progress: now,
         }
     }
 
@@ -146,7 +191,9 @@ impl Clock {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.window.map(|window| self.last_progress + window)
+        let idle = self.window.map(|window| self.last_progress + window);
+        let wall = self.wall.map(|limit| self.started + limit);
+        [idle, wall].into_iter().flatten().min()
     }
 
     fn expired(&self) -> bool {
@@ -161,10 +208,16 @@ impl Clock {
         }
     }
 
-    fn inactive(&self) -> LoopOutcome {
-        LoopOutcome::Inactive {
-            elapsed: self.last_progress.elapsed(),
-            window: self.window.unwrap_or_default(),
+    fn timed_out(&self) -> LoopOutcome {
+        match self.wall {
+            Some(limit) if self.started.elapsed() >= limit => LoopOutcome::WallClockExceeded {
+                elapsed: self.started.elapsed(),
+                limit,
+            },
+            _ => LoopOutcome::Inactive {
+                elapsed: self.last_progress.elapsed(),
+                window: self.window.unwrap_or_default(),
+            },
         }
     }
 }
@@ -227,6 +280,7 @@ impl SweLoop {
             observer: None,
             limits,
             model_name: DEFAULT_MODEL.to_string(),
+            transcript: None,
         }
     }
 
@@ -240,11 +294,22 @@ impl SweLoop {
         self
     }
 
+    pub fn with_transcript(mut self, sink: Arc<dyn TranscriptSink>) -> Self {
+        self.transcript = Some(sink);
+        self
+    }
+
+    fn note(&self, event: &str, data: impl FnOnce() -> Value) {
+        if let Some(sink) = &self.transcript {
+            sink.record(event, data());
+        }
+    }
+
     pub fn registry(&self) -> &ToolRegistry {
         &self.registry
     }
 
-    pub async fn run(&mut self, user_prompt: &str) -> Result<SweRun, SweError> {
+    pub async fn run(&mut self, user_prompt: &str) -> SweRun {
         let mut conversation = Vec::new();
         if !self.system_prompt.is_empty() {
             conversation.push(ChatMessage::system(&self.system_prompt));
@@ -252,13 +317,11 @@ impl SweLoop {
         conversation.push(ChatMessage::user(user_prompt));
 
         let tool_defs = self.registry.get_definitions();
-        let mut clock = Clock::new(self.limits.max_inactivity);
+        let mut clock = Clock::new(self.limits.max_inactivity, self.limits.max_wall_clock);
+        let mut view: Vec<ChatMessage> = Vec::new();
+        let mut synced = 0;
         let mut ledger: Vec<ToolCallRecord> = Vec::new();
-        let mut usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-        };
+        let mut usage: Option<Usage> = None;
         let mut iterations = 0;
         let mut nudged = false;
         let mut last_failure: Option<(ErrorCode, String)> = None;
@@ -268,26 +331,58 @@ impl SweLoop {
                 break LoopOutcome::MaxIterations;
             }
             if clock.expired() {
-                break clock.inactive();
+                break clock.timed_out();
             }
-            let sent = fit_context(&conversation, self.limits.max_context_chars);
-            let request = ChatRequest::new(&self.model_name, sent).with_tools(tool_defs.clone());
+            view.extend_from_slice(&conversation[synced..]);
+            synced = conversation.len();
+            self.compact(&mut view, iterations);
+            let request =
+                ChatRequest::new(&self.model_name, view.clone()).with_tools(tool_defs.clone());
+            let asked = Instant::now();
             let response = match clock.bound(self.provider.chat(request)).await {
-                Some(result) => result.map_err(|error| SweError::Model(error.to_string()))?,
-                None => break clock.inactive(),
+                Some(Ok(response)) => response,
+                Some(Err(error)) => {
+                    break LoopOutcome::ModelFailed {
+                        failure: classify_model_error(&error),
+                        detail: error.to_string(),
+                    }
+                }
+                None => break clock.timed_out(),
             };
             iterations += 1;
-            if let Some(reported) = &response.usage {
-                usage.prompt_tokens += reported.prompt_tokens;
-                usage.completion_tokens += reported.completion_tokens;
-                usage.total_tokens += reported.total_tokens;
+            let reported = response.usage.clone();
+            if let Some(reported) = &reported {
+                let total = usage.get_or_insert(Usage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                });
+                total.prompt_tokens += reported.prompt_tokens;
+                total.completion_tokens += reported.completion_tokens;
+                total.total_tokens += reported.total_tokens;
             }
             let Some(choice) = response.choices.into_iter().next() else {
-                return Err(SweError::EmptyResponse);
+                break LoopOutcome::ModelFailed {
+                    failure: ModelFailure::Other,
+                    detail: "Empty response from model".to_string(),
+                };
             };
             let message = choice.message;
             let calls = message.tool_calls.clone().unwrap_or_default();
             let text = message.content.clone().unwrap_or_default();
+            self.note("model_response", || {
+                json!({
+                    "iteration": iterations,
+                    "content": text,
+                    "tool_calls": calls.iter().map(|call| json!({
+                        "id": call.id,
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    })).collect::<Vec<_>>(),
+                    "usage": reported,
+                    "duration_ms": asked.elapsed().as_millis() as u64,
+                })
+            });
             conversation.push(message);
 
             if calls.is_empty() {
@@ -304,13 +399,16 @@ impl SweLoop {
                     };
                 }
                 nudged = true;
-                conversation.push(ChatMessage::user(nudge_text(last_failure.as_ref())));
+                let nudge = nudge_text(last_failure.as_ref());
+                self.note("nudge", || json!({"iteration": iterations, "text": nudge}));
+                conversation.push(ChatMessage::user(nudge));
                 continue;
             }
             nudged = false;
 
             match self
                 .run_turn(
+                    iterations,
                     calls,
                     &mut clock,
                     &mut conversation,
@@ -322,17 +420,40 @@ impl SweLoop {
                 TurnEnd::Continue => {}
                 TurnEnd::Finished(claim) => break LoopOutcome::Completed(claim),
                 TurnEnd::Escalated(tool) => break LoopOutcome::Escalated { tool },
-                TurnEnd::Inactive => break clock.inactive(),
+                TurnEnd::TimedOut => break clock.timed_out(),
             }
         };
 
-        Ok(SweRun {
+        SweRun {
             outcome,
             ledger,
             iterations,
             conversation,
             usage,
-        })
+        }
+    }
+
+    fn compact(&self, view: &mut Vec<ChatMessage>, iteration: usize) {
+        let before = conversation_chars(view);
+        if before <= self.limits.max_context_chars {
+            return;
+        }
+        let target = self.limits.max_context_chars / 10 * COMPACTION_TARGET_TENTHS;
+        let compacted = fit_context(view, target);
+        let after = conversation_chars(&compacted);
+        if after < before {
+            let messages_before = view.len();
+            *view = compacted;
+            self.note("compaction", || {
+                json!({
+                    "iteration": iteration,
+                    "chars_before": before,
+                    "chars_after": after,
+                    "messages_before": messages_before,
+                    "messages_after": view.len(),
+                })
+            });
+        }
     }
 
     async fn execute_call(&self, call: &ToolCall) -> (ToolOutcome, Option<String>, bool) {
@@ -369,6 +490,7 @@ impl SweLoop {
 
     async fn run_turn(
         &self,
+        iteration: usize,
         calls: Vec<ToolCall>,
         clock: &mut Clock,
         conversation: &mut Vec<ChatMessage>,
@@ -381,12 +503,26 @@ impl SweLoop {
         let mut end = TurnEnd::Continue;
 
         for call in calls {
+            let started = Instant::now();
             let Some((outcome, legacy_raw, escalated)) =
                 clock.bound(self.execute_call(&call)).await
             else {
-                end = TurnEnd::Inactive;
+                end = TurnEnd::TimedOut;
                 break;
             };
+            self.note("tool_call", || {
+                json!({
+                    "iteration": iteration,
+                    "call_seq": ledger.len() + entries.len(),
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                    "ok": outcome.ok,
+                    "error_code": outcome.error_code,
+                    "outcome": outcome,
+                    "shown_to_model": render_for_model(&outcome),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                })
+            });
             let name = call.function.name.as_str();
             if !outcome.ok {
                 *last_failure = Some((
@@ -435,7 +571,7 @@ impl SweLoop {
                     }
                 }
                 Some(None) => {}
-                None => end = TurnEnd::Inactive,
+                None => end = TurnEnd::TimedOut,
             }
         }
 
@@ -506,6 +642,7 @@ mod tests {
             max_iterations: 20,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
             max_inactivity: None,
+            max_wall_clock: None,
         }
     }
 
@@ -593,7 +730,7 @@ mod tests {
         let provider = MockProvider::new(vec![tool_call_response("finish", json!({}))]);
         let mut swe = SweLoop::new(provider, registry, "sys", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
         assert_eq!(run.ledger.len(), 1);
@@ -606,7 +743,7 @@ mod tests {
         let provider = MockProvider::new(vec![plain_response("CANNOT: no such crate")]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             run.outcome,
@@ -627,7 +764,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             run.outcome,
@@ -658,7 +795,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -673,7 +810,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let seqs: Vec<u64> = run.ledger.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, vec![0, 1]);
@@ -696,7 +833,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let seqs: Vec<u64> = run.ledger.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, vec![0, 1]);
@@ -718,7 +855,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let record = &run.ledger[0];
         let outcome = record.outcome.as_ref().unwrap();
@@ -748,7 +885,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider.clone(), registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let sent = &provider.requests()[1].messages;
         let shown = sent.last().unwrap().content.as_deref().unwrap();
@@ -771,7 +908,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let record = &run.ledger[0];
         assert_eq!(record.result, json!({"lines": ["x"]}).to_string());
@@ -790,7 +927,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let outcome = run.ledger[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.error_code, Some(ErrorCode::UnknownTool));
@@ -810,7 +947,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let outcome = run.ledger[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.error_code, Some(ErrorCode::UnknownTool));
@@ -843,7 +980,7 @@ mod tests {
         let mut swe =
             SweLoop::new(provider, registry, "", slot(), limits()).with_observer(observer.clone());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             *observer.calls.lock().unwrap(),
@@ -873,7 +1010,7 @@ mod tests {
         let mut swe =
             SweLoop::new(provider, registry, "", slot(), limits()).with_observer(observer.clone());
 
-        swe.run("do it").await.unwrap();
+        swe.run("do it").await;
 
         assert!(observer.calls.lock().unwrap().is_empty());
     }
@@ -895,10 +1032,11 @@ mod tests {
                 max_iterations: 5,
                 max_context_chars: DEFAULT_CONTEXT_CHARS,
                 max_inactivity: Some(window),
+                max_wall_clock: None,
             },
         );
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         match run.outcome {
             LoopOutcome::Inactive { elapsed, window: w } => {
@@ -915,6 +1053,7 @@ mod tests {
             max_iterations: 20,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
             max_inactivity: Some(Duration::from_secs(window)),
+            max_wall_clock: None,
         }
     }
 
@@ -931,7 +1070,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert!(matches!(run.outcome, LoopOutcome::Inactive { .. }));
     }
@@ -952,7 +1091,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert!(matches!(run.outcome, LoopOutcome::Inactive { .. }));
     }
@@ -973,7 +1112,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -992,7 +1131,7 @@ mod tests {
             ],
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
-        let without = swe.run("do it").await.unwrap();
+        let without = swe.run("do it").await;
         assert!(matches!(without.outcome, LoopOutcome::Inactive { .. }));
 
         let finish = slot();
@@ -1007,7 +1146,7 @@ mod tests {
         let observer = ScriptedObserver::new(vec![feedback("build: fail -> pass", true)]);
         let mut swe =
             SweLoop::new(provider, registry, "", finish, windowed(100)).with_observer(observer);
-        let with = swe.run("do it").await.unwrap();
+        let with = swe.run("do it").await;
         assert_eq!(with.outcome, LoopOutcome::Completed(claim()));
     }
 
@@ -1021,7 +1160,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -1052,7 +1191,7 @@ mod tests {
             },
         );
 
-        let run = swe.run("THE TASK").await.unwrap();
+        let run = swe.run("THE TASK").await;
 
         let sent = &provider.requests()[1].messages;
         assert_eq!(sent[0].content.as_deref(), Some("SYSTEM RULES"));
@@ -1079,22 +1218,222 @@ mod tests {
                 max_iterations: 2,
                 max_context_chars: DEFAULT_CONTEXT_CHARS,
                 max_inactivity: None,
+                max_wall_clock: None,
             },
         );
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::MaxIterations);
         assert_eq!(run.iterations, 2);
     }
 
     #[tokio::test]
-    async fn a_model_failure_is_an_error() {
+    async fn a_model_failure_ends_the_run_and_keeps_the_ledger() {
         let registry = scripted_registry(vec![read_tool()]);
-        let provider = MockProvider::new(vec![]);
+        let provider = MockProvider::new(vec![tool_call_response("read_file", json!({}))]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        assert!(matches!(swe.run("x").await, Err(SweError::Model(_))));
+        let run = swe.run("x").await;
+
+        match &run.outcome {
+            LoopOutcome::ModelFailed { failure, detail } => {
+                assert_eq!(*failure, ModelFailure::Other);
+                assert!(detail.contains("No more responses"), "{detail}");
+            }
+            other => panic!("expected a model failure, got {other:?}"),
+        }
+        assert_eq!(run.ledger.len(), 1);
+        assert_eq!(run.iterations, 1);
+    }
+
+    #[test]
+    fn model_errors_are_classified_for_the_report() {
+        let classified = |error: ModelError| classify_model_error(&error);
+        let unavailable = |message: &str| ModelError::ServiceUnavailable {
+            message: message.to_string(),
+        };
+        let unknown = |message: &str| ModelError::Unknown {
+            message: message.to_string(),
+        };
+
+        assert_eq!(
+            classified(unavailable("Request timeout")),
+            ModelFailure::RequestTimeout
+        );
+        assert_eq!(
+            classified(unavailable("Connection refused")),
+            ModelFailure::Unreachable
+        );
+        assert_eq!(
+            classified(ModelError::ModelNotFound { model: "m".into() }),
+            ModelFailure::NotFound
+        );
+        assert_eq!(
+            classified(unknown(
+                "Ollama API error 404 Not Found: {\"error\":\"model 'x' not found\"}"
+            )),
+            ModelFailure::NotFound
+        );
+        assert_eq!(
+            classified(ModelError::InvalidConfig {
+                message: "bad".into()
+            }),
+            ModelFailure::Setup
+        );
+        assert_eq!(classified(unknown("boom")), ModelFailure::Other);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wall_clock_cap_ends_a_run_even_while_edits_keep_succeeding() {
+        let registry = scripted_registry(vec![edit_tool(vec![
+            ok_outcome(json!({})),
+            ok_outcome(json!({})),
+            ok_outcome(json!({})),
+        ])]);
+        let provider = DelayedProvider::new(
+            Duration::from_secs(60),
+            vec![
+                tool_call_response("edit_file", edit_args()),
+                tool_call_response("edit_file", edit_args()),
+                tool_call_response("edit_file", edit_args()),
+            ],
+        );
+        let cap = Duration::from_secs(150);
+        let mut swe = SweLoop::new(
+            provider,
+            registry,
+            "",
+            slot(),
+            LoopLimits {
+                max_wall_clock: Some(cap),
+                ..windowed(100)
+            },
+        );
+
+        let run = swe.run("do it").await;
+
+        match run.outcome {
+            LoopOutcome::WallClockExceeded { limit, elapsed } => {
+                assert_eq!(limit, cap);
+                assert!(elapsed >= cap);
+            }
+            other => panic!("expected the wall clock, got {other:?}"),
+        }
+        assert_eq!(run.ledger.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn requests_extend_each_other_until_a_rare_compaction() {
+        let registry = scripted_registry(vec![ScriptedTool::new(
+            "read_file",
+            EffectClass::None,
+            (0..20)
+                .map(|_| ok_outcome(json!({"content": "x".repeat(1_000)})))
+                .collect(),
+        )]);
+        let mut responses: Vec<_> = (0..20)
+            .map(|_| tool_call_response("read_file", json!({})))
+            .collect();
+        responses.push(plain_response("CANNOT: done looking"));
+        let provider = MockProvider::new(responses);
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(
+            provider.clone(),
+            registry,
+            "SYSTEM RULES",
+            slot(),
+            LoopLimits {
+                max_iterations: 40,
+                max_context_chars: 12_000,
+                ..limits()
+            },
+        )
+        .with_transcript(Arc::new(sink.clone()));
+
+        swe.run("THE TASK").await;
+
+        let requests: Vec<Vec<String>> = provider
+            .requests()
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| serde_json::to_string(message).unwrap())
+                    .collect()
+            })
+            .collect();
+        let rewritten = requests
+            .windows(2)
+            .filter(|pair| !pair[1].starts_with(&pair[0]))
+            .count();
+        let compactions = sink.named("compaction").len();
+        assert!(compactions >= 1);
+        assert!(compactions <= 3, "{compactions} compactions");
+        assert_eq!(rewritten, compactions);
+        for request in provider.requests() {
+            assert!(crate::agent::context_window::conversation_chars(&request.messages) <= 12_000);
+            assert_eq!(request.messages[1].content.as_deref(), Some("THE TASK"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transcript_records_responses_calls_and_nudges_in_order() {
+        let registry = scripted_registry(vec![read_tool()]);
+        let provider = MockProvider::new(vec![
+            tool_call_response("read_file", json!({"path": "a"})),
+            plain_response("let me think"),
+            plain_response("CANNOT: no"),
+        ]);
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, registry, "", slot(), limits())
+            .with_transcript(Arc::new(sink.clone()));
+
+        swe.run("do it").await;
+
+        assert_eq!(
+            sink.names(),
+            [
+                "model_response",
+                "tool_call",
+                "model_response",
+                "nudge",
+                "model_response"
+            ]
+        );
+        let call = &sink.named("tool_call")[0];
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(call["arguments"]["path"], "a");
+        assert_eq!(call["iteration"], 1);
+        assert_eq!(call["call_seq"], 0);
+        assert_eq!(call["ok"], true);
+        assert!(call["shown_to_model"].as_str().unwrap().starts_with("ok"));
+    }
+
+    #[derive(Clone, Default)]
+    struct CollectingSink(Arc<Mutex<Vec<(String, Value)>>>);
+
+    impl TranscriptSink for CollectingSink {
+        fn record(&self, event: &str, data: Value) {
+            self.0.lock().unwrap().push((event.to_string(), data));
+        }
+    }
+
+    impl CollectingSink {
+        fn names(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().map(|e| e.0.clone()).collect()
+        }
+
+        fn named(&self, name: &str) -> Vec<Value> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.0 == name)
+                .map(|e| e.1.clone())
+                .collect()
+        }
     }
 
     #[test]

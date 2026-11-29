@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_MAX_RESULTS: u32 = 50;
 const MAX_LINE_CHARS: usize = 200;
-const MAX_OUTPUT_CHARS: usize = 8_000;
+const MAX_OUTPUT_CHARS: usize = 5_000;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -147,7 +147,7 @@ impl TypedTool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search file contents with a regular expression. Returns lines as path:line:text, skipping dot directories, target and node_modules. Long lines are cut and output stops at 8000 characters with truncated true; narrow the pattern or path to see more."
+        "Search file contents with a regular expression. Returns lines as path:line:text, skipping dot directories, target and node_modules. Long lines are cut and output stops at 5000 characters with truncated true; narrow the pattern or path to see more."
     }
 
     fn effect_class(&self) -> EffectClass {
