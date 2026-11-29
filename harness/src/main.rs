@@ -1989,6 +1989,7 @@ fn serve_spawn_gate(
     queue_spawn_gate(Some(model), provider, queue_path, catalog, plane)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_mcp_task_manager(
     provider: std::sync::Arc<dyn model::ModelProvider>,
     model: &str,
@@ -1997,6 +1998,7 @@ async fn build_mcp_task_manager(
     plane: harness::escalation::EscalationPlane,
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+    librarian: Option<harness::hub::runtime::LibrarianConfig>,
 ) -> Result<harness::task::TaskManager, Box<dyn std::error::Error>> {
     let budget_path = harness::budget::budget_path_from(
         std::env::var_os(harness::budget::BUDGET_PATH_ENV),
@@ -2011,6 +2013,7 @@ async fn build_mcp_task_manager(
         budget_path,
         catalog,
         bell,
+        librarian,
     )
     .await
 }
@@ -2025,6 +2028,7 @@ async fn build_mcp_task_manager_with_budget(
     budget_path: Option<std::path::PathBuf>,
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>>,
+    librarian: Option<harness::hub::runtime::LibrarianConfig>,
 ) -> Result<harness::task::TaskManager, Box<dyn std::error::Error>> {
     use harness::leases::JsonlLeaseStore;
     use harness::scheduler::{HybridPolicy, JsonlQueueStore};
@@ -2042,6 +2046,9 @@ async fn build_mcp_task_manager_with_budget(
     let mut opening = harness::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
     if let Some(bell) = bell {
         opening = opening.with_doorbell(bell);
+    }
+    if let Some(librarian) = librarian {
+        opening = opening.with_session_librarian(librarian);
     }
     let hub = harness::hub::runtime::HubRuntime::open(&hub_paths, opening);
     let action_gate = TaskManager::action_policy_gate_routed(
@@ -2105,6 +2112,28 @@ fn build_delegate_task_manager(
         harness::action_auditor::ActionAuditLog::in_memory(),
     )
     .with_inactivity_window(harness::agent::inactivity_window_from_env())
+}
+
+fn librarian_config(
+    catalog: &IdentityCatalog,
+    configured: Option<&str>,
+    auditor_model: &str,
+    queue_path: &std::path::Path,
+    seam: std::sync::Arc<dyn harness::hub::librarian::Librarian>,
+) -> Result<harness::hub::runtime::LibrarianConfig, Box<dyn std::error::Error>> {
+    use harness::identity::AUDITOR_IDENTITY;
+
+    let card = catalog.get(AUDITOR_IDENTITY).ok_or_else(|| {
+        format!("the identity catalog has no `{AUDITOR_IDENTITY}` identity, so the session librarian cannot be gated")
+    })?;
+    let model = harness::hub::runtime::librarian_model(configured, None, auditor_model);
+    let log = queue_path.with_file_name("librarian_audit.jsonl");
+    Ok(harness::hub::runtime::LibrarianConfig::new(
+        &model,
+        card.clone(),
+        log,
+        seam,
+    ))
 }
 
 fn pi_doorbell(enabled: bool) -> Option<std::sync::Arc<harness::harness_adapter::PiSteerDoorbell>> {
@@ -2350,6 +2379,7 @@ async fn run_mcp_server(
         "model settings"
     );
     let provider = Arc::new(OllamaProvider::new(config)?);
+    let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
         audit_model,
         configured_model(model),
@@ -2363,6 +2393,14 @@ async fn run_mcp_server(
     let escalation_path = resolve_escalation_path(&queue_path);
     let plane = resolve_escalation_plane(&queue_path)?;
     let bell = pi_doorbell(pi_route);
+    let seam = harness::task::LibrarianSeam::for_route(pi_route);
+    let librarian = librarian_config(
+        &catalog,
+        configured.as_deref(),
+        &auditor_name,
+        &queue_path,
+        seam.librarian(),
+    )?;
     let task_manager = Arc::new(
         build_mcp_task_manager(
             provider.clone(),
@@ -2372,10 +2410,12 @@ async fn run_mcp_server(
             plane.clone(),
             &catalog,
             bell.clone(),
+            Some(librarian),
         )
         .await?
         .with_pi_route(pi_route_from_env(pi_route, bell)?),
     );
+    seam.attach(&task_manager);
 
     let telemetry = export_action_audit(
         &task_manager.action_gate(),
@@ -3307,6 +3347,7 @@ mod tests {
             )),
             &fixture_catalog(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3341,6 +3382,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
             None,
         )
         .await
@@ -3402,6 +3444,7 @@ mod tests {
             harness::escalation::EscalationPlane::from(std::sync::Arc::clone(&log)),
             &catalog,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3433,6 +3476,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             harness::escalation::EscalationPlane::from(std::sync::Arc::clone(&log)),
             &fixture_catalog(),
+            None,
             None,
         )
         .await
@@ -3469,6 +3513,7 @@ mod tests {
             )),
             budget,
             &fixture_catalog(),
+            None,
             None,
         )
         .await
@@ -3507,6 +3552,7 @@ mod tests {
                 harness::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
             None,
         )
         .await
@@ -3862,6 +3908,7 @@ mod tests {
             )),
             &fixture_catalog(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4052,6 +4099,7 @@ mod tests {
             plane,
             &fixture_catalog(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -4221,6 +4269,39 @@ mod tests {
             parse(&["--audit-model", "big-model"]).as_deref(),
             Some("big-model")
         );
+    }
+
+    #[test]
+    fn the_librarian_config_runs_on_the_configured_model_else_the_auditor_model() {
+        let seam = harness::task::LibrarianSeam::for_route(false);
+        let queue = std::path::Path::new("/q/queue.jsonl");
+        let configured = librarian_config(
+            &fixture_catalog(),
+            Some("flag-model"),
+            "auditor-model",
+            queue,
+            seam.librarian(),
+        )
+        .unwrap();
+        assert_eq!(configured.model(), "flag-model");
+        let fallback = librarian_config(
+            &fixture_catalog(),
+            None,
+            "auditor-model",
+            queue,
+            seam.librarian(),
+        )
+        .unwrap();
+        assert_eq!(fallback.model(), "auditor-model");
+    }
+
+    #[test]
+    fn the_librarian_config_needs_the_auditor_identity() {
+        let seam = harness::task::LibrarianSeam::for_route(false);
+        let queue = std::path::Path::new("/q/queue.jsonl");
+        let empty = IdentityCatalog::default();
+        let refused = librarian_config(&empty, None, "m", queue, seam.librarian());
+        assert!(refused.unwrap_err().to_string().contains("cannot be gated"));
     }
 
     #[test]
@@ -4433,6 +4514,7 @@ mod tests {
                 )),
                 &fixture_catalog(),
                 bell,
+                None,
             )
             .await
             .unwrap();
