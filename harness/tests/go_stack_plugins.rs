@@ -45,7 +45,7 @@ fn the_go_implementer_renders_from_the_go_stack() {
     assert!(agent.description.contains("go repository"));
     assert!(agent
         .system_prompt
-        .contains("Verify your change with check, test, format"));
+        .contains("verify it with check, test, format"));
     assert!(!agent.system_prompt.contains("cargo"));
 
     let names: Vec<&str> = agent.tools.iter().map(|t| t.name.as_str()).collect();
@@ -85,7 +85,7 @@ fn the_same_implementer_role_renders_for_rust_cargo_unchanged() {
     assert_eq!(rust.source, PluginSource::Curated);
     assert!(rust
         .system_prompt
-        .contains("Verify your change with cargo_check, cargo_test, cargo_format"));
+        .contains("verify it with cargo_check, cargo_test, cargo_format"));
     let rust_names: Vec<&str> = rust.tools.iter().map(|t| t.name.as_str()).collect();
     for tool in ["cargo_check", "cargo_test", "cargo_format"] {
         assert!(rust_names.contains(&tool), "{tool}");

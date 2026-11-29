@@ -2,7 +2,7 @@ use crate::agent::context_window::DEFAULT_CONTEXT_CHARS;
 use crate::agent::prompt::{assemble_system_prompt, PromptParts};
 use crate::agent::report::{AgentRunReport, TokenUsageDto, ToolCallSummary};
 use crate::agent::swe_loop::{
-    no_progress_classification, LoopLimits, LoopOutcome, ModelFailure, SweLoop, SweRun,
+    no_progress_classification, Interrupt, LoopLimits, LoopOutcome, ModelFailure, SweLoop, SweRun,
     TranscriptSink,
 };
 use crate::agent::worktree_diff::Snapshot;
@@ -14,7 +14,7 @@ use crate::plugins::types::Composition;
 use crate::tool_contract::{BuildState, FinishClaim, FinishSlot};
 use crate::tools::{checkout_protection, ToolRegistry};
 use model::provider::ModelProvider;
-use model::types::{ChatMessage, ChatRequest};
+use model::types::MessageRole;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +26,9 @@ const OUTPUT_RESERVE_TOKENS: u32 = 2_048;
 const CHARS_PER_TOKEN: usize = 3;
 const MIN_CONTEXT_CHARS: usize = 4_000;
 const MAX_LISTED_ENTRIES: usize = 100;
+const MODEL_RETRIES: u32 = 3;
+const GUIDANCE_SHARE: usize = 4;
+const GUIDANCE_CUT: &str = "\n[repository guidance cut to fit the context window]";
 
 pub struct CliSpec {
     pub prompt: String,
@@ -36,8 +39,65 @@ pub struct CliSpec {
     pub num_ctx: u32,
     pub max_wall_clock: Option<Duration>,
     pub max_inactivity: Option<Duration>,
+    pub model_timeout_secs: u64,
     pub guidance: String,
     pub transcript: Option<Arc<dyn TranscriptSink>>,
+    pub interrupt: Option<Interrupt>,
+}
+
+pub fn limits_json(
+    max_iterations: usize,
+    max_wall_clock: Option<Duration>,
+    max_inactivity: Option<Duration>,
+    model_timeout_secs: Option<u64>,
+    context_budget_chars: Option<usize>,
+) -> Value {
+    json!({
+        "max_iterations": max_iterations,
+        "max_wall_clock_secs": seconds(max_wall_clock),
+        "max_inactivity_secs": seconds(max_inactivity),
+        "model_timeout_secs": model_timeout_secs,
+        "model_retries": MODEL_RETRIES,
+        "context_budget_chars": context_budget_chars,
+    })
+}
+
+impl CliSpec {
+    fn limits(&self, budget: Option<usize>) -> Value {
+        limits_json(
+            self.max_iterations,
+            self.max_wall_clock,
+            self.max_inactivity,
+            Some(self.model_timeout_secs),
+            budget,
+        )
+    }
+
+    fn note(&self, event: &str, data: Value) {
+        if let Some(sink) = &self.transcript {
+            sink.record(event, data);
+        }
+    }
+
+    fn note_end(
+        &self,
+        reason: TerminalReason,
+        detail: &Option<String>,
+        iterations: usize,
+        wall_time: Duration,
+        token_usage: Option<&TokenUsageDto>,
+    ) {
+        self.note(
+            "run_end",
+            json!({
+                "terminal_reason": reason.as_str(),
+                "error_detail": detail,
+                "iterations": iterations,
+                "wall_time_ms": wall_time.as_millis() as u64,
+                "token_usage": token_usage,
+            }),
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +114,7 @@ pub enum TerminalReason {
     ModelRequestTimeout,
     ModelError,
     SetupError,
+    Interrupted,
 }
 
 impl TerminalReason {
@@ -71,6 +132,7 @@ impl TerminalReason {
             Self::ModelRequestTimeout => "model_request_timeout",
             Self::ModelError => "model_error",
             Self::SetupError => "setup_error",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -82,6 +144,7 @@ impl TerminalReason {
                 | Self::ModelRequestTimeout
                 | Self::ModelError
                 | Self::SetupError
+                | Self::Interrupted
         )
     }
 }
@@ -98,7 +161,7 @@ pub struct CliReport {
 }
 
 impl CliReport {
-    pub fn setup_error(model: &str, detail: impl Into<String>) -> Self {
+    pub fn setup_error(model: &str, detail: impl Into<String>, limits: Value) -> Self {
         let detail = detail.into();
         Self {
             base: base_report(false, 0, detail.clone(), None, Vec::new()),
@@ -106,7 +169,7 @@ impl CliReport {
             error_detail: Some(detail),
             wall_time: Duration::ZERO,
             model: model.to_string(),
-            limits: Value::Null,
+            limits,
             ledger: Vec::new(),
             effects_audit: None,
         }
@@ -196,6 +259,11 @@ fn render_for_checkout(root: &Path) -> Result<RenderedAgent, String> {
         render_composition(&role.value, &stack, &composition).map_err(|error| error.to_string())?;
     rendered.write_paths = vec!["**".to_string()];
     rendered.read_paths = vec!["**".to_string()];
+    for path in [".git/**", ".nanna/**"] {
+        if !rendered.protected.iter().any(|have| have == path) {
+            rendered.protected.push(path.to_string());
+        }
+    }
     Ok(rendered)
 }
 
@@ -235,7 +303,20 @@ fn top_level(root: &Path) -> Vec<String> {
     names
 }
 
-fn system_prompt(spec: &CliSpec, rendered: &RenderedAgent, registry: &ToolRegistry) -> String {
+pub fn bounded_guidance(guidance: &str, budget: usize) -> String {
+    let limit = budget / GUIDANCE_SHARE;
+    match guidance.char_indices().nth(limit) {
+        Some((byte, _)) => format!("{}{GUIDANCE_CUT}", &guidance[..byte]),
+        None => guidance.to_string(),
+    }
+}
+
+fn system_prompt(
+    spec: &CliSpec,
+    rendered: &RenderedAgent,
+    registry: &ToolRegistry,
+    budget: usize,
+) -> String {
     let definitions = registry.get_definitions();
     let tools: Vec<(&str, &str)> = definitions
         .iter()
@@ -252,7 +333,7 @@ fn system_prompt(spec: &CliSpec, rendered: &RenderedAgent, registry: &ToolRegist
         capability_block: &render_capabilities(rendered),
         top_level_listing: &top_level(&spec.work_dir),
         tools: &tools,
-        guidance: &spec.guidance,
+        guidance: &bounded_guidance(&spec.guidance, budget),
         topology: "",
     })
 }
@@ -300,6 +381,10 @@ fn terminal(outcome: &LoopOutcome) -> (TerminalReason, String, Option<String>) {
             format!("a call to {tool} was escalated"),
             None,
         ),
+        LoopOutcome::Interrupted { signal } => {
+            let detail = format!("the run was interrupted by {signal}");
+            (TerminalReason::Interrupted, detail.clone(), Some(detail))
+        }
         LoopOutcome::ModelFailed { failure, detail } => {
             let reason = match failure {
                 ModelFailure::Unreachable => TerminalReason::ModelUnreachable,
@@ -347,45 +432,71 @@ fn audit(
 
 async fn single_reply(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> CliReport {
     let started = Instant::now();
-    let messages = vec![
-        ChatMessage::system(&spec.guidance),
-        ChatMessage::user(&spec.prompt),
-    ];
-    let request = ChatRequest::new(&spec.model, messages);
-    let (reason, summary, detail, usage) = match provider.chat(request).await {
-        Ok(response) => {
-            let usage = response.usage.as_ref().map(TokenUsageDto::from);
-            let text = response
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|choice| choice.message.content)
-                .unwrap_or_default();
-            (TerminalReason::Completed, text, None, usage)
-        }
-        Err(error) => {
-            let failure = crate::agent::swe_loop::classify_model_error(&error);
-            let (reason, summary, detail) = terminal(&LoopOutcome::ModelFailed {
-                failure,
-                detail: error.to_string(),
-            });
-            (reason, summary, detail, None)
-        }
+    let limits = spec.limits(None);
+    spec.note(
+        "run_start",
+        json!({
+            "model": spec.model,
+            "prompt": spec.prompt,
+            "system_prompt": spec.guidance,
+            "tools": [],
+            "limits": limits,
+            "num_ctx": spec.num_ctx,
+        }),
+    );
+    let mut swe = SweLoop::new(
+        provider,
+        ToolRegistry::new(),
+        spec.guidance.clone(),
+        FinishSlot::default(),
+        LoopLimits {
+            max_iterations: 1,
+            max_inactivity: spec.max_inactivity,
+            max_context_chars: context_budget(spec.num_ctx, 0),
+            max_wall_clock: spec.max_wall_clock,
+        },
+    )
+    .with_model_name(spec.model.clone())
+    .with_model_retries(MODEL_RETRIES);
+    if let Some(interrupt) = &spec.interrupt {
+        swe = swe.with_interrupt(interrupt.clone());
+    }
+    if let Some(sink) = &spec.transcript {
+        swe = swe.with_transcript(sink.clone());
+    }
+    let run = swe.run(&spec.prompt).await;
+    let reply = run
+        .conversation
+        .iter()
+        .rev()
+        .find(|message| message.role == MessageRole::Assistant)
+        .and_then(|message| message.content.clone());
+    let (reason, summary, detail) = match reply {
+        Some(text) if run.iterations > 0 => (TerminalReason::Completed, text, None),
+        _ => terminal(&run.outcome),
     };
-    let completed = reason == TerminalReason::Completed;
+    let token_usage = run.usage.as_ref().map(TokenUsageDto::from);
+    let wall_time = started.elapsed();
+    spec.note_end(
+        reason,
+        &detail,
+        run.iterations,
+        wall_time,
+        token_usage.as_ref(),
+    );
     CliReport {
         base: base_report(
-            completed,
-            usize::from(completed),
+            reason == TerminalReason::Completed,
+            run.iterations,
             summary,
-            usage,
+            token_usage,
             Vec::new(),
         ),
         reason,
         error_detail: detail,
-        wall_time: started.elapsed(),
+        wall_time,
         model: spec.model,
-        limits: Value::Null,
+        limits,
         ledger: Vec::new(),
         effects_audit: None,
     }
@@ -403,29 +514,23 @@ pub async fn run_cli_agent(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> C
     });
     let (rendered, registry) = match built {
         Ok(built) => built,
-        Err(detail) => return CliReport::setup_error(&spec.model, detail),
+        Err(detail) => {
+            let report = CliReport::setup_error(&spec.model, detail, spec.limits(None));
+            spec.note_end(report.reason, &report.error_detail, 0, Duration::ZERO, None);
+            return report;
+        }
     };
     let tool_chars =
         serde_json::to_string(&registry.get_definitions()).map_or(0, |text| text.chars().count());
     let budget = context_budget(spec.num_ctx, tool_chars);
-    let limits = json!({
-        "max_iterations": spec.max_iterations,
-        "max_wall_clock_secs": seconds(spec.max_wall_clock),
-        "max_inactivity_secs": seconds(spec.max_inactivity),
-        "context_budget_chars": budget,
-    });
-    let prompt = system_prompt(&spec, &rendered, &registry);
+    let limits = spec.limits(Some(budget));
+    let prompt = system_prompt(&spec, &rendered, &registry, budget);
     let tool_names: Vec<String> = registry
         .get_definitions()
         .into_iter()
         .map(|definition| definition.function.name)
         .collect();
-    let note = |event: &str, data: Value| {
-        if let Some(sink) = &spec.transcript {
-            sink.record(event, data);
-        }
-    };
-    note(
+    spec.note(
         "run_start",
         json!({
             "model": spec.model,
@@ -449,7 +554,11 @@ pub async fn run_cli_agent(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> C
             max_wall_clock: spec.max_wall_clock,
         },
     )
-    .with_model_name(spec.model.clone());
+    .with_model_name(spec.model.clone())
+    .with_model_retries(MODEL_RETRIES);
+    if let Some(interrupt) = &spec.interrupt {
+        swe = swe.with_interrupt(interrupt.clone());
+    }
     if let Some(sink) = &spec.transcript {
         swe = swe.with_transcript(sink.clone());
     }
@@ -462,15 +571,12 @@ pub async fn run_cli_agent(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> C
     let effects_audit = audit(&spec, before.as_ref(), claim, &run);
     let token_usage = run.usage.as_ref().map(TokenUsageDto::from);
     let wall_time = started.elapsed();
-    note(
-        "run_end",
-        json!({
-            "terminal_reason": reason.as_str(),
-            "error_detail": detail,
-            "iterations": run.iterations,
-            "wall_time_ms": wall_time.as_millis() as u64,
-            "token_usage": token_usage,
-        }),
+    spec.note_end(
+        reason,
+        &detail,
+        run.iterations,
+        wall_time,
+        token_usage.as_ref(),
     );
     let ledger = run
         .ledger
@@ -523,6 +629,7 @@ mod tests {
     #[test]
     fn only_model_and_setup_failures_are_infrastructure() {
         let infrastructure = [
+            TerminalReason::Interrupted,
             TerminalReason::ModelUnreachable,
             TerminalReason::ModelNotFound,
             TerminalReason::ModelRequestTimeout,

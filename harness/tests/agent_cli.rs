@@ -57,6 +57,9 @@ fn serve(replies: Vec<Value>, delay: Duration) -> FakeOllama {
                     .push(serde_json::from_slice(&body).unwrap());
                 std::thread::sleep(delay);
                 match replies.next() {
+                    Some(reply) if reply == json!("fail") => {
+                        ("503 Service Unavailable", json!({"error": "busy"}))
+                    }
                     Some(reply) => ("200 OK", reply),
                     None => ("500 Internal Server Error", json!({"error": "no more"})),
                 }
@@ -138,15 +141,21 @@ fn python_repo() -> TempDir {
 
 fn agent(repo: &Path, server: &str, out: &Path, extra: &[&str]) -> Output {
     let home = TempDir::new().unwrap();
+    let mut command = command(repo, server, out, home.path());
+    command.arg("--tools").args(extra);
+    command.output().unwrap()
+}
+
+fn command(repo: &Path, server: &str, out: &Path, home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nanna"));
     command
-        .env("HOME", home.path())
+        .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("NANNA_CONFIG_DIR")
         .env_remove("NANNA_NUM_CTX")
         .env_remove("NANNA_MODEL_TIMEOUT_SECS")
         .env("NANNA_MAX_INACTIVITY_SECS", "0")
-        .args(["agent", "--no-ensure-pod", "--tools", "--model", "fake"])
+        .args(["agent", "--no-ensure-pod", "--model", "fake"])
         .args(["--prompt", PROMPT])
         .args(["--ollama-url", server])
         .arg("--work-dir")
@@ -154,9 +163,8 @@ fn agent(repo: &Path, server: &str, out: &Path, extra: &[&str]) -> Output {
         .arg("--output-json")
         .arg(out.join("report.json"))
         .arg("--transcript-jsonl")
-        .arg(out.join("transcript.jsonl"))
-        .args(extra);
-    command.output().unwrap()
+        .arg(out.join("transcript.jsonl"));
+    command
 }
 
 fn report(out: &Path) -> Value {
@@ -337,6 +345,9 @@ fn a_bad_setting_is_a_setup_error_with_a_report() {
         .as_str()
         .unwrap()
         .contains("NANNA_MODEL_TIMEOUT_SECS"));
+    assert_eq!(report["limits"]["max_iterations"], 100);
+    assert!(report["limits"]["context_budget_chars"].is_null());
+    assert_eq!(events(out.path()).last().unwrap()["event"], "run_end");
 }
 
 #[test]
@@ -362,4 +373,133 @@ fn a_report_that_cannot_be_written_exits_non_zero() {
     let output = agent(repo.path(), "http://127.0.0.1:9", out.path(), &[]);
 
     assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn sigterm_writes_an_interrupted_report_and_keeps_the_edit() {
+    let repo = python_repo();
+    let out = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let server = serve(
+        vec![
+            edit_greet(),
+            calls("read_file", json!({"path": "greet.py"})),
+        ],
+        Duration::from_millis(1500),
+    );
+    let mut command = command(repo.path(), &server.url, out.path(), home.path());
+    let child = command
+        .arg("--tools")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..600 {
+        if server.requests.lock().unwrap().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = report(out.path());
+    assert_eq!(report["terminal_reason"], "interrupted");
+    assert_eq!(report["infrastructure_failure"], true);
+    assert!(report["error_detail"].as_str().unwrap().contains("SIGTERM"));
+    assert_eq!(report["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(events(out.path()).last().unwrap()["event"], "run_end");
+    assert!(std::fs::read_to_string(repo.path().join("greet.py"))
+        .unwrap()
+        .contains("hello"));
+}
+
+#[test]
+fn a_failed_request_is_retried_and_recorded() {
+    let repo = python_repo();
+    let out = TempDir::new().unwrap();
+    let server = serve(
+        vec![
+            json!("fail"),
+            edit_greet(),
+            calls(
+                "finish",
+                json!({"summary": "done", "files_changed": ["greet.py"]}),
+            ),
+        ],
+        Duration::ZERO,
+    );
+
+    let output = agent(repo.path(), &server.url, out.path(), &[]);
+
+    assert!(output.status.success(), "{output:?}");
+    let report = report(out.path());
+    assert_eq!(report["terminal_reason"], "completed");
+    assert_eq!(report["iterations"], 2);
+    assert_eq!(report["limits"]["model_retries"], 3);
+    assert_eq!(report["limits"]["model_timeout_secs"], 300);
+    assert!(events(out.path())
+        .iter()
+        .any(|event| event["event"] == "model_retry"));
+}
+
+#[test]
+fn without_tools_the_report_has_limits_and_the_transcript_has_the_exchange() {
+    let repo = python_repo();
+    let out = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let server = serve(vec![says("an answer", Value::Null)], Duration::ZERO);
+
+    let output = command(repo.path(), &server.url, out.path(), home.path())
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let report = report(out.path());
+    assert_eq!(report["terminal_reason"], "completed");
+    assert_eq!(report["limits"]["max_iterations"], 100);
+    assert_eq!(report["limits"]["model_timeout_secs"], 300);
+    let names: Vec<String> = events(out.path())
+        .iter()
+        .map(|event| event["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["run_start", "model_response", "run_end"]);
+}
+
+#[test]
+fn the_prompt_asks_only_for_what_is_possible_and_names_the_protected_paths() {
+    let repo = python_repo();
+    std::fs::write(
+        repo.path().join("AGENTS.md"),
+        "Follow the style guide.\n".repeat(2_000),
+    )
+    .unwrap();
+    let out = TempDir::new().unwrap();
+    let server = serve(vec![says("CANNOT: no", Value::Null)], Duration::ZERO);
+
+    let output = agent(repo.path(), &server.url, out.path(), &[]);
+
+    assert!(output.status.success(), "{output:?}");
+    let requests = server.requests.lock().unwrap();
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("No build or test tools are available"),
+        "{system}"
+    );
+    assert!(!system.contains("add or update tests"));
+    assert!(!system.to_lowercase().contains("respond with a summary"));
+    assert!(system.contains(".git/**"));
+    assert!(system.contains(".nanna/**"));
+    assert!(system.contains("Follow the style guide."));
+    let budget = report(out.path())["limits"]["context_budget_chars"]
+        .as_u64()
+        .unwrap() as usize;
+    assert!(system.chars().count() < budget / 2, "{}", system.len());
 }

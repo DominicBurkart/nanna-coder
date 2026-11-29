@@ -1604,44 +1604,6 @@ async fn run_backlog_sync(
     Ok(())
 }
 
-/// Default system prompt used when an onboarded repo does not supply any
-/// repo-level guidance. Kept in a `const` so the `AGENTS.md` loader and the
-/// task-dispatch path (`harness/src/task.rs`) share a single source of truth.
-const DEFAULT_SESSION_SYSTEM_PROMPT: &str = "You are a helpful coding assistant. Use the available tools to accomplish tasks. When you have completed the task, respond with a summary.";
-
-/// Build the system prompt for a session, appending any repo-level guidance
-/// discovered under `workspace_root` (closes #231).
-///
-/// Precedence is enforced by [`harness::agent::agents_md::load`]: `AGENTS.md`
-/// wins over `CLAUDE.md`. Missing files produce no injection and no error.
-/// Read errors are logged and swallowed so a broken guidance file never blocks
-/// a session from starting.
-fn build_session_system_prompt(workspace_root: &std::path::Path) -> String {
-    match harness::agent::agents_md::load(workspace_root) {
-        Ok(Some(doc)) => {
-            info!(
-                path = %doc.path.display(),
-                source = doc.source.filename(),
-                truncated = doc.truncated,
-                "Loaded repo-level agent guidance into session system prompt"
-            );
-            format!(
-                "{}\n\n{}",
-                DEFAULT_SESSION_SYSTEM_PROMPT,
-                harness::agent::agents_md::format_system_prompt_fragment(&doc)
-            )
-        }
-        Ok(None) => DEFAULT_SESSION_SYSTEM_PROMPT.to_string(),
-        Err(e) => {
-            error!(
-                error = %e,
-                "Failed to read AGENTS.md / CLAUDE.md; continuing without repo guidance"
-            );
-            DEFAULT_SESSION_SYSTEM_PROMPT.to_string()
-        }
-    }
-}
-
 /// Run `pod::ensure_running`; on failure, print to stderr and exit with
 /// code 3 so the eval-side caller (or a CI step) can distinguish pod
 /// bring-up failures from agent-loop failures.
@@ -1687,27 +1649,63 @@ fn agent_model_config(command: &AgentCommand) -> Result<OllamaConfig, String> {
 }
 
 async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport {
-    use harness::agent::cli::{run_cli_agent, CliReport, CliSpec};
+    use harness::agent::cli::{limits_json, run_cli_agent, CliReport, CliSpec};
     use harness::agent::swe_loop::{resolve_inactivity, TranscriptSink, MAX_INACTIVITY_ENV};
     use harness::agent::transcript::JsonlTranscript;
     use std::sync::Arc;
 
-    let setup = |detail: String| CliReport::setup_error(&command.model, detail);
+    let inactivity = resolve_inactivity(
+        None,
+        std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
+        None,
+    );
+    let wall_clock = command
+        .max_wall_clock_secs
+        .map(std::time::Duration::from_secs);
+    let transcript: Option<Arc<dyn TranscriptSink>> = match &command.transcript_jsonl {
+        None => None,
+        Some(path) => match JsonlTranscript::append_to(path) {
+            Ok(transcript) => Some(Arc::new(transcript)),
+            Err(error) => {
+                return CliReport::setup_error(
+                    &command.model,
+                    format!("transcript {}: {error}", path.display()),
+                    limits_json(command.max_iterations, wall_clock, inactivity, None, None),
+                )
+            }
+        },
+    };
+    let setup = |detail: String| {
+        let report = CliReport::setup_error(
+            &command.model,
+            detail,
+            limits_json(command.max_iterations, wall_clock, inactivity, None, None),
+        );
+        if let Some(sink) = &transcript {
+            sink.record(
+                "run_end",
+                serde_json::json!({
+                    "terminal_reason": report.reason.as_str(),
+                    "error_detail": report.error_detail,
+                    "iterations": 0,
+                }),
+            );
+        }
+        report
+    };
     let config = match agent_model_config(command) {
         Ok(config) => config,
         Err(detail) => return setup(detail),
     };
     let num_ctx = config.num_ctx;
+    let model_timeout_secs = config.timeout.as_secs();
     let provider = match OllamaProvider::new(config) {
         Ok(provider) => Arc::new(provider),
         Err(error) => return setup(error.to_string()),
     };
-    let transcript: Option<Arc<dyn TranscriptSink>> = match &command.transcript_jsonl {
-        None => None,
-        Some(path) => match JsonlTranscript::append_to(path) {
-            Ok(transcript) => Some(Arc::new(transcript)),
-            Err(error) => return setup(format!("transcript {}: {error}", path.display())),
-        },
+    let interrupt = match watch_signals() {
+        Ok(interrupt) => interrupt,
+        Err(error) => return setup(format!("signal handlers: {error}")),
     };
     initialize_workspace(&command.workspace_root).await;
     let spec = CliSpec {
@@ -1717,18 +1715,44 @@ async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport
         tools: command.tools,
         max_iterations: command.max_iterations,
         num_ctx,
-        max_wall_clock: command
-            .max_wall_clock_secs
-            .map(std::time::Duration::from_secs),
-        max_inactivity: resolve_inactivity(
-            None,
-            std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
-            None,
-        ),
-        guidance: build_session_system_prompt(&command.workspace_root),
+        max_wall_clock: wall_clock,
+        max_inactivity: inactivity,
+        model_timeout_secs,
+        guidance: repo_guidance(&command.workspace_root),
         transcript,
+        interrupt: Some(interrupt),
     };
     run_cli_agent(spec, provider).await
+}
+
+fn repo_guidance(workspace_root: &std::path::Path) -> String {
+    match harness::agent::agents_md::load(workspace_root) {
+        Ok(Some(doc)) => harness::agent::agents_md::format_system_prompt_fragment(&doc),
+        Ok(None) => String::new(),
+        Err(error) => {
+            error!(%error, "Failed to read AGENTS.md / CLAUDE.md; continuing without it");
+            String::new()
+        }
+    }
+}
+
+fn watch_signals() -> std::io::Result<harness::agent::swe_loop::Interrupt> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let (send, receive) = tokio::sync::watch::channel(None);
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+            _ = hangup.recv() => "SIGHUP",
+        };
+        let _ = send.send(Some(name.to_string()));
+        std::future::pending::<()>().await;
+    });
+    Ok(receive)
 }
 
 async fn run_agent(command: AgentCommand) -> Result<(), Box<dyn std::error::Error>> {

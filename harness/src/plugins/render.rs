@@ -327,7 +327,12 @@ fn render_prompt(
         .filter(|tool| tool.verb.is_some())
         .map(|tool| tool.name.as_str())
         .collect();
-    if let Some(template) = role.verify_prompt.as_ref().filter(|_| !verbs.is_empty()) {
+    let template = if verbs.is_empty() {
+        role.unverified_prompt.as_ref()
+    } else {
+        role.verify_prompt.as_ref()
+    };
+    if let Some(template) = template {
         let parts = template
             .split("{{verbs}}")
             .map(|part| render_text(part, stack))

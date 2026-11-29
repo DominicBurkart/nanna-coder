@@ -37,10 +37,6 @@ const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 8;
 
 /// Default system prompt used for task-dispatched agent runs.
-///
-/// Kept in lock-step with `DEFAULT_SESSION_SYSTEM_PROMPT` in `main.rs`. They
-/// are duplicated on purpose: `main.rs` is a `bin` target and cannot be
-/// imported from here.
 const DEFAULT_TASK_SYSTEM_PROMPT: &str = "You are a helpful coding assistant. Use the available tools to accomplish tasks. When you have completed the task, respond with a summary.";
 
 /// Base task prompt plus any repo-level guidance

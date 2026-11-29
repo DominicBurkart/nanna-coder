@@ -169,12 +169,17 @@ mod tests {
             let exec = rendered.tools.iter().any(|t| t.verb.is_some());
             assert_eq!(exec, !stack.value.verbs.is_empty(), "{name}");
             assert_eq!(
-                rendered.system_prompt.contains("Verify your change with"),
+                rendered.system_prompt.contains("verify it with"),
                 exec,
                 "{name}"
             );
             assert!(rendered.system_prompt.contains("finish"), "{name}");
             assert!(rendered.system_prompt.contains("CANNOT:"), "{name}");
+            assert_eq!(
+                rendered.system_prompt.contains("No build or test tools"),
+                !exec,
+                "{name}"
+            );
             assert_eq!(
                 rendered.tools.iter().any(|t| t.name == "ast_grep"),
                 stack.value.language == "rust",
