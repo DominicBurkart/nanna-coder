@@ -1937,6 +1937,8 @@ mod hub_path {
     fn reaching(identity: &crate::identity::AgentIdentity) -> crate::identity::AgentIdentity {
         let mut reaching = identity.clone();
         reaching.scope.message_reach = MessageReach::Root;
+        let query = crate::identity::ToolPattern::new("sessions_query").unwrap();
+        reaching.scope.tools.push(query);
         reaching
     }
 
