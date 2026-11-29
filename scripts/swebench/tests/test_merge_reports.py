@@ -30,9 +30,14 @@ class MergeReports(unittest.TestCase):
         (run / f"{model}.{name}.json").write_text(json.dumps(report))
         return run
 
-    def merge(self, *runs):
+    def manifest(self, ids):
+        path = self.root / "manifest.json"
+        path.write_text(json.dumps({"instance_ids": ids}))
+        return path
+
+    def merge(self, *runs, options=()):
         return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), str(self.dataset), *map(str, runs)],
+            [sys.executable, "-I", str(SCRIPT), *map(str, options), str(self.dataset), *map(str, runs)],
             capture_output=True,
             text=True,
         )
@@ -98,6 +103,48 @@ class MergeReports(unittest.TestCase):
     def test_rejects_a_dataset_that_is_not_500_unique_ids(self):
         self.dataset = self.write_dataset(IDS[:499] + IDS[:1])
         self.assertRejected(self.merge(self.run_dir("a", resolved=IDS[:1])), "500")
+
+    def test_lite_counts_missing_of_300(self):
+        self.dataset = self.write_dataset(IDS[:300])
+        result = self.merge(self.run_dir("a", resolved=IDS[:1]), options=("--bench", "lite"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        counts = json.loads(result.stdout)["counts"]
+        self.assertEqual((counts["total"], counts["missing"]), (300, 299))
+
+    def test_lite_rejects_a_dataset_of_another_size(self):
+        self.assertRejected(self.merge(self.run_dir("a", resolved=IDS[:1]), options=("--bench", "lite")), "300")
+
+    def test_a_manifest_limits_the_expected_ids(self):
+        pilot = IDS[:3]
+        result = self.merge(
+            self.run_dir("a", resolved=pilot[:1], empty_patch=pilot[1:2]),
+            options=("--manifest", self.manifest(pilot)),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merged = json.loads(result.stdout)
+        self.assertEqual(
+            merged["counts"],
+            {"total": 3, "resolved": 1, "unresolved": 0, "empty_patch": 1, "error": 0, "missing": 1},
+        )
+        self.assertEqual(merged["missing_ids"], pilot[2:])
+
+    def test_a_manifest_accepts_a_dataset_holding_only_its_rows(self):
+        self.dataset = self.write_dataset(IDS[:2])
+        result = self.merge(self.run_dir("a", resolved=IDS[:2]), options=("--manifest", self.manifest(IDS[:2])))
+        self.assertEqual(json.loads(result.stdout)["counts"]["total"], 2)
+
+    def test_rejects_a_reported_id_outside_the_manifest(self):
+        a = self.run_dir("a", resolved=IDS[5:6])
+        self.assertRejected(self.merge(a, options=("--manifest", self.manifest(IDS[:2]))), IDS[5], "manifest")
+
+    def test_rejects_a_manifest_id_the_dataset_lacks(self):
+        a = self.run_dir("a", resolved=IDS[:1])
+        wanted = [IDS[0], "other__other-1"]
+        self.assertRejected(self.merge(a, options=("--manifest", self.manifest(wanted))), "other__other-1")
+
+    def test_rejects_a_manifest_with_repeated_ids(self):
+        a = self.run_dir("a", resolved=IDS[:1])
+        self.assertRejected(self.merge(a, options=("--manifest", self.manifest(IDS[:1] * 2))), "unique")
 
     def test_rejects_no_runs(self):
         self.assertRejected(self.merge(), "usage")

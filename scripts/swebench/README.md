@@ -1,6 +1,6 @@
-# SWE-bench Verified scoring
+# SWE-bench Lite and Verified scoring
 
-Scores a predictions file against SWE-bench Verified (500 instances) with the official `swebench` harness on rootless podman. nanna is not involved: the input is a JSONL file of `instance_id`, `model_name_or_path`, `model_patch`.
+Scores a predictions file against SWE-bench Verified (500 instances, the default) or Lite (300, `BENCH=lite`) with the official `swebench` harness on rootless podman. nanna is not involved: the input is a JSONL file of `instance_id`, `model_name_or_path`, `model_patch`.
 
 ## Read this before publishing a score
 
@@ -55,6 +55,16 @@ Needs podman, `uv`, `curl` and `bc`. `ROOT` is a working directory outside the r
     ./run_spoofs.sh mytag
     ./service.sh stop
 
+### Lite, and a manifest of ids
+
+`BENCH` is `verified` (default) or `lite`; export it before `setup.sh` and every other script. Each has its own pinned dataset file under `$DATA`. `MANIFEST=/abs/manifest.json` makes `setup.sh` list only the images of the ids in its `instance_ids`.
+
+    export BENCH=lite MANIFEST=/abs/scripts/swebench_record/manifests/lite-pilot-50.json
+    ./setup.sh
+    "$VENV/bin/python" -I merge_reports.py --bench lite --manifest "$MANIFEST" "$DATASET" "$RUNS"/pilot-*
+
+`run_proof.sh` has default instances for Verified only; set `INSTANCES` for Lite.
+
 `run_proof.sh` runs gold, a no-op wrong patch, an unappliable patch and an empty patch, and exits non-zero if any expectation fails. It needs a tag not used before. `INSTANCES` overrides the five default instances. `run_spoofs.sh` needs the django-15127 image.
 
 Score specific instances:
@@ -74,7 +84,7 @@ The report is `$RUNS/RUN_ID/<model>.RUN_ID.json`. The harness can exit 0 when in
 
 - `run_batch.sh` pulls a batch, scores the instances that have predictions, then removes **every image named in the batch file**, including ones that were present before. `KEEP_IMAGES=1` skips removal. A batch with no predicted instance does nothing and exits 0, and creates no run directory, so the glob above stays valid.
 - A failed pull or evaluation stops that batch and leaves its images in place. The loop above carries on; check every batch's exit status.
-- `merge_reports.py` requires a 500-id dataset, exactly one schema-2 report per run directory, and one model name. It exits non-zero if any id appears twice, and prints the counts of all four outcomes plus `missing` out of 500.
+- `merge_reports.py` requires the full dataset of its `--bench` (500 ids by default, 300 for `lite`) unless `--manifest` names the expected ids, exactly one schema-2 report per run directory, and one model name. It exits non-zero if any id appears twice, and prints the counts of all four outcomes plus `missing` out of the expected total.
 - To rerun a batch, use a new run id and leave the old run directory out of the merge. Say so when publishing: choosing among reruns changes the score.
 
 ### Disk, download and time
@@ -103,6 +113,9 @@ Layer sizes were read from Docker Hub on 2026-11-28. The disk ratio comes from f
 | dataset | `SWE-bench/SWE-bench_Verified` at `78f471bf655a3137b2e8a75af1501690ec009ec3` |
 | parquet sha256 | `030cfd7f2a704c4c0226e7f104c725a3b41230b1d3517f9c915ad7ea5be3fa25` |
 | JSONL sha256 | `faf8fab974e851c5065a84d2a46e6c77ab99143d2f3d0a9922c81105514403dd` |
+| Lite dataset | `SWE-bench/SWE-bench_Lite` at `b0dde1093fe417d83b7184254edf8199c1f0dff5` |
+| Lite parquet sha256 | `438e281d80587aa7be470896ce410557002fde02d2ceee3e099331d308f62dd3` |
+| Lite JSONL sha256 | `ec84a8f7798a2d7f4d91bfa54a819f4340c504ee673076978e892230ea901c34` |
 
 Image tags are `:latest` and can move. Digests used here (compare before a long run, and record them for all 500):
 
@@ -136,7 +149,7 @@ The harness does not disable container networking, and neither does the shim.
 
     for t in tests/test_*.py; do python3 -I "$t"; done
 
-They cover `merge_reports.py`, `run_batch.sh` and `audit.py` with stubs and need no podman or network. They are not wired into CI.
+They cover the dataset pins, `env.sh`, `setup.sh`, `download_dataset.py`, `merge_reports.py`, `run_batch.sh` and `audit.py` with stubs and need no podman or network. They are not wired into CI.
 
 ## Not verified
 
@@ -151,7 +164,7 @@ They cover `merge_reports.py`, `run_batch.sh` and `audit.py` with stubs and need
 | file | purpose |
 |---|---|
 | `env.sh` | paths under `ROOT`, `DOCKER_HOST`, default instances |
-| `setup.sh`, `download_dataset.py`, `image_names.py` | venv, pinned dataset with hash checks, image manifest |
+| `setup.sh`, `benchmarks.py`, `download_dataset.py`, `image_names.py` | venv, dataset pins, download with hash checks, image manifest |
 | `service.sh` | start or stop an ephemeral podman API service |
 | `run_evaluation_podman.py`, `bin/docker`, `evaluate.sh` | run the official harness |
 | `make_predictions.py`, `check_report.py`, `timings.py`, `run_proof.sh` | controls |

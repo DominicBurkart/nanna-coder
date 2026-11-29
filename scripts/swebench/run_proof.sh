@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$(readlink -f "$0")")/env.sh"
+[ -n "$INSTANCES" ] || { echo "set INSTANCES to the ids to run the controls on" >&2; exit 2; }
 tag=${1:-$(date +%Y%m%d-%H%M%S)}
 preds=$RUNS/predictions-$tag
 "$VENV/bin/python" -I "$SCORER/make_predictions.py" "$DATASET" "$preds" $INSTANCES
