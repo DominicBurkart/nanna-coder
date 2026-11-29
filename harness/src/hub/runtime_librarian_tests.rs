@@ -249,6 +249,11 @@ async fn a_spawn_escalation_on_a_query_reaches_the_plane_without_the_query() {
     assert_eq!(audit.lines().count(), 1);
 }
 
+#[test]
+fn the_script_librarian_uses_the_default_readiness() {
+    assert!(Script::new().ready());
+}
+
 #[tokio::test]
 async fn with_no_pi_route_a_query_fails_closed_and_costs_nothing() {
     let seam: Arc<dyn Librarian> = Arc::new(UnavailableLibrarian);

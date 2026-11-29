@@ -742,6 +742,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_librarian_uses_the_default_readiness() {
+        let (_shared, ready_seam) = seam(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
+        assert!(ready_seam.ready());
+    }
+
+    #[tokio::test]
     async fn without_a_pi_route_the_librarian_fails_closed() {
         let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
         assert!(!manager.has_pi_route());

@@ -202,6 +202,12 @@ fn idle() -> Arc<Lib> {
     Lib::new(Ok("{\"matches\":[]}"))
 }
 
+#[test]
+fn the_lib_librarian_uses_the_default_readiness() {
+    let lib = Lib::new(Ok("{}"));
+    assert!(lib.ready());
+}
+
 #[tokio::test]
 async fn a_query_through_the_real_gate_and_registry_is_answered_and_reviewed_twice() {
     let lib = Lib::new(Ok(&matching("edits the parser")));
