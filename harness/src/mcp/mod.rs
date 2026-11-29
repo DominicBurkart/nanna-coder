@@ -2167,4 +2167,20 @@ mod tests {
             assert_eq!(resp.error.unwrap().code, -32601, "{name}");
         }
     }
+
+    #[tokio::test]
+    async fn get_task_changes_refuses_task_augmentation() {
+        let params = serde_json::json!({
+            "name": "get_task_changes",
+            "arguments": { "task_id": "t" },
+            "task": {},
+        });
+        let resp = make_server().handle_request(tools_call(91, params)).await;
+        let error = resp.error.unwrap();
+        assert_eq!(error.code, -32601);
+        assert_eq!(
+            error.message,
+            "Tool 'get_task_changes' does not support task augmentation"
+        );
+    }
 }

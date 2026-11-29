@@ -4178,6 +4178,78 @@ pub fn create_container_tool_registry_for_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_cargo_tools_describe_their_verb_and_report_a_run_that_cannot_start() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = crate::exec_sandbox::SandboxConfig {
+            helper: workspace.path().join("absent-helper"),
+            cargo_home: workspace.path().to_path_buf(),
+            path: "/bin".to_string(),
+            hidden: Vec::new(),
+            timeout: std::time::Duration::from_secs(5),
+            cpu_secs: 5,
+            fsize_bytes: 1024,
+        };
+        let sandbox = std::sync::Arc::new(crate::exec_sandbox::SandboxedCargo::new(
+            config,
+            workspace.path().to_path_buf(),
+        ));
+        for (verb, name) in [
+            (CargoVerb::Check, "cargo_check"),
+            (CargoVerb::Test, "cargo_test"),
+            (CargoVerb::Build, "cargo_build"),
+        ] {
+            let tool = SandboxedCargoTool::new(verb, std::sync::Arc::clone(&sandbox));
+            assert_eq!(tool.definition().function.name, name);
+            assert_eq!(tool.name(), name);
+            assert_eq!(tool.effect_class(), EffectClass::Workspace);
+            let err = tool.execute(serde_json::json!({})).await.unwrap_err();
+            assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_line_with_nothing_after_the_number_gets_no_copy_hint() {
+        assert_eq!(copy_mistake_message("a.rs", "alpha\n", "7  \nbeta"), None);
+    }
+
+    #[test]
+    fn a_blank_old_string_gets_the_plain_no_match_message() {
+        let message = no_match_message("a.rs", "alpha", "\t\t");
+        assert!(
+            message.starts_with("old_string matched 0 times in a.rs."),
+            "{message}"
+        );
+        assert!(message.ends_with("blank lines."), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_file_reports_a_target_it_cannot_inspect_or_open_and_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("locked.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let registry = create_tool_registry(workspace.path());
+        let mut cases = vec![("n".repeat(300), "File name too long")];
+        if unsafe { libc::geteuid() } != 0 {
+            cases.push(("locked.txt".to_string(), "Permission denied"));
+        }
+        for (path, expected) in cases {
+            let args = serde_json::json!({
+                "path": path,
+                "old_string": "alpha",
+                "new_string": "beta",
+            });
+            let error = registry.execute("edit_file", args).await.unwrap_err();
+            let shown = error.to_string();
+            assert!(shown.contains(expected), "{path}: {shown}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+    }
     use crate::scope::DenialReason;
     use proptest::prelude::*;
 

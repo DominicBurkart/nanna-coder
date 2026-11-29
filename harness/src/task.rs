@@ -11247,6 +11247,37 @@ mod result_persistence {
         assert!(manager.poll(&id).await.is_none());
         assert!(store.load(&id).is_err());
     }
+
+    #[tokio::test]
+    async fn an_unfinished_task_has_no_captured_changes_and_nothing_to_prune_without_a_store() {
+        let manager = TaskManager::new(0);
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        assert!(manager.captured_changes(&id).await.is_none());
+        let later = std::time::SystemTime::now() + Duration::from_secs(365 * 86400);
+        assert_eq!(manager.prune_results_at(later).await, 0);
+        assert!(manager.poll(&id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_result_that_cannot_be_written_still_finishes_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let manager = restored(0, &queue).await;
+        let store = open_store(dir.path());
+        manager.attach_result_store(Arc::clone(&store)).await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let id = manager
+            .submit_task(queued(Path::new("/nonexistent")), provider)
+            .await;
+        std::fs::remove_dir_all(store.dir()).unwrap();
+        manager.cancel(&id).await.unwrap();
+        let task = manager.poll(&id).await.unwrap();
+        assert!(matches!(task.status, TaskStatus::Cancelled { .. }));
+        assert!(store.load(&id).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -12125,6 +12156,123 @@ mod session_registry_tests {
 
     const MCP_PARENT: &str = "mcp-123e4567-e89b-42d3-a456-426614174000";
     const SUBTASK: &str = "Add a regression test.";
+
+    async fn submit_under(
+        manager: &TaskManager,
+        gate: crate::auditor::SpawnGate,
+        repo: &std::path::Path,
+        parent: &str,
+        model: &str,
+    ) -> TaskId {
+        let gate = Arc::new(gate);
+        let request = gate.request(
+            TaskSummary::new(parent, SUBTASK, "github.com/example/repo"),
+            "rust-implementer",
+            SUBTASK,
+        );
+        manager
+            .submit_for_audit(
+                gate,
+                request,
+                repo.to_path_buf(),
+                "HEAD".to_string(),
+                model.to_string(),
+                20,
+                None,
+                provider(),
+            )
+            .await
+            .unwrap()
+            .task_id
+    }
+
+    async fn refusal_of(repo: &std::path::Path, model: &str) -> (String, String) {
+        let manager = TaskManager::new(1);
+        let gate = crate::auditor::test_support::fixture_gate();
+        let id = submit_under(&manager, gate, repo, MCP_PARENT, model).await;
+        failure_of(&manager, &id).await
+    }
+
+    async fn failure_of(manager: &TaskManager, id: &TaskId) -> (String, String) {
+        let status = manager.wait_terminal(id).await.unwrap();
+        let wire = serde_json::to_value(status).unwrap();
+        let field = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        (
+            field(&wire["diagnostics"]["error_type"]),
+            field(&wire["error"]),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_whose_repository_overrides_are_invalid_is_refused() {
+        let repo = repo();
+        let cards = repo.path().join(".nanna/agents");
+        std::fs::create_dir_all(&cards).unwrap();
+        std::fs::write(cards.join("rust-implementer.toml"), "not = [valid").unwrap();
+        let (kind, error) = refusal_of(repo.path(), "gemma4:e4b").await;
+        assert_eq!(kind, "SpawnRefused");
+        assert!(
+            error.contains("repo-local identity overrides rejected"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_aimed_at_another_repository_than_audited_is_refused() {
+        let elsewhere = git_repo();
+        let (kind, error) = refusal_of(elsewhere.path(), "gemma4:e4b").await;
+        assert_eq!(kind, "SpawnRefused");
+        let expected = SpawnRefused::RepoMismatch {
+            audited: "github.com/example/repo".to_string(),
+            target: elsewhere.path().display().to_string(),
+        };
+        assert_eq!(error, expected.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_asking_for_another_model_than_audited_is_refused() {
+        let repo = repo();
+        let (kind, error) = refusal_of(repo.path(), "other-model").await;
+        assert_eq!(kind, "SpawnRefused");
+        let expected = SpawnRefused::ModelMismatch {
+            audited: "gemma4:e4b".to_string(),
+            requested: "other-model".to_string(),
+        };
+        assert_eq!(error, expected.to_string());
+    }
+
+    #[tokio::test]
+    async fn a_queued_task_whose_audit_cannot_be_recorded_fails_as_an_audit_failure() {
+        let repo = repo();
+        let blocker = tempfile::NamedTempFile::new().unwrap();
+        let gate = crate::auditor::SpawnGate::new(
+            Box::new(RuleAuditor::new()),
+            AuditLog::file(blocker.path().join("audit.jsonl")),
+            context(),
+        );
+        let manager = TaskManager::new(1);
+        let id = submit_under(&manager, gate, repo.path(), MCP_PARENT, "gemma4:e4b").await;
+        let (kind, _) = failure_of(&manager, &id).await;
+        assert_eq!(kind, "SpawnAuditFailed");
+    }
+
+    #[tokio::test]
+    async fn a_task_submitted_under_another_task_records_it_as_its_parent() {
+        let repo = repo();
+        let manager = TaskManager::new(0);
+        let gate = crate::auditor::test_support::fixture_gate;
+        let parent = submit_under(&manager, gate(), repo.path(), MCP_PARENT, "gemma4:e4b").await;
+        let child = submit_under(&manager, gate(), repo.path(), &parent.0, "gemma4:e4b").await;
+        let lineage = |id: TaskId| {
+            let manager = &manager;
+            async move { manager.poll(&id).await.unwrap().lineage.unwrap() }
+        };
+        let parent_lineage = lineage(parent.clone()).await;
+        let expected =
+            crate::hub::lineage::Lineage::child_of(SessionId::from_task(parent), &parent_lineage)
+                .unwrap();
+        assert_eq!(lineage(child).await, expected);
+    }
 
     fn context() -> AuditContext {
         let catalog = crate::identity::IdentityCatalog::load(concat!(

@@ -49,6 +49,16 @@ fn a_non_root_helper_refuses_to_run_the_program() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_non_root_helper_cannot_kill_the_processes_of_a_task_uid() {
+    if !is_root() {
+        let out = helper().args(["kill-uid", "20000"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("setgroups: "));
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn off_linux_the_helper_refuses_and_runs_nothing() {

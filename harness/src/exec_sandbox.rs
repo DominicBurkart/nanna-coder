@@ -453,7 +453,11 @@ impl SandboxedCargo {
 
     #[cfg(target_os = "linux")]
     pub fn run(&self, argv: &[String]) -> std::io::Result<Outcome> {
-        let uid = next_uid();
+        self.run_as(next_uid(), argv)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_as(&self, uid: u32, argv: &[String]) -> std::io::Result<Outcome> {
         let scratch =
             std::env::temp_dir().join(format!("nanna-cargo-{uid}-{}", std::process::id()));
         let lock = self.workspace.join("Cargo.lock");
@@ -528,14 +532,18 @@ impl SandboxedCargo {
 
     pub fn run_json(&self, argv: &[String]) -> std::io::Result<Value> {
         let outcome = self.run(argv)?;
-        Ok(json!({
-            "stdout": outcome.stdout,
-            "stderr": outcome.stderr,
-            "success": outcome.success,
-            "timed_out": outcome.timed_out,
-            "command": argv.join(" "),
-        }))
+        Ok(report(argv, outcome))
     }
+}
+
+fn report(argv: &[String], outcome: Outcome) -> Value {
+    json!({
+        "stdout": outcome.stdout,
+        "stderr": outcome.stderr,
+        "success": outcome.success,
+        "timed_out": outcome.timed_out,
+        "command": argv.join(" "),
+    })
 }
 
 #[cfg(test)]
@@ -703,6 +711,240 @@ mod tests {
             strings(&["cargo", "check", "--frozen", "--package", "x"])
         );
         assert_eq!(lock_flags(&argv, false), argv);
+    }
+
+    #[test]
+    fn a_report_carries_the_outcome_and_the_command_that_produced_it() {
+        let outcome = Outcome {
+            success: false,
+            timed_out: true,
+            stdout: "o".to_string(),
+            stderr: "e".to_string(),
+        };
+        assert_eq!(
+            report(&strings(&["cargo", "test"]), outcome),
+            json!({
+                "stdout": "o",
+                "stderr": "e",
+                "success": false,
+                "timed_out": true,
+                "command": "cargo test",
+            })
+        );
+    }
+
+    #[test]
+    fn a_failing_reader_ends_the_drain_with_what_it_had() {
+        struct Broken(bool);
+        impl Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("gone"));
+                }
+                buf[0] = b'k';
+                Ok(1)
+            }
+        }
+        assert_eq!(drain(Broken(false)).join().unwrap(), "k");
+    }
+
+    #[cfg(target_os = "linux")]
+    mod on_linux {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn without_root(check: impl FnOnce()) {
+            if unsafe { libc::geteuid() } != 0 {
+                check();
+            }
+        }
+
+        fn script(dir: &Path, body: &str) -> PathBuf {
+            let path = dir.join("helper");
+            let text = format!("#!/bin/sh\n[ \"$1\" = ready ] && exit 0\n{body}\n");
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            while Command::new(&path).arg("ready").status().is_err() {}
+            path
+        }
+
+        fn sandbox(helper: PathBuf, workspace: &Path, timeout: Duration) -> SandboxedCargo {
+            let mut cfg = config();
+            cfg.helper = helper;
+            cfg.path = "/usr/bin:/bin".to_string();
+            cfg.timeout = timeout;
+            SandboxedCargo::new(cfg, workspace.to_path_buf())
+        }
+
+        fn scratch_of(uid: u32) -> PathBuf {
+            std::env::temp_dir().join(format!("nanna-cargo-{uid}-{}", std::process::id()))
+        }
+
+        fn limits_of(resource: libc::__rlimit_resource_t) -> libc::rlimit {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            assert_eq!(unsafe { libc::getrlimit(resource, &mut current) }, 0);
+            current
+        }
+
+        #[test]
+        fn limits_are_applied_and_a_refused_limit_is_reported() {
+            limit(libc::RLIMIT_CORE, 0).unwrap();
+            let core = limits_of(libc::RLIMIT_CORE);
+            assert_eq!((core.rlim_cur, core.rlim_max), (0, 0));
+            let before = limits_of(libc::RLIMIT_NOFILE).rlim_max;
+            let err = limit(libc::RLIMIT_NOFILE, u64::MAX).unwrap_err();
+            assert!(err.starts_with("setrlimit: "), "{err}");
+            assert_eq!(limits_of(libc::RLIMIT_NOFILE).rlim_max, before);
+        }
+
+        #[test]
+        fn hiding_skips_what_is_not_a_directory_and_reports_a_refused_mount() {
+            let dir = tempfile::tempdir().unwrap();
+            hide(&dir.path().join("absent")).unwrap();
+            without_root(|| {
+                std::fs::write(dir.path().join("kept"), "x").unwrap();
+                let err = hide(dir.path()).unwrap_err();
+                let named = format!("hide {}: ", dir.path().display());
+                assert!(err.starts_with(&named), "{err}");
+                assert!(dir.path().join("kept").exists());
+            });
+        }
+
+        #[test]
+        fn the_interface_list_names_the_loopback() {
+            assert!(interfaces().unwrap().iter().any(|name| name == "lo"));
+        }
+
+        #[test]
+        fn without_root_every_privileged_helper_verb_refuses() {
+            without_root(|| {
+                let uid = UID_BASE.to_string();
+                assert!(selftest().unwrap_err().contains("must start as root"));
+                assert_eq!(helper_main(&strings(&["selftest"])), 1);
+                assert_eq!(helper_main(&strings(&["kill-uid", "5"])), 1);
+                let run = strings(&["run", "--uid", &uid, "--", "/bin/true"]);
+                assert_eq!(helper_main(&run), 126);
+            });
+        }
+
+        #[test]
+        fn a_program_that_cannot_be_executed_returns_the_reason() {
+            let err = replace_process(&mut Command::new("bad\0program"));
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        #[test]
+        fn a_helper_that_succeeds_passes_the_probe_and_its_complaint_fails_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let ok = script(dir.path(), "[ \"$1\" = selftest ]");
+            assert_eq!(probe(&ok), Ok(()));
+            let dir = tempfile::tempdir().unwrap();
+            let bad = script(dir.path(), "echo '  no namespaces  ' >&2; exit 1");
+            assert_eq!(probe(&bad), Err("no namespaces".to_string()));
+        }
+
+        #[test]
+        fn a_scratch_directory_is_private_and_a_refused_owner_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let own = dir.path().join("a/b");
+            own_dir(&own, u32::MAX).unwrap();
+            let mode = std::fs::metadata(&own).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            without_root(|| {
+                let err = own_dir(&own, UID_BASE).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            });
+        }
+
+        #[test]
+        fn the_helper_is_given_the_command_line_and_only_the_allow_listed_environment() {
+            let dir = tempfile::tempdir().unwrap();
+            let helper = script(dir.path(), "echo \"$@\"; /usr/bin/env >&2");
+            let cargo = sandbox(helper, dir.path(), Duration::from_secs(60));
+            let scratch = dir.path().join("scratch");
+            let argv = strings(&["cargo", "check"]);
+            let outcome = cargo.run_in(u32::MAX, &scratch, &argv).unwrap();
+            assert!(outcome.success, "{outcome:?}");
+            assert!(!outcome.timed_out);
+            let line = cargo.command_line(u32::MAX, &argv).join(" ");
+            assert_eq!(outcome.stdout.trim(), line);
+            for (name, value) in cargo.environment(&scratch) {
+                let pair = format!("{name}={value}");
+                assert!(outcome.stderr.contains(&pair), "{pair}");
+            }
+            assert!(!outcome.stderr.contains("CARGO_MANIFEST_DIR"));
+            for sub in ["home", "tmp", "target"] {
+                assert!(scratch.join(sub).is_dir(), "{sub}");
+            }
+        }
+
+        #[test]
+        fn a_run_past_its_deadline_is_killed_with_its_children_and_reported() {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("killed");
+            let body = format!(
+                "[ \"$1\" = kill-uid ] && echo \"$2\" > '{}' && exit 0\nsleep 600 & wait",
+                log.display()
+            );
+            let helper = script(dir.path(), &body);
+            let cargo = sandbox(helper, dir.path(), Duration::from_millis(200));
+            let scratch = dir.path().join("scratch");
+            let started = Instant::now();
+            let outcome = cargo.run_in(u32::MAX, &scratch, &strings(&["x"])).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(300));
+            assert!(outcome.timed_out);
+            assert!(!outcome.success);
+            let killed = std::fs::read_to_string(log).unwrap();
+            assert_eq!(killed.trim(), u32::MAX.to_string());
+        }
+
+        #[test]
+        fn a_whole_run_freezes_only_a_committed_lockfile_and_cleans_up() {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let calls = dir.path().join("calls");
+            let body = format!("echo \"$@\" >> '{}'", calls.display());
+            let helper = script(dir.path(), &body);
+            let cargo = sandbox(helper, workspace.path(), Duration::from_secs(60));
+            let argv = strings(&["cargo", "check", "--offline"]);
+            let lock = workspace.path().join("Cargo.lock");
+
+            assert!(cargo.run_as(u32::MAX, &argv).unwrap().success);
+            assert!(!lock.exists());
+            assert!(!scratch_of(u32::MAX).exists());
+
+            std::fs::write(&lock, "committed").unwrap();
+            assert!(cargo.run_as(u32::MAX, &argv).unwrap().success);
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "committed");
+            assert!(!scratch_of(u32::MAX).exists());
+
+            let calls = std::fs::read_to_string(calls).unwrap();
+            let lines: Vec<&str> = calls.lines().collect();
+            assert_eq!(lines.len(), 4, "{calls}");
+            assert!(lines[0].ends_with("-- cargo check --offline"), "{calls}");
+            assert_eq!(lines[1], format!("kill-uid {}", u32::MAX));
+            assert!(lines[2].ends_with("-- cargo check --frozen"), "{calls}");
+        }
+
+        #[test]
+        fn a_run_that_cannot_own_its_scratch_keeps_the_lockfile_and_removes_the_scratch() {
+            without_root(|| {
+                let workspace = tempfile::tempdir().unwrap();
+                let lock = workspace.path().join("Cargo.lock");
+                std::fs::write(&lock, "committed").unwrap();
+                let helper = PathBuf::from("/nonexistent/helper");
+                let cargo = sandbox(helper, workspace.path(), Duration::from_secs(60));
+                let uid = UID_BASE + 7;
+                let err = cargo.run_as(uid, &strings(&["x"])).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(std::fs::read_to_string(&lock).unwrap(), "committed");
+                assert!(!scratch_of(uid).exists());
+                assert!(cargo.run_json(&strings(&["x"])).is_err());
+            });
+        }
     }
 
     #[test]

@@ -1355,4 +1355,87 @@ mod tests {
         assert_eq!(changes["name"], "get_task_changes");
         assert_eq!(changes["inputSchema"]["required"], json!(["task_id"]));
     }
+
+    #[test]
+    fn every_known_failure_type_names_its_reason_and_fix() {
+        for (error_type, message, reason, retryable) in [
+            ("RestoreNoIdentity", "x", "unknown_identity", false),
+            ("IdentityUnavailable", "x", "unknown_identity", false),
+            ("ScopeError", "x", "scope_error", false),
+            (
+                "ProtectedPathViolation",
+                "x",
+                "ProtectedPathViolation",
+                false,
+            ),
+            (
+                "StateError",
+                "LLM perform failed: connection refused",
+                "model_unavailable",
+                true,
+            ),
+            ("StateError", "connection refused", "StateError", false),
+        ] {
+            let (code, again, fix) = classify_failure(error_type, message);
+            assert_eq!((code.as_str(), again), (reason, retryable), "{error_type}");
+            assert!(!fix.is_empty(), "{error_type}");
+        }
+    }
+
+    async fn unfinished(server: &NannaMcpServer, repo: &std::path::Path) -> Task {
+        let id = assign(server, "Add the thing", json!({})).await;
+        let mut task = server.task_manager.poll(&id).await.unwrap();
+        task.repo_path = repo.to_path_buf();
+        task
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_or_unfinished_task_has_a_compact_view_naming_its_repository() {
+        let server = server();
+        let gate = crate::auditor::test_support::fixture_gate();
+        let plain_dir = tempfile::tempdir().unwrap();
+        let mut task = unfinished(&server, plain_dir.path()).await;
+        let view = |task: &Task| {
+            compact_result(&ResultInputs {
+                gate: &gate,
+                task,
+                closes: None,
+                capture: None,
+            })
+        };
+        let pending = view(&task);
+        assert_eq!(pending["isError"], false);
+        assert_eq!(body(&pending), status_view(&gate, &task));
+        assert_eq!(body(&pending)["repo"], plain_dir.path().to_str().unwrap());
+        task.status = TaskStatus::Cancelled {
+            finished_at: chrono::Utc::now(),
+            iterations_completed: 4,
+        };
+        let cancelled = view(&task);
+        assert_eq!(cancelled["isError"], true);
+        assert_eq!(body(&cancelled)["status"], "cancelled");
+        assert_eq!(body(&cancelled)["iterations"], 4);
+        assert_eq!(body(&cancelled)["task_id"], task.id.0);
+    }
+
+    #[tokio::test]
+    async fn result_requests_with_missing_or_mistyped_arguments_are_refused() {
+        let server = server();
+        let id = assign(&server, "Add the thing", json!({})).await;
+        for (tool, arguments, expected) in [
+            (
+                "get_task_result",
+                json!({}),
+                "Missing required argument: task_id",
+            ),
+            (
+                "get_task_changes",
+                json!({"task_id": id.0, "path": 3}),
+                "path must be a string",
+            ),
+        ] {
+            let resp = server.handle_request(call(tool, arguments)).await;
+            assert_eq!(resp.error.unwrap().message, expected, "{tool}");
+        }
+    }
 }

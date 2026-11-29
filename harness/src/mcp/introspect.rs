@@ -197,3 +197,65 @@ pub async fn list_tasks(manager: &TaskManager, params: &Value) -> Result<Value, 
         .collect();
     Ok(text_tool_result(&json!({ "tasks": rows })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_without_repositories_is_listed_as_reaching_none() {
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/identities/global"
+        );
+        let cards = tempfile::tempdir().unwrap();
+        for name in ["auditor.toml", "verifier.toml"] {
+            let text = std::fs::read_to_string(Path::new(source).join(name)).unwrap();
+            let lines: Vec<&str> = text
+                .lines()
+                .map(|line| match line.split_once(" = ") {
+                    Some(("repos", _)) => "repos = []",
+                    Some(("system_prompt", _)) => "system_prompt = { inline = \"p\" }",
+                    _ => line,
+                })
+                .collect();
+            std::fs::write(cards.path().join(name), lines.join("\n")).unwrap();
+        }
+        let catalog = crate::identity::IdentityCatalog::load(cards.path()).unwrap();
+        let auditor = catalog.get("auditor").unwrap().clone();
+        let context = crate::auditor::AuditContext::new(catalog, auditor).unwrap();
+        let gate = SpawnGate::new(
+            Box::new(crate::auditor::RuleAuditor::new()),
+            crate::auditor::AuditLog::in_memory(),
+            context,
+        );
+        let mut tools = json!([{
+            "name": "assign_task",
+            "inputSchema": {"properties": {"identity": {}}},
+        }]);
+        annotate_assign_task(&mut tools, &gate);
+        let identity = &tools[0]["inputSchema"]["properties"]["identity"];
+        let description = identity["description"].as_str().unwrap();
+        assert!(description.contains("repos: none)"), "{description}");
+        assert_eq!(identity["enum"], json!(["verifier"]));
+    }
+
+    #[test]
+    fn describing_an_identity_in_a_repository_with_bad_overrides_is_refused() {
+        let repo = tempfile::tempdir().unwrap();
+        let cards = repo.path().join(".nanna/agents");
+        std::fs::create_dir_all(&cards).unwrap();
+        std::fs::write(cards.join("rust-implementer.toml"), "not = [valid").unwrap();
+        let gate = crate::auditor::test_support::fixture_gate();
+        let params = json!({
+            "name": "rust-implementer",
+            "repo_path": repo.path().to_str().unwrap(),
+        });
+        let refusal = describe_identity(&gate, &params).unwrap_err();
+        let shown = format!("{refusal:?}");
+        assert!(
+            shown.contains("repo-local identity overrides rejected"),
+            "{shown}"
+        );
+    }
+}

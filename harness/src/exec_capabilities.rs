@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -76,21 +77,25 @@ pub const DEFAULT_HIDDEN: &[&str] = &["/repos", "/etc/nanna", "/var/lib/nanna"];
 
 impl Environment {
     pub fn detect() -> Self {
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        Self::detect_with(|key| std::env::var_os(key))
+    }
+
+    fn detect_with(lookup: impl Fn(&str) -> Option<OsString>) -> Self {
+        let path_dirs: Vec<PathBuf> = lookup("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
-        let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+        let cargo_home = lookup("CARGO_HOME").map(PathBuf::from);
         let cargo_home_read_only = cargo_home.as_deref().is_some_and(mount_is_read_only);
-        let offline = std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true");
+        let offline = lookup("CARGO_NET_OFFLINE").is_some_and(|v| v == "true");
         let is_root = effective_uid_is_root();
         let helper = locate_helper(&path_dirs);
-        let hidden = match std::env::var("NANNA_SANDBOX_HIDE") {
-            Ok(list) => list
+        let hidden = match lookup("NANNA_SANDBOX_HIDE").and_then(|v| v.into_string().ok()) {
+            Some(list) => list
                 .split(':')
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect(),
-            Err(_) => DEFAULT_HIDDEN.iter().map(PathBuf::from).collect(),
+            None => DEFAULT_HIDDEN.iter().map(PathBuf::from).collect(),
         };
         let isolation = match &helper {
             Some(helper) => crate::exec_sandbox::probe(helper),
@@ -426,6 +431,61 @@ pub(crate) mod tests {
     fn detect_reports_what_this_process_has() {
         let env = Environment::detect();
         assert!(!env.path_dirs.is_empty());
+    }
+
+    fn lookup_in<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        |key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn an_empty_environment_has_no_programs_and_hides_the_default_directories() {
+        let env = Environment::detect_with(lookup_in(&[]));
+        assert!(env.path_dirs.is_empty());
+        assert_eq!(env.cargo_home, None);
+        assert!(!env.offline);
+        let defaults: Vec<PathBuf> = DEFAULT_HIDDEN.iter().map(PathBuf::from).collect();
+        assert_eq!(env.hidden, defaults);
+        assert_eq!(env.helper, None);
+        assert!(env.isolation.unwrap_err().contains("is not installed"));
+    }
+
+    #[test]
+    fn the_hide_list_replaces_the_defaults_and_drops_empty_entries() {
+        let vars = [("NANNA_SANDBOX_HIDE", ":/a::/b:")];
+        let env = Environment::detect_with(lookup_in(&vars));
+        assert_eq!(env.hidden, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_on_the_path_is_probed_and_its_refusal_is_the_isolation_verdict() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let helper = bin.path().join(HELPER_NAME);
+        let text = "#!/bin/sh\n[ \"$1\" = ready ] && exit 0\necho \"refused $1\" >&2\nexit 1\n";
+        std::fs::write(&helper, text).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        while std::process::Command::new(&helper)
+            .arg("ready")
+            .status()
+            .is_err()
+        {}
+        let path = bin.path().to_str().unwrap();
+        let vars = [("PATH", path), ("CARGO_NET_OFFLINE", "true")];
+        let env = Environment::detect_with(lookup_in(&vars));
+        assert!(env.offline);
+        assert_eq!(env.helper, Some(helper));
+        assert_eq!(env.isolation, Err("refused selftest".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_the_system_cannot_name_is_not_a_read_only_mount() {
+        assert!(!mount_is_read_only(Path::new("/a\0b")));
     }
 
     #[test]

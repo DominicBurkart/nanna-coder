@@ -128,3 +128,24 @@ fn every_nanna_build_that_feeds_the_harness_image_also_builds_the_sandbox_helper
         );
     }
 }
+
+fn refusal(file: &'static str, start_marker: &'static str) -> String {
+    let panic = std::panic::catch_unwind(|| definition_in(file, start_marker)).unwrap_err();
+    panic.downcast_ref::<String>().unwrap().clone()
+}
+
+#[test]
+fn a_definition_the_check_cannot_read_in_full_fails_it_loudly() {
+    for (file, marker, expected) in [
+        ("nix/absent.nix", "harnessImage = ", "is readable"),
+        ("flake.nix", "absent image marker", "flake.nix defines"),
+        (
+            "harness/Cargo.toml",
+            "[package]",
+            "declares its config after its contents",
+        ),
+    ] {
+        let message = refusal(file, marker);
+        assert!(message.contains(expected), "{message}");
+    }
+}

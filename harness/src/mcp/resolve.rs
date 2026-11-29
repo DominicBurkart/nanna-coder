@@ -1144,4 +1144,26 @@ mod tests {
         .unwrap_err();
         assert_eq!(refusal.reason_code(), "unknown_identity");
     }
+
+    #[test]
+    fn a_repository_without_an_origin_slug_has_no_identities() {
+        let gate = fixture_gate();
+        let catalog = gate.context().catalog();
+        assert!(identities_for_slug(catalog, None).is_empty());
+        assert!(!identities_for_slug(catalog, Some("github.com/example/repo")).is_empty());
+    }
+
+    #[test]
+    fn the_limiter_forgets_its_keys_rather_than_grow_without_bound() {
+        let mut limiter = Limiter::default();
+        for n in 0..MAX_TRACKED_KEYS {
+            limiter.admit(format!("k{n}"));
+        }
+        limiter.admit("k0".to_string());
+        assert_eq!(limiter.seen.len(), MAX_TRACKED_KEYS);
+        assert_eq!(limiter.seen["k0"], 2);
+        limiter.admit("fresh".to_string());
+        assert_eq!(limiter.seen.len(), 1);
+        assert_eq!(limiter.seen["fresh"], 1);
+    }
 }

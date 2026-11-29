@@ -329,7 +329,11 @@ pub fn inactivity_window_from(value: Option<&str>) -> Result<Option<std::time::D
 }
 
 pub fn inactivity_window_from_env() -> Option<std::time::Duration> {
-    match inactivity_window_from(std::env::var(INACTIVITY_ENV).ok().as_deref()) {
+    inactivity_window_or_default(std::env::var(INACTIVITY_ENV).ok().as_deref())
+}
+
+fn inactivity_window_or_default(value: Option<&str>) -> Option<std::time::Duration> {
+    match inactivity_window_from(value) {
         Ok(window) => window,
         Err(e) => {
             tracing::error!(error = %e, "ignoring invalid inactivity setting; using the default");
@@ -4122,6 +4126,43 @@ mod tests {
         unedited.note_tool_call("write_file", false);
         tokio::time::advance(std::time::Duration::from_secs(2000)).await;
         assert!(matches!(unedited.judge_stop("Done."), StopVerdict::GiveUp));
+    }
+
+    #[tokio::test]
+    async fn enriching_a_wall_clock_error_keeps_its_limit_and_adds_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(vec![], write_capable_registry(dir.path()), 2);
+        let bare = agent.wall_clock_exceeded(7);
+        agent.iterations = 3;
+        agent.conversation_history.push(ChatMessage::user("later"));
+        let enriched = agent.enrich_error(bare);
+        assert!(
+            matches!(
+                &enriched,
+                AgentError::WallClockExceeded {
+                    limit_secs: 7,
+                    iterations_completed: 0,
+                    conversation_snapshot,
+                    ..
+                } if conversation_snapshot.len() == agent.conversation_history.len()
+            ),
+            "{enriched:?}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_inactivity_setting_falls_back_to_the_default_window() {
+        let default = std::time::Duration::from_secs(DEFAULT_INACTIVITY_SECS);
+        assert_eq!(inactivity_window_or_default(Some("soon")), Some(default));
+        assert_eq!(inactivity_window_or_default(Some("0")), None);
+        assert_eq!(
+            inactivity_window_or_default(Some("600")),
+            Some(std::time::Duration::from_secs(600))
+        );
+        assert_eq!(
+            inactivity_window_from_env(),
+            inactivity_window_or_default(std::env::var(INACTIVITY_ENV).ok().as_deref())
+        );
     }
 
     #[tokio::test(start_paused = true)]

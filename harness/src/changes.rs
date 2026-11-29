@@ -560,4 +560,65 @@ mod tests {
         run_git(dir.path(), &["reset", "-q", "--hard"]);
         assert!(capture_staged(dir.path()).is_none());
     }
+
+    #[test]
+    fn a_copy_is_reported_as_an_added_file_under_its_new_name() {
+        assert_eq!(
+            parse_name_status(b"C75\0old.rs\0new.rs\0"),
+            vec![(ChangeStatus::Added, "new.rs".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn a_file_whose_content_could_not_be_captured_says_so() {
+        let mut gone = text("gone.rs", "x");
+        gone.content = None;
+        let mut deleted = text("deleted.rs", "x");
+        deleted.content = None;
+        deleted.status = ChangeStatus::Deleted;
+        let page = page(&capture(vec![gone, deleted]), None, 0, None).unwrap();
+        assert_eq!(page["files"][0]["content_unavailable"], true);
+        assert!(page["files"][1].get("content_unavailable").is_none());
+    }
+
+    fn staged_repo(stage: impl FnOnce(&Path)) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| assert!(git(dir.path(), args).is_some(), "{args:?}");
+        run(&["init", "-q"]);
+        let commit = "-c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+                      commit -q --allow-empty -m base";
+        run(&commit.split_whitespace().collect::<Vec<_>>());
+        stage(dir.path());
+        dir
+    }
+
+    #[test]
+    fn a_staged_entry_git_cannot_show_is_listed_without_content() {
+        let repo = staged_repo(|root| {
+            let info = format!("160000,{},vendored", "1".repeat(40));
+            assert!(git(root, &["update-index", "--add", "--cacheinfo", &info]).is_some());
+        });
+        let capture = capture_staged(repo.path()).unwrap();
+        assert_eq!(capture.files.len(), 1);
+        assert_eq!(capture.files[0].path, "vendored");
+        assert_eq!(capture.files[0].content, None);
+    }
+
+    #[test]
+    fn a_text_file_cut_at_the_capture_limit_stops_on_a_character_boundary() {
+        let body = format!("a{}", "\u{e9}".repeat(MAX_FILE_CAPTURE_BYTES));
+        let repo = staged_repo(|root| {
+            std::fs::write(root.join("big.txt"), &body).unwrap();
+            assert!(git(root, &["add", "big.txt"]).is_some());
+        });
+        let capture = capture_staged(repo.path()).unwrap();
+        let file = &capture.files[0];
+        let content = file.content.as_deref().unwrap();
+        assert!(file.capture_truncated);
+        assert!(!file.binary);
+        assert_eq!(file.size, body.len());
+        assert_eq!(content.len(), MAX_FILE_CAPTURE_BYTES - 1);
+        assert!(body.as_bytes().starts_with(content));
+        assert!(std::str::from_utf8(content).is_ok());
+    }
 }

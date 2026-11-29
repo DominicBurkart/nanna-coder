@@ -1595,3 +1595,12 @@ fn the_bound_root_follows_parentheses_references_and_dereferences() {
     assert!(!rooted("self.runner.tasks.write().await"));
     assert!(!rooted("bound"));
 }
+
+#[test]
+fn the_field_scanner_follows_references_in_free_functions_and_skips_test_only_code() {
+    let source = "fn free(r: R) { (&r.pending_audits).len(); }          #[cfg(test)] impl R { fn a(&self) { self.pending_audits.write(); } }          impl R { #[cfg(test)] fn b(&self) { self.pending_audits.write(); } }          #[cfg(test)] fn c(r: R) { r.pending_audits.write(); }";
+    assert_eq!(
+        field_ops(source, "pending_audits"),
+        counts(&[("task.rs: free pending_audits.len", 1)])
+    );
+}

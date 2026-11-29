@@ -423,4 +423,26 @@ mod tests {
             deserialized.default_context_length
         );
     }
+
+    #[test]
+    fn a_model_timeout_outside_the_accepted_range_is_refused_by_name() {
+        for secs in [MIN_MODEL_TIMEOUT_SECS - 1, MAX_MODEL_TIMEOUT_SECS + 1] {
+            let error = OllamaConfig::from_lookup(|key| {
+                (key == "NANNA_MODEL_TIMEOUT_SECS").then(|| secs.to_string())
+            })
+            .unwrap_err();
+            assert!(error.contains("NANNA_MODEL_TIMEOUT_SECS"), "{error}");
+            assert!(error.ends_with(&format!("got {secs}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_environment_constructor_reads_the_process_environment() {
+        let expected = OllamaConfig::from_lookup(|key| std::env::var(key).ok());
+        let actual = OllamaConfig::from_env();
+        assert_eq!(
+            actual.map(|c| (c.num_ctx, c.timeout)),
+            expected.map(|c| (c.num_ctx, c.timeout))
+        );
+    }
 }

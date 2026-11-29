@@ -381,4 +381,89 @@ mod tests {
         let _ = serving.await;
         assert!(!path.exists());
     }
+
+    fn names(error: ListenError, expected: &Path) {
+        assert!(
+            matches!(&error, ListenError::Io { path, .. } if path == expected),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socket_path_that_cannot_be_inspected_is_reported_with_that_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n".repeat(300));
+        names(clear_stale(&path).await.unwrap_err(), &path);
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_refuses_inspection_is_left_in_place() {
+        if unsafe { libc::geteuid() } != 0 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mcp.sock");
+            let _held = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            names(clear_stale(&path).await.unwrap_err(), &path);
+            assert!(path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_connection_past_the_limit_is_closed_without_a_reply() {
+        use tokio::io::AsyncReadExt;
+        let manager = Arc::new(TaskManager::new(0));
+        let (_dir, path, _handle) = listening(manager).await;
+        let mut held = Vec::new();
+        for n in 0..MAX_CONNECTIONS as u64 {
+            let mut client = Client::connect(&path).await;
+            assert_eq!(client.call(n, "ping").await["id"], n);
+            held.push(client);
+        }
+        let mut extra = UnixStream::connect(&path).await.unwrap();
+        let mut reply = Vec::new();
+        let read = extra.read_to_end(&mut reply);
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.is_empty());
+        assert_eq!(held[0].call(99, "ping").await["id"], 99);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failing_accept_does_not_end_the_accept_loop() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let fd = unsafe {
+            let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+            let raw = libc::socket(libc::AF_UNIX, kind, 0);
+            assert!(raw >= 0);
+            OwnedFd::from_raw_fd(raw)
+        };
+        let never_listening = std::os::unix::net::UnixListener::from(fd);
+        let listener = UnixListener::from_std(never_listening).unwrap();
+        let server = server_over(Arc::new(TaskManager::new(0)));
+        let serving = accept_loop(server, listener);
+        let waited = tokio::time::timeout(ACCEPT_BACKOFF * 3, serving).await;
+        assert!(waited.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_sends_bytes_which_are_not_text_is_closed() {
+        use tokio::io::AsyncReadExt;
+        let manager = Arc::new(TaskManager::new(0));
+        let (_dir, path, handle) = listening(manager).await;
+        let mut bad = UnixStream::connect(&path).await.unwrap();
+        bad.write_all(super::super::attach::preamble("t").as_bytes())
+            .await
+            .unwrap();
+        bad.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+        let mut reply = Vec::new();
+        let read = bad.read_to_end(&mut reply);
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!handle.is_finished());
+    }
 }

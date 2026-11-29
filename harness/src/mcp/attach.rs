@@ -223,5 +223,74 @@ mod tests {
             hangup.await.unwrap();
             assert!(matches!(result, Err(AttachError::DaemonClosed)));
         }
+
+        #[tokio::test]
+        async fn an_output_that_cannot_take_the_reply_is_an_io_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _daemon) = daemon(dir.path()).await;
+            let (mut feed, input) = tokio::io::duplex(4096);
+            feed.write_all(PING.as_bytes()).await.unwrap();
+            let mut full = [0u8; 0];
+            let output = std::io::Cursor::new(&mut full[..]);
+            let result = attach(&path, "lumo", input, output).await;
+            assert!(
+                matches!(&result, Err(AttachError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero),
+                "{result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_daemon_that_reads_the_preamble_and_hangs_up_is_reported_as_closed() {
+            use tokio::io::AsyncBufReadExt;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let hangup = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut line = String::new();
+                let mut reader = tokio::io::BufReader::new(stream);
+                reader.read_line(&mut line).await.unwrap();
+                line
+            });
+            let (_feed, input) = tokio::io::duplex(64);
+            let (output, _collected) = tokio::io::duplex(64);
+            let result = attach(&path, "lumo", input, output).await;
+            assert_eq!(hangup.await.unwrap(), preamble("lumo"));
+            assert!(matches!(result, Err(AttachError::DaemonClosed)));
+        }
+
+        #[tokio::test]
+        async fn a_daemon_gone_before_the_preamble_is_reported_as_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mcp.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let (_feed, input) = tokio::io::duplex(64);
+            let (output, _collected) = tokio::io::duplex(64);
+            let client = attach(&path, "lumo", input, output);
+            tokio::pin!(client);
+            assert!(futures::poll!(client.as_mut()).is_pending());
+            drop(listener.accept().unwrap());
+            let result = client.await;
+            assert!(matches!(result, Err(AttachError::DaemonClosed)));
+        }
+
+        #[tokio::test]
+        async fn a_daemon_that_stops_reading_is_reported_as_closed() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mcp.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let (mut feed, input) = tokio::io::duplex(64);
+            let (output, _collected) = tokio::io::duplex(64);
+            let client = attach(&path, "lumo", input, output);
+            tokio::pin!(client);
+            assert!(futures::poll!(client.as_mut()).is_pending());
+            let (peer, _) = listener.accept().unwrap();
+            let early = tokio::time::timeout(std::time::Duration::from_millis(200), &mut client);
+            assert!(early.await.is_err());
+            peer.shutdown(std::net::Shutdown::Read).unwrap();
+            feed.write_all(PING.as_bytes()).await.unwrap();
+            let result = client.await;
+            assert!(matches!(result, Err(AttachError::DaemonClosed)));
+        }
     }
 }

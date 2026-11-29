@@ -653,4 +653,22 @@ mod tests {
         let fitted = requests_of(false, Some(history_alone + 10)).await;
         assert!(tool_contents(&fitted[8].messages)[0].contains("removed to save context"));
     }
+
+    #[test]
+    fn arguments_that_are_not_an_object_are_shown_cut_to_the_placeholder_size() {
+        let long = serde_json::Value::String("a".repeat(PLACEHOLDER_ARGS_CHARS * 2));
+        let shown = describe_arguments(&long);
+        assert_eq!(shown.chars().count(), PLACEHOLDER_ARGS_CHARS);
+        assert!(shown.starts_with("\"aaa"), "{shown}");
+        assert_eq!(describe_arguments(&serde_json::json!(7)), "7");
+    }
+
+    #[test]
+    fn a_result_without_a_matching_call_is_described_as_an_earlier_call() {
+        let history = vec![ChatMessage::tool_response("orphan", "out")];
+        let found = placeholders(&history);
+        let note = &found[&0];
+        let expected = "[result of an earlier call removed";
+        assert!(note.starts_with(expected), "{note}");
+    }
 }

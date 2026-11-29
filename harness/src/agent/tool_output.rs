@@ -632,4 +632,27 @@ mod tests {
         assert!(text.contains("characters cut"));
         assert!(text.chars().count() < 8_100);
     }
+
+    #[test]
+    fn an_entry_with_neither_path_nor_name_is_not_treated_as_hidden() {
+        assert!(!is_hidden_entry(&json!({"is_dir": false})));
+        assert!(is_hidden_entry(
+            &json!({"path": ".git/config", "is_dir": false})
+        ));
+    }
+
+    #[test]
+    fn a_search_cut_for_total_size_says_how_many_matches_it_shows_without_a_line_note() {
+        let results: Vec<Value> = (0..SEARCH_MAX_CHARS)
+            .map(|n| json!({"file": "a.rs", "line": n, "content": "x"}))
+            .collect();
+        let total = results.len();
+        let shown = plain_search(&json!({ "results": results })).unwrap();
+        let note = shown.lines().last().unwrap();
+        let expected = format!(
+            "[showing {} of {total} matches; narrow pattern or file_pattern]",
+            shown.lines().count() - 1
+        );
+        assert_eq!(note, expected);
+    }
 }

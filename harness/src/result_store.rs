@@ -1393,4 +1393,235 @@ mod tests {
         assert!(!is_parked_failure(&daemon_restarted_status(Utc::now(), 0)));
         assert!(!is_parked_failure(&cancelled()));
     }
+
+    fn without_root(check: impl FnOnce()) {
+        if unsafe { libc::geteuid() } != 0 {
+            check();
+        }
+    }
+
+    fn push_files(value: &mut serde_json::Value, count: usize, encoded: &str, size: usize) {
+        let file = serde_json::json!({
+            "path": "big",
+            "old_path": null,
+            "status": "added",
+            "binary": true,
+            "content_base64": encoded,
+            "size": size,
+            "capture_truncated": false,
+        });
+        value["files"] = vec![file; count].into();
+    }
+
+    fn many(count: usize) -> crate::changes::ChangeCapture {
+        let mut capture = rich_capture();
+        capture.files = vec![capture.files[0].clone(); count];
+        capture
+    }
+
+    fn oversized(count: usize, bytes: usize) -> (tempfile::TempDir, ResultStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .persist(&task("t1", completed_with(Some(many(count)))))
+            .unwrap();
+        let encoded = crate::changes::base64_encode(&vec![0u8; bytes]);
+        edit_sidecar(&sidecar_path(&store, "t1"), |v| {
+            push_files(v, count, &encoded, bytes)
+        });
+        (dir, store)
+    }
+
+    #[test]
+    fn a_sidecar_file_larger_than_the_capture_limit_is_rejected() {
+        let (_dir, store) = oversized(1, MAX_FILE_CAPTURE_BYTES + 3);
+        assert_degraded(&store);
+    }
+
+    #[test]
+    fn a_sidecar_is_accepted_up_to_the_total_capture_limit_and_rejected_past_it() {
+        let each = MAX_FILE_CAPTURE_BYTES - 1;
+        let fitting = MAX_TOTAL_CAPTURE_BYTES / each;
+        let (_dir, within) = oversized(fitting, each);
+        let record = within.load_record(&TaskId("t1".into())).unwrap();
+        assert!(!record.changes_lost);
+        assert_eq!(captured_of(&record.task).unwrap().files.len(), fitting);
+        let (_dir, past) = oversized(fitting + 1, each);
+        assert_degraded(&past);
+    }
+
+    #[test]
+    fn a_whole_file_claiming_another_size_than_it_holds_is_rejected() {
+        let (_dir, store) = damaged(|p| {
+            edit_sidecar(p, |v| {
+                let file = &mut v["files"][0];
+                assert_eq!(file["capture_truncated"], false);
+                file["size"] = 0.into();
+            });
+        });
+        assert_degraded(&store);
+    }
+
+    #[test]
+    fn a_truncated_file_claiming_less_than_it_holds_is_rejected() {
+        let (_dir, store) = damaged(|p| {
+            edit_sidecar(p, |v| {
+                let file = &mut v["files"][0];
+                assert!(file["content_base64"].is_string());
+                file["capture_truncated"] = true.into();
+                file["size"] = 0.into();
+            });
+        });
+        assert_degraded(&store);
+    }
+
+    #[test]
+    fn a_hostile_id_names_neither_a_sidecar_nor_a_closes_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let hostile = TaskId("../outside".into());
+        assert!(matches!(
+            store.sidecar_path_for(&hostile),
+            Err(ResultStoreError::BadId(_))
+        ));
+        store.set_closes(&hostile, "#1".into());
+        assert!(store.closes_map().is_empty());
+    }
+
+    #[test]
+    fn poisoned_locks_do_not_stop_results_being_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let poisoner = store.clone();
+        std::thread::spawn(move || {
+            let _gate = poisoner.gate.lock().unwrap();
+            let _closes = poisoner.closes.lock().unwrap();
+            panic!("poison both locks");
+        })
+        .join()
+        .unwrap_err();
+        assert!(store.gate.is_poisoned() && store.closes.is_poisoned());
+        let id = TaskId("t".into());
+        assert!(store
+            .persist_latest(|| Some(task("t", cancelled())))
+            .unwrap());
+        store.set_closes(&id, "#7".into());
+        let record = store.load_record(&id).unwrap();
+        assert_eq!(record.closes.as_deref(), Some("#7"));
+    }
+
+    #[test]
+    fn closes_that_cannot_be_written_leaves_the_record_as_it_was() {
+        without_root(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store(dir.path());
+            store.persist(&task("t", cancelled())).unwrap();
+            let path = store.dir().join("t.json");
+            let before = std::fs::read(&path).unwrap();
+            let mode = |bits| std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(store.dir(), mode(0o500)).unwrap();
+            store.set_closes(&TaskId("t".into()), "#9".into());
+            std::fs::set_permissions(store.dir(), mode(0o700)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_task_that_cannot_be_serialised_is_a_parse_error_and_writes_nothing() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut unwritable = task("t", cancelled());
+        unwritable.repo_path = PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff]));
+        assert!(matches!(
+            store.persist(&unwritable),
+            Err(ResultStoreError::Parse { .. })
+        ));
+        assert!(store.load_all().is_empty());
+    }
+
+    #[test]
+    fn records_load_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let older = task("b", cancelled());
+        let mut newer = task("a", cancelled());
+        newer.created_at = older.created_at + chrono::Duration::seconds(5);
+        store.persist(&newer).unwrap();
+        store.persist(&older).unwrap();
+        let ids: Vec<String> = store
+            .load_all_records()
+            .into_iter()
+            .map(|record| record.task.id.0)
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+    }
+
+    #[test]
+    fn a_vanished_directory_holds_no_results_and_an_endless_retention_prunes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let endless = ResultStore::open(dir.path(), Duration::MAX).unwrap();
+        endless.persist(&task("t", cancelled())).unwrap();
+        assert_eq!(endless.prune(SystemTime::now()), 0);
+        assert_eq!(endless.load_all().len(), 1);
+        std::fs::remove_dir_all(endless.dir()).unwrap();
+        assert!(endless.load_all().is_empty());
+        assert!(endless.load_all_records().is_empty());
+    }
+
+    #[test]
+    fn pruning_removes_only_stale_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.persist(&task("kept", cancelled())).unwrap();
+        let day = Duration::from_secs(86400);
+        let aged = |name: &str, days: u32| {
+            let path = store.dir().join(name);
+            std::fs::write(&path, "x").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - day * days).unwrap();
+            path
+        };
+        let orphan = aged("gone.changes.json", 30);
+        let owned = aged("kept.changes.json", 30);
+        let young = aged("new.changes.json", 0);
+        let temp = aged(".t.1.tmp", 30);
+        let writing = aged(".t.2.tmp", 0);
+        assert_eq!(store.prune(SystemTime::now()), 0);
+        assert!(!orphan.exists());
+        assert!(!temp.exists());
+        assert!(owned.exists() && young.exists() && writing.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_pruning_waits_a_full_period_and_then_removes_expired_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ResultStore::open(dir.path(), PRUNE_EVERY).unwrap());
+        store.persist(&task("old", cancelled())).unwrap();
+        let path = store.dir().join("old.json");
+        let manager = std::sync::Arc::new(crate::task::TaskManager::new(0));
+        assert_eq!(
+            manager
+                .attach_result_store(std::sync::Arc::clone(&store))
+                .await,
+            1
+        );
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - PRUNE_EVERY * 3)
+            .unwrap();
+        let pruning = spawn_pruning(std::sync::Arc::clone(&manager));
+        tokio::time::sleep(PRUNE_EVERY / 2).await;
+        assert!(path.exists());
+        tokio::time::sleep(PRUNE_EVERY).await;
+        assert!(!path.exists());
+        assert!(!pruning.is_finished());
+        pruning.abort();
+    }
+
+    #[test]
+    fn a_task_without_a_finished_status_carries_no_capture() {
+        assert!(captured_of(&task("t", running())).is_none());
+    }
 }
