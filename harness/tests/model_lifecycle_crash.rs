@@ -2261,7 +2261,7 @@ fn c32_spawned_nanna_watchdog_leads_its_own_session_without_inherited_descriptor
     let lock_dir = binary.lock_dir().display().to_string();
     let _cleanup = Detached(lock_dir.clone());
     let spawner = ProcessSpawner::new(
-        PathBuf::from("/usr/bin/env"),
+        which::which("env").expect("env is installed"),
         vec![
             format!("PATH={}", binary.temp.path().join("bin").display()),
             env!("CARGO_BIN_EXE_nanna").to_string(),
