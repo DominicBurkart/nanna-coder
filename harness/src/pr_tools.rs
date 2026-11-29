@@ -6694,7 +6694,7 @@ mod tests {
             let result = registry
                 .execute(
                     "write_file",
-                    json!({ "path": path, "content": "gitdir: /elsewhere" }),
+                    json!({ "path": path, "content": "gitdir: /elsewhere", "overwrite": true }),
                 )
                 .await;
             assert!(result.is_err(), "{path}");

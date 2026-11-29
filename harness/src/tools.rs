@@ -1097,6 +1097,40 @@ impl WriteFileTool {
             protected,
         }
     }
+
+    const SHRINK_GUARD_ABOVE_LINES: usize = 20;
+
+    fn line_count(bytes: &[u8]) -> usize {
+        let newlines = bytes.iter().filter(|byte| **byte == b'\n').count();
+        newlines + usize::from(bytes.last().is_some_and(|byte| *byte != b'\n'))
+    }
+
+    fn check_replacement(
+        target: &Path,
+        shown: &str,
+        content: &str,
+        overwrite: bool,
+    ) -> ToolResult<()> {
+        if !overwrite {
+            return Err(invalid(&format!(
+                "{shown} already exists. Nothing was written. To change part of it, call \
+                 edit_file with old_string, new_string and `line`. overwrite=true replaces \
+                 the whole file with content, so pass it only when content is the complete \
+                 new file."
+            )));
+        }
+        let old = Self::line_count(&std::fs::read(target)?);
+        let new = Self::line_count(content.as_bytes());
+        if old > Self::SHRINK_GUARD_ABOVE_LINES && new.saturating_mul(2) < old {
+            return Err(invalid(&format!(
+                "{shown} has {old} lines and content has {new} lines, fewer than half as \
+                 many. Nothing was written: overwrite=true does not allow this, because \
+                 content looks like only part of the file. To change part of it, call \
+                 edit_file with old_string, new_string and `line`."
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1105,7 +1139,7 @@ impl Tool for WriteFileTool {
         ToolDefinition {
             function: FunctionDefinition {
                 name: "write_file".to_string(),
-                description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does.".to_string(),
+                description: "Create a file with the given content. An existing file is refused unless overwrite=true, which replaces the whole file; to change part of a file call edit_file with `line`. Even with overwrite=true, a file of more than 20 lines cannot be replaced by content with fewer than half as many lines.".to_string(),
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
                     properties: Some({
@@ -1123,6 +1157,17 @@ impl Tool for WriteFileTool {
                             PropertySchema {
                                 schema_type: SchemaType::String,
                                 description: Some("Content to write to the file".to_string()),
+                                items: None,
+                            },
+                        );
+                        props.insert(
+                            "overwrite".to_string(),
+                            PropertySchema {
+                                schema_type: SchemaType::Boolean,
+                                description: Some(
+                                    "Set to true only to replace the whole of an existing file with content (default false)"
+                                        .to_string(),
+                                ),
                                 items: None,
                             },
                         );
@@ -1148,6 +1193,16 @@ impl Tool for WriteFileTool {
                 message: "Missing or invalid 'content' parameter".to_string(),
             })?;
 
+        let overwrite = match args.get("overwrite") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(invalid(
+                    "'overwrite' must be a JSON boolean, true or false. Nothing was written.",
+                ))
+            }
+        };
+
         let path = Path::new(path_str);
         let scope = self.scope.as_ref();
         let root = &self.workspace_root;
@@ -1158,12 +1213,16 @@ impl Tool for WriteFileTool {
             std::fs::create_dir_all(parent)?;
         }
 
+        let existed = safe_path.exists();
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(&safe_path)?;
         reject_hardlinked(&file, path)?;
+        if existed {
+            Self::check_replacement(&safe_path, path_str, content, overwrite)?;
+        }
         file.set_len(0)?;
         std::io::Write::write_all(&mut file, content.as_bytes())?;
 
@@ -5761,7 +5820,7 @@ mod tests {
             std::fs::write(dir.path().join("a.txt"), "shared").unwrap();
             std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("b.txt")).unwrap();
             let result = tool_in(dir.path())
-                .execute(json!({ "path": "b.txt", "content": "" }))
+                .execute(json!({ "path": "b.txt", "content": "", "overwrite": true }))
                 .await;
             assert!(result.is_err());
             assert_eq!(
@@ -5775,7 +5834,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("plain.txt"), "old content that is long").unwrap();
             let ok = tool_in(dir.path())
-                .execute(json!({ "path": "plain.txt", "content": "new" }))
+                .execute(json!({ "path": "plain.txt", "content": "new", "overwrite": true }))
                 .await
                 .unwrap();
             assert_eq!(ok["success"], true);
@@ -5950,7 +6009,7 @@ mod tests {
             std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("b.txt")).unwrap();
             std::os::unix::fs::symlink("a.txt", dir.path().join("sym")).unwrap();
             let err = tool_in(dir.path())
-                .execute(json!({ "path": "sym", "content": "evil" }))
+                .execute(json!({ "path": "sym", "content": "evil", "overwrite": true }))
                 .await
                 .unwrap_err();
             assert!(
@@ -5972,7 +6031,7 @@ mod tests {
             std::os::unix::fs::symlink("target.txt", dir.path().join("sym")).unwrap();
             std::fs::hard_link(dir.path().join("sym"), dir.path().join("sym-two")).unwrap();
             let ok = tool_in(dir.path())
-                .execute(json!({ "path": "sym-two", "content": "new" }))
+                .execute(json!({ "path": "sym-two", "content": "new", "overwrite": true }))
                 .await
                 .unwrap();
             assert_eq!(ok["success"], true);
@@ -7237,6 +7296,282 @@ mod tests {
         let seen = auditor.seen_prior.lock().unwrap();
         assert_eq!(seen[0], Vec::<EffectClass>::new());
         assert_eq!(seen[1], vec![EffectClass::Repository]);
+    }
+
+    mod write_overwrite_guard {
+        use super::*;
+
+        fn tool_in(dir: &std::path::Path) -> WriteFileTool {
+            let protected = crate::protected::ProtectedPaths::with_config_dir(dir, None);
+            WriteFileTool::guarded(dir.to_path_buf(), None, protected)
+        }
+
+        fn numbered(count: usize) -> String {
+            (0..count).map(|n| format!("line {n}\n")).collect()
+        }
+
+        fn refusal(err: ToolError) -> String {
+            match err {
+                ToolError::InvalidArguments { message } => message,
+                other => panic!("expected InvalidArguments, got {other:?}"),
+            }
+        }
+
+        async fn attempt(old: &str, args: Value) -> (ToolResult<Value>, String) {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("f.rs"), old).unwrap();
+            let result = tool_in(dir.path()).execute(args).await;
+            let on_disk = std::fs::read_to_string(dir.path().join("f.rs")).unwrap();
+            (result, on_disk)
+        }
+
+        #[tokio::test]
+        async fn an_existing_file_is_not_replaced_without_overwrite() {
+            for args in [
+                json!({ "path": "f.rs", "content": "new" }),
+                json!({ "path": "f.rs", "content": "new", "overwrite": false }),
+            ] {
+                let (result, on_disk) = attempt("old\n", args).await;
+                let message = refusal(result.unwrap_err());
+                assert_eq!(on_disk, "old\n");
+                for needle in [
+                    "f.rs already exists",
+                    "Nothing was written",
+                    "edit_file",
+                    "`line`",
+                    "overwrite=true",
+                    "replaces the whole file",
+                ] {
+                    assert!(message.contains(needle), "{needle}: {message}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_empty_existing_file_also_needs_overwrite() {
+            let (result, on_disk) = attempt("", json!({ "path": "f.rs", "content": "new" })).await;
+            refusal(result.unwrap_err());
+            assert_eq!(on_disk, "");
+        }
+
+        #[tokio::test]
+        async fn overwrite_true_replaces_the_whole_file() {
+            let (result, on_disk) = attempt(
+                "a long old line\nand another\n",
+                json!({ "path": "f.rs", "content": "new", "overwrite": true }),
+            )
+            .await;
+            let value = result.unwrap();
+            assert_eq!(value["success"], true);
+            assert_eq!(value["bytes_written"], 3);
+            assert_eq!(on_disk, "new");
+        }
+
+        #[tokio::test]
+        async fn a_new_file_needs_no_overwrite_and_accepts_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = tool_in(dir.path());
+            tool.execute(json!({ "path": "a/new.rs", "content": "x" }))
+                .await
+                .unwrap();
+            tool.execute(json!({ "path": "b.rs", "content": "y", "overwrite": true }))
+                .await
+                .unwrap();
+            tool.execute(json!({ "path": "c.rs", "content": "z", "overwrite": false }))
+                .await
+                .unwrap();
+            for (name, content) in [("a/new.rs", "x"), ("b.rs", "y"), ("c.rs", "z")] {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join(name)).unwrap(),
+                    content
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn overwrite_of_any_other_type_is_rejected_before_anything_is_written() {
+            for wrong in [
+                json!("true"),
+                json!("false"),
+                json!(1),
+                json!(0),
+                json!(null),
+                json!([true]),
+                json!({}),
+            ] {
+                let (result, on_disk) = attempt(
+                    "old\n",
+                    json!({ "path": "f.rs", "content": "new", "overwrite": wrong }),
+                )
+                .await;
+                let message = refusal(result.unwrap_err());
+                assert!(
+                    message.contains("'overwrite' must be a JSON boolean"),
+                    "{message}"
+                );
+                assert_eq!(on_disk, "old\n");
+
+                let dir = tempfile::tempdir().unwrap();
+                tool_in(dir.path())
+                    .execute(json!({ "path": "new.rs", "content": "x", "overwrite": wrong }))
+                    .await
+                    .unwrap_err();
+                assert!(!dir.path().join("new.rs").exists());
+            }
+        }
+
+        #[tokio::test]
+        async fn a_window_of_a_long_file_cannot_replace_it_even_with_overwrite() {
+            let old = numbered(980);
+            let (result, on_disk) = attempt(
+                &old,
+                json!({ "path": "f.rs", "content": numbered(228), "overwrite": true }),
+            )
+            .await;
+            let message = refusal(result.unwrap_err());
+            assert_eq!(on_disk, old);
+            for needle in ["980 lines", "228 lines", "Nothing was written", "edit_file"] {
+                assert!(message.contains(needle), "{needle}: {message}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_shrink_limit_starts_above_twenty_lines_and_below_half() {
+            for (old, new, allowed) in [
+                (20, 0, true),
+                (20, 1, true),
+                (21, 10, false),
+                (21, 11, true),
+                (40, 19, false),
+                (40, 20, true),
+                (21, 0, false),
+                (21, 400, true),
+            ] {
+                let (result, on_disk) = attempt(
+                    &numbered(old),
+                    json!({ "path": "f.rs", "content": numbered(new), "overwrite": true }),
+                )
+                .await;
+                assert_eq!(result.is_ok(), allowed, "{old} -> {new}");
+                let expected = if allowed { new } else { old };
+                assert_eq!(on_disk, numbered(expected), "{old} -> {new}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_last_line_without_a_newline_is_counted() {
+            let old = numbered(20) + "tail";
+            let (result, on_disk) = attempt(
+                &old,
+                json!({ "path": "f.rs", "content": "a\nb", "overwrite": true }),
+            )
+            .await;
+            let message = refusal(result.unwrap_err());
+            assert!(message.contains("21 lines"), "{message}");
+            assert!(message.contains("2 lines"), "{message}");
+            assert_eq!(on_disk, old);
+        }
+
+        #[tokio::test]
+        async fn a_long_file_that_is_not_utf8_is_still_guarded() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = [0xff, b'\n'].repeat(30);
+            std::fs::write(dir.path().join("blob"), &old).unwrap();
+            tool_in(dir.path())
+                .execute(json!({ "path": "blob", "content": "x", "overwrite": true }))
+                .await
+                .unwrap_err();
+            assert_eq!(std::fs::read(dir.path().join("blob")).unwrap(), old);
+        }
+
+        #[tokio::test]
+        async fn out_of_scope_files_are_denied_alike_whether_or_not_they_exist() {
+            let ws = scoped_workspace();
+            let tool =
+                WriteFileTool::scoped(ws.path().to_path_buf(), path_scope(&["api/**"], None));
+            for overwrite in [false, true] {
+                for path in ["docs/README.md", "docs/absent.md"] {
+                    let err = tool
+                        .execute(json!({ "path": path, "content": "x", "overwrite": overwrite }))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(denial(err).tool, "write_file");
+                }
+            }
+            assert_eq!(
+                std::fs::read_to_string(ws.path().join("docs/README.md")).unwrap(),
+                "shared docs"
+            );
+        }
+
+        #[tokio::test]
+        async fn protected_and_hardlinked_files_are_refused_before_the_overwrite_guard() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("flake.nix"), numbered(100)).unwrap();
+            std::fs::write(dir.path().join("a.txt"), numbered(100)).unwrap();
+            std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("b.txt")).unwrap();
+            for path in ["flake.nix", "b.txt"] {
+                let err = tool_in(dir.path())
+                    .execute(json!({ "path": path, "content": "x" }))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, ToolError::ProtectedPath(_)),
+                    "{path}: {err:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_refused_overwrite_is_not_recorded_as_a_denial() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("f.rs"), "old").unwrap();
+            let registry = create_tool_registry(dir.path());
+            registry
+                .execute("write_file", json!({ "path": "f.rs", "content": "new" }))
+                .await
+                .unwrap_err();
+            assert!(registry.denials().is_empty());
+        }
+
+        #[test]
+        fn the_schema_offers_an_optional_boolean_overwrite() {
+            let definition = tool_in(std::path::Path::new(".")).definition().function;
+            let properties = definition.parameters.properties.unwrap();
+            assert!(matches!(
+                properties["overwrite"].schema_type,
+                SchemaType::Boolean
+            ));
+            assert_eq!(
+                definition.parameters.required.unwrap(),
+                vec!["path".to_string(), "content".to_string()]
+            );
+            for needle in ["edit_file", "overwrite=true", "replaces the whole file"] {
+                assert!(
+                    definition.description.contains(needle),
+                    "{needle}: {}",
+                    definition.description
+                );
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+            #[test]
+            fn overwrite_is_refused_exactly_when_a_long_file_loses_over_half(
+                old in 0usize..60,
+                new in 0usize..60,
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let (result, on_disk) = runtime.block_on(attempt(
+                    &numbered(old),
+                    json!({ "path": "f.rs", "content": numbered(new), "overwrite": true }),
+                ));
+                let refused = old > 20 && new * 2 < old;
+                prop_assert_eq!(result.is_err(), refused);
+                prop_assert_eq!(on_disk, numbered(if refused { old } else { new }));
+            }
+        }
     }
 
     mod exec_capability_gating {

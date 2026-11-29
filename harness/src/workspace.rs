@@ -2452,7 +2452,7 @@ mod tests {
             let ok = registry
                 .execute(
                     "write_file",
-                    serde_json::json!({ "path": "src/ordinary.rs", "content": "fn main() {}" }),
+                    serde_json::json!({ "path": "src/ordinary.rs", "content": "fn main() {}", "overwrite": true }),
                 )
                 .await
                 .unwrap();
@@ -2460,7 +2460,7 @@ mod tests {
             let overwrite = registry
                 .execute(
                     "write_file",
-                    serde_json::json!({ "path": "README.md", "content": "# changed" }),
+                    serde_json::json!({ "path": "README.md", "content": "# changed", "overwrite": true }),
                 )
                 .await
                 .unwrap();
@@ -3261,7 +3261,7 @@ mod tests {
             let ok = registry
                 .execute(
                     "write_file",
-                    serde_json::json!({ "path": "src/ok.rs", "content": "x" }),
+                    serde_json::json!({ "path": "src/ok.rs", "content": "x", "overwrite": true }),
                 )
                 .await
                 .unwrap();

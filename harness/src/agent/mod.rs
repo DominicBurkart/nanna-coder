@@ -4510,7 +4510,7 @@ mod tests {
         );
         let rewrite = tool_call_response(
             "write_file",
-            serde_json::json!({"path": "t.txt", "content": "missing missing\n"}),
+            serde_json::json!({"path": "t.txt", "content": "missing missing\n", "overwrite": true}),
         );
         let calls = vec![
             failing_edit_call(),
