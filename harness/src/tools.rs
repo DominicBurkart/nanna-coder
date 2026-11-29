@@ -3798,11 +3798,18 @@ pub fn create_tool_registry(workspace_root: &std::path::Path) -> ToolRegistry {
 pub fn create_tool_registry_in_checkout(
     workspace_root: &std::path::Path,
 ) -> Result<ToolRegistry, ProtectedConfigError> {
+    let protected = checkout_protection(workspace_root)?;
+    Ok(create_tool_registry_guarded(workspace_root, protected))
+}
+
+/// The protected set for a checkout the caller works in directly: the shipped
+/// paths, the repository's declared extras and its policy.
+pub fn checkout_protection(
+    workspace_root: &std::path::Path,
+) -> Result<ProtectedPaths, ProtectedConfigError> {
     let extras = ProtectedExtras::load(workspace_root)?;
     let policy = RepoPolicy::load(workspace_root)?;
-    let protected =
-        ProtectedPaths::for_repo_with_extras(workspace_root, &extras).with_policy(policy);
-    Ok(create_tool_registry_guarded(workspace_root, protected))
+    Ok(ProtectedPaths::for_repo_with_extras(workspace_root, &extras).with_policy(policy))
 }
 
 /// [`create_tool_registry`] enforcing an explicit protected set.
