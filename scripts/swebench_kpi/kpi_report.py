@@ -179,14 +179,14 @@ def spread(share_of):
 def split_chart(series):
     view = series.views[-1]
     subsets = (
-        ("in Lite", "resolved_lite_overlap", "instances_lite_overlap"),
-        ("not in Lite", "resolved_outside_lite", "instances_outside_lite"),
+        ("Lite", "resolved_lite_overlap", "instances_lite_overlap"),
+        ("rest", "resolved_outside_lite", "instances_outside_lite"),
     )
     if view.get(subsets[0][1]) is None:
         return "No data for resolved by Lite overlap."
     return charts.xychart(
         series.title(f"resolved by Lite overlap, {series.labels[view.run_id]}"),
-        [f"{name}, of {view.count(size)}" for name, _, size in subsets],
+        [f"{name} {view.count(size)}" for name, _, size in subsets],
         "% of subset",
         [("bar", [share(found, size)(view) for _, found, size in subsets])],
     )
@@ -481,6 +481,9 @@ def section(directory, out, device, series, base):
             ]
             if len(series.shown) < 2:
                 parts.append(split_chart(series))
+                parts.append(
+                    "Lite: instances also in Lite. rest: instances only in Verified."
+                )
             else:
                 parts.append(
                     series.chart("resolved by Lite overlap", "% of subset", columns)

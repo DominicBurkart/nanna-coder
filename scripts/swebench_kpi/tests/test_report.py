@@ -189,7 +189,8 @@ class Charts(Base):
     def test_one_verified_run_shows_both_subsets_as_bars(self):
         self.run_(bench="verified", resolved=4)
         block = next(b for b in blocks(self.render()) if "by Lite overlap" in b)
-        self.assertEqual(labels(block), ["in Lite, of 3", "not in Lite, of 5"])
+        self.assertEqual(labels(block), ["Lite 3", "rest 5"])
+        self.assertTrue(all(len(label) <= 9 for label in labels(block)))
         self.assertEqual(values(block, "bar"), [["100", "20"]])
 
     def test_the_time_axis_stays_sparse(self):
