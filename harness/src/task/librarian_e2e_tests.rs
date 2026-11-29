@@ -17,7 +17,6 @@ use crate::hub::runtime::tests::{bound, paths};
 use crate::hub::runtime::{HubOpen, HubRuntime, LibrarianConfig};
 use crate::identity::{DevLoop, IdentityCatalog, LIBRARIAN_IDENTITY};
 use crate::test_support::escalation::{plane, CapturingSink};
-use crate::test_support::FakePodman;
 use model::types::{ChatRequest, ChatResponse, Choice, FinishReason, MessageRole, ModelInfo};
 use model::{ModelError, ModelResult};
 use serde_json::{json, Value};
@@ -28,8 +27,10 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Mutex as StdMutex;
 
 #[cfg(test)]
+#[cfg(unix)]
 mod e2e {
     use super::*;
+    use crate::test_support::FakePodman;
 
     const IMAGE: &str =
         "nanna-pi@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
