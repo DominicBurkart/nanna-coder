@@ -92,9 +92,7 @@ where
         closed = &mut down => {
             if let Err(error) = closed {
                 return Err(match error.kind() {
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe => {
-                        AttachError::DaemonClosed
-                    }
+                    std::io::ErrorKind::ConnectionReset => AttachError::DaemonClosed,
                     _ => AttachError::Io(error),
                 });
             }
@@ -235,6 +233,21 @@ mod tests {
             let result = attach(&path, "lumo", input, output).await;
             assert!(
                 matches!(&result, Err(AttachError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero),
+                "{result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_client_output_that_goes_away_is_not_blamed_on_the_daemon() {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _daemon) = daemon(dir.path()).await;
+            let (mut feed, input) = tokio::io::duplex(4096);
+            feed.write_all(PING.as_bytes()).await.unwrap();
+            let (output, reader) = tokio::io::duplex(4096);
+            drop(reader);
+            let result = attach(&path, "lumo", input, output).await;
+            assert!(
+                matches!(&result, Err(AttachError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
                 "{result:?}"
             );
         }
