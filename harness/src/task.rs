@@ -38,6 +38,7 @@ use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
 mod librarian;
+pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
 const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 8;

@@ -25,7 +25,7 @@ use crate::action_auditor::{
 use crate::auditor::ReasonCode;
 use crate::leases::Clock;
 use crate::pr_tools::{redact_resilient, strip_unprintable};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The bytes of the sender's recent outbound messages the audit sees.
 pub const WINDOW_BYTES: usize = 8192;
@@ -116,8 +116,8 @@ pub struct MessageHub {
     windows: Mutex<Windows>,
     query_windows: Mutex<QueryWindows>,
     pub(super) query_limits: QueryLimits,
-    pub(super) librarian: Option<(QueryGate, Arc<dyn Librarian>)>,
-    pub(super) activity: Option<Arc<dyn ActivityStore>>,
+    pub(super) librarian: OnceLock<(QueryGate, Arc<dyn Librarian>)>,
+    pub(super) activity: OnceLock<Arc<dyn ActivityStore>>,
     pub(super) registry: Arc<SessionRegistry>,
     pub(super) waiters: Waiters,
     pub(super) idle: IdleBudget,
@@ -344,8 +344,8 @@ impl MessageHub {
             windows: Mutex::new(Windows::default()),
             query_windows: Mutex::new(QueryWindows::default()),
             query_limits: QueryLimits::default(),
-            librarian: None,
-            activity: None,
+            librarian: OnceLock::new(),
+            activity: OnceLock::new(),
             registry,
             waiters: Waiters::default(),
             idle: IdleBudget::default(),
