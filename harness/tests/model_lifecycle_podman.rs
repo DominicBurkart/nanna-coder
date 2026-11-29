@@ -2247,14 +2247,20 @@ fn c38_the_server_sees_its_environment_unchanged() {
         &out,
     ]);
     let mut shell = switch_command(script, 600, 1, &state, &command);
+    let sleep = PathBuf::from(real_sleep());
+    let tools = sleep.parent().expect("sleep has a directory").display();
+    let value = |name: &str| match name {
+        "PATH" => format!("/server/PATH:{tools}"),
+        _ => format!("/server/{name}"),
+    };
     for name in names {
-        shell.env(name, format!("/server/{name}"));
+        shell.env(name, value(name));
     }
     let mut switch = spawn_switch(shell);
     assert!(switch.exit_within(PATIENCE).is_some());
     let expected: String = names
         .iter()
-        .map(|name| format!("</server/{name}>"))
+        .map(|name| format!("<{}>", value(name)))
         .collect();
     assert_eq!(fs::read_to_string(&out).unwrap(), expected);
 }
