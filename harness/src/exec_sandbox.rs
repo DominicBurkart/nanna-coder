@@ -774,7 +774,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("nanna-sandbox");
         let script = r#"#!/bin/sh
-dir=$(dirname "$0")
+dir=${0%/*}
 case "$1" in
 kill-uid) echo "kill $2" >> "$dir/log"; exit 0;;
 run)
@@ -809,7 +809,7 @@ exit 2
         SandboxConfig {
             helper,
             cargo_home: PathBuf::from("/cargo"),
-            path: "/usr/bin:/bin".to_string(),
+            path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
             hidden: Vec::new(),
             timeout: Duration::from_secs(20),
             cpu_secs: 60,
@@ -937,7 +937,7 @@ exit 2
             .trim_end()
             .ends_with(work.path().file_name().unwrap().to_str().unwrap()));
         assert_eq!(outcome.stderr, "err\n");
-        let literal = exec.run(&request(&["/bin/echo", "$HOME;", "`x`"])).unwrap();
+        let literal = exec.run(&request(&["echo", "$HOME;", "`x`"])).unwrap();
         assert_eq!(literal.stdout, "$HOME; `x`\n");
         assert!(literal.success);
     }
@@ -951,7 +951,7 @@ exit 2
             work.path().to_path_buf(),
             ExecProfile::Generic,
         );
-        let mut req = request(&["/usr/bin/env"]);
+        let mut req = request(&["env"]);
         req.env.push(("STACK_VAR".to_string(), "1".to_string()));
         let outcome = exec.run(&req).unwrap();
         assert!(outcome.stdout.contains("STACK_VAR=1"));
@@ -968,16 +968,16 @@ exit 2
             work.path().to_path_buf(),
         );
         let outcome = cargo
-            .run(&strings(&["/bin/echo", "cargo", "--offline"]))
+            .run(&strings(&["echo", "cargo", "--offline"]))
             .unwrap();
         assert_eq!(outcome.stdout, "cargo --offline\n");
         assert!(!work.path().join("Cargo.lock").exists());
         std::fs::write(work.path().join("Cargo.lock"), "x").unwrap();
         let outcome = cargo
-            .run(&strings(&["/bin/echo", "cargo", "--offline"]))
+            .run(&strings(&["echo", "cargo", "--offline"]))
             .unwrap();
         assert_eq!(outcome.stdout, "cargo --frozen\n");
-        let env = cargo.run(&strings(&["/usr/bin/env"])).unwrap().stdout;
+        let env = cargo.run(&strings(&["env"])).unwrap().stdout;
         assert!(env.contains("CARGO_NET_OFFLINE=true"));
     }
 
@@ -991,7 +991,7 @@ exit 2
             ExecProfile::Generic,
         )
         .with_network_allowed(true);
-        let mut req = request(&["/bin/true"]);
+        let mut req = request(&["true"]);
         exec.run(&req).unwrap();
         assert!(!fake_log(dir.path())
             .iter()
@@ -1010,7 +1010,7 @@ exit 2
             work.path().to_path_buf(),
             ExecProfile::Generic,
         );
-        let mut req = request(&["/bin/sleep", "30"]);
+        let mut req = request(&["sleep", "30"]);
         req.timeout = Some(Duration::from_millis(300));
         let started = Instant::now();
         let outcome = exec.run(&req).unwrap();

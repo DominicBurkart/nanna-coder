@@ -1,17 +1,18 @@
 use super::{is_refusal, DEFAULT_MODEL, FILE_EDIT_TOOLS};
 use crate::action_auditor::ActionDenied;
-use crate::agent::context_window::{fit_context, DEFAULT_CONTEXT_CHARS};
+use crate::agent::context_window::{conversation_chars, fit_context, DEFAULT_CONTEXT_CHARS};
 use crate::agent::render::render_for_model;
 use crate::effects::EffectRecord;
 use crate::entities::context::types::ToolCallRecord;
 use crate::tool_contract::{EditObserver, ErrorCode, FinishClaim, FinishSlot, ToolOutcome};
 use crate::tools::{ToolError, ToolRegistry};
-use model::provider::ModelProvider;
-use model::types::{ChatMessage, ChatRequest, ToolCall, Usage};
+use model::provider::{ModelError, ModelProvider};
+use model::types::{ChatMessage, ChatRequest, FinishReason, ToolCall, Usage};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub const DEFAULT_MAX_INACTIVITY_SECS: u64 = 2700;
@@ -37,6 +38,8 @@ pub fn resolve_inactivity(
     effective.map(Duration::from_secs)
 }
 
+const COMPACTION_TARGET_TENTHS: usize = 6;
+
 pub fn no_progress_classification(elapsed: Duration, window: Duration) -> String {
     format!(
         "no file edit succeeded and the build state did not improve for {}s (inactivity window {}s). \
@@ -54,6 +57,7 @@ pub struct LoopLimits {
     pub max_iterations: usize,
     pub max_inactivity: Option<Duration>,
     pub max_context_chars: usize,
+    pub max_wall_clock: Option<Duration>,
 }
 
 impl Default for LoopLimits {
@@ -61,6 +65,7 @@ impl Default for LoopLimits {
         Self {
             max_iterations: DEFAULT_MAX_ITERATIONS,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
+            max_wall_clock: None,
             max_inactivity: resolve_inactivity(
                 None,
                 std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
@@ -83,8 +88,19 @@ pub enum LoopOutcome {
         window: Duration,
     },
     MaxIterations,
+    WallClockExceeded {
+        elapsed: Duration,
+        limit: Duration,
+    },
+    ModelFailed {
+        failure: ModelFailure,
+        detail: String,
+    },
     Escalated {
         tool: String,
+    },
+    Interrupted {
+        signal: String,
     },
 }
 
@@ -94,15 +110,42 @@ pub struct SweRun {
     pub ledger: Vec<ToolCallRecord>,
     pub iterations: usize,
     pub conversation: Vec<ChatMessage>,
-    pub usage: Usage,
+    pub usage: Option<Usage>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum SweError {
-    #[error("LLM call failed: {0}")]
-    Model(String),
-    #[error("Empty response from model")]
-    EmptyResponse,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFailure {
+    Unreachable,
+    NotFound,
+    RequestTimeout,
+    Setup,
+    Other,
+}
+
+pub fn classify_model_error(error: &ModelError) -> ModelFailure {
+    match error {
+        ModelError::Network(network) if network.is_timeout() => ModelFailure::RequestTimeout,
+        ModelError::Network(_) => ModelFailure::Unreachable,
+        ModelError::ModelNotFound { .. } => ModelFailure::NotFound,
+        ModelError::InvalidConfig { .. } => ModelFailure::Setup,
+        ModelError::ServiceUnavailable { message } => {
+            if message.to_ascii_lowercase().contains("timeout") {
+                ModelFailure::RequestTimeout
+            } else {
+                ModelFailure::Unreachable
+            }
+        }
+        ModelError::Unknown { message }
+            if message.contains("404") && message.contains("not found") =>
+        {
+            ModelFailure::NotFound
+        }
+        _ => ModelFailure::Other,
+    }
+}
+
+pub trait TranscriptSink: Send + Sync {
+    fn record(&self, event: &str, data: Value);
 }
 
 pub struct SweLoop {
@@ -113,6 +156,10 @@ pub struct SweLoop {
     observer: Option<Arc<dyn EditObserver>>,
     limits: LoopLimits,
     model_name: String,
+    transcript: Option<Arc<dyn TranscriptSink>>,
+    model_retries: u32,
+    connection_retries: Option<u32>,
+    interrupt: Option<Interrupt>,
 }
 
 struct TurnEntry {
@@ -125,19 +172,28 @@ enum TurnEnd {
     Continue,
     Finished(FinishClaim),
     Escalated(String),
-    Inactive,
+    TimedOut,
 }
 
+pub type Interrupt = watch::Receiver<Option<String>>;
+
 struct Clock {
+    interrupt: Option<Interrupt>,
     window: Option<Duration>,
+    wall: Option<Duration>,
+    started: Instant,
     last_progress: Instant,
 }
 
 impl Clock {
-    fn new(window: Option<Duration>) -> Self {
+    fn new(window: Option<Duration>, wall: Option<Duration>, interrupt: Option<Interrupt>) -> Self {
+        let now = Instant::now();
         Self {
+            interrupt,
             window,
-            last_progress: Instant::now(),
+            wall,
+            started: now,
+            last_progress: now,
         }
     }
 
@@ -146,25 +202,59 @@ impl Clock {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.window.map(|window| self.last_progress + window)
+        let idle = self.window.map(|window| self.last_progress + window);
+        let wall = self.wall.map(|limit| self.started + limit);
+        [idle, wall].into_iter().flatten().min()
+    }
+
+    fn signal(&self) -> Option<String> {
+        self.interrupt
+            .as_ref()
+            .and_then(|interrupt| interrupt.borrow().clone())
     }
 
     fn expired(&self) -> bool {
-        self.deadline()
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        self.signal().is_some()
+            || self
+                .deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     async fn bound<T>(&self, work: impl Future<Output = T>) -> Option<T> {
-        match self.deadline() {
-            Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
-            None => Some(work.await),
+        let timed = async {
+            match self.deadline() {
+                Some(deadline) => tokio::time::timeout_at(deadline, work).await.ok(),
+                None => Some(work.await),
+            }
+        };
+        let Some(mut interrupt) = self.interrupt.clone() else {
+            return timed.await;
+        };
+        let interrupted = async move {
+            if interrupt.wait_for(Option::is_some).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = interrupted => None,
+            done = timed => done,
         }
     }
 
-    fn inactive(&self) -> LoopOutcome {
-        LoopOutcome::Inactive {
-            elapsed: self.last_progress.elapsed(),
-            window: self.window.unwrap_or_default(),
+    fn timed_out(&self) -> LoopOutcome {
+        if let Some(signal) = self.signal() {
+            return LoopOutcome::Interrupted { signal };
+        }
+        match self.wall {
+            Some(limit) if self.started.elapsed() >= limit => LoopOutcome::WallClockExceeded {
+                elapsed: self.started.elapsed(),
+                limit,
+            },
+            _ => LoopOutcome::Inactive {
+                elapsed: self.last_progress.elapsed(),
+                window: self.window.unwrap_or_default(),
+            },
         }
     }
 }
@@ -227,6 +317,10 @@ impl SweLoop {
             observer: None,
             limits,
             model_name: DEFAULT_MODEL.to_string(),
+            transcript: None,
+            model_retries: 0,
+            connection_retries: None,
+            interrupt: None,
         }
     }
 
@@ -240,11 +334,37 @@ impl SweLoop {
         self
     }
 
+    pub fn with_transcript(mut self, sink: Arc<dyn TranscriptSink>) -> Self {
+        self.transcript = Some(sink);
+        self
+    }
+
+    pub fn with_model_retries(mut self, retries: u32) -> Self {
+        self.model_retries = retries;
+        self
+    }
+
+    pub fn with_connection_retries(mut self, retries: u32) -> Self {
+        self.connection_retries = Some(retries);
+        self
+    }
+
+    pub fn with_interrupt(mut self, interrupt: Interrupt) -> Self {
+        self.interrupt = Some(interrupt);
+        self
+    }
+
+    fn note(&self, event: &str, data: impl FnOnce() -> Value) {
+        if let Some(sink) = &self.transcript {
+            sink.record(event, data());
+        }
+    }
+
     pub fn registry(&self) -> &ToolRegistry {
         &self.registry
     }
 
-    pub async fn run(&mut self, user_prompt: &str) -> Result<SweRun, SweError> {
+    pub async fn run(&mut self, user_prompt: &str) -> SweRun {
         let mut conversation = Vec::new();
         if !self.system_prompt.is_empty() {
             conversation.push(ChatMessage::system(&self.system_prompt));
@@ -252,13 +372,18 @@ impl SweLoop {
         conversation.push(ChatMessage::user(user_prompt));
 
         let tool_defs = self.registry.get_definitions();
-        let mut clock = Clock::new(self.limits.max_inactivity);
+        let mut clock = Clock::new(
+            self.limits.max_inactivity,
+            self.limits.max_wall_clock,
+            self.interrupt.clone(),
+        );
+        let mut truncated_in_a_row = 0;
+        let mut retries = 0;
+        let mut connection_retries = 0;
+        let mut view: Vec<ChatMessage> = Vec::new();
+        let mut synced = 0;
         let mut ledger: Vec<ToolCallRecord> = Vec::new();
-        let mut usage = Usage {
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            total_tokens: 0,
-        };
+        let mut usage: Option<Usage> = None;
         let mut iterations = 0;
         let mut nudged = false;
         let mut last_failure: Option<(ErrorCode, String)> = None;
@@ -268,32 +393,123 @@ impl SweLoop {
                 break LoopOutcome::MaxIterations;
             }
             if clock.expired() {
-                break clock.inactive();
+                break clock.timed_out();
             }
-            let sent = fit_context(&conversation, self.limits.max_context_chars);
-            let request = ChatRequest::new(&self.model_name, sent).with_tools(tool_defs.clone());
+            view.extend_from_slice(&conversation[synced..]);
+            synced = conversation.len();
+            self.compact(&mut view, iterations);
+            let request =
+                ChatRequest::new(&self.model_name, view.clone()).with_tools(tool_defs.clone());
+            let asked = Instant::now();
             let response = match clock.bound(self.provider.chat(request)).await {
-                Some(result) => result.map_err(|error| SweError::Model(error.to_string()))?,
-                None => break clock.inactive(),
+                Some(Ok(response)) => response,
+                Some(Err(error)) => {
+                    let failure = classify_model_error(&error);
+                    let (attempts, allowed) = match failure {
+                        ModelFailure::Unreachable => (
+                            Some(&mut connection_retries),
+                            self.connection_retries.unwrap_or(self.model_retries),
+                        ),
+                        ModelFailure::Other => (Some(&mut retries), self.model_retries),
+                        _ => (None, 0),
+                    };
+                    let Some(attempts) = attempts.filter(|attempts| **attempts < allowed) else {
+                        break LoopOutcome::ModelFailed {
+                            failure,
+                            detail: error.to_string(),
+                        };
+                    };
+                    *attempts += 1;
+                    let of_this_kind: u32 = *attempts;
+                    let attempt = retries + connection_retries;
+                    let pause =
+                        Duration::from_secs((1 << of_this_kind.min(7)).min(MAX_RETRY_PAUSE_SECS));
+                    self.note("model_retry", || {
+                        json!({
+                            "iteration": iterations + 1,
+                            "attempt": attempt,
+                            "pause_secs": pause.as_secs(),
+                            "error": error.to_string(),
+                        })
+                    });
+                    if clock.bound(tokio::time::sleep(pause)).await.is_none() {
+                        break clock.timed_out();
+                    }
+                    continue;
+                }
+                None => break clock.timed_out(),
             };
+            retries = 0;
+            connection_retries = 0;
             iterations += 1;
-            if let Some(reported) = &response.usage {
-                usage.prompt_tokens += reported.prompt_tokens;
-                usage.completion_tokens += reported.completion_tokens;
-                usage.total_tokens += reported.total_tokens;
+            let reported = response.usage.clone();
+            if let Some(reported) = &reported {
+                let total = usage.get_or_insert(Usage {
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    total_tokens: 0,
+                });
+                total.prompt_tokens += reported.prompt_tokens;
+                total.completion_tokens += reported.completion_tokens;
+                total.total_tokens += reported.total_tokens;
             }
             let Some(choice) = response.choices.into_iter().next() else {
-                return Err(SweError::EmptyResponse);
+                break LoopOutcome::ModelFailed {
+                    failure: ModelFailure::Other,
+                    detail: "Empty response from model".to_string(),
+                };
             };
+            let cut_off = matches!(choice.finish_reason, Some(FinishReason::Length));
             let message = choice.message;
             let calls = message.tool_calls.clone().unwrap_or_default();
             let text = message.content.clone().unwrap_or_default();
+            self.note("model_response", || {
+                json!({
+                    "iteration": iterations,
+                    "content": text,
+                    "tool_calls": calls.iter().map(|call| json!({
+                        "id": call.id,
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    })).collect::<Vec<_>>(),
+                    "usage": reported,
+                    "duration_ms": asked.elapsed().as_millis() as u64,
+                })
+            });
             conversation.push(message);
 
             if calls.is_empty() {
                 if is_refusal(&text) {
                     break LoopOutcome::Blocked(text.trim()[7..].trim().to_string());
                 }
+                if iterations >= self.limits.max_iterations {
+                    break LoopOutcome::MaxIterations;
+                }
+                if cut_off || text.trim().is_empty() {
+                    truncated_in_a_row += 1;
+                    self.note("truncated_reply", || {
+                        json!({
+                            "iteration": iterations,
+                            "reason": if cut_off { "length" } else { "empty" },
+                            "consecutive": truncated_in_a_row,
+                        })
+                    });
+                    if truncated_in_a_row >= MAX_TRUNCATED_IN_A_ROW {
+                        break LoopOutcome::NoProgress {
+                            last_error: last_failure.as_ref().map(|(code, _)| *code),
+                            last_message: format!(
+                                "{truncated_in_a_row} replies in a row were cut off or empty"
+                            ),
+                        };
+                    }
+                    self.note(
+                        "nudge",
+                        || json!({"iteration": iterations, "text": TRUNCATED_NUDGE}),
+                    );
+                    conversation.push(ChatMessage::user(TRUNCATED_NUDGE));
+                    continue;
+                }
+                truncated_in_a_row = 0;
                 if nudged {
                     break LoopOutcome::NoProgress {
                         last_error: last_failure.as_ref().map(|(code, _)| *code),
@@ -304,13 +520,17 @@ impl SweLoop {
                     };
                 }
                 nudged = true;
-                conversation.push(ChatMessage::user(nudge_text(last_failure.as_ref())));
+                let nudge = nudge_text(last_failure.as_ref());
+                self.note("nudge", || json!({"iteration": iterations, "text": nudge}));
+                conversation.push(ChatMessage::user(nudge));
                 continue;
             }
             nudged = false;
+            truncated_in_a_row = 0;
 
             match self
                 .run_turn(
+                    iterations,
                     calls,
                     &mut clock,
                     &mut conversation,
@@ -322,17 +542,40 @@ impl SweLoop {
                 TurnEnd::Continue => {}
                 TurnEnd::Finished(claim) => break LoopOutcome::Completed(claim),
                 TurnEnd::Escalated(tool) => break LoopOutcome::Escalated { tool },
-                TurnEnd::Inactive => break clock.inactive(),
+                TurnEnd::TimedOut => break clock.timed_out(),
             }
         };
 
-        Ok(SweRun {
+        SweRun {
             outcome,
             ledger,
             iterations,
             conversation,
             usage,
-        })
+        }
+    }
+
+    fn compact(&self, view: &mut Vec<ChatMessage>, iteration: usize) {
+        let before = conversation_chars(view);
+        if before <= self.limits.max_context_chars {
+            return;
+        }
+        let target = self.limits.max_context_chars / 10 * COMPACTION_TARGET_TENTHS;
+        let compacted = fit_context(view, target);
+        let after = conversation_chars(&compacted);
+        if after < before {
+            let messages_before = view.len();
+            *view = compacted;
+            self.note("compaction", || {
+                json!({
+                    "iteration": iteration,
+                    "chars_before": before,
+                    "chars_after": after,
+                    "messages_before": messages_before,
+                    "messages_after": view.len(),
+                })
+            });
+        }
     }
 
     async fn execute_call(&self, call: &ToolCall) -> (ToolOutcome, Option<String>, bool) {
@@ -369,6 +612,7 @@ impl SweLoop {
 
     async fn run_turn(
         &self,
+        iteration: usize,
         calls: Vec<ToolCall>,
         clock: &mut Clock,
         conversation: &mut Vec<ChatMessage>,
@@ -381,12 +625,27 @@ impl SweLoop {
         let mut end = TurnEnd::Continue;
 
         for call in calls {
-            let Some((outcome, legacy_raw, escalated)) =
+            let started = Instant::now();
+            let Some((mut outcome, legacy_raw, escalated)) =
                 clock.bound(self.execute_call(&call)).await
             else {
-                end = TurnEnd::Inactive;
+                end = TurnEnd::TimedOut;
                 break;
             };
+            cut_error_text(&mut outcome);
+            self.note("tool_call", || {
+                json!({
+                    "iteration": iteration,
+                    "call_seq": ledger.len() + entries.len(),
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                    "ok": outcome.ok,
+                    "error_code": outcome.error_code,
+                    "outcome": outcome,
+                    "shown_to_model": render_for_model(&outcome),
+                    "duration_ms": started.elapsed().as_millis() as u64,
+                })
+            });
             let name = call.function.name.as_str();
             if !outcome.ok {
                 *last_failure = Some((
@@ -435,7 +694,7 @@ impl SweLoop {
                     }
                 }
                 Some(None) => {}
-                None => end = TurnEnd::Inactive,
+                None => end = TurnEnd::TimedOut,
             }
         }
 
@@ -463,6 +722,26 @@ impl SweLoop {
             });
         }
         end
+    }
+}
+
+const MAX_RETRY_PAUSE_SECS: u64 = 120;
+const MAX_TRUNCATED_IN_A_ROW: u32 = 5;
+const TRUNCATED_NUDGE: &str = "Your last reply was cut off or empty. Reply now with one tool call and keep any explanation very short.";
+const MAX_ERROR_MESSAGE_CHARS: usize = 500;
+const MAX_ERROR_HINT_CHARS: usize = 1_000;
+
+fn cut_to(text: &mut String, limit: usize) {
+    if let Some((byte, _)) = text.char_indices().nth(limit) {
+        text.truncate(byte);
+        text.push('…');
+    }
+}
+
+fn cut_error_text(outcome: &mut ToolOutcome) {
+    cut_to(&mut outcome.message, MAX_ERROR_MESSAGE_CHARS);
+    if let Some(hint) = &mut outcome.hint {
+        cut_to(hint, MAX_ERROR_HINT_CHARS);
     }
 }
 
@@ -495,6 +774,8 @@ mod tests {
     use crate::tool_contract::{BuildState, EditFeedback};
     use crate::tools::ToolError;
     use async_trait::async_trait;
+    use model::provider::ModelResult;
+    use model::types::{ChatResponse, ModelInfo};
     use std::sync::Mutex;
 
     fn slot() -> FinishSlot {
@@ -506,6 +787,7 @@ mod tests {
             max_iterations: 20,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
             max_inactivity: None,
+            max_wall_clock: None,
         }
     }
 
@@ -593,7 +875,7 @@ mod tests {
         let provider = MockProvider::new(vec![tool_call_response("finish", json!({}))]);
         let mut swe = SweLoop::new(provider, registry, "sys", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
         assert_eq!(run.ledger.len(), 1);
@@ -606,7 +888,7 @@ mod tests {
         let provider = MockProvider::new(vec![plain_response("CANNOT: no such crate")]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             run.outcome,
@@ -627,7 +909,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             run.outcome,
@@ -658,7 +940,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -673,7 +955,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let seqs: Vec<u64> = run.ledger.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, vec![0, 1]);
@@ -696,7 +978,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let seqs: Vec<u64> = run.ledger.iter().map(|record| record.seq).collect();
         assert_eq!(seqs, vec![0, 1]);
@@ -718,7 +1000,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let record = &run.ledger[0];
         let outcome = record.outcome.as_ref().unwrap();
@@ -748,7 +1030,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider.clone(), registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let sent = &provider.requests()[1].messages;
         let shown = sent.last().unwrap().content.as_deref().unwrap();
@@ -771,7 +1053,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let record = &run.ledger[0];
         assert_eq!(record.result, json!({"lines": ["x"]}).to_string());
@@ -790,7 +1072,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let outcome = run.ledger[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.error_code, Some(ErrorCode::UnknownTool));
@@ -810,7 +1092,7 @@ mod tests {
         ]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         let outcome = run.ledger[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.error_code, Some(ErrorCode::UnknownTool));
@@ -843,7 +1125,7 @@ mod tests {
         let mut swe =
             SweLoop::new(provider, registry, "", slot(), limits()).with_observer(observer.clone());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(
             *observer.calls.lock().unwrap(),
@@ -873,7 +1155,7 @@ mod tests {
         let mut swe =
             SweLoop::new(provider, registry, "", slot(), limits()).with_observer(observer.clone());
 
-        swe.run("do it").await.unwrap();
+        swe.run("do it").await;
 
         assert!(observer.calls.lock().unwrap().is_empty());
     }
@@ -895,10 +1177,11 @@ mod tests {
                 max_iterations: 5,
                 max_context_chars: DEFAULT_CONTEXT_CHARS,
                 max_inactivity: Some(window),
+                max_wall_clock: None,
             },
         );
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         match run.outcome {
             LoopOutcome::Inactive { elapsed, window: w } => {
@@ -915,6 +1198,7 @@ mod tests {
             max_iterations: 20,
             max_context_chars: DEFAULT_CONTEXT_CHARS,
             max_inactivity: Some(Duration::from_secs(window)),
+            max_wall_clock: None,
         }
     }
 
@@ -931,7 +1215,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert!(matches!(run.outcome, LoopOutcome::Inactive { .. }));
     }
@@ -952,7 +1236,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert!(matches!(run.outcome, LoopOutcome::Inactive { .. }));
     }
@@ -973,7 +1257,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -992,7 +1276,7 @@ mod tests {
             ],
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, windowed(100));
-        let without = swe.run("do it").await.unwrap();
+        let without = swe.run("do it").await;
         assert!(matches!(without.outcome, LoopOutcome::Inactive { .. }));
 
         let finish = slot();
@@ -1007,7 +1291,7 @@ mod tests {
         let observer = ScriptedObserver::new(vec![feedback("build: fail -> pass", true)]);
         let mut swe =
             SweLoop::new(provider, registry, "", finish, windowed(100)).with_observer(observer);
-        let with = swe.run("do it").await.unwrap();
+        let with = swe.run("do it").await;
         assert_eq!(with.outcome, LoopOutcome::Completed(claim()));
     }
 
@@ -1021,7 +1305,7 @@ mod tests {
         );
         let mut swe = SweLoop::new(provider, registry, "", finish, limits());
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
     }
@@ -1052,7 +1336,7 @@ mod tests {
             },
         );
 
-        let run = swe.run("THE TASK").await.unwrap();
+        let run = swe.run("THE TASK").await;
 
         let sent = &provider.requests()[1].messages;
         assert_eq!(sent[0].content.as_deref(), Some("SYSTEM RULES"));
@@ -1079,22 +1363,485 @@ mod tests {
                 max_iterations: 2,
                 max_context_chars: DEFAULT_CONTEXT_CHARS,
                 max_inactivity: None,
+                max_wall_clock: None,
             },
         );
 
-        let run = swe.run("do it").await.unwrap();
+        let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::MaxIterations);
         assert_eq!(run.iterations, 2);
     }
 
     #[tokio::test]
-    async fn a_model_failure_is_an_error() {
+    async fn a_model_failure_ends_the_run_and_keeps_the_ledger() {
         let registry = scripted_registry(vec![read_tool()]);
-        let provider = MockProvider::new(vec![]);
+        let provider = MockProvider::new(vec![tool_call_response("read_file", json!({}))]);
         let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
 
-        assert!(matches!(swe.run("x").await, Err(SweError::Model(_))));
+        let run = swe.run("x").await;
+
+        match &run.outcome {
+            LoopOutcome::ModelFailed { failure, detail } => {
+                assert_eq!(*failure, ModelFailure::Other);
+                assert!(detail.contains("No more responses"), "{detail}");
+            }
+            other => panic!("expected a model failure, got {other:?}"),
+        }
+        assert_eq!(run.ledger.len(), 1);
+        assert_eq!(run.iterations, 1);
+    }
+
+    #[test]
+    fn model_errors_are_classified_for_the_report() {
+        let classified = |error: ModelError| classify_model_error(&error);
+        let unavailable = |message: &str| ModelError::ServiceUnavailable {
+            message: message.to_string(),
+        };
+        let unknown = |message: &str| ModelError::Unknown {
+            message: message.to_string(),
+        };
+
+        assert_eq!(
+            classified(unavailable("Request timeout")),
+            ModelFailure::RequestTimeout
+        );
+        assert_eq!(
+            classified(unavailable("Connection refused")),
+            ModelFailure::Unreachable
+        );
+        assert_eq!(
+            classified(ModelError::ModelNotFound { model: "m".into() }),
+            ModelFailure::NotFound
+        );
+        assert_eq!(
+            classified(unknown(
+                "Ollama API error 404 Not Found: {\"error\":\"model 'x' not found\"}"
+            )),
+            ModelFailure::NotFound
+        );
+        assert_eq!(
+            classified(ModelError::InvalidConfig {
+                message: "bad".into()
+            }),
+            ModelFailure::Setup
+        );
+        assert_eq!(classified(unknown("boom")), ModelFailure::Other);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wall_clock_cap_ends_a_run_even_while_edits_keep_succeeding() {
+        let registry = scripted_registry(vec![edit_tool(vec![
+            ok_outcome(json!({})),
+            ok_outcome(json!({})),
+            ok_outcome(json!({})),
+        ])]);
+        let provider = DelayedProvider::new(
+            Duration::from_secs(60),
+            vec![
+                tool_call_response("edit_file", edit_args()),
+                tool_call_response("edit_file", edit_args()),
+                tool_call_response("edit_file", edit_args()),
+            ],
+        );
+        let cap = Duration::from_secs(150);
+        let mut swe = SweLoop::new(
+            provider,
+            registry,
+            "",
+            slot(),
+            LoopLimits {
+                max_wall_clock: Some(cap),
+                ..windowed(100)
+            },
+        );
+
+        let run = swe.run("do it").await;
+
+        match run.outcome {
+            LoopOutcome::WallClockExceeded { limit, elapsed } => {
+                assert_eq!(limit, cap);
+                assert!(elapsed >= cap);
+            }
+            other => panic!("expected the wall clock, got {other:?}"),
+        }
+        assert_eq!(run.ledger.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn requests_extend_each_other_until_a_rare_compaction() {
+        let registry = scripted_registry(vec![ScriptedTool::new(
+            "read_file",
+            EffectClass::None,
+            (0..20)
+                .map(|_| ok_outcome(json!({"content": "x".repeat(1_000)})))
+                .collect(),
+        )]);
+        let mut responses: Vec<_> = (0..20)
+            .map(|_| tool_call_response("read_file", json!({})))
+            .collect();
+        responses.push(plain_response("CANNOT: done looking"));
+        let provider = MockProvider::new(responses);
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(
+            provider.clone(),
+            registry,
+            "SYSTEM RULES",
+            slot(),
+            LoopLimits {
+                max_iterations: 40,
+                max_context_chars: 12_000,
+                ..limits()
+            },
+        )
+        .with_transcript(Arc::new(sink.clone()));
+
+        swe.run("THE TASK").await;
+
+        let requests: Vec<Vec<String>> = provider
+            .requests()
+            .iter()
+            .map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| serde_json::to_string(message).unwrap())
+                    .collect()
+            })
+            .collect();
+        let rewritten = requests
+            .windows(2)
+            .filter(|pair| !pair[1].starts_with(&pair[0]))
+            .count();
+        let compactions = sink.named("compaction").len();
+        assert!(compactions >= 1);
+        assert!(compactions <= 3, "{compactions} compactions");
+        assert_eq!(rewritten, compactions);
+        for request in provider.requests() {
+            assert!(crate::agent::context_window::conversation_chars(&request.messages) <= 12_000);
+            assert_eq!(request.messages[1].content.as_deref(), Some("THE TASK"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_transcript_records_responses_calls_and_nudges_in_order() {
+        let registry = scripted_registry(vec![read_tool()]);
+        let provider = MockProvider::new(vec![
+            tool_call_response("read_file", json!({"path": "a"})),
+            plain_response("let me think"),
+            plain_response("CANNOT: no"),
+        ]);
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, registry, "", slot(), limits())
+            .with_transcript(Arc::new(sink.clone()));
+
+        swe.run("do it").await;
+
+        assert_eq!(
+            sink.names(),
+            [
+                "model_response",
+                "tool_call",
+                "model_response",
+                "nudge",
+                "model_response"
+            ]
+        );
+        let call = &sink.named("tool_call")[0];
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(call["arguments"]["path"], "a");
+        assert_eq!(call["iteration"], 1);
+        assert_eq!(call["call_seq"], 0);
+        assert_eq!(call["ok"], true);
+        assert!(call["shown_to_model"].as_str().unwrap().starts_with("ok"));
+    }
+
+    struct FlakyProvider {
+        failures: Mutex<Vec<ModelError>>,
+        inner: Arc<MockProvider>,
+    }
+
+    impl FlakyProvider {
+        fn new(failures: Vec<ModelError>, responses: Vec<ChatResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                failures: Mutex::new(failures),
+                inner: MockProvider::new(responses),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FlakyProvider {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            let failure = {
+                let mut failures = self.failures.lock().unwrap();
+                (!failures.is_empty()).then(|| failures.remove(0))
+            };
+            match failure {
+                Some(error) => Err(error),
+                None => self.inner.chat(request).await,
+            }
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "flaky"
+        }
+    }
+
+    fn server_error() -> ModelError {
+        ModelError::Unknown {
+            message: "Ollama API error 503: busy".to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_model_failures_are_retried_without_costing_a_turn() {
+        let provider = FlakyProvider::new(
+            vec![
+                server_error(),
+                ModelError::ServiceUnavailable {
+                    message: "Connection reset".to_string(),
+                },
+                server_error(),
+            ],
+            vec![plain_response("CANNOT: x")],
+        );
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_transcript(Arc::new(sink.clone()));
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Blocked("x".to_string()));
+        assert_eq!(run.iterations, 1);
+        let retries = sink.named("model_retry");
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[2]["attempt"], 3);
+        assert!(retries[0]["error"].as_str().unwrap().contains("503"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_are_bounded() {
+        let provider = FlakyProvider::new(
+            (0..5).map(|_| server_error()).collect(),
+            vec![plain_response("CANNOT: x")],
+        );
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_transcript(Arc::new(sink.clone()));
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(run.outcome, LoopOutcome::ModelFailed { .. }));
+        assert_eq!(sink.named("model_retry").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn timeouts_missing_models_and_bad_settings_are_not_retried() {
+        for error in [
+            ModelError::ServiceUnavailable {
+                message: "Request timeout".to_string(),
+            },
+            ModelError::ModelNotFound { model: "m".into() },
+            ModelError::InvalidConfig {
+                message: "bad".into(),
+            },
+        ] {
+            let provider = FlakyProvider::new(vec![error], vec![plain_response("CANNOT: x")]);
+            let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+                .with_model_retries(3);
+
+            let run = swe.run("do it").await;
+
+            assert!(matches!(run.outcome, LoopOutcome::ModelFailed { .. }));
+        }
+    }
+
+    fn refused() -> ModelError {
+        ModelError::ServiceUnavailable {
+            message: "Connection refused".to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_outage_of_several_minutes_is_waited_out() {
+        let provider = FlakyProvider::new(
+            (0..9).map(|_| refused()).collect(),
+            vec![plain_response("CANNOT: x")],
+        );
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_connection_retries(10);
+        let started = tokio::time::Instant::now();
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Blocked("x".to_string()));
+        assert!(started.elapsed() >= Duration::from_secs(300));
+        assert!(started.elapsed() <= Duration::from_secs(900));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_retries_are_bounded_and_separate_from_other_retries() {
+        let provider = FlakyProvider::new(
+            (0..20).map(|_| refused()).collect(),
+            vec![plain_response("CANNOT: x")],
+        );
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_connection_retries(10)
+            .with_transcript(Arc::new(sink.clone()));
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(
+            run.outcome,
+            LoopOutcome::ModelFailed {
+                failure: ModelFailure::Unreachable,
+                ..
+            }
+        ));
+        assert_eq!(sink.named("model_retry").len(), 10);
+    }
+
+    fn cut_off(content: &str) -> ChatResponse {
+        let mut response = plain_response(content);
+        response.choices[0].finish_reason = Some(FinishReason::Length);
+        response
+    }
+
+    #[tokio::test]
+    async fn cut_off_and_empty_replies_get_their_own_nudge_and_do_not_end_the_run() {
+        let finish = slot();
+        let registry = scripted_registry(vec![finish_tool(&finish)]);
+        let provider = MockProvider::new(vec![
+            cut_off("I will now explain at length that"),
+            plain_response(""),
+            cut_off(""),
+            plain_response("thinking about it"),
+            tool_call_response("finish", json!({})),
+        ]);
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, registry, "", finish, limits())
+            .with_transcript(Arc::new(sink.clone()));
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
+        let truncated = sink.named("truncated_reply");
+        assert_eq!(truncated.len(), 3);
+        assert_eq!(truncated[0]["reason"], "length");
+        assert_eq!(truncated[1]["reason"], "empty");
+        assert_eq!(truncated[2]["consecutive"], 3);
+        let nudges = sink.named("nudge");
+        assert!(nudges[0]["text"].as_str().unwrap().contains("cut off"));
+        assert_eq!(nudges.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn five_cut_off_replies_in_a_row_end_the_run_saying_so() {
+        let provider = MockProvider::new((0..6).map(|_| plain_response("")).collect());
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits());
+
+        let run = swe.run("do it").await;
+
+        match run.outcome {
+            LoopOutcome::NoProgress { last_message, .. } => {
+                assert!(last_message.contains("cut off or empty"), "{last_message}")
+            }
+            other => panic!("expected no progress, got {other:?}"),
+        }
+        assert_eq!(run.iterations, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupt_ends_the_run_during_a_model_call_and_keeps_the_ledger() {
+        let registry = scripted_registry(vec![read_tool()]);
+        let provider = DelayedProvider::new(
+            Duration::from_secs(600),
+            vec![tool_call_response("read_file", json!({}))],
+        );
+        let (send, receive) = tokio::sync::watch::channel(None);
+        let mut swe =
+            SweLoop::new(provider, registry, "", slot(), limits()).with_interrupt(receive);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(900)).await;
+            send.send(Some("SIGTERM".to_string())).unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(
+            run.outcome,
+            LoopOutcome::Interrupted {
+                signal: "SIGTERM".to_string()
+            }
+        );
+        assert_eq!(run.ledger.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn long_error_text_is_cut_before_it_reaches_the_model_or_ledger() {
+        let registry = scripted_registry(vec![ScriptedTool::new(
+            "read_file",
+            EffectClass::None,
+            vec![err_outcome(ErrorCode::NotFound, &"p".repeat(60_000))],
+        )]);
+        let provider = MockProvider::new(vec![
+            tool_call_response("read_file", json!({})),
+            tool_call_response(&"u".repeat(60_000), json!({})),
+            plain_response("CANNOT: x"),
+        ]);
+        let mut swe = SweLoop::new(provider, registry, "", slot(), limits());
+
+        let run = swe.run("do it").await;
+
+        for record in &run.ledger {
+            let message = &record.outcome.as_ref().unwrap().message;
+            assert!(message.chars().count() <= 600, "{}", message.len());
+        }
+        for message in &run.conversation {
+            if message.role == model::types::MessageRole::Tool {
+                assert!(message.content.as_ref().unwrap().len() < 2_000);
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CollectingSink(Arc<Mutex<Vec<(String, Value)>>>);
+
+    impl TranscriptSink for CollectingSink {
+        fn record(&self, event: &str, data: Value) {
+            self.0.lock().unwrap().push((event.to_string(), data));
+        }
+    }
+
+    impl CollectingSink {
+        fn names(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().map(|e| e.0.clone()).collect()
+        }
+
+        fn named(&self, name: &str) -> Vec<Value> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.0 == name)
+                .map(|e| e.1.clone())
+                .collect()
+        }
     }
 
     #[test]

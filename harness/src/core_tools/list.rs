@@ -11,6 +11,8 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 const MAX_ENTRIES: u32 = 200;
+const MAX_LISTING_CHARS: usize = 4_700;
+const ENTRY_OVERHEAD_CHARS: usize = "kind=file name=\n".len();
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -92,8 +94,17 @@ impl TypedTool for ListDirectoryTool {
         }
         entries.sort();
         let total = entries.len();
-        let truncated = total > limit as usize;
         entries.truncate(limit as usize);
+        let mut used = 0;
+        let fitting = entries
+            .iter()
+            .take_while(|(name, _)| {
+                used += name.chars().count() + ENTRY_OVERHEAD_CHARS;
+                used <= MAX_LISTING_CHARS
+            })
+            .count();
+        entries.truncate(fitting);
+        let truncated = total > entries.len();
         let entries: Vec<_> = entries
             .into_iter()
             .map(|(name, kind)| json!({"name": name, "kind": kind}))
@@ -208,6 +219,41 @@ mod tests {
             assert_eq!(names(&result).len(), 200);
             assert_eq!(result["data"]["total"], 300);
             assert_eq!(result["data"]["truncated"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_of_long_names_stays_under_the_character_cap() {
+        let dir = TempDir::new().unwrap();
+        for index in 0..150 {
+            put(&dir, &format!("{index:03}_{}", "n".repeat(120)), "");
+        }
+
+        let result = run(&tool(&dir, None), json!({})).await;
+
+        let shown = names(&result);
+        let chars: usize = shown.iter().map(|(name, _)| name.chars().count()).sum();
+        assert!(chars <= 5_000 - shown.len() * 16, "{chars}");
+        assert!(!shown.is_empty());
+        assert_eq!(result["data"]["total"], 150);
+        assert_eq!(result["data"]["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn the_text_the_model_reads_stays_under_the_character_cap() {
+        for width in [1, 19, 120] {
+            let dir = TempDir::new().unwrap();
+            for index in 0..220 {
+                put(&dir, &format!("{index:03}{}", "n".repeat(width)), "");
+            }
+
+            let result = run(&tool(&dir, None), json!({})).await;
+
+            let outcome: crate::tool_contract::ToolOutcome =
+                serde_json::from_value(result).unwrap();
+            let shown = crate::agent::render::render_for_model(&outcome);
+            assert!(shown.chars().count() <= 5_000, "{width}: {}", shown.len());
+            assert!(shown.contains("truncated: true"));
         }
     }
 

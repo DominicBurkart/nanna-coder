@@ -120,6 +120,10 @@ pub struct Role {
     pub description: String,
     pub prompt: String,
     #[serde(default)]
+    pub verify_prompt: Option<String>,
+    #[serde(default)]
+    pub unverified_prompt: Option<String>,
+    #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
     pub verbs: Vec<String>,

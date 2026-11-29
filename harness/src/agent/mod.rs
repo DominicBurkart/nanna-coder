@@ -13,6 +13,7 @@
 //! 9. Decision → **Plan Entity Modification** (loop)
 
 pub mod agents_md;
+pub mod cli;
 pub mod context_window;
 pub mod eval;
 pub mod eval_case;
@@ -26,6 +27,8 @@ pub mod report;
 pub mod swe_loop;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod transcript;
+pub mod worktree_diff;
 
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};
 

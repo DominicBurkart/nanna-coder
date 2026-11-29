@@ -160,7 +160,7 @@ mod tests {
         let rig = rig();
         let lease = lease(&rig);
         let kill = format!("kill {}", lease.uid());
-        lease.run(&request(&["/bin/true"])).unwrap();
+        lease.run(&request(&["true"])).unwrap();
         assert_eq!(
             fake_log(rig.helper_dir.path())
                 .iter()
@@ -168,7 +168,7 @@ mod tests {
                 .count(),
             1
         );
-        lease.run(&request(&["/bin/true"])).unwrap();
+        lease.run(&request(&["true"])).unwrap();
         assert_eq!(
             fake_log(rig.helper_dir.path())
                 .iter()
@@ -229,7 +229,7 @@ mod tests {
     fn a_timeout_through_the_lease_reports_timed_out() {
         let rig = rig();
         let lease = lease(&rig);
-        let mut req = request(&["/bin/sleep", "30"]);
+        let mut req = request(&["sleep", "30"]);
         req.timeout = Some(std::time::Duration::from_millis(300));
         let outcome = lease.run(&req).unwrap();
         assert!(outcome.timed_out);

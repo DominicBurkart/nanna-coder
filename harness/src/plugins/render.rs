@@ -34,12 +34,6 @@ pub enum PluginError {
     ListInText(String),
     #[error("malformed template: {0}")]
     MalformedTemplate(String),
-    #[error("role `{role}` lists verb `{verb}` which stack `{stack}` does not define")]
-    UnknownVerb {
-        role: String,
-        stack: String,
-        verb: String,
-    },
     #[error("verb `{verb}` has effect {verb_effect}, above the agent ceiling {ceiling}")]
     VerbExceedsCeiling {
         verb: String,
@@ -204,14 +198,19 @@ pub fn render_list(items: &[String], stack: &Stack) -> Result<Vec<String>, Plugi
 
 fn builtin_effect(tool: &str) -> Option<EffectClass> {
     match tool {
-        "read_file" | "list_directory" | "grep" | "search" | "finish" => Some(EffectClass::None),
+        "read_file" | "list_directory" | "grep" | "search" | "ast_grep" | "finish" => {
+            Some(EffectClass::None)
+        }
         "write_file" | "replace" | "edit_file" => Some(EffectClass::Workspace),
         _ => None,
     }
 }
 
 fn reads_files(tool: &str) -> bool {
-    matches!(tool, "read_file" | "list_directory" | "grep" | "search")
+    matches!(
+        tool,
+        "read_file" | "list_directory" | "grep" | "search" | "ast_grep"
+    )
 }
 
 fn writes_files(tool: &str) -> bool {
@@ -257,6 +256,9 @@ pub fn render_composition(
         if tools.iter().any(|t| &t.name == name) {
             continue;
         }
+        if name == "ast_grep" && stack.language != "rust" {
+            continue;
+        }
         let effect = builtin_effect(name).unwrap_or(ceiling);
         within(name, effect, ceiling)?;
         tools.push(RenderedTool {
@@ -268,14 +270,9 @@ pub fn render_composition(
     }
     let prefix = stack.tool_prefix.as_deref().unwrap_or("");
     for verb in &role.verbs {
-        let spec = stack
-            .verbs
-            .get(verb)
-            .ok_or_else(|| PluginError::UnknownVerb {
-                role: role.name.clone(),
-                stack: stack.language.clone(),
-                verb: verb.clone(),
-            })?;
+        let Some(spec) = stack.verbs.get(verb) else {
+            continue;
+        };
         within(verb, spec.effect, ceiling)?;
         let name = format!("{prefix}{verb}");
         if tools.iter().any(|t| t.name == name) {
@@ -300,7 +297,7 @@ pub fn render_composition(
     Ok(RenderedAgent {
         name: comp.name.clone(),
         description,
-        system_prompt: render_text(&role.prompt, stack)?,
+        system_prompt: render_prompt(role, stack, &tools)?,
         dev_loop,
         model: DEFAULT_AGENT_MODEL.to_string(),
         repos: Vec::new(),
@@ -317,6 +314,32 @@ pub fn render_composition(
         source: PluginSource::Curated,
         plugin_version: env!("CARGO_PKG_VERSION").to_string(),
     })
+}
+
+fn render_prompt(
+    role: &Role,
+    stack: &Stack,
+    tools: &[RenderedTool],
+) -> Result<String, PluginError> {
+    let mut prompt = render_text(&role.prompt, stack)?;
+    let verbs: Vec<&str> = tools
+        .iter()
+        .filter(|tool| tool.verb.is_some())
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let template = if verbs.is_empty() {
+        role.unverified_prompt.as_ref()
+    } else {
+        role.verify_prompt.as_ref()
+    };
+    if let Some(template) = template {
+        let parts = template
+            .split("{{verbs}}")
+            .map(|part| render_text(part, stack))
+            .collect::<Result<Vec<_>, _>>()?;
+        prompt = format!("{}\n{}", prompt.trim_end(), parts.join(&verbs.join(", ")));
+    }
+    Ok(prompt)
 }
 
 fn globs(values: &[String]) -> String {
@@ -634,11 +657,46 @@ stack = "rust-cargo"
     }
 
     #[test]
-    fn a_role_verb_missing_from_the_stack_is_an_error() {
+    fn a_role_verb_the_stack_lacks_is_left_out() {
         let mut r = role();
         r.verbs.push("deploy".into());
-        let err = render_composition(&r, &stack(), &comp()).unwrap_err();
-        assert!(matches!(&err, PluginError::UnknownVerb { verb, .. } if verb == "deploy"));
+        let agent = render_composition(&r, &stack(), &comp()).unwrap();
+        assert!(agent.tools.iter().any(|t| t.name == "cargo_check"));
+        assert!(!agent.tools.iter().any(|t| t.name.ends_with("deploy")));
+    }
+
+    #[test]
+    fn the_verification_prompt_names_the_verb_tools_the_stack_provides() {
+        let mut r = role();
+        r.verify_prompt = Some("Verify with {{verbs}} using {{stack.build_system}}.".into());
+        let agent = render_composition(&r, &stack(), &comp()).unwrap();
+        assert!(agent
+            .system_prompt
+            .ends_with("Verify with cargo_check, cargo_test using cargo."));
+    }
+
+    #[test]
+    fn a_stack_without_verbs_renders_no_exec_tools_and_no_verification_prompt() {
+        let mut r = role();
+        r.prompt = "Change {{stack.language}} code.".into();
+        r.verify_prompt = Some("Verify with {{verbs}}.".into());
+        let mut s = stack();
+        s.verbs.clear();
+        let agent = render_composition(&r, &s, &comp()).unwrap();
+        assert!(agent.tools.iter().all(|t| t.verb.is_none()));
+        assert!(!agent.system_prompt.contains("Verify with"));
+    }
+
+    #[test]
+    fn ast_grep_is_offered_only_to_a_rust_stack() {
+        let mut r = role();
+        r.tools.push("ast_grep".into());
+        let rust = render_composition(&r, &stack(), &comp()).unwrap();
+        assert!(rust.tools.iter().any(|t| t.name == "ast_grep"));
+        let mut s = stack();
+        s.language = "python".into();
+        let python = render_composition(&r, &s, &comp()).unwrap();
+        assert!(!python.tools.iter().any(|t| t.name == "ast_grep"));
     }
 
     #[test]

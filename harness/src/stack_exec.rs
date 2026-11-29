@@ -1174,7 +1174,7 @@ mod tests {
     fn a_verb_tool_advertises_its_own_parameters_to_the_model() {
         let rig = rig();
         let v = verb(
-            &["/bin/echo", "{{msg}}"],
+            &["echo", "{{msg}}"],
             vec![("msg", param(ParamKind::String, true))],
         );
         let tool = echo_tool(&rig, v);
@@ -1193,7 +1193,7 @@ mod tests {
     async fn a_verb_tool_runs_the_rendered_argv_and_reports_the_result() {
         let rig = rig();
         let v = verb(
-            &["/bin/echo", "{{msg}}"],
+            &["echo", "{{msg}}"],
             vec![("msg", param(ParamKind::String, true))],
         );
         let tool = echo_tool(&rig, v);
@@ -1214,7 +1214,7 @@ mod tests {
     async fn a_verb_tool_rejects_bad_arguments_without_running_anything() {
         let rig = rig();
         let v = verb(
-            &["/bin/echo", "{{msg}}"],
+            &["echo", "{{msg}}"],
             vec![("msg", param(ParamKind::String, true))],
         );
         let tool = echo_tool(&rig, v);
@@ -1248,7 +1248,7 @@ mod tests {
     #[tokio::test]
     async fn a_verb_tool_that_times_out_is_a_timeout_failure_with_data() {
         let rig = rig();
-        let mut v = verb(&["/bin/sleep", "30"], vec![]);
+        let mut v = verb(&["sleep", "30"], vec![]);
         v.timeout_secs = 1;
         let tool = echo_tool(&rig, v);
         let wire = tool.execute(serde_json::json!({})).await.unwrap();

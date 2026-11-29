@@ -164,6 +164,21 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_never_ran_neither_blocks_nor_flags() {
+        let ledger = vec![call(true)];
+        let globs = Vec::new();
+        let mut input = base(&ledger, &globs);
+        input.diff = one_edit();
+        input.claim = claim("edited", &["src/a.rs"]);
+        input.baseline = BuildState::NotRun;
+        input.final_state = BuildState::NotRun;
+
+        let audit = audit_effects(&input);
+
+        assert_eq!(audit.verdict, Verdict::Pass, "{:?}", codes(&audit));
+    }
+
+    #[test]
     fn a_clean_two_file_one_line_edit_passes() {
         let globs = vec!["src/**".to_string()];
         let ledger = vec![call(true), call(true), call(true)];
