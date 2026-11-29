@@ -144,13 +144,14 @@ fn a_global_catalog_used_as_repo_root_has_no_overrides() {
     assert!(matches!(err, IdentityError::Io { .. }), "{err}");
 }
 
-const HUB_TOOLS: [&str; 6] = [
+const HUB_TOOLS: [&str; 7] = [
     "msg_send",
     "msg_recv",
     "session_set_note",
     "sessions_list",
     "session_describe",
     "sessions_tree",
+    "sessions_query",
 ];
 
 fn read_cards(dir: &std::path::Path) -> Vec<(String, toml::Table)> {
@@ -236,6 +237,38 @@ fn every_repo_card_narrows_its_shipped_twin_in_reach_and_hub_tools() {
                 allowed.contains(&tool),
                 "{name}: {tool} is not in the base card"
             );
+        }
+    }
+}
+
+#[test]
+fn sessions_query_is_never_reachable_by_a_pattern_in_any_shipped_card() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for dir in [".nanna/catalog", ".nanna/agents"] {
+        let cards = read_cards(&root.join(dir));
+        assert!(cards.len() >= 4, "{dir}: only {} cards read", cards.len());
+        for (name, card) in cards {
+            for tool in tools_of(&card) {
+                let patterned = tool.contains('*') || tool.contains('?') || tool.contains('[');
+                assert!(!patterned, "{name} in {dir}: pattern {tool}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_repo_card_lists_exactly_the_hub_tools_its_shipped_twin_lists() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let base = read_cards(&root.join(".nanna/catalog"));
+    let local = read_cards(&root.join(".nanna/agents"));
+    assert!(local.len() >= 4);
+    for (name, card) in local {
+        let twin = base.iter().find(|(other, _)| *other == name);
+        let (_, twin) = twin.expect("every repo card has a shipped twin");
+        for hub_tool in HUB_TOOLS {
+            let here = tools_of(&card).iter().any(|tool| tool == hub_tool);
+            let there = tools_of(twin).iter().any(|tool| tool == hub_tool);
+            assert_eq!(here, there, "{name}: {hub_tool}");
         }
     }
 }

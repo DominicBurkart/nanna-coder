@@ -4954,7 +4954,7 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn test_every_shipped_card_but_the_auditor_is_offered_the_six_hub_tools_on_a_live_audited_hub(
+    async fn test_every_shipped_card_but_the_auditor_is_offered_the_seven_hub_tools_on_a_live_audited_hub(
     ) {
         let _path = crate::test_support::hold_path_async().await;
         let repo = repo_with_origin("git@github.com:example/repo.git");
@@ -4966,7 +4966,6 @@ mod identity_tests {
         let table = runtime.router_weak().upgrade().unwrap().table();
         let mut sorted_all: Vec<String> = crate::hub::tools::HUB_TOOLS
             .iter()
-            .filter(|n| **n != "sessions_query")
             .map(|n| n.to_string())
             .collect();
         sorted_all.sort();
