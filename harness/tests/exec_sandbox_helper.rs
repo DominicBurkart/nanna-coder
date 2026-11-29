@@ -4,10 +4,12 @@ fn helper() -> Command {
     Command::new(env!("CARGO_BIN_EXE_nanna-sandbox"))
 }
 
+#[cfg(target_os = "linux")]
 fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn selftest_passes_as_root_and_refuses_otherwise() {
     let out = helper().arg("selftest").output().unwrap();
@@ -33,6 +35,7 @@ fn a_task_uid_outside_the_range_never_executes_the_program() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_root_helper_refuses_to_run_the_program() {
     if is_root() {
@@ -46,6 +49,22 @@ fn a_non_root_helper_refuses_to_run_the_program() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("ran"));
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn off_linux_the_helper_refuses_and_runs_nothing() {
+    let selftest = helper().arg("selftest").output().unwrap();
+    assert!(!selftest.status.success());
+    assert!(String::from_utf8_lossy(&selftest.stderr).contains("needs Linux"));
+    let program = env!("CARGO_BIN_EXE_nanna-sandbox");
+    let out = helper()
+        .args(["run", "--uid", "20001", "--", program, "selftest"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(126));
+    assert!(harness::exec_sandbox::probe(std::path::Path::new(program)).is_err());
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn the_probe_function_matches_the_selftest() {
     let result =

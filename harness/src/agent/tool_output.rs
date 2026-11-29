@@ -182,7 +182,7 @@ fn is_hidden_entry(entry: &Value) -> bool {
 
 fn listed_path(listed: &str, entry: &Value) -> Option<String> {
     let mut path = match entry["path"].as_str() {
-        Some(path) => path.to_string(),
+        Some(path) => path.replace(std::path::MAIN_SEPARATOR, "/"),
         None => {
             let name = entry["name"].as_str()?;
             let base = listed.trim_start_matches("./").trim_end_matches('/');

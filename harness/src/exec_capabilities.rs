@@ -82,7 +82,7 @@ impl Environment {
         let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
         let cargo_home_read_only = cargo_home.as_deref().is_some_and(mount_is_read_only);
         let offline = std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true");
-        let is_root = unsafe { libc::geteuid() } == 0;
+        let is_root = effective_uid_is_root();
         let helper = locate_helper(&path_dirs);
         let hidden = match std::env::var("NANNA_SANDBOX_HIDE") {
             Ok(list) => list
@@ -128,11 +128,28 @@ fn locate_helper(path_dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
+#[cfg(unix)]
+fn effective_uid_is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn effective_uid_is_root() -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+#[cfg(unix)]
 pub fn mount_is_read_only(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -143,6 +160,11 @@ pub fn mount_is_read_only(path: &Path) -> bool {
         return false;
     }
     stat.f_flag & libc::ST_RDONLY != 0
+}
+
+#[cfg(not(unix))]
+pub fn mount_is_read_only(_path: &Path) -> bool {
+    false
 }
 
 pub fn refusal(spec: &CapabilitySpec, workspace_root: &Path, env: &Environment) -> Option<String> {
@@ -270,12 +292,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn fixture() -> Fixture {
-        use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
         for program in ["cargo", "rustc", "cc"] {
             let path = bin.path().join(program);
             std::fs::write(&path, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
         }
         let home = tempfile::tempdir().unwrap();
         std::fs::write(home.path().join("config.toml"), "[net]\noffline = true\n").unwrap();
@@ -385,6 +408,18 @@ pub(crate) mod tests {
             }
         }
         assert!(!is_exec_tool("read_file"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_detect_never_reports_isolation() {
+        let env = Environment::detect();
+        assert!(env.isolation.is_err());
+        let f = fixture();
+        let identity = identity_with("\"cargo_check\"");
+        let plan = plan(&identity, f.repo.path(), &env);
+        assert!(plan.granted.is_empty());
+        assert_eq!(plan.unavailable.len(), 1);
     }
 
     #[test]

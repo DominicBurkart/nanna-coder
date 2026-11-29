@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const DEFAULT_SOCKET: &str = "/run/nanna/mcp.sock";
@@ -47,6 +50,7 @@ pub fn parse_preamble(line: &str) -> Option<String> {
     object.get(CLIENT_KEY)?.as_str().map(client_tag)
 }
 
+#[cfg(unix)]
 pub async fn attach<I, O>(
     socket: &Path,
     client: &str,
@@ -113,44 +117,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::listen::{accept_loop, bind_private};
-    use crate::mcp::NannaMcpServer;
-    use crate::task::TaskManager;
-    use async_trait::async_trait;
-    use model::provider::{ModelProvider, ModelResult};
-    use model::types::{ChatRequest, ChatResponse, ModelInfo};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct NoopProvider;
-
-    #[async_trait]
-    impl ModelProvider for NoopProvider {
-        async fn chat(&self, _: ChatRequest) -> ModelResult<ChatResponse> {
-            unimplemented!()
-        }
-        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
-            Ok(vec![])
-        }
-        async fn health_check(&self) -> ModelResult<()> {
-            Ok(())
-        }
-        fn provider_name(&self) -> &'static str {
-            "noop"
-        }
-    }
-
-    async fn daemon(dir: &Path) -> (PathBuf, tokio::task::JoinHandle<()>) {
-        let path = dir.join("mcp.sock");
-        let server = Arc::new(NannaMcpServer::new(
-            Arc::new(TaskManager::new(0)),
-            Arc::new(NoopProvider),
-            crate::auditor::test_support::fixture_gate(),
-            10,
-        ));
-        let listener = bind_private(&path).await.unwrap();
-        (path, tokio::spawn(accept_loop(server, listener)))
-    }
 
     const PING: &str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
 
@@ -171,47 +137,91 @@ mod tests {
         assert_eq!(parse_preamble("{\"nanna_client\":5}"), None);
     }
 
-    #[tokio::test]
-    async fn stdin_closing_drains_the_reply_and_exits_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, _daemon) = daemon(dir.path()).await;
-        let (mut feed, input) = tokio::io::duplex(4096);
-        let (output, mut collected) = tokio::io::duplex(4096);
-        feed.write_all(PING.as_bytes()).await.unwrap();
-        drop(feed);
-        attach(&path, "lumo", input, output).await.unwrap();
-        let mut text = String::new();
-        collected.read_to_string(&mut text).await.unwrap();
-        let reply: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
-        assert_eq!(reply["id"], 7);
-        assert_eq!(text.lines().count(), 1);
-        assert!(!text.contains(CLIENT_KEY));
-    }
+    #[cfg(unix)]
+    mod over_a_socket {
+        use super::super::*;
+        use super::PING;
+        use crate::mcp::listen::{accept_loop, bind_private};
+        use crate::mcp::NannaMcpServer;
+        use crate::task::TaskManager;
+        use async_trait::async_trait;
+        use model::provider::{ModelProvider, ModelResult};
+        use model::types::{ChatRequest, ChatResponse, ModelInfo};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[tokio::test]
-    async fn an_unreachable_daemon_is_reported_with_the_socket_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("absent.sock");
-        let (_feed, input) = tokio::io::duplex(64);
-        let (output, _collected) = tokio::io::duplex(64);
-        let error = attach(&path, "lumo", input, output).await.unwrap_err();
-        assert!(matches!(error, AttachError::Unreachable { .. }));
-        assert!(error.to_string().contains("absent.sock"));
-    }
+        struct NoopProvider;
 
-    #[tokio::test]
-    async fn the_daemon_closing_while_stdin_is_open_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mcp.sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let hangup = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            drop(stream);
-        });
-        let (_feed, input) = tokio::io::duplex(64);
-        let (output, _collected) = tokio::io::duplex(64);
-        let result = attach(&path, "lumo", input, output).await;
-        hangup.await.unwrap();
-        assert!(matches!(result, Err(AttachError::DaemonClosed)));
+        #[async_trait]
+        impl ModelProvider for NoopProvider {
+            async fn chat(&self, _: ChatRequest) -> ModelResult<ChatResponse> {
+                unimplemented!()
+            }
+            async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+                Ok(vec![])
+            }
+            async fn health_check(&self) -> ModelResult<()> {
+                Ok(())
+            }
+            fn provider_name(&self) -> &'static str {
+                "noop"
+            }
+        }
+
+        async fn daemon(dir: &Path) -> (PathBuf, tokio::task::JoinHandle<()>) {
+            let path = dir.join("mcp.sock");
+            let server = Arc::new(NannaMcpServer::new(
+                Arc::new(TaskManager::new(0)),
+                Arc::new(NoopProvider),
+                crate::auditor::test_support::fixture_gate(),
+                10,
+            ));
+            let listener = bind_private(&path).await.unwrap();
+            (path, tokio::spawn(accept_loop(server, listener)))
+        }
+
+        #[tokio::test]
+        async fn stdin_closing_drains_the_reply_and_exits_cleanly() {
+            let dir = tempfile::tempdir().unwrap();
+            let (path, _daemon) = daemon(dir.path()).await;
+            let (mut feed, input) = tokio::io::duplex(4096);
+            let (output, mut collected) = tokio::io::duplex(4096);
+            feed.write_all(PING.as_bytes()).await.unwrap();
+            drop(feed);
+            attach(&path, "lumo", input, output).await.unwrap();
+            let mut text = String::new();
+            collected.read_to_string(&mut text).await.unwrap();
+            let reply: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(text.lines().count(), 1);
+            assert!(!text.contains(CLIENT_KEY));
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_daemon_is_reported_with_the_socket_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("absent.sock");
+            let (_feed, input) = tokio::io::duplex(64);
+            let (output, _collected) = tokio::io::duplex(64);
+            let error = attach(&path, "lumo", input, output).await.unwrap_err();
+            assert!(matches!(error, AttachError::Unreachable { .. }));
+            assert!(error.to_string().contains("absent.sock"));
+        }
+
+        #[tokio::test]
+        async fn the_daemon_closing_while_stdin_is_open_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let hangup = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(stream);
+            });
+            let (_feed, input) = tokio::io::duplex(64);
+            let (output, _collected) = tokio::io::duplex(64);
+            let result = attach(&path, "lumo", input, output).await;
+            hangup.await.unwrap();
+            assert!(matches!(result, Err(AttachError::DaemonClosed)));
+        }
     }
 }

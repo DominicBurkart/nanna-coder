@@ -11049,13 +11049,22 @@ mod result_persistence {
             .await;
         let done = wait_for(&first, &id, TaskStatus::is_terminal).await;
         let file = dir.path().join(RESULTS_DIR).join(format!("{id}.json"));
+        let still_queued = || {
+            JsonlQueueStore::open(&queue)
+                .unwrap()
+                .load()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == id)
+        };
         for _ in 0..200 {
-            if file.exists() {
+            if file.exists() && !still_queued() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(file.is_file());
+        assert!(!still_queued());
         drop(first);
 
         let second = restored(2, &queue).await;

@@ -254,7 +254,7 @@ enum Query {
 
 fn parse_query(input: &str) -> Option<(Query, Option<String>)> {
     let trimmed = input.trim();
-    if Path::new(trimmed).is_absolute() {
+    if Path::new(trimmed).has_root() {
         let name = Path::new(trimmed)
             .file_name()?
             .to_string_lossy()
@@ -711,7 +711,7 @@ mod tests {
         let mut keep = Vec::new();
         for (name, origin) in entries {
             let repo = repo_with_origin(origin);
-            std::os::unix::fs::symlink(repo.path(), root.path().join(name)).unwrap();
+            crate::auditor::test_support::link_dir(repo.path(), &root.path().join(name));
             keep.push(repo);
         }
         std::fs::create_dir(root.path().join("not-a-repo")).unwrap();

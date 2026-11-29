@@ -1,10 +1,17 @@
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(any(test, target_os = "linux"))]
 use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -13,7 +20,10 @@ pub const UID_SPAN: u32 = 40000;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
 pub const DEFAULT_CPU_SECS: u64 = 3600;
 pub const DEFAULT_FSIZE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+#[cfg(any(test, target_os = "linux"))]
 const OUTPUT_CAP: usize = 256 * 1024;
+#[cfg(not(target_os = "linux"))]
+pub const UNSUPPORTED: &str = "the exec sandbox needs Linux namespaces, which this platform lacks";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunSpec {
@@ -60,10 +70,12 @@ pub fn parse_run(args: &[String]) -> Result<RunSpec, String> {
     Ok(spec)
 }
 
+#[cfg(target_os = "linux")]
 fn os_error(what: &str) -> String {
     format!("{what}: {}", std::io::Error::last_os_error())
 }
 
+#[cfg(target_os = "linux")]
 fn drop_to(uid: u32) -> Result<(), String> {
     unsafe {
         if libc::setgroups(0, std::ptr::null()) != 0 {
@@ -79,6 +91,7 @@ fn drop_to(uid: u32) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn limit(resource: libc::__rlimit_resource_t, value: u64) -> Result<(), String> {
     let rl = libc::rlimit {
         rlim_cur: value,
@@ -90,6 +103,7 @@ fn limit(resource: libc::__rlimit_resource_t, value: u64) -> Result<(), String> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn hide(path: &Path) -> Result<(), String> {
     if !path.is_dir() {
         return Ok(());
@@ -112,6 +126,7 @@ fn hide(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub fn enter(spec: &RunSpec) -> Result<(), String> {
     if unsafe { libc::geteuid() } != 0 {
         return Err("the sandbox helper must start as root to drop to its task uid".to_string());
@@ -152,6 +167,11 @@ pub fn enter(spec: &RunSpec) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn enter(_spec: &RunSpec) -> Result<(), String> {
+    Err(UNSUPPORTED.to_string())
+}
+
 fn interfaces() -> Result<Vec<String>, String> {
     let text = std::fs::read_to_string("/proc/net/dev").map_err(|e| e.to_string())?;
     Ok(text
@@ -183,9 +203,29 @@ pub fn kill_uid(uid: u32) -> Result<(), String> {
     if !(UID_BASE..UID_BASE + UID_SPAN).contains(&uid) {
         return Err(format!("uid {uid} is outside the sandbox range"));
     }
+    kill_all_as(uid)
+}
+
+#[cfg(target_os = "linux")]
+fn kill_all_as(uid: u32) -> Result<(), String> {
     drop_to(uid)?;
     unsafe { libc::kill(-1, libc::SIGKILL) };
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_all_as(_uid: u32) -> Result<(), String> {
+    Err(UNSUPPORTED.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn replace_process(command: &mut Command) -> std::io::Error {
+    command.exec()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn replace_process(_command: &mut Command) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, UNSUPPORTED)
 }
 
 pub fn helper_main(args: &[String]) -> i32 {
@@ -229,9 +269,7 @@ pub fn helper_main(args: &[String]) -> i32 {
                 eprintln!("sandbox refused to start: {e}");
                 return 126;
             }
-            let err = Command::new(&spec.program[0])
-                .args(&spec.program[1..])
-                .exec();
+            let err = replace_process(Command::new(&spec.program[0]).args(&spec.program[1..]));
             eprintln!("cannot execute {}: {err}", spec.program[0]);
             127
         }
@@ -242,6 +280,12 @@ pub fn helper_main(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn probe(_helper: &Path) -> Result<(), String> {
+    Err(UNSUPPORTED.to_string())
+}
+
+#[cfg(target_os = "linux")]
 pub fn probe(helper: &Path) -> Result<(), String> {
     let output = Command::new(helper)
         .arg("selftest")
@@ -305,6 +349,7 @@ pub struct SandboxedCargo {
     workspace: PathBuf,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn drain<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<String> {
     std::thread::spawn(move || {
         let mut kept = Vec::new();
@@ -336,6 +381,7 @@ pub fn lock_flags(argv: &[String], had_lock: bool) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn own_dir(path: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
@@ -397,6 +443,15 @@ impl SandboxedCargo {
         ]
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn run(&self, _argv: &[String]) -> std::io::Result<Outcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            UNSUPPORTED,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn run(&self, argv: &[String]) -> std::io::Result<Outcome> {
         let uid = next_uid();
         let scratch =
@@ -424,6 +479,7 @@ impl SandboxedCargo {
         result
     }
 
+    #[cfg(target_os = "linux")]
     fn run_in(&self, uid: u32, scratch: &Path, argv: &[String]) -> std::io::Result<Outcome> {
         for dir in [
             scratch.to_path_buf(),
@@ -580,7 +636,10 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).unwrap().1.clone();
         assert_eq!(get("CARGO_NET_OFFLINE"), "true");
         assert_eq!(get("CARGO_HOME"), "/cargo");
-        assert!(get("CARGO_TARGET_DIR").starts_with("/tmp/scratch/"));
+        assert_eq!(
+            Path::new(&get("CARGO_TARGET_DIR")),
+            Path::new("/tmp/scratch").join("target")
+        );
     }
 
     #[test]
@@ -605,6 +664,26 @@ mod tests {
         cfg.helper = missing.to_path_buf();
         let cargo = SandboxedCargo::new(cfg, PathBuf::from("/tmp"));
         assert!(cargo.run(&strings(&["true"])).is_err());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_every_entry_refuses_and_nothing_runs() {
+        let program = std::env::current_exe().unwrap().display().to_string();
+        let args = strings(&["run", "--uid", "20001", "--", &program, "--list"]);
+        let spec = parse_run(&args[1..]).unwrap();
+        assert_eq!(enter(&spec).unwrap_err(), UNSUPPORTED);
+        assert_eq!(selftest().unwrap_err(), UNSUPPORTED);
+        assert_eq!(kill_uid(UID_BASE).unwrap_err(), UNSUPPORTED);
+        assert_eq!(probe(Path::new(&program)).unwrap_err(), UNSUPPORTED);
+        assert_eq!(helper_main(&args), 126);
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cfg = config();
+        cfg.helper = PathBuf::from(&program);
+        let cargo = SandboxedCargo::new(cfg, workspace.path().to_path_buf());
+        let refused = cargo.run(&strings(&["cargo", "check"])).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
     }
 
     #[test]

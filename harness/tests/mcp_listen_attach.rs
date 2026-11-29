@@ -96,14 +96,20 @@ fn attach(socket: &Path, tag: &str) -> Child {
 }
 
 fn once(socket: &Path, request: &str) -> (std::process::ExitStatus, String, String) {
-    let mut child = attach(socket, "test");
-    child
+    send_and_collect(attach(socket, "test"), request)
+}
+
+fn send_and_collect(mut child: Child, request: &str) -> (std::process::ExitStatus, String, String) {
+    let sent = child
         .stdin
         .take()
         .unwrap()
-        .write_all(format!("{request}\n").as_bytes())
-        .unwrap();
+        .write_all(format!("{request}\n").as_bytes());
     let out = child.wait_with_output().unwrap();
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        assert!(!out.status.success(), "a successful attach dropped stdin");
+    }
     (
         out.status,
         String::from_utf8(out.stdout).unwrap(),
@@ -189,7 +195,9 @@ fn two_attached_clients_share_the_daemon_and_one_leaving_does_not_stop_it() {
 fn attach_to_a_missing_daemon_fails_with_a_message_and_empty_stdout() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("none.sock");
-    let (status, stdout, stderr) = once(&missing, PING);
+    let mut child = attach(&missing, "test");
+    wait_exit(&mut child, Duration::from_secs(10)).expect("attach waited for stdin");
+    let (status, stdout, stderr) = send_and_collect(child, PING);
     assert!(!status.success());
     assert!(stdout.is_empty());
     assert!(stderr.contains("none.sock"), "{stderr}");

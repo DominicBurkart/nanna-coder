@@ -2046,7 +2046,7 @@ max_concurrent = 4
         let mut keep = Vec::new();
         for (name, origin) in entries {
             let repo = repo_with_origin(origin);
-            std::os::unix::fs::symlink(repo.path(), root.path().join(name)).unwrap();
+            crate::auditor::test_support::link_dir(repo.path(), &root.path().join(name));
             keep.push(repo);
         }
         (root, keep)

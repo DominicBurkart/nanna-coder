@@ -76,7 +76,8 @@ pub async fn bind_private(path: &Path) -> Result<UnixListener, ListenError> {
         .create(parent)
         .map_err(io_at(parent))?;
     clear_stale(path).await?;
-    let stage = parent.join(format!(".mcp-bind-{}", uuid::Uuid::new_v4().simple()));
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let stage = parent.join(format!(".b{}", &unique[..8]));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&stage)
@@ -228,6 +229,23 @@ mod tests {
         assert_eq!(socket.permissions().mode() & 0o777, 0o600);
         let parent = std::fs::metadata(path.parent().unwrap()).unwrap();
         assert_eq!(parent.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_socket_path_near_the_platform_limit_still_binds() {
+        const PATH_BYTES: usize = 90;
+        let dir = tempfile::tempdir().unwrap();
+        let name = "mcp.sock";
+        let taken = dir.path().as_os_str().len() + name.len() + 2;
+        let path = dir
+            .path()
+            .join("p".repeat(PATH_BYTES.saturating_sub(taken).max(1)))
+            .join(name);
+        assert!(path.as_os_str().len() >= PATH_BYTES);
+        let _listener = bind_private(&path).await.unwrap();
+        UnixStream::connect(&path).await.unwrap();
+        let siblings = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(siblings, 1);
     }
 
     #[tokio::test]

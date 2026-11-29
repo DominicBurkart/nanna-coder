@@ -2068,7 +2068,7 @@ mod tests {
         let repo =
             crate::auditor::test_support::repo_with_origin("https://github.com/example/repo.git");
         let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(repo.path(), root.path().join("repo")).unwrap();
+        crate::auditor::test_support::link_dir(repo.path(), &root.path().join("repo"));
         let server = make_server().with_repos_root(root.path());
         let result = call_tool(&server, "list_repos", serde_json::json!({}))
             .await
@@ -2097,7 +2097,7 @@ mod tests {
         let repo =
             crate::auditor::test_support::repo_with_origin("https://github.com/example/repo.git");
         let root = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(repo.path(), root.path().join("repo")).unwrap();
+        crate::auditor::test_support::link_dir(repo.path(), &root.path().join("repo"));
         let server = queued_server().with_repos_root(root.path());
         let resp = call_tool(
             &server,
