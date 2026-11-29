@@ -139,6 +139,7 @@ pub enum TerminalReason {
     NoProgress,
     InactivityTimeout,
     WallClockExceeded,
+    Interrupted,
 }
 
 impl From<AgentStop> for TerminalReason {
@@ -153,6 +154,7 @@ impl From<AgentStop> for TerminalReason {
             AgentStop::NoProgress => Self::NoProgress,
             AgentStop::InactivityTimeout => Self::InactivityTimeout,
             AgentStop::WallClockExceeded => Self::WallClockExceeded,
+            AgentStop::Interrupted => Self::Interrupted,
         }
     }
 }
@@ -359,9 +361,9 @@ pub fn aggregate_scorecard(
             && states
                 .iter()
                 .all(|s| matches!(s.status, InstanceStatus::Verified))
-            && states.iter().any(|s| {
-                s.diff_path.is_some() || s.terminal_reason != TerminalReason::AttemptsExhausted
-            }),
+            && states
+                .iter()
+                .any(|s| s.terminal_reason != TerminalReason::AttemptsExhausted),
         state_dir: metadata.state_dir.to_string(),
     }
 }
@@ -647,17 +649,25 @@ pub fn write_dataset_report(
     let mut predictions = String::new();
     let mut reasons = String::new();
     for account in accounts {
-        let prediction = serde_json::json!({
-            "instance_id": account.instance_id,
-            "model_name_or_path": model_name_or_path,
-            "model_patch": account.model_patch,
+        let has_patch = account.state.as_ref().is_some_and(|state| {
+            matches!(
+                state.status,
+                InstanceStatus::CompletedDiff | InstanceStatus::Verified
+            )
         });
+        if has_patch {
+            let prediction = serde_json::json!({
+                "instance_id": account.instance_id,
+                "model_name_or_path": model_name_or_path,
+                "model_patch": account.model_patch,
+            });
+            predictions.push_str(&format!("{prediction}\n"));
+        }
         let reason = serde_json::json!({
             "instance_id": account.instance_id,
             "terminal_reason": account.terminal_reason,
             "detail": account.detail,
         });
-        predictions.push_str(&format!("{prediction}\n"));
         reasons.push_str(&format!("{reason}\n"));
     }
     write_atomic(&state_dir.join("predictions.jsonl"), predictions.as_bytes())?;
@@ -697,6 +707,11 @@ pub enum AttemptOutcome {
         metrics: AgentMetrics,
         error: String,
     },
+    Interrupted {
+        patch: String,
+        metrics: AgentMetrics,
+        error: String,
+    },
 }
 
 /// Translate the `Result` returned by `run_eval` into an [`AttemptOutcome`]
@@ -720,6 +735,13 @@ pub fn outcome_from_run_eval(
                 wall_secs: 0,
             };
             let stop = r.agent_stop.unwrap_or(AgentStop::Finished);
+            if stop == AgentStop::Interrupted {
+                return AttemptOutcome::Interrupted {
+                    patch,
+                    metrics,
+                    error: r.failures.first().cloned().unwrap_or_default(),
+                };
+            }
             let timed_out_empty = stop == AgentStop::TimedOut && patch.is_empty();
             if stop == AgentStop::Failed || timed_out_empty {
                 return AttemptOutcome::Broken {
@@ -834,6 +856,19 @@ pub fn instance_state_from_outcome(
                 ..InstanceState::infra_failure(instance_id, timed(metrics), error)
             }
         }
+        AttemptOutcome::Interrupted {
+            patch,
+            metrics,
+            error,
+        } => {
+            keep(&patch)?;
+            InstanceState {
+                agent_attempts: budget.used,
+                infra_failures: budget.infra + 1,
+                ..InstanceState::infra_failure(instance_id, timed(metrics), error)
+                    .with_terminal_reason(TerminalReason::Interrupted)
+            }
+        }
     })
 }
 
@@ -913,10 +948,10 @@ mod tests {
 
     #[test]
     fn a_run_made_only_of_accepted_exhaustions_is_never_complete() {
+        let dir = tempfile::tempdir().unwrap();
         let accepted = |id: &str| {
-            InstanceState::infra_failure(id, AgentMetrics::default(), "capture failed")
-                .with_verdict(verdict(false))
-                .with_terminal_reason(TerminalReason::AttemptsExhausted)
+            let state = InstanceState::infra_failure(id, AgentMetrics::default(), "capture failed");
+            accept_exhausted(dir.path(), state).unwrap()
         };
         let card = aggregate_scorecard(&[accepted("a"), accepted("b")], 2, meta());
         assert!(!card.is_complete);
@@ -1370,19 +1405,31 @@ mod tests {
 
     proptest::proptest! {
         #[test]
-        fn every_dataset_instance_gets_one_prediction_line(
-            ids in proptest::collection::btree_set("[a-z]{1,8}", 0..20),
+        fn every_instance_is_accounted_for_and_only_submissions_are_predicted(
+            instances in proptest::collection::btree_map("[a-z]{1,8}", 0u8..3, 0..20),
         ) {
             let dir = tempfile::tempdir().unwrap();
+            let mut loaded = LoadedStates::default();
+            for (id, kind) in &instances {
+                match kind {
+                    1 => loaded.states.push(diff_state(dir.path(), id, "diff\n")),
+                    2 => loaded.states.push(InstanceState::infra_failure(
+                        id,
+                        AgentMetrics::default(),
+                        "x",
+                    )),
+                    _ => {}
+                }
+            }
             let accounts = account_for_dataset(
                 dir.path(),
-                ids.iter().map(String::as_str),
-                &LoadedStates::default(),
+                instances.keys().map(String::as_str),
+                &loaded,
             );
             write_dataset_report(dir.path(), "m", &accounts).unwrap();
-            for file in ["predictions.jsonl", "instances.jsonl"] {
-                let text = std::fs::read_to_string(dir.path().join(file)).unwrap();
-                let seen: Vec<String> = text
+            let ids = |file: &str| -> Vec<String> {
+                std::fs::read_to_string(dir.path().join(file))
+                    .unwrap()
                     .lines()
                     .map(|l| {
                         serde_json::from_str::<serde_json::Value>(l).unwrap()["instance_id"]
@@ -1390,9 +1437,16 @@ mod tests {
                             .unwrap()
                             .to_string()
                     })
-                    .collect();
-                proptest::prop_assert_eq!(seen, ids.iter().cloned().collect::<Vec<_>>());
-            }
+                    .collect()
+            };
+            let all: Vec<String> = instances.keys().cloned().collect();
+            let predicted: Vec<String> = instances
+                .iter()
+                .filter(|(_, kind)| **kind == 1)
+                .map(|(id, _)| id.clone())
+                .collect();
+            proptest::prop_assert_eq!(ids("instances.jsonl"), all);
+            proptest::prop_assert_eq!(ids("predictions.jsonl"), predicted);
         }
     }
 

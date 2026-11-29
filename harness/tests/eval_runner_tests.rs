@@ -521,6 +521,65 @@ JSON
     }
 
     #[test]
+    fn an_interrupted_report_keeps_its_diff_and_counts_toward_nothing() {
+        let run = Run::new(&["i-1", "i-2", "i-3", "i-4"]);
+        run.contract_agent(&format!(
+            "{EDIT}\n{}",
+            report_two("interrupted", false, true)
+        ));
+
+        for _ in 0..2 {
+            let out = run.score(&["--max-attempts", "1"]);
+            assert!(out.status.success(), "{out:?}");
+        }
+
+        assert_eq!(run.calls(), 8);
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert_eq!(state["terminal_reason"], "interrupted", "{state}");
+        assert_eq!(state["agent_attempts"], 0, "{state}");
+        assert!(run
+            .file("run/predictions/i-1.attempt-2.diff")
+            .contains("partial.py"));
+        let out = run.score(&["--finalize", "--max-attempts", "1", "--accept-exhausted"]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("infra_failed=4"), "{stdout}");
+        assert_eq!(json_lines(&run.file("run/predictions.jsonl")).len(), 0);
+    }
+
+    #[test]
+    fn an_interrupted_report_does_not_reset_the_breaker() {
+        let run = Run::new(&["i-1", "i-2", "i-3"]);
+        run.contract_agent(&format!(
+            "if (( $(wc -l < '{}') == 2 )); then\n{}\nelse exit 70; fi",
+            run.root.path().join("calls").display(),
+            report_two("interrupted", false, true)
+        ));
+
+        let out = run.score(&["--max-consecutive-infra-failures", "2"]);
+
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(run.calls(), 3);
+    }
+
+    #[test]
+    fn a_setup_error_report_without_limits_is_read_as_infrastructure() {
+        let run = Run::new(&["i-1"]);
+        run.contract_agent(
+            r#"cat > "$out" <<'JSON'
+{"schema_version":2,"task_completed":false,"iterations":0,"final_state":"Failed","result_summary":"no card","token_usage":null,"tool_calls":[],"terminal_reason":"setup_error","infrastructure_failure":true,"error_detail":"no card","wall_time_ms":0,"model":"m","limits":null,"effects_audit":null}
+JSON"#,
+        );
+
+        assert!(run.score(&[]).status.success());
+
+        let state = run.state("i-1");
+        assert_eq!(state["status"], "infra_failure", "{state}");
+        assert!(state["error"].as_str().unwrap().contains("setup_error"));
+    }
+
+    #[test]
     fn a_contract_agent_is_not_classified_from_its_exit_status_or_stderr() {
         let run = Run::new(&["i-1"]);
         run.contract_agent(&format!(
@@ -615,7 +674,7 @@ JSON
         assert!(out.status.success(), "{out:?}");
         let predictions = json_lines(&run.file("run/predictions.jsonl"));
         let ids: Vec<_> = predictions.iter().map(|p| &p["instance_id"]).collect();
-        assert_eq!(ids, ["i-1", "i-2", "i-3", "i-4"]);
+        assert_eq!(ids, ["i-1"]);
         for p in &predictions {
             assert_eq!(p["model_patch"], "");
             assert_eq!(p["model_name_or_path"], "nanna_solo__m");
@@ -704,6 +763,152 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
 
         assert!(out.status.success(), "{out:?}");
         assert_eq!(run.state("i-1")["status"], "verified");
+    }
+
+    #[test]
+    fn a_state_directory_in_use_is_refused() {
+        let run = Run::new(&["i-1"]);
+        run.agent(FINISH);
+        std::fs::create_dir_all(run.root.path().join("run")).unwrap();
+        let lock = std::fs::File::create(run.root.path().join("run/.lock")).unwrap();
+        fs4::FileExt::try_lock(&lock).unwrap();
+
+        for flags in [&[][..], &["--finalize"][..]] {
+            let out = run.score(flags);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("in use"), "{stderr}");
+        }
+        assert_eq!(run.calls(), 0);
+
+        drop(lock);
+        assert!(run.score(&[]).status.success());
+        assert_eq!(run.calls(), 1);
+    }
+
+    #[test]
+    fn a_resume_with_a_different_setup_is_refused() {
+        let run = Run::new(&["i-1", "i-2"]);
+        run.agent(FINISH);
+        assert!(run.score(&["--max-instances", "1"]).status.success());
+        let recorded: serde_json::Value = serde_json::from_str(&run.file("run/run.json")).unwrap();
+        for key in ["agent", "harness", "dataset", "dataset_name", "model"] {
+            assert!(recorded[key].is_string(), "{key}: {recorded}");
+        }
+        assert_eq!(recorded["max_iterations"], 100);
+        assert_eq!(recorded["timeout_secs"], 86400);
+
+        let refused = |extra: &[&str], word: &str| {
+            let out = run.score(extra);
+            assert_eq!(out.status.code(), Some(2), "{word}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(word), "{word}: {stderr}");
+        };
+        refused(&["--orchestrator-model", "other"], "model");
+        refused(&["--max-iterations", "5"], "max_iterations");
+        refused(&["--timeout-secs", "60"], "timeout_secs");
+        refused(
+            &["--dataset-name", "SWE-bench/SWE-bench_Lite"],
+            "dataset_name",
+        );
+        refused(&["--finalize", "--orchestrator-model", "other"], "model");
+        let mut command = run.command("run", &[]);
+        command.env("NANNA_NUM_CTX", "4096");
+        let out = command.output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("num_ctx"),
+            "{out:?}"
+        );
+
+        run.agent(&format!("true\n{FINISH}"));
+        refused(&[], "agent");
+        assert_eq!(run.calls(), 1);
+
+        run.agent(FINISH);
+        let dataset = run.file("dataset.jsonl").replace("\"p\"", "\"q\"");
+        std::fs::write(run.root.path().join("dataset.jsonl"), dataset).unwrap();
+        refused(&[], "dataset");
+        assert_eq!(run.calls(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_attempt_keeps_its_partial_diff_for_the_next_sitting() {
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            let run = Run::new(&["i-1"]);
+            let root = run.root.path().to_path_buf();
+            run.agent(&format!(
+                "if [[ ! -e '{ready}' ]]; then\n\
+                 echo 'b = 2' > \"$work/partial.py\"\n\
+                 echo \"$work\" > '{ready}.work'\n\
+                 touch '{ready}'\n\
+                 exec sleep 60\n\
+                 fi\n{FINISH}",
+                ready = root.join("ready").display()
+            ));
+            let mut harness = run
+                .command("run", &[])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !root.join("ready").exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "agent never became ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe { libc::kill(harness.id() as i32, signal) };
+            harness.wait().unwrap();
+
+            let work = PathBuf::from(run.file("ready.work").trim());
+            let state_dir = root.canonicalize().unwrap().join("run");
+            assert!(work.starts_with(&state_dir), "{work:?}");
+            assert!(work.join("partial.py").is_file());
+
+            assert!(run.score(&[]).status.success());
+
+            assert!(run
+                .file("run/predictions/i-1.attempt-1.diff")
+                .contains("partial.py"));
+            let state = run.state("i-1");
+            assert_eq!(state["status"], "completed_diff", "{state}");
+            assert_eq!(state["infra_failures"], 1, "{state}");
+            assert_eq!(state["agent_attempts"], 1, "{state}");
+            assert!(!work.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_the_harness_binary_mid_run_does_not_break_the_supervisor() {
+        let run = Run::new(&["i-1", "i-2"]);
+        let root = run.root.path().to_path_buf();
+        let harness = root.join("harness-copy");
+        std::fs::copy(env!("CARGO_BIN_EXE_harness-score"), &harness).unwrap();
+        std::fs::write(root.join("replacement"), "not a program").unwrap();
+        run.agent(&format!(
+            "[[ -e '{replacement}' ]] && mv '{replacement}' '{harness}'\n{FINISH}",
+            replacement = root.join("replacement").display(),
+            harness = harness.display()
+        ));
+        let template = run.command("run", &[]);
+        let mut command = scrubbed(&harness);
+        command.args(template.get_args()).current_dir(&root);
+        for (key, value) in template.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            }
+        }
+
+        let out = command.output().unwrap();
+
+        assert!(out.status.success(), "{out:?}");
+        for id in ["i-1", "i-2"] {
+            assert_eq!(run.state(id)["status"], "completed_diff", "{out:?}");
+        }
     }
 
     #[test]

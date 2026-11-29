@@ -13,16 +13,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::Parser;
+use harness::eval::run_setup::{check_setup, fingerprint, Compared, RunSetup};
 use harness::eval::runner::{
-    agent_supports_report_contract, run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError,
+    capture_swebench_patch, probe_agent, run_eval, EvalRunResult, EvalRunnerConfig,
+    EvalRunnerError, AGENT_DEFAULT_NUM_CTX,
 };
 use harness::eval::scoring::{
     accept_exhausted, account_for_dataset, aggregate_scorecard, append_line, attempts_exhausted,
     eval_case_for, fresh_before_retries, instance_state_from_outcome, load_all_states,
     outcome_from_run_eval, predictions_dir, read_state, resolve_model, sanitize_model_for_path,
     state_path, states_dir, verdict_without_evaluator, write_dataset_report, write_state,
-    AttemptBudget, InstanceState, InstanceStatus, Scorecard, ScorecardCategory, ScorecardMetadata,
-    StoredVerdict, TerminalReason,
+    AgentMetrics, AttemptBudget, AttemptOutcome, InstanceState, InstanceStatus, Scorecard,
+    ScorecardCategory, ScorecardMetadata, StoredVerdict, TerminalReason,
 };
 #[cfg(unix)]
 use harness::eval::supervisor::{supervise, SUPERVISE_ARG};
@@ -179,6 +181,14 @@ async fn run() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let _lock = match lock_state_dir(&args.state_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("::error::{e}");
+            return ExitCode::from(2);
+        }
+    };
+
     if args.finalize {
         return finalize(&args, &model, &run_id).await;
     }
@@ -205,6 +215,29 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         tasks.len(),
         args.dataset.display()
     );
+
+    let probe = match probe_agent().await {
+        Ok(probe) => probe,
+        Err(e) => {
+            eprintln!("::error::cannot tell what the agent supports: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let contract = probe.as_ref().is_some_and(|p| p.report_contract);
+    println!(
+        "agent report contract (from `agent --help`): {}",
+        if contract { "yes" } else { "no" }
+    );
+    let agent = probe.as_ref().map(|p| p.binary.as_path());
+    if let Err(e) = run_setup(args, model, agent, contract)
+        .and_then(|setup| check_setup(&args.state_dir, &setup, Compared::Everything))
+    {
+        eprintln!("::error::{e}");
+        return ExitCode::from(2);
+    }
+    if let Err(code) = recover_interrupted(args, &tasks).await {
+        return code;
+    }
 
     let mut unreadable = 0usize;
     let mut candidates = Vec::with_capacity(tasks.len());
@@ -236,17 +269,6 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
         .collect();
     let queue = fresh_before_retries(candidates, args.max_attempts);
 
-    let contract = match agent_supports_report_contract().await {
-        Ok(contract) => contract,
-        Err(e) => {
-            eprintln!("::error::cannot tell what the agent supports: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    println!(
-        "agent report contract (from `agent --help`): {}",
-        if contract { "yes" } else { "no" }
-    );
     let mut attempted = 0usize;
     let mut infra_failed = 0usize;
     let mut server_unavailable = false;
@@ -313,6 +335,7 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
             );
             return ExitCode::from(2);
         }
+        discard_workspace(&args.state_dir, &task.instance_id);
         println!(
             "{label} → {:?}/{:?} ({wall}s)",
             status, state.terminal_reason
@@ -324,7 +347,9 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
                 task.instance_id,
                 state.error.as_deref().unwrap_or("unknown failure")
             );
-            consecutive += 1;
+            if state.terminal_reason != TerminalReason::Interrupted {
+                consecutive += 1;
+            }
         } else {
             consecutive = 0;
         }
@@ -347,6 +372,119 @@ async fn score_loop(args: &Args, model: &str, run_id: &str) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn lock_state_dir(state_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    let path = state_dir.join(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    fs4::FileExt::try_lock(&file).map_err(|e| {
+        format!(
+            "state directory {} is in use by another harness-score ({e})",
+            state_dir.display()
+        )
+    })?;
+    Ok(file)
+}
+
+fn run_setup(
+    args: &Args,
+    model: &str,
+    agent: Option<&std::path::Path>,
+    contract: bool,
+) -> Result<RunSetup, String> {
+    let hash = |path: &std::path::Path| {
+        fingerprint(path).map_err(|e| format!("cannot hash {}: {e}", path.display()))
+    };
+    let harness = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string())?
+    };
+    Ok(RunSetup {
+        agent: agent.map(hash).transpose()?,
+        agent_report_contract: contract,
+        harness: hash(&harness)?,
+        dataset: hash(&args.dataset)?,
+        dataset_name: args.dataset_name.clone(),
+        model: model.to_string(),
+        max_iterations: args.max_iterations,
+        timeout_secs: args.timeout_secs,
+        num_ctx: std::env::var("NANNA_NUM_CTX")
+            .unwrap_or_else(|_| AGENT_DEFAULT_NUM_CTX.to_string()),
+    })
+}
+
+fn workspace_path(state_dir: &std::path::Path, instance_id: &str) -> PathBuf {
+    state_dir.join("work").join(instance_id)
+}
+
+fn discard_workspace(state_dir: &std::path::Path, instance_id: &str) {
+    let path = workspace_path(state_dir, instance_id);
+    if let Err(e) = std::fs::remove_dir_all(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("::warning::cannot remove {}: {e}", path.display());
+        }
+    }
+}
+
+async fn recover_interrupted(args: &Args, tasks: &[SWEBenchTask]) -> Result<(), ExitCode> {
+    for task in tasks {
+        let workspace = workspace_path(&args.state_dir, &task.instance_id);
+        if !workspace.is_dir() {
+            continue;
+        }
+        let Ok(prior) = read_state(&state_path(&args.state_dir, &task.instance_id)) else {
+            continue;
+        };
+        let has_patch = prior.as_ref().is_some_and(|state| {
+            matches!(
+                state.status,
+                InstanceStatus::CompletedDiff | InstanceStatus::Verified
+            )
+        });
+        if !has_patch {
+            let captured = match std::path::absolute(&workspace) {
+                Ok(absolute) => capture_swebench_patch(&absolute, &task.base_commit).await,
+                Err(e) => Err(EvalRunnerError::Io(e)),
+            };
+            let mut error = "interrupted: harness-score stopped during this attempt".to_string();
+            let patch = match captured {
+                Ok(patch) => patch,
+                Err(e) => {
+                    error = format!("{error}; its diff could not be captured: {e}");
+                    String::new()
+                }
+            };
+            let budget = AttemptBudget {
+                used: prior.as_ref().map_or(0, |s| s.agent_attempts),
+                max: args.max_attempts,
+                infra: prior.as_ref().map_or(0, |s| s.infra_failures),
+            };
+            let outcome = AttemptOutcome::Interrupted {
+                patch,
+                metrics: AgentMetrics::default(),
+                error,
+            };
+            let state =
+                instance_state_from_outcome(&args.state_dir, &task.instance_id, outcome, 0, budget)
+                    .map_err(|e| {
+                        eprintln!("::error::failed to recover {}: {e}", task.instance_id);
+                        ExitCode::from(2)
+                    })?;
+            save_state(args, &state)?;
+            eprintln!(
+                "::warning::{}: recovered an interrupted attempt",
+                task.instance_id
+            );
+        }
+        discard_workspace(&args.state_dir, &task.instance_id);
+    }
+    Ok(())
 }
 
 fn transcript_path(args: &Args, instance_id: &str) -> std::io::Result<PathBuf> {
@@ -386,9 +524,18 @@ async fn attempt_instance(
         .with_swebench_skip_verify(true);
     config.swebench_dataset_path = Some(args.dataset.clone());
     config.agent_transcript = transcript;
+    config.swebench_workspace = Some(std::path::absolute(workspace_path(
+        &args.state_dir,
+        &task.instance_id,
+    ))?);
+    discard_workspace(&args.state_dir, &task.instance_id);
     #[cfg(unix)]
     {
-        config.supervisor = Some(std::env::current_exe()?);
+        config.supervisor = Some(if cfg!(target_os = "linux") {
+            PathBuf::from("/proc/self/exe")
+        } else {
+            std::env::current_exe()?
+        });
     }
     config.swebench_hf_dataset = args.dataset_name.clone();
     config.swebench_run_id = run_id.to_string();
@@ -414,6 +561,15 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = run_setup(args, model, None, false)
+        .and_then(|setup| check_setup(&args.state_dir, &setup, Compared::WhatGradingDependsOn))
+    {
+        eprintln!("::error::{e}");
+        return ExitCode::from(2);
+    }
+    if let Err(code) = recover_interrupted(args, &tasks).await {
+        return code;
+    }
     let mut loaded = match load_all_states(&args.state_dir) {
         Ok(s) => s,
         Err(e) => {
@@ -473,7 +629,7 @@ async fn finalize(args: &Args, model: &str, run_id: &str) -> ExitCode {
          unreadable)",
         accounts.len(),
         count(TerminalReason::NotAttempted) + unreadable,
-        count(TerminalReason::InfraFailure),
+        count(TerminalReason::InfraFailure) + count(TerminalReason::Interrupted),
     );
 
     let mut states: Vec<InstanceState> = Vec::with_capacity(accounts.len());

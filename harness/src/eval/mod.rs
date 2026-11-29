@@ -14,6 +14,8 @@ pub mod report;
 #[cfg(feature = "eval-runner")]
 mod report_contract;
 #[cfg(feature = "eval-runner")]
+pub mod run_setup;
+#[cfg(feature = "eval-runner")]
 pub mod runner;
 #[cfg(feature = "eval-runner")]
 pub mod scoring;

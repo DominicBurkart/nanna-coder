@@ -51,7 +51,7 @@ const AGENT_STDERR_REASON_CHARS: usize = 4096;
 const SUPERVISOR_STOP_LIMIT: Duration = Duration::from_secs(30);
 const AGENT_HELP_LIMIT: Duration = Duration::from_secs(60);
 const AGENT_MODEL_TIMEOUT_SECS: &str = "86400";
-const AGENT_DEFAULT_NUM_CTX: &str = "65536";
+pub const AGENT_DEFAULT_NUM_CTX: &str = "65536";
 const AGENT_CONTRACT_FLAGS: &[&str] = &["--model-timeout-secs", "--transcript-jsonl"];
 const AGENT_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
@@ -133,6 +133,13 @@ pub enum AgentStop {
     NoProgress,
     InactivityTimeout,
     WallClockExceeded,
+    Interrupted,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentProbe {
+    pub binary: PathBuf,
+    pub report_contract: bool,
 }
 
 #[derive(Debug)]
@@ -222,6 +229,7 @@ pub struct EvalRunnerConfig {
     pub swebench_skip_verify: bool,
     pub supervisor: Option<PathBuf>,
     pub agent_transcript: Option<PathBuf>,
+    pub swebench_workspace: Option<PathBuf>,
 }
 
 fn default_run_id_from(now: std::time::SystemTime) -> String {
@@ -244,6 +252,7 @@ impl Default for EvalRunnerConfig {
             swebench_skip_verify: false,
             supervisor: None,
             agent_transcript: None,
+            swebench_workspace: None,
         }
     }
 }
@@ -361,8 +370,17 @@ pub async fn run_eval(
     let is_swebench = is_swebench_case(eval_case);
 
     // --- 1. Isolate: copy fixture repo (or materialize swebench repo) into a temp dir ---
-    let tmp_dir = tempfile::TempDir::new()?;
-    let work_dir = tmp_dir.path();
+    let tmp_dir;
+    let work_dir = match &config.swebench_workspace {
+        Some(workspace) if is_swebench => {
+            std::fs::create_dir_all(workspace)?;
+            workspace.as_path()
+        }
+        _ => {
+            tmp_dir = tempfile::TempDir::new()?;
+            tmp_dir.path()
+        }
+    };
     let swebench_task: Option<SWEBenchTask> = if is_swebench {
         let task = load_swebench_task(eval_case, case_dir, config)?;
         materialize(&task, work_dir)?;
@@ -672,9 +690,9 @@ async fn run_agent_subprocess(
     })
 }
 
-pub async fn agent_supports_report_contract() -> Result<bool, EvalRunnerError> {
+pub async fn probe_agent() -> Result<Option<AgentProbe>, EvalRunnerError> {
     let Ok(bin) = locate_nanna_binary() else {
-        return Ok(false);
+        return Ok(None);
     };
     let help = tokio::process::Command::new(&bin)
         .args(["agent", "--help"])
@@ -686,11 +704,15 @@ pub async fn agent_supports_report_contract() -> Result<bool, EvalRunnerError> {
     match tokio::time::timeout(AGENT_HELP_LIMIT, help).await {
         Ok(Ok(output)) => {
             let listed = String::from_utf8_lossy(&output.stdout);
-            Ok(AGENT_CONTRACT_FLAGS
+            let report_contract = AGENT_CONTRACT_FLAGS
                 .iter()
-                .all(|flag| listed.contains(flag)))
+                .all(|flag| listed.contains(flag));
+            Ok(Some(AgentProbe {
+                binary: bin,
+                report_contract,
+            }))
         }
-        Ok(Err(_)) => Ok(false),
+        Ok(Err(_)) => Ok(None),
         Err(_) => Err(EvalRunnerError::SubprocessSpawn(format!(
             "`{} agent --help` did not finish within {AGENT_HELP_LIMIT:?}",
             bin.display()
@@ -839,7 +861,7 @@ fn load_swebench_task(
         .ok_or_else(|| EvalRunnerError::SwebenchInstanceMissing(needle.to_string()))
 }
 
-async fn capture_swebench_patch(
+pub async fn capture_swebench_patch(
     work_dir: &Path,
     base_commit: &str,
 ) -> Result<String, EvalRunnerError> {

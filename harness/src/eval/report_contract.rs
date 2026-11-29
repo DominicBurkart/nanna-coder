@@ -25,6 +25,7 @@ pub(super) fn assess(report: &Value) -> (AgentStop, Option<String>) {
     let stop = match report["schema_version"].as_u64() {
         Some(1) if completed == Some(true) => AgentStop::Finished,
         Some(2) => match (reason, completed, infrastructure) {
+            (Some("interrupted"), _, _) => AgentStop::Interrupted,
             (Some("completed"), Some(true), Some(false)) => AgentStop::Finished,
             (Some(reason), Some(false), Some(false)) => match reason {
                 "blocked" => AgentStop::Blocked,
