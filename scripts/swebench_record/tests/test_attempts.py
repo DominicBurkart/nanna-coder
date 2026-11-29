@@ -15,6 +15,7 @@ import archive
 import ingest
 
 IID = "repo__repo-1"
+NO_LOG = dict.fromkeys(("agent_events", "model_retries", "truncated_replies", "run_ended"))
 
 
 class SameMetrics(TempCase):
@@ -111,8 +112,8 @@ class History(RunCase):
         self.assertEqual(
             found["r__r-1"]["history"],
             [
-                {"attempt": "attempt-001", "terminal_reason": "model_unreachable", "infrastructure_failure": True, "wall_s": 3, "unsubmitted_patch": True},
-                {"attempt": "attempt-002", "terminal_reason": "completed", "infrastructure_failure": None, "wall_s": 9, "unsubmitted_patch": False},
+                {"attempt": "attempt-001", "terminal_reason": "model_unreachable", "infrastructure_failure": True, "wall_s": 3, "unsubmitted_patch": True, **NO_LOG},
+                {"attempt": "attempt-002", "terminal_reason": "completed", "infrastructure_failure": None, "wall_s": 9, "unsubmitted_patch": False, **NO_LOG},
             ],
         )
         text = analyze.render(list(found.values()), self.run_dir, [])

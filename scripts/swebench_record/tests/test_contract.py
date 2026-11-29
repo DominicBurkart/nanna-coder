@@ -11,6 +11,7 @@ from test_preflight import Preflight
 from test_record import IID, PROMPT, Wrapper
 
 import archive
+import wrapper
 
 HELP = "      --model-timeout-secs <SECS>\n      --transcript-jsonl <PATH>\n"
 ERROR = "nanna: agent error: "
@@ -142,6 +143,14 @@ class SchemaTwoWrapper(Wrapper):
         self.assertEqual(self.linked("attempt-001"), ["state.json"])
 
 
+class ConnectionWait(unittest.TestCase):
+    def test_the_proxy_waits_for_the_model_server_unless_connection_retries_are_off(self):
+        self.assertEqual(wrapper.connect_wait(["agent"]), 600)
+        self.assertEqual(wrapper.connect_wait(["agent", "--model-connection-retries", "10"]), 600)
+        self.assertEqual(wrapper.connect_wait(["agent", "--model-connection-retries", "0"]), 0)
+        self.assertEqual(wrapper.connect_wait(["agent", "--model-connection-retries=0"]), 0)
+
+
 class LegacyBinary(Preflight):
     def test_a_binary_without_the_report_contract_is_refused_by_name(self):
         self.help = "      --prompt <PROMPT>\n"
@@ -152,6 +161,7 @@ class LegacyBinary(Preflight):
 def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(SchemaTwoClassification))
+    suite.addTests(loader.loadTestsFromTestCase(ConnectionWait))
     for case, base in ((SchemaTwoWrapper, Wrapper), (LegacyBinary, Preflight)):
         inherited = set(loader.getTestCaseNames(base))
         suite.addTests(case(name) for name in loader.getTestCaseNames(case) if name not in inherited)

@@ -17,12 +17,12 @@ import transcript
 
 
 class ProxyCase(TempCase):
-    def start(self, reply=None, upstream=None):
+    def start(self, reply=None, upstream=None, **options):
         self.fake = FakeOllama(reply)
         self.addCleanup(self.fake.close)
         self.path = self.root / "t.jsonl"
         self.proxy = proxy.RecordingProxy(
-            upstream or self.fake.url, transcript.EventLog(self.path)
+            upstream or self.fake.url, transcript.EventLog(self.path), **options
         )
         self.proxy.start()
         self.addCleanup(self.proxy.stop)
@@ -191,6 +191,44 @@ class Forwarding(ProxyCase):
         status, _ = self.call(body=chat_body([message("user", "u")]))
         self.assertEqual(status, 502)
         self.assertIn("refused", self.wait_for("upstream_error")[0]["error"].lower())
+
+    def spare_port(self):
+        spare = socket.socket()
+        spare.bind(("127.0.0.1", 0))
+        port = spare.getsockname()[1]
+        spare.close()
+        return port
+
+    def test_an_upstream_that_comes_back_within_the_wait_is_not_an_error(self):
+        port = self.spare_port()
+        self.start(upstream=f"http://127.0.0.1:{port}", connect_wait=30)
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.addCleanup(listener.close)
+
+        def come_back():
+            time.sleep(1.5)
+            listener.bind(("127.0.0.1", port))
+            listener.listen()
+            client, _ = listener.accept()
+            client.recv(65536)
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            client.close()
+
+        threading.Thread(target=come_back, daemon=True).start()
+        status, _ = self.call(body=chat_body([message("user", "u")]))
+        self.assertEqual(status, 200)
+        retries = self.wait_for("upstream_retry")
+        self.assertEqual((retries[0]["seq"], retries[0]["pause_s"]), (0, 1))
+        self.assertEqual([e for e in transcript.read_events(self.path) if e["event"] == "upstream_error"], [])
+
+    def test_the_wait_for_an_upstream_is_bounded(self):
+        self.start(upstream=f"http://127.0.0.1:{self.spare_port()}", connect_wait=1.5)
+        began = time.monotonic()
+        status, _ = self.call(body=chat_body([message("user", "u")]))
+        self.assertEqual(status, 502)
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertEqual(len(self.wait_for("upstream_retry")), 1)
 
 
 class Binding(TempCase):

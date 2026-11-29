@@ -71,11 +71,17 @@ A write that fails is cut back to the last whole line and leaves an empty `trans
 
 A chat request stores only the messages after the prefix it shares with an earlier request (`base`, `prefix_len`, `prefix_sha256`) and stores the other body fields only when they change. `prefix_changed` marks rewritten history. `transcript.reconstruct(transcript.read_events(path))` rebuilds each request body and checks its sha256. When Python cannot re-serialise a body byte for byte, the original is stored as well. Request headers are not stored.
 
+## An unreachable model server
+
+The agent talks to the proxy, so it never sees a refused connection and its own connection retries do not apply. The proxy therefore keeps trying to connect for up to 600 s, with pauses doubling from 1 s to 120 s, records each as `upstream_retry`, and then answers 502. A request is sent upstream only once. `--model-connection-retries 0` turns the wait off.
+
 ## Terminal reasons
 
 With a schema 2 report and exit 0 the reason is the report's `terminal_reason`, and `finish.json` records its `infrastructure_failure`. A run asked to follow the contract that leaves no such report is `no_report`, `pod_failure`, `exit_N` or `signal_NAME`; stderr is not interpreted. A run without the contract flags is classified from exit code and stderr: `agent_finished`, `agent_incomplete`, `no_report`, `iteration_limit`, `action_escalated`, `model_request_timeout`, `model_error`, `agent_error`, `cli_error`, `pod_failure`, `exit_N`, `signal_NAME`. An attempt without `finish.json` was killed; analysis uses the harness `timeout` reason when the state has one, else `killed_before_finish`.
 
 ## Analysis
+
+Each attempt also carries the event counts of its `agent_transcript.jsonl` (`agent_events`, `model_retries`, `truncated_replies` by reason, `run_ended`); unknown events and fields are accepted, and a missing file gives null.
 
 `analyze.py` writes `features.jsonl` (one row per instance, from its latest attempt), `clusters.json` and `report.md`. Instances not known to be resolved are grouped by outcome, terminal reason, patch (none, empty, nonempty), test pattern, most frequent tool error, whether one identical call was made 3 or more times, suspected context overflow, whether the client dropped a model request, and whether any request contained the task prompt. The representative is the member with the median turn count.
 

@@ -21,6 +21,8 @@ METRICS = (
     "done_reason",
 )
 HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length"}
+FIRST_PAUSE_SECONDS = 1
+LONGEST_PAUSE_SECONDS = 120
 
 
 def metrics_from(body):
@@ -112,6 +114,33 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as error:
             warn(f"could not record {event['event']}: {error}")
 
+    def client_gone(self):
+        try:
+            readable = select.select([self.connection], [], [], 0)[0]
+            return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
+    def reach(self, connection, seq):
+        deadline = time.monotonic() + self.server.owner.connect_wait
+        pause = FIRST_PAUSE_SECONDS
+        while True:
+            try:
+                return connection.connect()
+            except OSError as error:
+                if time.monotonic() + pause > deadline or self.client_gone():
+                    raise
+                self.record(
+                    {
+                        "event": "upstream_retry",
+                        "seq": seq,
+                        "error": f"{type(error).__name__}: {error}",
+                        "pause_s": pause,
+                    }
+                )
+                time.sleep(pause)
+                pause = min(pause * 2, LONGEST_PAUSE_SECONDS)
+
     def forward(self):
         self.close_connection = True
         owner = self.server.owner
@@ -149,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
         watch = None
         phase = "waiting"
         try:
-            connection.connect()
+            self.reach(connection, seq)
             watch = ClientWatch(self.connection, connection.sock)
             connection.putrequest(
                 self.command,
@@ -295,7 +324,8 @@ class Server(ThreadingHTTPServer):
 
 
 class RecordingProxy:
-    def __init__(self, upstream, log, host="127.0.0.1", port=0):
+    def __init__(self, upstream, log, host="127.0.0.1", port=0, connect_wait=0):
+        self.connect_wait = connect_wait
         try:
             loopback = ipaddress.IPv4Address(host).is_loopback
         except ValueError:
