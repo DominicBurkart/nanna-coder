@@ -154,17 +154,19 @@ class ServerAndGpu(Base):
         self.assertTrue(self.ollama.requests)
         self.assertEqual({m for m, _ in self.ollama.requests}, {"GET"})
 
-    def test_model_vram_comes_from_the_server_listing(self):
+    def test_the_server_listing_is_stored_per_model_and_not_summed(self):
         sample = self.make().sample()
-        self.assertEqual(sample["gpu"]["model_vram"], 0)
-        self.assertEqual(sample["ollama"][0]["digest"], "d1")
+        self.assertNotIn("model_vram", sample["gpu"])
+        self.assertEqual(
+            (sample["ollama"][0]["digest"], sample["ollama"][0]["size_vram"]),
+            ("d1", 0),
+        )
 
     def test_an_unreachable_server_is_unknown_not_zero(self):
         sampler = self.make()
         sampler.config.ollama_url = "http://127.0.0.1:1"
         sample = sampler.sample()
         self.assertIsNone(sample["ollama"])
-        self.assertIsNone(sample["gpu"]["model_vram"])
 
 
 class Containers(Base):

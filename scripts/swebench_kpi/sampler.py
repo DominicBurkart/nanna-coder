@@ -336,9 +336,6 @@ class Sampler:
         agent_gpu = self.host.process_gpu(sorted(agent))
         busy = [g["busy_percent"] for g in gpus if g["busy_percent"] is not None]
         gpu = {
-            "model_vram": None
-            if loaded is None
-            else sum(m["size_vram"] or 0 for m in loaded),
             "model_kfd_vram": self.host.kfd_vram(server_pids)
             if server_pids
             else None,

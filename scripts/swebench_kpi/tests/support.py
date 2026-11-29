@@ -200,7 +200,15 @@ def sample(
         },
         "ollama": None
         if loaded is None
-        else [{"digest": d, "name": d, "size": 11 * GIB} for d in loaded],
+        else [
+            {
+                "digest": d,
+                "name": d,
+                "size": 11 * GIB,
+                "size_vram": model_vram,
+            }
+            for d in loaded
+        ],
         "foreign_clients": foreign,
         "containers": {
             "agent": {**role, "memory": containers},
@@ -209,7 +217,6 @@ def sample(
             "unknown": dict(role),
         },
         "gpu": {
-            "model_vram": model_vram,
             "model_kfd_vram": 0,
             "agent_vram": agent_vram,
             "agent_engine_s": 0.0,
@@ -456,6 +463,7 @@ class Fixture:
         scored=True,
         measured=True,
         facts=FACTS,
+        loaded=("d1",),
     ):
         self.root = Path(root)
         self.run_id = run_id
@@ -476,7 +484,7 @@ class Fixture:
             self.archive, dataset_revision=known["source"]["dataset_revision"],
             dataset_id=known["source"]["dataset_id"],
         )
-        samples = [sample(start)]
+        samples = [sample(start, loaded=loaded)]
         clock = start + 10
         for index, instance in enumerate(self.ids):
             length = wall * (index + 1)
@@ -510,6 +518,7 @@ class Fixture:
                         agent_pss=int(memory * GIB),
                         server_memory=int((19 + memory) * GIB),
                         anon=11 * GIB,
+                        loaded=loaded,
                     )
                 )
             clock += length + 10
@@ -519,6 +528,7 @@ class Fixture:
                 agent_cpu=len(samples) * 2.0,
                 server_cpu=len(samples) * 50.0,
                 device_cpu=len(samples) * 53.0,
+                loaded=loaded,
             )
         )
         if measured:
