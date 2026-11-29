@@ -29,6 +29,6 @@ pub use runtime::{
 };
 pub use timer::{MonotonicTimer, Timer};
 pub use watchdog::{
-    run_watchdog, watchdog_main, ProcessSpawner, WatchdogExit, WatchdogRequest, WatchdogSpawner,
-    WATCHDOG_READY, WATCHDOG_SUBCOMMAND,
+    detach_watchdog, run_watchdog, watchdog_main, ProcessSpawner, WatchdogExit, WatchdogRequest,
+    WatchdogSpawner, WATCHDOG_READY, WATCHDOG_SUBCOMMAND,
 };

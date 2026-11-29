@@ -1547,13 +1547,11 @@ fn switch_command(
 }
 
 fn spawn_switch(mut shell: Command) -> Switch {
-    unsafe {
-        shell.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
-            Ok(())
-        });
-    }
+    static DEFAULT_SIGNALS: std::sync::Once = std::sync::Once::new();
+    DEFAULT_SIGNALS.call_once(|| unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+    });
     Switch {
         child: shell.spawn().expect("sh starts"),
     }

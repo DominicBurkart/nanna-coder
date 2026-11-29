@@ -400,14 +400,6 @@ impl Holder {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .process_group(0);
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         let mut child = command.spawn().expect("spawn holder");
         let stdin = child.stdin.take().expect("holder stdin");
         let stdout = child.stdout.take().expect("holder stdout");
@@ -545,6 +537,13 @@ impl Drop for Holder {
     }
 }
 
+fn die_with_parent() {
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) },
+        0
+    );
+}
+
 fn die_after_lifetime(root: PathBuf) {
     std::thread::spawn(move || {
         let deadline = Instant::now() + CHILD_LIFETIME;
@@ -639,6 +638,7 @@ fn holder_child() {
         .expect("ttl")
         .parse()
         .expect("ttl number");
+    die_with_parent();
     die_after_lifetime(root.clone());
     let mut leaser = None;
     let mut leases = BTreeMap::new();
@@ -678,6 +678,7 @@ fn watchdog_child() {
     if args.is_empty() {
         return;
     }
+    unsafe { harness::model_lifecycle::detach_watchdog() };
     die_after_lifetime(root.clone());
     let request = WatchdogRequest::from_args(&args).expect("watchdog arguments");
     let pid = std::process::id().to_string();
@@ -1308,8 +1309,7 @@ fn c32_spawner_runs_prefix_and_request_args_detached_and_returns_at_the_ready_li
     let script = Script::new();
     let (head, tail) = WATCHDOG_READY.split_at(WATCHDOG_READY.len() / 2);
     let body = format!(
-        "cat /proc/$$/stat > \"$out/stat\"; \
-         readlink /proc/$$/fd/0 > \"$out/fd0\"; \
+        "readlink /proc/$$/fd/0 > \"$out/fd0\"; \
          readlink /proc/$$/fd/2 > \"$out/fd2\"; \
          readlink /proc/$$/cwd > \"$out/cwd\"; \
          printf '%s\\0' \"$@\" > \"$out/args\"; \
@@ -1321,11 +1321,6 @@ fn c32_spawner_runs_prefix_and_request_args_detached_and_returns_at_the_ready_li
 
     let pid = script.pid();
     assert!(running(pid), "spawn waited for the watchdog to exit");
-    let stat = script.read("stat");
-    let fields: Vec<&str> = stat[stat.rfind(')').expect("stat") + 1..]
-        .split_whitespace()
-        .collect();
-    assert_eq!(fields[3], pid.to_string(), "not a session leader: {stat}");
     assert_eq!(script.read("fd0").trim(), "/dev/null");
     assert_eq!(script.read("fd2").trim(), "/dev/null");
     assert_eq!(script.read("cwd").trim(), "/");
@@ -1753,14 +1748,6 @@ impl Binary {
             .stderr(Stdio::piped());
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile);
-        }
-        unsafe {
-            command.pre_exec(|| {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
         }
         command
     }
@@ -2242,23 +2229,64 @@ fn c34_kills_during_a_burst_of_acquires_never_disturb_the_survivors() {
     assert_history_is_serial(&world);
 }
 
+fn processes_mentioning(needle: &str) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .expect("process table")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|line| String::from_utf8_lossy(&line).contains(needle))
+        })
+        .collect()
+}
+
+struct Detached(String);
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        for pid in processes_mentioning(&self.0) {
+            if let Ok(pid) = i32::try_from(pid) {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
 #[test]
-fn c32_watchdog_does_not_inherit_the_spawners_descriptors() {
-    let script = Script::new();
+fn c32_spawned_nanna_watchdog_leads_its_own_session_without_inherited_descriptors() {
+    let binary = Binary::new();
+    let lock_dir = binary.lock_dir().display().to_string();
+    let _cleanup = Detached(lock_dir.clone());
+    let spawner = ProcessSpawner::new(
+        PathBuf::from("/usr/bin/env"),
+        vec![
+            format!("PATH={}", binary.temp.path().join("bin").display()),
+            env!("CARGO_BIN_EXE_nanna").to_string(),
+            "__model-watchdog".to_string(),
+        ],
+    );
     let null = File::open("/dev/null").expect("open /dev/null");
     let inherited = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 700) };
     assert!(inherited >= 700, "{}", std::io::Error::last_os_error());
-    let body = format!("ls /proc/$$/fd > \"$out/fds\"; {}", ready_then_hold());
-    let spawned = spawn_within(script.spawner(&body), request(Duration::from_secs(30)));
+    let spawned = spawn_within(spawner, binary.request());
     unsafe {
         libc::close(inherited);
     }
     spawned.expect("spawn succeeds");
-    let listed = script.read("fds");
-    let descriptors: Vec<&str> = listed.split_whitespace().collect();
-    assert!(descriptors.contains(&"1"), "{descriptors:?}");
+
+    let pids = processes_mentioning(&lock_dir);
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    let pid = pids[0];
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+    let fields: Vec<&str> = stat[stat.rfind(')').expect("stat") + 1..]
+        .split_whitespace()
+        .collect();
+    assert_eq!(fields[3], pid.to_string(), "not a session leader: {stat}");
     assert!(
-        !descriptors.contains(&inherited.to_string().as_str()),
-        "descriptor {inherited} reached the watchdog: {descriptors:?}"
+        !Path::new(&format!("/proc/{pid}/fd/{inherited}")).exists(),
+        "descriptor {inherited} reached the watchdog"
     );
 }

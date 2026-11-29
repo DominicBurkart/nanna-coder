@@ -162,7 +162,6 @@ impl ProcessSpawner {
 #[cfg(unix)]
 impl WatchdogSpawner for ProcessSpawner {
     fn spawn(&self, request: &WatchdogRequest) -> Result<(), LifecycleError> {
-        use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
         let unavailable = LifecycleError::WatchdogUnavailable;
@@ -177,15 +176,6 @@ impl WatchdogSpawner for ProcessSpawner {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .current_dir("/");
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                super::sys::close_inherited_on_exec();
-                Ok(())
-            });
-        }
         let mut child = command
             .spawn()
             .map_err(|error| unavailable(format!("spawn failed: {error}")))?;
@@ -360,6 +350,25 @@ fn beat(model: &Model<'_>) -> Result<bool, LifecycleError> {
     check_store(model.domain, model.runtime)?;
     model.runtime.heartbeat(&record.id)?;
     Ok(true)
+}
+
+/// Cuts a watchdog process loose from its spawner: starts a new session and closes
+/// every descriptor above stderr. A process that already leads its group stays in
+/// its session.
+///
+/// # Safety
+///
+/// Call it first thing in a new process, before anything owns a descriptor above
+/// stderr.
+///
+/// ```no_run
+/// use harness::model_lifecycle::detach_watchdog;
+///
+/// unsafe { detach_watchdog() };
+/// ```
+pub unsafe fn detach_watchdog() {
+    #[cfg(unix)]
+    super::sys::detach();
 }
 
 /// Body of `nanna __model-watchdog <args...>`.

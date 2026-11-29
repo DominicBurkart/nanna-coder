@@ -125,40 +125,45 @@ fn reap_within(mut child: impl Reapable, limit: Duration) {
     }
 }
 
-pub(super) fn close_inherited_on_exec() {
+pub(super) fn detach() {
+    if unsafe { libc::setsid() } < 0 {
+        let error = io::Error::last_os_error();
+        tracing::debug!(%error, "the watchdog keeps its session");
+    }
+    close_inherited();
+}
+
+fn close_inherited() {
     const FIRST: RawFd = 3;
     #[cfg(target_os = "linux")]
     {
-        let marked = unsafe {
+        let closed = unsafe {
             libc::syscall(
                 libc::SYS_close_range,
                 FIRST as libc::c_uint,
                 libc::c_uint::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
+                0,
             )
         };
-        if marked == 0 {
+        if closed == 0 {
             return;
         }
     }
-    mark_up_to_open_max(FIRST);
+    close_up_to_open_max(FIRST);
 }
 
-fn mark_up_to_open_max(first: RawFd) {
+fn close_up_to_open_max(first: RawFd) {
     let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
     let end = RawFd::try_from(open_max)
         .unwrap_or(HIGHEST_SCANNED)
         .clamp(first, HIGHEST_SCANNED);
-    mark_close_on_exec(first..end);
+    close_descriptors(first..end);
 }
 
-fn mark_close_on_exec(descriptors: std::ops::Range<RawFd>) {
+fn close_descriptors(descriptors: std::ops::Range<RawFd>) {
     for descriptor in descriptors {
-        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-        if flags >= 0 {
-            unsafe {
-                libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
+        unsafe {
+            libc::close(descriptor);
         }
     }
 }
@@ -312,21 +317,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_fallback_marks_an_inheritable_descriptor_close_on_exec() {
-        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
-        let inheritable = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 800) };
-        assert!(inheritable >= 800, "{}", io::Error::last_os_error());
-        let flags = || unsafe { libc::fcntl(inheritable, libc::F_GETFD) };
-        assert_eq!(flags() & libc::FD_CLOEXEC, 0);
-        mark_close_on_exec(inheritable..inheritable + 1);
-        let marked = flags();
-        unsafe {
-            libc::close(inheritable);
-        }
-        assert_eq!(marked & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
-    }
-
     struct Unpollable {
         waited: Sender<()>,
     }
@@ -452,34 +442,38 @@ mod tests {
         assert!(start.elapsed() >= SLICE);
     }
 
-    fn assert_marks_close_on_exec(floor: RawFd, mark: impl FnOnce()) {
+    fn assert_closes(floor: RawFd, close: impl FnOnce()) {
         let null = std::fs::File::open("/dev/null").expect("open /dev/null");
-        let inheritable = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, floor) };
-        assert!(inheritable >= floor, "{}", io::Error::last_os_error());
-        let flags = || unsafe { libc::fcntl(inheritable, libc::F_GETFD) };
-        assert_eq!(flags() & libc::FD_CLOEXEC, 0);
-        mark();
-        let marked = flags();
-        unsafe {
-            libc::close(inheritable);
-        }
-        assert_eq!(marked & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        let inherited = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, floor) };
+        assert!(inherited >= floor, "{}", io::Error::last_os_error());
+        drop(null);
+        let open = |descriptor| unsafe { libc::fcntl(descriptor, libc::F_GETFD) } >= 0;
+        assert!(open(inherited));
+        close();
+        assert!(!open(inherited));
+        assert!(open(0) && open(1) && open(2));
     }
 
     #[test]
-    fn every_inherited_descriptor_becomes_close_on_exec() {
+    fn every_descriptor_above_stderr_is_closed() {
         if !in_own_process(
-            "NANNA_ML_MARKING_CHILD",
-            "every_inherited_descriptor_becomes_close_on_exec",
+            "NANNA_ML_CLOSING_CHILD",
+            "every_descriptor_above_stderr_is_closed",
         ) {
             return;
         }
-        assert_marks_close_on_exec(800, close_inherited_on_exec);
+        assert_closes(800, close_inherited);
     }
 
     #[test]
-    fn the_fallback_scan_reaches_up_to_the_descriptor_limit() {
-        assert_marks_close_on_exec(900, || mark_up_to_open_max(900));
+    fn the_fallback_scan_closes_up_to_the_descriptor_limit() {
+        if !in_own_process(
+            "NANNA_ML_SCANNING_CHILD",
+            "the_fallback_scan_closes_up_to_the_descriptor_limit",
+        ) {
+            return;
+        }
+        assert_closes(900, || close_up_to_open_max(900));
     }
 
     #[test]

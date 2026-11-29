@@ -511,6 +511,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .is_some_and(|arg| arg == harness::model_lifecycle::WATCHDOG_SUBCOMMAND)
     {
+        unsafe { harness::model_lifecycle::detach_watchdog() };
         let args: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
         return Ok(harness::model_lifecycle::watchdog_main(&args)?);
     }
