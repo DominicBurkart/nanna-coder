@@ -16,6 +16,7 @@ MANIFESTS = HERE.parent / "swebench_record" / "manifests"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 WINDOW_SLACK_S = 5
 TERMINAL = ("completed_diff", "verified")
+INTERRUPTED = "interrupted"
 FAMILIES = {"SWE-bench_Lite": "lite", "SWE-bench_Verified": "verified"}
 ATTEMPT_METRICS = (
     "samples",
@@ -159,6 +160,15 @@ def agent_verdict(attempt):
     return reported
 
 
+def interrupted(attempt):
+    reason = attempt.report.get("terminal_reason", attempt.recorder_reason)
+    return reason == INTERRUPTED
+
+
+def total_seconds(attempts):
+    return round(sum(a.duration_s or 0 for a in attempts), 3)
+
+
 def check_scores(found, bench_set, attempts, allow_unlinked):
     outside = sorted(set(found.outcomes) - bench_set)
     if outside:
@@ -216,9 +226,11 @@ def collect(inputs):
     if stray:
         raise ValueError(f"attempted instances outside the bench set: {stray[:5]}")
     facts, start, hardware_source = hardware(inputs, sittings)
-    attempts = {}
+    recorded, attempts, stopped = {}, {}, {}
     for item in sorted(included, key=lambda a: (a.started_at, a.number)):
-        attempts.setdefault(item.instance, []).append(item)
+        recorded.setdefault(item.instance, []).append(item)
+        group = stopped if interrupted(item) else attempts
+        group.setdefault(item.instance, []).append(item)
     states = scores.read_states(inputs.state_dirs)
     found, unlinked = None, set()
     if inputs.scorer_dirs:
@@ -311,6 +323,11 @@ def collect(inputs):
     for instance in sorted(bench_set):
         mine = attempts.get(instance, [])
         outcome = outcomes[instance]
+        if cut := stopped.get(instance):
+            rows.add("interrupted_attempts_count", len(cut), "recorder", instance)
+            rows.add(
+                "interrupted_attempts_s", total_seconds(cut), "recorder", instance
+            )
         if outcome == "not_attempted":
             continue
         rows.add("outcome", outcome, "scorer" if found else "harness_state", instance)
@@ -347,7 +364,7 @@ def collect(inputs):
         rows.add("instances_agent_reported_infra", sum(verdicts), "agent_report")
     in_flight = resources.merged(pair for a in included for pair in a.in_flight)
     covered, spent = 0.0, 0.0
-    for instance, mine in sorted(attempts.items()):
+    for instance, mine in sorted(recorded.items()):
         for item in mine:
 
             def add(metric, value, source):
@@ -387,14 +404,18 @@ def collect(inputs):
             if item.duration_s:
                 covered += min(measured.get("measured_s", 0), item.duration_s)
                 spent += item.duration_s
-    rows.add("attempts_count", len(included), "recorder")
+    counted = [a for a in included if not interrupted(a)]
+    cut = [a for a in included if interrupted(a)]
+    rows.add("attempts_count", len(counted), "recorder")
+    rows.add("attempts_interrupted_count", len(cut), "recorder")
+    rows.add("interrupted_attempts_total_s", total_seconds(cut), "recorder")
     rows.add(
         "attempts_killed_count",
-        sum(a.duration_source != "finish" for a in included),
+        sum(a.duration_source != "finish" for a in counted),
         "recorder",
     )
     rows.add("attempts_outside_sittings_count", len(every) - len(included), "recorder")
-    total = round(sum(a.duration_s or 0 for a in included), 3)
+    total = total_seconds(counted)
     rows.add("agent_attempts_total_s", total, "recorder")
     if agent:
         active = round(sum(s.active_s for s in agent), 3)
@@ -404,7 +425,8 @@ def collect(inputs):
             "samples",
         )
         rows.add("bench_active_s", active, "samples")
-        rows.add("outside_attempts_s", round(max(active - total, 0), 3), "samples")
+        outside = max(active - total - total_seconds(cut), 0)
+        rows.add("outside_attempts_s", round(outside, 3), "samples")
         rows.add("sittings_count", len(agent), "samples")
         rows.add(
             "interrupted_sittings_count", sum(s.interrupted for s in agent), "samples"

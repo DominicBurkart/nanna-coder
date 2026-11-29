@@ -109,6 +109,7 @@ class Classification(Base):
         self.run_()
         markdown = self.render()
         self.assertIn("| attempts outside sittings | interrupted sittings |", markdown)
+        self.assertIn("| killed attempts | interrupted runs |", markdown)
 
     def test_devices_are_never_compared(self):
         self.run_()

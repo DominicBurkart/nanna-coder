@@ -251,6 +251,54 @@ class Durations(Base):
                 self.instance("r__r-1", metric, scope="attempt"), [value], metric
             )
 
+    def test_interrupted_runs_are_counted_apart_from_attempts(self):
+        fixture = Fixture(self.root, ids=["r__r-1", "r__r-2"], resolved=1)
+        interrupted = {
+            "schema_version": 2,
+            "terminal_reason": "interrupted",
+            "infrastructure_failure": True,
+            "limits": None,
+        }
+        attempt(
+            fixture.archive,
+            "r__r-1",
+            fixture.start + 90,
+            30,
+            number=2,
+            report=interrupted,
+        )
+        attempt(
+            fixture.archive,
+            "r__r-3",
+            fixture.start + 130,
+            20,
+            report=None,
+            reason="interrupted",
+        )
+        sitting(
+            fixture.data / "runs" / "run-1",
+            "s2",
+            [sample(fixture.start + 85), sample(fixture.start + 160)],
+        )
+        fixture.export(self.out)
+        values = self.run_values()
+        self.assertEqual(values["attempts_count"], "2")
+        self.assertEqual(values["attempts_interrupted_count"], "2")
+        self.assertEqual(values["interrupted_attempts_total_s"], "50")
+        self.assertEqual(values["agent_attempts_total_s"], "180")
+        self.assertEqual(values["instances_attempted"], "2")
+        self.assertNotIn("instances_agent_reported_infra", values)
+        self.assertEqual(self.instance("r__r-1", "attempts_count"), ["1"])
+        self.assertEqual(self.instance("r__r-1", "final_attempt_s"), ["60"])
+        self.assertEqual(self.instance("r__r-1", "total_attempts_s"), ["60"])
+        self.assertEqual(self.instance("r__r-1", "interrupted_attempts_count"), ["1"])
+        self.assertEqual(self.instance("r__r-3", "attempts_count"), [])
+        self.assertEqual(self.instance("r__r-3", "interrupted_attempts_count"), ["1"])
+        self.assertEqual(
+            self.instance("r__r-1", "terminal_reason", scope="attempt"),
+            ["completed", "interrupted"],
+        )
+
     def test_a_killed_attempt_takes_turns_from_the_agents_transcript(self):
         fixture = Fixture(self.root, ids=["r__r-1"])
         path = attempt(

@@ -271,6 +271,7 @@ def time_table(series):
                 cell(percentile(found, 90) / 60 if found else None, "{:.1f}"),
                 str(len(found)),
                 view.count("attempts_killed_count"),
+                view.count("attempts_interrupted_count"),
                 view.count("attempts_outside_sittings_count"),
                 view.count("interrupted_sittings_count"),
             ]
@@ -287,6 +288,7 @@ def time_table(series):
         "p90 min",
         "instances timed",
         "killed attempts",
+        "interrupted runs",
         "attempts outside sittings",
         "interrupted sittings",
     ]
