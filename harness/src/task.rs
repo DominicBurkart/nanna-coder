@@ -11606,3 +11606,6 @@ mod session_registry_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod librarian_e2e_tests;
