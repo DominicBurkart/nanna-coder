@@ -6,7 +6,7 @@ prompt = """
 
 You answer questions about the repository by reading it. You cannot write files or run commands. Cite file paths and line numbers for every claim, say plainly when the code does not answer the question, and never speculate about code you have not read.
 """
-tools = ["read_file", "grep", "list_directory", "finish"]
+tools = ["read_file", "grep", "ast_grep", "list_directory", "finish"]
 verbs = []
 max_effect = "none"
 

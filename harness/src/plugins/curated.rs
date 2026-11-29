@@ -3,10 +3,14 @@ use super::render::PluginSource;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const STACKS: [(&str, &str); 2] = [
+const STACKS: [(&str, &str); 3] = [
     (
         "rust-cargo",
         include_str!("../../../plugins/stacks/rust-cargo.toml"),
+    ),
+    (
+        "generic",
+        include_str!("../../../plugins/stacks/generic.toml"),
     ),
     ("nix", include_str!("../../../plugins/stacks/nix.toml")),
 ];
@@ -90,7 +94,7 @@ mod tests {
         );
         assert_eq!(
             set.stacks.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["nix", "rust-cargo"]
+            ["generic", "nix", "rust-cargo"]
         );
         for (name, _) in ROLES {
             assert!(set.roles.contains_key(name));
@@ -143,6 +147,39 @@ mod tests {
             assert_eq!(entry.value.max_effect, EffectClass::None);
             assert!(entry.value.write_globs.is_empty());
             assert!(!entry.value.tools.iter().any(|t| t == "write_file"));
+        }
+    }
+
+    #[test]
+    fn the_implementer_renders_against_every_curated_stack() {
+        let set = curated_set();
+        let role = &set.roles["implementer"].value;
+        assert!(set.stacks.contains_key("generic"));
+        for (name, stack) in &set.stacks {
+            let comp = crate::plugins::types::Composition {
+                name: "x".into(),
+                role: role.name.clone(),
+                stack: name.clone(),
+                description: None,
+                max_effect: None,
+                limits: None,
+            };
+            let rendered =
+                crate::plugins::render::render_composition(role, &stack.value, &comp).unwrap();
+            let exec = rendered.tools.iter().any(|t| t.verb.is_some());
+            assert_eq!(exec, !stack.value.verbs.is_empty(), "{name}");
+            assert_eq!(
+                rendered.system_prompt.contains("Verify your change with"),
+                exec,
+                "{name}"
+            );
+            assert!(rendered.system_prompt.contains("finish"), "{name}");
+            assert!(rendered.system_prompt.contains("CANNOT:"), "{name}");
+            assert_eq!(
+                rendered.tools.iter().any(|t| t.name == "ast_grep"),
+                stack.value.language == "rust",
+                "{name}"
+            );
         }
     }
 
