@@ -567,6 +567,10 @@ mod tests {
 
     #[async_trait]
     impl Librarian for Script {
+        fn ready(&self) -> bool {
+            true
+        }
+
         async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let _mark = Mark(&self.dropped);

@@ -51,6 +51,10 @@ impl Script {
 
 #[async_trait::async_trait]
 impl Librarian for Script {
+    fn ready(&self) -> bool {
+        true
+    }
+
     async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let (allowed, _view) = run.unpack();
@@ -250,7 +254,7 @@ async fn a_spawn_escalation_on_a_query_reaches_the_plane_without_the_query() {
 }
 
 #[test]
-fn the_script_librarian_uses_the_default_readiness() {
+fn the_script_librarian_is_ready() {
     assert!(Script::new().ready());
 }
 

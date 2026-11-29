@@ -332,6 +332,10 @@ fn reply_of(status: Option<TaskStatus>, task: TaskId) -> Result<LibrarianReply, 
 
 #[async_trait::async_trait]
 impl Librarian for TaskLibrarian {
+    fn ready(&self) -> bool {
+        true
+    }
+
     async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
         let (allowed, view) = run.unpack();
         let tools: LibrarianTools = Arc::new(move |registry: &mut ToolRegistry| {
@@ -742,7 +746,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_task_librarian_uses_the_default_readiness() {
+    async fn a_task_librarian_is_ready() {
         let (_shared, ready_seam) = seam(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
         assert!(ready_seam.ready());
     }

@@ -76,9 +76,7 @@ pub enum LibrarianFailure {
 pub trait Librarian: Send + Sync {
     /// Whether a run can start at all. The hub asks before it admits a query, audits the query
     /// or spends a model call, so a host with no way to run a librarian costs nothing per query.
-    fn ready(&self) -> bool {
-        true
-    }
+    fn ready(&self) -> bool;
 
     async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure>;
 }
