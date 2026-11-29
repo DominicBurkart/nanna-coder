@@ -110,6 +110,10 @@ enum Commands {
         /// Seconds one model request may take (overrides NANNA_MODEL_TIMEOUT_SECS)
         #[arg(long)]
         model_timeout_secs: Option<u64>,
+        /// Retries while the model server cannot be reached, with waits of up
+        /// to two minutes between them
+        #[arg(long, default_value_t = harness::agent::cli::DEFAULT_CONNECTION_RETRIES)]
+        model_connection_retries: u32,
     },
     /// Run as an MCP server over stdio
     McpServe {
@@ -636,6 +640,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_wall_clock_secs,
             transcript_jsonl,
             model_timeout_secs,
+            model_connection_retries,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
             let workspace_root = match work_dir {
@@ -654,6 +659,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 max_wall_clock_secs,
                 transcript_jsonl,
                 model_timeout_secs,
+                model_connection_retries,
             })
             .await?;
         }
@@ -1635,6 +1641,7 @@ struct AgentCommand {
     max_wall_clock_secs: Option<u64>,
     transcript_jsonl: Option<std::path::PathBuf>,
     model_timeout_secs: Option<u64>,
+    model_connection_retries: u32,
 }
 
 fn agent_model_config(command: &AgentCommand) -> Result<OllamaConfig, String> {
@@ -1670,7 +1677,14 @@ async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport
                 return CliReport::setup_error(
                     &command.model,
                     format!("transcript {}: {error}", path.display()),
-                    limits_json(command.max_iterations, wall_clock, inactivity, None, None),
+                    limits_json(
+                        command.max_iterations,
+                        wall_clock,
+                        inactivity,
+                        None,
+                        None,
+                        command.model_connection_retries,
+                    ),
                 )
             }
         },
@@ -1679,7 +1693,14 @@ async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport
         let report = CliReport::setup_error(
             &command.model,
             detail,
-            limits_json(command.max_iterations, wall_clock, inactivity, None, None),
+            limits_json(
+                command.max_iterations,
+                wall_clock,
+                inactivity,
+                None,
+                None,
+                command.model_connection_retries,
+            ),
         );
         if let Some(sink) = &transcript {
             sink.record(
@@ -1718,6 +1739,7 @@ async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport
         max_wall_clock: wall_clock,
         max_inactivity: inactivity,
         model_timeout_secs,
+        connection_retries: command.model_connection_retries,
         guidance: repo_guidance(&command.workspace_root),
         transcript,
         interrupt: Some(interrupt),

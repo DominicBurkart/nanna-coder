@@ -27,6 +27,7 @@ const CHARS_PER_TOKEN: usize = 3;
 const MIN_CONTEXT_CHARS: usize = 4_000;
 const MAX_LISTED_ENTRIES: usize = 100;
 const MODEL_RETRIES: u32 = 3;
+pub const DEFAULT_CONNECTION_RETRIES: u32 = 10;
 const GUIDANCE_SHARE: usize = 4;
 const GUIDANCE_CUT: &str = "\n[repository guidance cut to fit the context window]";
 
@@ -40,6 +41,7 @@ pub struct CliSpec {
     pub max_wall_clock: Option<Duration>,
     pub max_inactivity: Option<Duration>,
     pub model_timeout_secs: u64,
+    pub connection_retries: u32,
     pub guidance: String,
     pub transcript: Option<Arc<dyn TranscriptSink>>,
     pub interrupt: Option<Interrupt>,
@@ -51,6 +53,7 @@ pub fn limits_json(
     max_inactivity: Option<Duration>,
     model_timeout_secs: Option<u64>,
     context_budget_chars: Option<usize>,
+    connection_retries: u32,
 ) -> Value {
     json!({
         "max_iterations": max_iterations,
@@ -58,6 +61,7 @@ pub fn limits_json(
         "max_inactivity_secs": seconds(max_inactivity),
         "model_timeout_secs": model_timeout_secs,
         "model_retries": MODEL_RETRIES,
+        "model_connection_retries": connection_retries,
         "context_budget_chars": context_budget_chars,
     })
 }
@@ -70,6 +74,7 @@ impl CliSpec {
             self.max_inactivity,
             Some(self.model_timeout_secs),
             budget,
+            self.connection_retries,
         )
     }
 
@@ -457,7 +462,8 @@ async fn single_reply(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> CliRep
         },
     )
     .with_model_name(spec.model.clone())
-    .with_model_retries(MODEL_RETRIES);
+    .with_model_retries(MODEL_RETRIES)
+    .with_connection_retries(spec.connection_retries);
     if let Some(interrupt) = &spec.interrupt {
         swe = swe.with_interrupt(interrupt.clone());
     }
@@ -555,7 +561,8 @@ pub async fn run_cli_agent(spec: CliSpec, provider: Arc<dyn ModelProvider>) -> C
         },
     )
     .with_model_name(spec.model.clone())
-    .with_model_retries(MODEL_RETRIES);
+    .with_model_retries(MODEL_RETRIES)
+    .with_connection_retries(spec.connection_retries);
     if let Some(interrupt) = &spec.interrupt {
         swe = swe.with_interrupt(interrupt.clone());
     }

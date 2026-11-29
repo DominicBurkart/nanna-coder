@@ -315,10 +315,16 @@ fn an_unreachable_model_is_an_infrastructure_failure_with_a_report() {
     let repo = python_repo();
     let out = TempDir::new().unwrap();
 
-    let output = agent(repo.path(), "http://127.0.0.1:9", out.path(), &[]);
+    let output = agent(
+        repo.path(),
+        "http://127.0.0.1:9",
+        out.path(),
+        &["--model-connection-retries", "0"],
+    );
 
     assert!(output.status.success(), "{output:?}");
     let report = report(out.path());
+    assert_eq!(report["limits"]["model_connection_retries"], 0);
     assert_eq!(report["terminal_reason"], "model_unreachable");
     assert_eq!(report["infrastructure_failure"], true);
     assert_eq!(report["final_state"], "Failed");
@@ -370,7 +376,12 @@ fn a_report_that_cannot_be_written_exits_non_zero() {
     let out = TempDir::new().unwrap();
     std::fs::create_dir(out.path().join("report.json")).unwrap();
 
-    let output = agent(repo.path(), "http://127.0.0.1:9", out.path(), &[]);
+    let output = agent(
+        repo.path(),
+        "http://127.0.0.1:9",
+        out.path(),
+        &["--model-connection-retries", "0"],
+    );
 
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
@@ -444,6 +455,7 @@ fn a_failed_request_is_retried_and_recorded() {
     assert_eq!(report["terminal_reason"], "completed");
     assert_eq!(report["iterations"], 2);
     assert_eq!(report["limits"]["model_retries"], 3);
+    assert_eq!(report["limits"]["model_connection_retries"], 10);
     assert_eq!(report["limits"]["model_timeout_secs"], 300);
     assert!(events(out.path())
         .iter()

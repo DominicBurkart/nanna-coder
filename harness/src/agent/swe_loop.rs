@@ -158,6 +158,7 @@ pub struct SweLoop {
     model_name: String,
     transcript: Option<Arc<dyn TranscriptSink>>,
     model_retries: u32,
+    connection_retries: Option<u32>,
     interrupt: Option<Interrupt>,
 }
 
@@ -318,6 +319,7 @@ impl SweLoop {
             model_name: DEFAULT_MODEL.to_string(),
             transcript: None,
             model_retries: 0,
+            connection_retries: None,
             interrupt: None,
         }
     }
@@ -339,6 +341,11 @@ impl SweLoop {
 
     pub fn with_model_retries(mut self, retries: u32) -> Self {
         self.model_retries = retries;
+        self
+    }
+
+    pub fn with_connection_retries(mut self, retries: u32) -> Self {
+        self.connection_retries = Some(retries);
         self
     }
 
@@ -372,6 +379,7 @@ impl SweLoop {
         );
         let mut truncated_in_a_row = 0;
         let mut retries = 0;
+        let mut connection_retries = 0;
         let mut view: Vec<ChatMessage> = Vec::new();
         let mut synced = 0;
         let mut ledger: Vec<ToolCallRecord> = Vec::new();
@@ -397,23 +405,33 @@ impl SweLoop {
                 Some(Ok(response)) => response,
                 Some(Err(error)) => {
                     let failure = classify_model_error(&error);
-                    let transient =
-                        matches!(failure, ModelFailure::Unreachable | ModelFailure::Other);
-                    if !transient || retries >= self.model_retries {
+                    let (attempts, allowed) = match failure {
+                        ModelFailure::Unreachable => (
+                            Some(&mut connection_retries),
+                            self.connection_retries.unwrap_or(self.model_retries),
+                        ),
+                        ModelFailure::Other => (Some(&mut retries), self.model_retries),
+                        _ => (None, 0),
+                    };
+                    let Some(attempts) = attempts.filter(|attempts| **attempts < allowed) else {
                         break LoopOutcome::ModelFailed {
                             failure,
                             detail: error.to_string(),
                         };
-                    }
-                    retries += 1;
+                    };
+                    *attempts += 1;
+                    let of_this_kind: u32 = *attempts;
+                    let attempt = retries + connection_retries;
+                    let pause =
+                        Duration::from_secs((1 << of_this_kind.min(7)).min(MAX_RETRY_PAUSE_SECS));
                     self.note("model_retry", || {
                         json!({
                             "iteration": iterations + 1,
-                            "attempt": retries,
+                            "attempt": attempt,
+                            "pause_secs": pause.as_secs(),
                             "error": error.to_string(),
                         })
                     });
-                    let pause = Duration::from_secs(1 << retries.min(5));
                     if clock.bound(tokio::time::sleep(pause)).await.is_none() {
                         break clock.timed_out();
                     }
@@ -422,6 +440,7 @@ impl SweLoop {
                 None => break clock.timed_out(),
             };
             retries = 0;
+            connection_retries = 0;
             iterations += 1;
             let reported = response.usage.clone();
             if let Some(reported) = &reported {
@@ -706,6 +725,7 @@ impl SweLoop {
     }
 }
 
+const MAX_RETRY_PAUSE_SECS: u64 = 120;
 const MAX_TRUNCATED_IN_A_ROW: u32 = 5;
 const TRUNCATED_NUDGE: &str = "Your last reply was cut off or empty. Reply now with one tool call and keep any explanation very short.";
 const MAX_ERROR_MESSAGE_CHARS: usize = 500;
@@ -1645,6 +1665,54 @@ mod tests {
 
             assert!(matches!(run.outcome, LoopOutcome::ModelFailed { .. }));
         }
+    }
+
+    fn refused() -> ModelError {
+        ModelError::ServiceUnavailable {
+            message: "Connection refused".to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_outage_of_several_minutes_is_waited_out() {
+        let provider = FlakyProvider::new(
+            (0..9).map(|_| refused()).collect(),
+            vec![plain_response("CANNOT: x")],
+        );
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_connection_retries(10);
+        let started = tokio::time::Instant::now();
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Blocked("x".to_string()));
+        assert!(started.elapsed() >= Duration::from_secs(300));
+        assert!(started.elapsed() <= Duration::from_secs(900));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_retries_are_bounded_and_separate_from_other_retries() {
+        let provider = FlakyProvider::new(
+            (0..20).map(|_| refused()).collect(),
+            vec![plain_response("CANNOT: x")],
+        );
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_model_retries(3)
+            .with_connection_retries(10)
+            .with_transcript(Arc::new(sink.clone()));
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(
+            run.outcome,
+            LoopOutcome::ModelFailed {
+                failure: ModelFailure::Unreachable,
+                ..
+            }
+        ));
+        assert_eq!(sink.named("model_retry").len(), 10);
     }
 
     fn cut_off(content: &str) -> ChatResponse {
