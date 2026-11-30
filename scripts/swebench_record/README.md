@@ -7,6 +7,7 @@ It changes nothing in nanna: it sits between `harness-score` and the `nanna` bin
 ## Before a run
 
 - `prepare` refuses a binary whose `agent --help` does not list `--model-timeout-secs` and `--transcript-jsonl` (the report schema 2 agent contract).
+- `prepare --no-model-parameters` sends the model server only `GET` requests; each attempt still records the parameters.
 - `prepare` then runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
 - `nanna` from `main` at `d04ead83` does not put the prompt in any request, so `prepare` refuses it. Fixing that is outside this directory and blocks the pilot.
 - `nanna`'s model client gives each request 300 s by default and the agent does not retry. The shim passes through whatever `--model-timeout-secs` the caller sends and records it per attempt.
