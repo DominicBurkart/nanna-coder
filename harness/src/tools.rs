@@ -718,7 +718,10 @@ impl ToolRegistry {
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let grouped = registry.by_class();
     /// assert_eq!(grouped.len(), EffectClass::ALL.len());
-    /// assert_eq!(grouped[&EffectClass::Workspace], vec!["edit_file", "write_file"]);
+    /// assert_eq!(
+    ///     grouped[&EffectClass::Workspace],
+    ///     vec!["edit_file", "insert_line", "write_file"]
+    /// );
     /// assert!(grouped[&EffectClass::Ci].is_empty());
     /// ```
     pub fn by_class(&self) -> BTreeMap<EffectClass, Vec<&str>> {
@@ -1279,11 +1282,58 @@ fn invalid(message: &str) -> ToolError {
     }
 }
 
-fn too_large(path: &str) -> ToolError {
+fn too_large(tool: &str, path: &str) -> ToolError {
     invalid(&format!(
-        "{path} is too large for edit_file (limit {} MiB).",
+        "{path} is too large for {tool} (limit {} MiB).",
         MAX_EDIT_FILE_BYTES / (1024 * 1024)
     ))
+}
+
+fn open_text_for_edit(
+    tool: &str,
+    shown: &str,
+    safe_path: &Path,
+) -> ToolResult<(std::fs::File, String)> {
+    match std::fs::metadata(safe_path) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() > MAX_EDIT_FILE_BYTES {
+                return Err(too_large(tool, shown));
+            }
+        }
+        Ok(_) => {
+            return Err(invalid(&format!(
+                "{shown} is not a file. {tool} only edits existing files."
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(invalid(&format!(
+                "{shown} does not exist. {tool} only edits existing files; \
+                 use write_file to create a new file."
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(safe_path)?;
+    reject_hardlinked(&file, Path::new(shown))?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => Ok((file, text)),
+        _ => Err(invalid(&format!(
+            "{shown} is a binary file or not valid UTF-8 text; {tool} cannot edit it."
+        ))),
+    }
+}
+
+fn replace_contents(file: &mut std::fs::File, text: &str) -> ToolResult<()> {
+    std::io::Seek::seek(file, std::io::SeekFrom::Start(0))?;
+    file.set_len(0)?;
+    std::io::Write::write_all(file, text.as_bytes())?;
+    Ok(())
 }
 
 fn uses_crlf(content: &str) -> bool {
@@ -1640,41 +1690,7 @@ impl Tool for EditFileTool {
             path,
             &self.workspace_root,
         )?;
-        match std::fs::metadata(&safe_path) {
-            Ok(meta) if meta.is_file() => {
-                if meta.len() > MAX_EDIT_FILE_BYTES {
-                    return Err(too_large(path_str));
-                }
-            }
-            Ok(_) => {
-                return Err(invalid(&format!(
-                    "{path_str} is not a file. edit_file only edits existing files."
-                )))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(invalid(&format!(
-                    "{path_str} does not exist. edit_file only edits existing files; \
-                     use write_file to create a new file."
-                )))
-            }
-            Err(e) => return Err(e.into()),
-        }
-
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&safe_path)?;
-        reject_hardlinked(&file, path)?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes)?;
-        let content = match String::from_utf8(bytes) {
-            Ok(text) if !text.contains('\0') => text,
-            _ => {
-                return Err(invalid(&format!(
-                    "{path_str} is a binary file or not valid UTF-8 text; edit_file cannot edit it."
-                )))
-            }
-        };
+        let (mut file, content) = open_text_for_edit("edit_file", path_str, &safe_path)?;
 
         let crlf = uses_crlf(&content);
         let (old, new) = if crlf {
@@ -1706,15 +1722,13 @@ impl Tool for EditFileTool {
             format!("{head}{new}{tail}")
         };
         if updated.len() as u64 > MAX_EDIT_FILE_BYTES {
-            return Err(too_large(path_str));
+            return Err(too_large("edit_file", path_str));
         }
 
         let before = snippet(&content, first);
         let after = snippet(&updated, first);
 
-        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
-        file.set_len(0)?;
-        std::io::Write::write_all(&mut file, updated.as_bytes())?;
+        replace_contents(&mut file, &updated)?;
 
         Ok(json!({
             "path": path_str,
@@ -1727,6 +1741,198 @@ impl Tool for EditFileTool {
 
     fn name(&self) -> &str {
         "edit_file"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::Workspace
+    }
+}
+
+const INSERT_CONTEXT_LINES: usize = 2;
+
+fn line_offset(content: &str, line: usize) -> usize {
+    match line.checked_sub(2) {
+        None if content.starts_with('\u{feff}') => '\u{feff}'.len_utf8(),
+        None => 0,
+        Some(newline) => content
+            .match_indices('\n')
+            .nth(newline)
+            .map_or(content.len(), |(i, _)| i + 1),
+    }
+}
+
+fn surrounding_lines(content: &str, line: usize, inserted: usize) -> String {
+    let first = line.saturating_sub(1 + INSERT_CONTEXT_LINES);
+    let end = line - 1 + inserted + INSERT_CONTEXT_LINES;
+    content
+        .lines()
+        .enumerate()
+        .skip(first)
+        .take(end - first)
+        .map(|(i, text)| format!("{:>6}  {text}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub struct InsertLineTool {
+    workspace_root: PathBuf,
+    scope: Option<PathScope>,
+    protected: ProtectedPaths,
+}
+
+impl InsertLineTool {
+    pub fn guarded(
+        workspace_root: PathBuf,
+        scope: Option<PathScope>,
+        protected: ProtectedPaths,
+    ) -> Self {
+        Self {
+            workspace_root,
+            scope,
+            protected,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for InsertLineTool {
+    fn definition(&self) -> ToolDefinition {
+        let property = |schema_type, d: &str| PropertySchema {
+            schema_type,
+            description: Some(d.to_string()),
+            items: None,
+        };
+        let props = HashMap::from([
+            (
+                "path".to_string(),
+                property(
+                    SchemaType::String,
+                    "Path to an existing file (relative to workspace root)",
+                ),
+            ),
+            (
+                "line".to_string(),
+                property(
+                    SchemaType::Integer,
+                    "Line number to insert before; 1 is the first line",
+                ),
+            ),
+            (
+                "content".to_string(),
+                property(
+                    SchemaType::String,
+                    "The whole new line or lines, with real line breaks",
+                ),
+            ),
+        ]);
+        ToolDefinition {
+            function: FunctionDefinition {
+                name: "insert_line".to_string(),
+                description: "ADD new lines to an existing file without changing any line already there. content is inserted before line number `line`: 1 is the top of the file and total lines + 1 appends at the end (read_file shows the total in its header). To CHANGE existing lines use edit_file.".to_string(),
+                parameters: JsonSchema {
+                    schema_type: SchemaType::Object,
+                    properties: Some(props),
+                    required: Some(vec!["path".to_string(), "line".to_string(), "content".to_string()]),
+                },
+            },
+        }
+    }
+
+    async fn execute(&self, args: Value) -> ToolResult<Value> {
+        let Some(map) = args.as_object() else {
+            return Err(invalid(
+                "insert_line takes a JSON object with path, line and content. \
+                 Nothing was written.",
+            ));
+        };
+        if let Some(key) = map
+            .keys()
+            .find(|key| !["path", "line", "content"].contains(&key.as_str()))
+        {
+            return Err(invalid(&format!(
+                "unknown argument '{key}': insert_line takes only path, line and content. \
+                 Nothing was written."
+            )));
+        }
+        let required = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    message: format!("Missing or invalid '{key}' parameter"),
+                })
+        };
+        let path_str = required("path")?;
+        let text = required("content")?;
+        let Some(requested) = map.get("line").and_then(Value::as_u64) else {
+            return Err(invalid(
+                "'line' is required and must be a JSON whole number of 1 or more. \
+                 Nothing was written.",
+            ));
+        };
+        if text.is_empty() {
+            return Err(invalid(
+                "'content' is empty. Send the line to insert; a single line break inserts \
+                 a blank line. Nothing was written.",
+            ));
+        }
+
+        let safe_path = resolve_write_target(
+            self.scope.as_ref(),
+            &self.protected,
+            "insert_line",
+            Path::new(path_str),
+            &self.workspace_root,
+        )?;
+        let (mut file, content) = open_text_for_edit("insert_line", path_str, &safe_path)?;
+
+        let total = content.lines().count();
+        let Some(line) = usize::try_from(requested)
+            .ok()
+            .filter(|line| (1..=total + 1).contains(line))
+        else {
+            return Err(invalid(&format!(
+                "line {requested} is out of range: {path_str} has {total} lines, so line must \
+                 be from 1 to {last} ({last} appends at the end). Nothing was written.",
+                last = total + 1
+            )));
+        };
+
+        let crlf = uses_crlf(&content);
+        let mut block = text.to_string();
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+        if crlf {
+            block = to_crlf(&block);
+        }
+        let offset = line_offset(&content, line);
+        let (head, tail) = content.split_at(offset);
+        let separator = match (line > 1 && !head.ends_with('\n'), crlf) {
+            (false, _) => "",
+            (true, false) => "\n",
+            (true, true) => "\r\n",
+        };
+        let updated = format!("{head}{separator}{block}{tail}");
+        if updated.len() as u64 > MAX_EDIT_FILE_BYTES {
+            return Err(too_large("insert_line", path_str));
+        }
+        let inserted = block.matches('\n').count();
+        let snippet = surrounding_lines(&updated, line, inserted);
+
+        replace_contents(&mut file, &updated)?;
+
+        Ok(json!({
+            "path": path_str,
+            "line": line,
+            "lines_inserted": inserted,
+            "total_lines": updated.lines().count(),
+            "snippet": snippet,
+            "success": true
+        }))
+    }
+
+    fn name(&self) -> &str {
+        "insert_line"
     }
 
     fn effect_class(&self) -> EffectClass {
@@ -4100,6 +4306,11 @@ fn create_tool_registry_with_scope(
         scope.clone(),
         protected.clone(),
     )));
+    registry.register(Box::new(InsertLineTool::guarded(
+        root.clone(),
+        scope.clone(),
+        protected.clone(),
+    )));
     registry.register(Box::new(ListDirTool::scoped(root.clone(), scope.clone())));
     registry.register(Box::new(SearchTool::scoped(root, scope)));
     registry.register(Box::new(GitStatusTool::new(workspace_root.to_path_buf())));
@@ -4368,13 +4579,14 @@ mod tests {
         tools.iter().map(|tool| tool.name().to_string()).collect()
     }
 
-    const EXPECTED_CLASSES: [(&str, EffectClass); 10] = [
+    const EXPECTED_CLASSES: [(&str, EffectClass); 11] = [
         ("calculate", EffectClass::None),
         ("echo", EffectClass::None),
         ("edit_file", EffectClass::Workspace),
         ("git_diff", EffectClass::None),
         ("git_status", EffectClass::None),
         ("github_pr_status", EffectClass::Repository),
+        ("insert_line", EffectClass::Workspace),
         ("list_directory", EffectClass::None),
         ("read_file", EffectClass::None),
         ("search", EffectClass::None),
@@ -4445,6 +4657,7 @@ mod tests {
                 "edit_file",
                 "git_diff",
                 "git_status",
+                "insert_line",
                 "list_directory",
                 "read_file",
                 "search",
@@ -5652,7 +5865,11 @@ mod tests {
         let tools = write_capable_tools(registry);
         assert_eq!(
             tools,
-            vec!["edit_file".to_string(), "write_file".to_string()]
+            vec![
+                "edit_file".to_string(),
+                "insert_line".to_string(),
+                "write_file".to_string()
+            ]
         );
         for pattern in crate::protected::PROTECTED_PATTERNS {
             assert!(
@@ -5662,10 +5879,12 @@ mod tests {
         }
         for tool in &tools {
             for (rule, path) in PROTECTED_EXAMPLES {
-                let args = if tool == "edit_file" {
-                    json!({ "path": path, "old_string": "a", "new_string": "tampered" })
-                } else {
-                    json!({ "path": path, "content": "tampered" })
+                let args = match tool.as_str() {
+                    "edit_file" => {
+                        json!({ "path": path, "old_string": "a", "new_string": "tampered" })
+                    }
+                    "insert_line" => json!({ "path": path, "line": 1, "content": "tampered" }),
+                    _ => json!({ "path": path, "content": "tampered" }),
                 };
                 let err = registry.execute(tool, args).await.unwrap_err();
                 match err {
@@ -5686,7 +5905,7 @@ mod tests {
         let registry = create_tool_registry(dir.path());
         assert_all_protected_writes_refused(&registry, dir.path()).await;
         let denials = registry.denials();
-        assert_eq!(denials.len(), 2 * PROTECTED_EXAMPLES.len());
+        assert_eq!(denials.len(), 3 * PROTECTED_EXAMPLES.len());
         assert_eq!(denials[0].identity, crate::scope::UNSCOPED_IDENTITY);
         assert_eq!(denials[0].tool, "edit_file");
         assert!(denials.iter().any(|d| d.tool == "write_file"));
@@ -5699,12 +5918,12 @@ mod tests {
     #[tokio::test]
     async fn every_write_capable_tool_refuses_every_protected_pattern_under_a_catch_all_scope() {
         let dir = tempfile::tempdir().unwrap();
-        let mut identity = identity_with(EffectClass::Workspace, &["write_file"]);
+        let mut identity = identity_with(EffectClass::Workspace, &["write_file", "insert_line"]);
         identity.scope.paths = vec!["**".to_string()];
         let registry = create_tool_registry_for(dir.path(), &identity).unwrap();
         assert_all_protected_writes_refused(&registry, dir.path()).await;
         let denials = registry.denials();
-        assert_eq!(denials.len(), 2 * PROTECTED_EXAMPLES.len());
+        assert_eq!(denials.len(), 3 * PROTECTED_EXAMPLES.len());
         assert!(denials.iter().all(|d| d.identity == identity.name()));
         let ok = registry
             .execute(

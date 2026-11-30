@@ -103,9 +103,9 @@ pub use tools::{
     member_working_dir, sqlx_migrate_args, trunk_build_args, CalculatorTool, CargoAuditTool,
     CargoBenchTool, CargoBuildTool, CargoCheckTool, CargoDenyTool, CargoRunTool, CargoTestTool,
     EchoTool, EditFileTool, GitDiffTool, GitHubPrStatusTool, GitHubStatus, GitStatusTool,
-    ListDirTool, PrStatusData, ReadFileTool, RunCommandTool, SearchTool, SqlxMigrateTool, Tool,
-    ToolError, ToolRegistry, ToolResult, TrunkBuildTool, WriteFileTool, CONTAINER_WORKSPACE_DIR,
-    SQLX_MIGRATE_COMMANDS,
+    InsertLineTool, ListDirTool, PrStatusData, ReadFileTool, RunCommandTool, SearchTool,
+    SqlxMigrateTool, Tool, ToolError, ToolRegistry, ToolResult, TrunkBuildTool, WriteFileTool,
+    CONTAINER_WORKSPACE_DIR, SQLX_MIGRATE_COMMANDS,
 };
 
 // Export agent types

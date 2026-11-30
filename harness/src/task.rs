@@ -125,12 +125,24 @@ fn task_prompt_preamble(identity: Option<&AgentIdentity>, tool_names: &[&str]) -
     let mut names: Vec<&str> = tool_names.to_vec();
     names.sort_unstable();
     names.dedup();
+    let mut adding = String::new();
+    if names.contains(&"insert_line") {
+        adding.push_str(
+            "Use insert_line to add new lines to an existing file; \
+             it never changes the lines already there. ",
+        );
+        if names.contains(&"edit_file") {
+            adding.push_str("Use edit_file to change lines that are already there.");
+        }
+        adding.push('\n');
+    }
     sections.push(format!(
         "Tools you may call: {}. Never call a tool that is not listed; an unknown name is an error.\n\
          File paths are relative to the repository root, which is your working directory. \
          If you are unsure of a path, call list_directory on `.` first.\n\
          read_file shows a header line, then the file's text exactly as it is, without line numbers. \
          Copy old_string from that text, leaving out the header and any bracketed hint after it.\n\
+         {adding}\
          Change one thing at a time and read the tool result: an `Error:` result means the change did not happen. \
          When the task is done, reply with a short summary of what you changed. \
          If it cannot be done, reply with one sentence starting with `CANNOT:` that says why.",
@@ -10564,6 +10576,48 @@ mod impact_tests {
             edit_call.effect.as_ref().unwrap().class,
             EffectClass::Workspace
         );
+    }
+
+    #[tokio::test]
+    async fn test_a_scripted_insert_line_adds_one_line_to_the_task_patch() {
+        let repo = repo_with(&[("src/lib.rs", "pub mod a;\n")]);
+        let insert = tool_call_response(
+            "insert_line",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "line": 1,
+                "content": "#![forbid(unsafe_code)]"
+            }),
+        );
+        let (manager, task) =
+            run_with_tools(repo.path(), vec![insert], &["read_file", "insert_line"]).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+        let result = manager.get_result(&task.id).await.unwrap();
+        assert_eq!(result.files_modified, ["src/lib.rs"]);
+        let patch = result.changes_patch.as_deref().unwrap();
+        assert!(patch.contains("+#![forbid(unsafe_code)]"), "{patch}");
+        assert!(!patch.contains("-pub mod a;"), "{patch}");
+        assert_eq!(
+            result.tool_calls_made[0].effect.as_ref().unwrap().class,
+            EffectClass::Workspace
+        );
+    }
+
+    #[test]
+    fn test_task_prompt_preamble_separates_adding_lines_from_changing_them() {
+        let add = "Use insert_line to add new lines to an existing file";
+        let change = "Use edit_file to change lines that are already there";
+        let both = task_prompt_preamble(None, &["read_file", "edit_file", "insert_line"]);
+        assert!(both.contains(add) && both.contains(change), "{both}");
+        let only = task_prompt_preamble(None, &["read_file", "insert_line"]);
+        assert!(only.contains(add), "{only}");
+        assert!(!only.contains("edit_file"), "{only}");
+        let neither = task_prompt_preamble(None, &["read_file", "edit_file"]);
+        assert!(!neither.contains("insert_line"), "{neither}");
     }
 
     #[tokio::test]

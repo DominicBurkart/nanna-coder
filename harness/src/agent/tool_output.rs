@@ -19,6 +19,7 @@ pub(crate) fn render(tool: &str, outcome: &ToolResult<Value>) -> String {
                 "list_directory" => plain_listing(value),
                 "search" => plain_search(value),
                 "edit_file" => plain_edit(value),
+                "insert_line" => plain_insert(value),
                 "git_diff" => plain_diff(value),
                 _ => plain_command(value),
             };
@@ -128,6 +129,20 @@ fn plain_edit(value: &Value) -> Option<String> {
         text.push_str(&format!("\n{side} (lines {first}-{last}):\n{shown}"));
     }
     Some(text)
+}
+
+fn plain_insert(value: &Value) -> Option<String> {
+    let path = value.get("path")?.as_str()?;
+    let line = value.get("line")?.as_u64()?;
+    let inserted = value.get("lines_inserted")?.as_u64()?;
+    let total = value.get("total_lines")?.as_u64()?;
+    let (first, lines) = without_gutter(value.get("snippet")?.as_str()?, usize::MAX)?;
+    let last = first + lines.len() as u64 - 1;
+    let shown = lines.join("\n");
+    Some(format!(
+        "inserted {inserted} line(s) into {path}, starting at line {line}; it now has {total} lines.\n\
+         lines {first}-{last}:\n{shown}"
+    ))
 }
 
 fn plain_diff(value: &Value) -> Option<String> {
@@ -479,6 +494,27 @@ mod tests {
             text,
             "edited a.txt: 1 replacement(s)\nbefore (lines 1-1):\nx\nafter: no lines"
         );
+    }
+
+    #[tokio::test]
+    async fn an_insert_result_shows_the_surrounding_lines_without_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), QUOTED).unwrap();
+        let args = json!({"path": "main.rs", "line": 1, "content": "#![forbid(unsafe_code)]"});
+        let text = rendered(dir.path(), "insert_line", args).await;
+        assert_eq!(
+            text,
+            "inserted 1 line(s) into main.rs, starting at line 1; it now has 6 lines.\n\
+             lines 1-3:\n\
+             #![forbid(unsafe_code)]\n#[cfg(feature = \"cli\")]\nfn main() {"
+        );
+    }
+
+    #[test]
+    fn an_insert_result_with_an_unreadable_shape_stays_json() {
+        let value = json!({"path": "a", "line": 1});
+        let outcome: ToolResult<Value> = Ok(value.clone());
+        assert_eq!(render("insert_line", &outcome), value.to_string());
     }
 
     #[test]

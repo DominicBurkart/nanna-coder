@@ -57,8 +57,8 @@ Names are exact; inchworm flows reference them verbatim.
 
 | Name | Loop | Flow step | Writes (`paths`) | Ceiling | Tools |
 | --- | --- | --- | --- | --- | --- |
-| `rust-implementer` | inner | implement | `harness/**`, `image-builder/**`, `model/**`, `framing/**`, `evals/**`, `tests/**` | workspace | `read_file`, `write_file`, `list_directory`, `search`, `git_status`, `git_diff`, `cargo_check`, `cargo_test` |
-| `pr-shepherd` | middle | publish | same trees as `rust-implementer` | repository | the above plus `git_commit`, `git_push_branch`, `github_pr_open`, `github_pr_status`, `github_pr_comments`, `github_pr_close`, `github_issue_read`, `github_issue_comment` |
+| `rust-implementer` | inner | implement | `harness/**`, `image-builder/**`, `model/**`, `framing/**`, `evals/**`, `tests/**` | workspace | `read_file`, `write_file`, `insert_line`, `list_directory`, `search`, `git_status`, `git_diff`, `cargo_check`, `cargo_test` |
+| `pr-shepherd` | middle | publish | same trees as `rust-implementer` | repository | the above except `insert_line`, plus `git_commit`, `git_push_branch`, `github_pr_open`, `github_pr_status`, `github_pr_comments`, `github_pr_close`, `github_issue_read`, `github_issue_comment` |
 | `reviewer` | middle | review | none | none | `read_file`, `list_directory`, `search`, `git_status`, `git_diff` |
 | `docs-writer` | inner | docs | `docs/**/*.md`, `README.md`, `ARCHITECTURE.md`, `TESTING.md` | workspace | `read_file`, `write_file`, `list_directory`, `search`, `git_status`, `git_diff` |
 

@@ -272,3 +272,19 @@ fn every_repo_card_lists_exactly_the_hub_tools_its_shipped_twin_lists() {
         }
     }
 }
+
+#[test]
+fn the_shipped_rust_implementer_cards_list_insert_line() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for dir in [".nanna/catalog", ".nanna/agents"] {
+        let cards = read_cards(&root.join(dir));
+        let (_, card) = cards
+            .iter()
+            .find(|(name, _)| name == "rust-implementer")
+            .expect("the rust-implementer card is shipped");
+        assert!(
+            tools_of(card).iter().any(|tool| tool == "insert_line"),
+            "{dir}"
+        );
+    }
+}

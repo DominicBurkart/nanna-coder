@@ -52,7 +52,7 @@ const COMPLETION_TEMPERATURE: f32 = 0.2;
 const DECISION_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MODEL: &str = "qwen2.5:0.5b";
 const MAX_TURNS_WITHOUT_EDIT: usize = 32;
-const FILE_EDIT_TOOLS: &[&str] = &["edit_file", "write_file"];
+const FILE_EDIT_TOOLS: &[&str] = &["edit_file", "insert_line", "write_file"];
 const DEFAULT_MAX_NO_PROGRESS_NUDGES: usize = 2;
 const MAX_NO_PROGRESS_MESSAGE_CHARS: usize = 500;
 const MAX_NO_PROGRESS_TOOL_ERROR_CHARS: usize = 500;
@@ -3718,6 +3718,78 @@ mod tests {
         assert!(nudge_messages(&agent).is_empty());
     }
 
+    fn insert_registry(root: &std::path::Path) -> ToolRegistry {
+        let mut identity = crate::identity::example();
+        identity.scope.max_effect = crate::effects::EffectClass::Workspace;
+        identity.scope.paths = vec!["**".to_string()];
+        identity.scope.tools = ["insert_line", "write_file", "read_file"]
+            .iter()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        crate::tools::create_tool_registry_for(root, &identity).unwrap()
+    }
+
+    fn insert_call(line: u64) -> ChatResponse {
+        tool_call_response(
+            "insert_line",
+            serde_json::json!({"path": "t.txt", "line": line, "content": "beta"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_insert_line_pass_is_progress_and_completes_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let responses = planned(vec![vec![insert_call(1), plain_response("done")]]);
+        let mut agent = progress_agent(responses, insert_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.result_summary, "done");
+        assert!(nudge_messages(&agent).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "beta\nalpha\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_insert_line_resets_the_turn_count() {
+        let dir = cutoff_dir();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let responses = planned(vec![
+            reads(20),
+            vec![insert_call(1)],
+            reads(20),
+            vec![plain_response("done")],
+        ]);
+        let mut agent = progress_agent(responses, insert_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.tool_calls_made.len(), 41);
+    }
+
+    #[tokio::test]
+    async fn a_failed_insert_line_is_counted_and_the_nudge_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut agent = progress_agent(
+            vec![
+                insert_call(9),
+                plain_response("Soon."),
+                plain_response("Soon."),
+            ],
+            insert_registry(dir.path()),
+            1,
+        );
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        let (detail, _) = no_progress(&err);
+        assert_eq!(detail.failed_edits, 1);
+        let nudges = nudge_messages(&agent);
+        assert!(
+            nudges[0].contains("To change files use: edit_file, insert_line, write_file."),
+            "{}",
+            nudges[0]
+        );
+    }
+
     #[tokio::test]
     async fn tool_loop_nudge_names_edit_file_before_write_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -4036,7 +4108,7 @@ mod tests {
         let request = provider.0.lock().unwrap().take().unwrap();
         let prompt = request.messages[0].content.clone().unwrap();
         assert!(
-            prompt.contains("FILE EDIT TOOLS: edit_file, write_file\n"),
+            prompt.contains("FILE EDIT TOOLS: edit_file, insert_line, write_file\n"),
             "{prompt}"
         );
         assert!(

@@ -167,7 +167,11 @@ fn change_for_call(root: &Path, call: &ToolCallRecord) -> Result<Option<Change>,
     if writes_workspace {
         if let Some(path) = string_argument(call, "path")? {
             let path = relative_to_root(root, path)?;
-            change.files.push(match string_argument(call, "content")? {
+            let whole_file = match call.tool_name.as_str() {
+                crate::tool_grants::WRITE_FILE_TOOL => string_argument(call, "content")?,
+                _ => None,
+            };
+            change.files.push(match whole_file {
                 Some(content) => ChangedFile::whole(path, content),
                 None => ChangedFile::new(path),
             });
@@ -797,6 +801,28 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`/etc/passwd` is outside the task workspace"
+        );
+    }
+
+    #[test]
+    fn inserted_content_is_not_scored_as_the_whole_file() {
+        let root = fixture_root();
+        let record = call(
+            "insert_line",
+            json!({"path": "ui/index.html", "line": 3, "content": "<p>x</p>"}),
+            EffectClass::Workspace,
+        );
+        let change = change_for_call(&root, &record).unwrap().unwrap();
+        assert_eq!(change.files, [ChangedFile::new("ui/index.html")]);
+        let record = call(
+            "write_file",
+            json!({"path": "ui/index.html", "content": "<p>x</p>"}),
+            EffectClass::Workspace,
+        );
+        let change = change_for_call(&root, &record).unwrap().unwrap();
+        assert_eq!(
+            change.files,
+            [ChangedFile::whole("ui/index.html", "<p>x</p>")]
         );
     }
 

@@ -69,6 +69,7 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("GithubPrPromoteTool", Solo::RefusedPromote),
     ("HubTool", Solo::Local),
     ("IndexTool", Solo::Local),
+    ("InsertLineTool", Solo::Local),
     ("ListDirTool", Solo::Local),
     ("QaBrowserTool", Solo::Local),
     ("QaEndpointsTool", Solo::Local),

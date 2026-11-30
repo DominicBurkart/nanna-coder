@@ -1,6 +1,7 @@
 use crate::identity::AgentIdentity;
 
 pub const EDIT_FILE_TOOL: &str = "edit_file";
+pub const INSERT_LINE_TOOL: &str = "insert_line";
 pub const WRITE_FILE_TOOL: &str = "write_file";
 
 /// Whether `identity` grants `tool`. `edit_file` refines `write_file`, so it
@@ -36,10 +37,14 @@ pub const WRITE_FILE_TOOL: &str = "write_file";
 /// assert!(!identity_grants_tool(&identity, "search"));
 /// ```
 pub fn identity_grants_tool(identity: &AgentIdentity, tool: &str) -> bool {
-    if tool == EDIT_FILE_TOOL {
-        identity.allows_tool(WRITE_FILE_TOOL)
-    } else {
-        identity.allows_tool(tool)
+    match tool {
+        EDIT_FILE_TOOL => identity.allows_tool(WRITE_FILE_TOOL),
+        INSERT_LINE_TOOL => identity
+            .scope
+            .tools
+            .iter()
+            .any(|pattern| pattern.as_str() == INSERT_LINE_TOOL),
+        _ => identity.allows_tool(tool),
     }
 }
 
@@ -74,6 +79,28 @@ mod tests {
             "edit_file"
         ));
         assert!(!identity_grants_tool(&with_tools(&[]), "edit_file"));
+    }
+
+    #[test]
+    fn insert_line_is_granted_only_by_its_exact_name() {
+        assert!(identity_grants_tool(
+            &with_tools(&["insert_line"]),
+            "insert_line"
+        ));
+        for pattern in [
+            "*",
+            "insert_*",
+            "*_line",
+            "write_file",
+            "write_*",
+            "edit_file",
+        ] {
+            assert!(
+                !identity_grants_tool(&with_tools(&[pattern]), "insert_line"),
+                "{pattern}"
+            );
+        }
+        assert!(!identity_grants_tool(&with_tools(&[]), "insert_line"));
     }
 
     #[test]
