@@ -239,9 +239,17 @@ def record_run(config, argv):
     instance, head = identify(config["dataset"], prompt, work_dir)
     attempt = archive.new_attempt(Path(config["scenario_dir"]) / instance)
     log = transcript.EventLog(attempt / "transcript.jsonl")
-    server = proxy.RecordingProxy(upstream, log, connect_wait=connect_wait(argv))
     max_iterations = option(argv, "--max-iterations")
     model_timeout = option(argv, "--model-timeout-secs")
+    retries = config.get("chat_retry") or {}
+    server = proxy.RecordingProxy(
+        upstream,
+        log,
+        connect_wait=connect_wait(argv),
+        retry_pauses=retries.get("pauses_s", ()),
+        retry_window=retries.get("window_s", proxy.CHAT_RETRY_WINDOW_SECONDS),
+        request_limit=int(model_timeout or CLIENT_TIMEOUT_SECONDS),
+    )
     requested = option(argv, "--transcript-jsonl")
     contract = model_timeout is not None or requested is not None
     passed = argv

@@ -22,6 +22,14 @@ Build the image from `image/Containerfile`: a base pinned by digest whose librar
 
 While an attempt runs, the checkout path is a symlink to its volume, so a patch can be captured whatever stops the attempt. When the attempt ends the volume is copied back to a real directory and the container and volumes are removed. If the shim is killed, the relay loses the host and stops the agent; `record.py recover --shim SHIM_DIR`, which the next attempt also runs, salvages the transcript, restores the checkout and removes what is left. Only containers and volumes labelled `nanna.swebench.run` with this shim's value are removed. A container that cannot be started is an infrastructure failure (`container_failed`).
 
+If the volume of a stopped attempt was removed before it was recovered, for example by pruning, its partial diff is lost: `recover` says so, writes `recovery.json` in the attempt directory and leaves an empty directory at the checkout path, so that `harness-score` records the attempt as interrupted with a diff it could not capture.
+
+## What the proxy forwards
+
+Only `POST /api/chat`, `POST /api/show` and `GET /api/tags`, matched exactly. Anything else, including another spelling or a query string, is answered 403, recorded as `refused` and never reaches the model server.
+
+A `POST /api/chat` that fails with 500, 502, 503 or 504, or whose connection is reset or cut, is sent again after 5, 15, 30, 60, 120 and 240 s (`--chat-retry-pauses`). It happens only while nothing has reached the agent, so a non-streaming reply is held back until it is complete. No retry starts after `--chat-retry-window-secs` (3600) from the first send, or when the pause and another attempt as long as the last one would not fit in 95 % of the agent's own request timeout (`--model-timeout-secs`, else 300 s), or once the agent has left. After the last retry the failure is passed on, and nanna's own retries of that turn each get the same budget. Every retry is recorded as `upstream_retry` with its pause and reason; `run.json` holds the settings.
+
 ## Before a run
 
 - `prepare` refuses a binary whose `agent --help` does not list `--model-timeout-secs` and `--transcript-jsonl` (the report schema 2 agent contract).
@@ -94,7 +102,7 @@ A chat request stores only the messages after the prefix it shares with an earli
 
 ## An unreachable model server
 
-The agent talks to the proxy, so it never sees a refused connection and its own connection retries do not apply. The proxy therefore keeps trying to connect for up to 600 s, with pauses doubling from 1 s to 120 s, records each as `upstream_retry`, and then answers 502. A request is sent upstream only once. `--model-connection-retries 0` turns the wait off.
+The agent talks to the proxy, so it never sees a refused connection and its own connection retries do not apply. The proxy therefore keeps trying to connect for up to 600 s, with pauses doubling from 1 s to 120 s, records each as `upstream_retry`, and then answers 502. Apart from the chat retries described above, a request is sent upstream once. `--model-connection-retries 0` turns the wait off.
 
 ## Terminal reasons
 

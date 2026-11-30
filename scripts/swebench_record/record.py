@@ -14,6 +14,7 @@ import archive
 import container
 import ingest
 import preflight
+import proxy
 import wrapper
 
 DEFAULT_UPSTREAM = "http://localhost:11434"
@@ -29,6 +30,10 @@ def git(source, *args):
         check=True,
     )
     return result.stdout.strip()
+
+
+def pauses(text):
+    return [float(item) for item in text.split(",") if item]
 
 
 def prepare(args):
@@ -54,6 +59,10 @@ def prepare(args):
         "image_id": image["image_id"],
         "run_label": container.run_label(out),
     }
+    chat_retry = {
+        "pauses_s": args.chat_retry_pauses,
+        "window_s": args.chat_retry_window_secs,
+    }
     dirty = None
     commit = args.commit
     if args.source_dir:
@@ -70,8 +79,10 @@ def prepare(args):
         "upstream": args.upstream,
         "runner_timeout_secs": args.runner_timeout_secs,
         "container": settings,
+        "chat_retry": chat_retry,
     }
     manifest = {
+        "chat_retry": chat_retry,
         "container": {
             **image,
             "options": list(container.HARDENING),
@@ -145,6 +156,18 @@ def main(argv=None):
     make.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
     make.add_argument("--image", help="the image the agent runs in")
     make.add_argument("--podman", default="podman", help="the container engine")
+    make.add_argument(
+        "--chat-retry-pauses",
+        type=pauses,
+        default=list(proxy.CHAT_RETRY_PAUSES),
+        help="seconds to wait before each retry of a failed chat request",
+    )
+    make.add_argument(
+        "--chat-retry-window-secs",
+        type=int,
+        default=proxy.CHAT_RETRY_WINDOW_SECONDS,
+        help="no retry of a chat request starts after this long",
+    )
     clean = commands.add_parser(
         "recover", help="remove containers left by attempts that were killed"
     )

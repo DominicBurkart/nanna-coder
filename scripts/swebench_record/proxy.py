@@ -23,6 +23,15 @@ METRICS = (
 HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length"}
 FIRST_PAUSE_SECONDS = 1
 LONGEST_PAUSE_SECONDS = 120
+ALLOWED = (("POST", "/api/chat"), ("POST", "/api/show"), ("GET", "/api/tags"))
+CHAT = ("POST", "/api/chat")
+CHAT_RETRY_PAUSES = (5, 15, 30, 60, 120, 240)
+CHAT_RETRY_WINDOW_SECONDS = 3600
+RETRIED_STATUSES = (500, 502, 503, 504)
+REFUSED_PATH_CHARS = 200
+DEFAULT_REQUEST_LIMIT_SECONDS = 86400
+LIMIT_MARGIN = 0.95
+REASON_CHARS = 500
 
 
 def metrics_from(body):
@@ -35,6 +44,13 @@ def metrics_from(body):
         if isinstance(value, dict):
             return {k: value[k] for k in METRICS if k in value}
     return {}
+
+
+def streamed(body):
+    try:
+        return json.loads(body).get("stream", True) is not False
+    except (ValueError, AttributeError):
+        return True
 
 
 def warn(message):
@@ -71,6 +87,13 @@ class ClientWatch:
     def close(self):
         self.done.set()
         self.thread.join()
+
+
+class Retry(Exception):
+    def __init__(self, reason, status=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,6 +173,12 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as error:
             self.record({"event": "client_disconnect", "seq": None, "phase": str(error)})
             return
+        if (self.command, self.path) not in ALLOWED:
+            path = self.path[:REFUSED_PATH_CHARS]
+            self.record({"event": "refused", "method": self.command, "path": path})
+            warn(f"refused {self.command} {path!r}")
+            self.refuse(403, "the recording proxy does not forward this request")
+            return
         try:
             with owner.lock:
                 seq = owner.sequence
@@ -174,11 +203,67 @@ class Handler(BaseHTTPRequestHandler):
         def elapsed():
             return round(time.monotonic() - started, 3)
 
+        chat = (self.command, self.path) == CHAT
+        buffered = chat and not streamed(body)
+        pauses = iter(owner.retry_pauses if chat else ())
+        pause = next(pauses, None)
+        while True:
+            began = time.monotonic()
+
+            def room():
+                if pause is None:
+                    return False
+                spent = time.monotonic() - started
+                last = time.monotonic() - began
+                if spent + pause > owner.retry_window:
+                    return False
+                return spent + pause + last < owner.request_limit * LIMIT_MARGIN
+
+            try:
+                self.attempt(seq, body, buffered, room, elapsed)
+                return
+            except Retry as retry:
+                event = {
+                    "event": "upstream_retry",
+                    "seq": seq,
+                    "reason": retry.reason[:REASON_CHARS],
+                    "pause_s": pause,
+                    "elapsed_s": elapsed(),
+                }
+                if retry.status is not None:
+                    event["status"] = retry.status
+                self.record(event)
+                warn(f"request {seq}: {retry.reason}; trying again in {pause} s")
+                if not self.wait_for_client(pause):
+                    self.record(
+                        {
+                            "event": "client_disconnect",
+                            "seq": seq,
+                            "phase": "retry_pause",
+                            "elapsed_s": elapsed(),
+                        }
+                    )
+                    return
+                pause = next(pauses, None)
+
+    def wait_for_client(self, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            if self.client_gone():
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.1))
+
+    def attempt(self, seq, body, buffered, room, elapsed):
+        owner = self.server.owner
         connection = owner.connect()
         watch = None
-        phase = "waiting"
+        phase = "connecting"
         try:
             self.reach(connection, seq)
+            phase = "waiting"
             watch = ClientWatch(self.connection, connection.sock)
             connection.putrequest(
                 self.command,
@@ -195,7 +280,10 @@ class Handler(BaseHTTPRequestHandler):
             connection.endheaders(body or None)
             response = connection.getresponse()
             phase = "streaming"
-            self.relay(seq, response, watch, elapsed)
+            if response.status in RETRIED_STATUSES and room():
+                said = response.read(REASON_CHARS).decode("utf-8", "replace")
+                raise Retry(f"HTTP {response.status}: {said}", response.status)
+            self.relay(seq, response, watch, elapsed, buffered)
         except (OSError, http.client.HTTPException) as error:
             if watch and watch.gone.is_set():
                 self.record(
@@ -207,6 +295,9 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 )
             else:
+                unsent = phase == "waiting" or (buffered and phase == "streaming")
+                if unsent and room():
+                    raise Retry(f"{type(error).__name__}: {error}") from error
                 self.record(
                     {
                         "event": "upstream_error",
@@ -216,16 +307,16 @@ class Handler(BaseHTTPRequestHandler):
                         "elapsed_s": elapsed(),
                     }
                 )
-                if phase == "waiting":
+                if unsent or phase == "connecting":
                     self.refuse(502, "upstream request failed")
         finally:
             if watch:
                 watch.close()
             connection.close()
 
-    def relay(self, seq, response, watch, elapsed):
+    def relay(self, seq, response, watch, elapsed, buffered):
         length = response.getheader("Content-Length")
-        chunked = bool(response.chunked)
+        chunked = bool(response.chunked) and not buffered
         has_body = self.command != "HEAD" and response.status not in (204, 304)
         self.record(
             {
@@ -252,7 +343,9 @@ class Handler(BaseHTTPRequestHandler):
             for name, value in response.getheaders():
                 if name.lower() not in HOP_BY_HOP:
                     self.send_header(name, value)
-            if length is not None:
+            if buffered and has_body:
+                self.send_header("Content-Length", str(len(body)))
+            elif length is not None:
                 self.send_header("Content-Length", length)
             elif chunked:
                 self.send_header("Transfer-Encoding", "chunked")
@@ -277,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
                     sync=False,
                 )
                 to_client(lambda: self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece)))
-        unframed = length is None and not chunked
+        unframed = length is None and not response.chunked
         if response.length or (unframed and watch.gone.is_set()):
             raise http.client.IncompleteRead(bytes(body))
         event = {
@@ -304,6 +397,7 @@ class Handler(BaseHTTPRequestHandler):
             )
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = forward
+    do_OPTIONS = do_TRACE = do_CONNECT = forward
 
 
 class Server(ThreadingHTTPServer):
@@ -324,8 +418,21 @@ class Server(ThreadingHTTPServer):
 
 
 class RecordingProxy:
-    def __init__(self, upstream, log, host="127.0.0.1", port=0, connect_wait=0):
+    def __init__(
+        self,
+        upstream,
+        log,
+        host="127.0.0.1",
+        port=0,
+        connect_wait=0,
+        retry_pauses=(),
+        retry_window=CHAT_RETRY_WINDOW_SECONDS,
+        request_limit=DEFAULT_REQUEST_LIMIT_SECONDS,
+    ):
         self.connect_wait = connect_wait
+        self.retry_pauses = tuple(retry_pauses)
+        self.retry_window = retry_window
+        self.request_limit = request_limit
         try:
             loopback = ipaddress.IPv4Address(host).is_loopback
         except ValueError:

@@ -27,6 +27,7 @@ REPORT_NAME = "report.json"
 TRANSCRIPT_NAME = "agent_transcript.jsonl"
 MARKER = "container.json"
 LOCK = "container.lock"
+RECOVERY = "recovery.json"
 LABEL = "nanna.swebench.run"
 BASE_LABEL = "nanna.swebench.base"
 NAME_PREFIX = "nanna-swe-"
@@ -164,7 +165,11 @@ def adopt(work, data):
 def restore(work, data):
     aside, link = sibling(work, "before-container"), sibling(work, "link")
     partial = sibling(work, "restore")
-    if work.is_symlink():
+    lost = work.is_symlink() and not work.exists()
+    if lost:
+        work.unlink()
+        work.mkdir()
+    elif work.is_symlink():
         if os.readlink(work) == str(data):
             remove(partial)
             copy_tree(data, partial)
@@ -177,6 +182,7 @@ def restore(work, data):
             partial.rename(work)
     for leftover in (aside, link, partial):
         remove(leftover)
+    return lost
 
 
 def read_regular(path):
@@ -249,18 +255,25 @@ class Bridge:
             self.offer()
 
     def offer(self):
-        threading.Thread(target=self.serve, daemon=True).start()
+        if not self.stopped.is_set():
+            threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
+        replaced = False
         try:
             connection = self.connect(b"data\n")
-            first = connection.recv(65536)
-            if not first:
-                return
-            self.offer()
-            with socket.create_connection(self.upstream) as upstream:
-                upstream.sendall(first)
-                splice(connection, upstream)
+            try:
+                first = connection.recv(65536)
+                self.offer()
+                replaced = True
+                if not first:
+                    return
+                with socket.create_connection(self.upstream) as upstream:
+                    upstream.sendall(first)
+                    splice(connection, upstream)
+            finally:
+                if not replaced:
+                    self.offer()
         except OSError as error:
             if not self.stopped.is_set():
                 warn(f"relay connection failed: {error}")
@@ -362,20 +375,46 @@ class Sandbox:
     def close(self):
         try:
             if self.lock:
-                clear(self.engine, self.marker)
+                clear(self.engine, self.marker, self.record)
         finally:
             if self.lock:
                 self.lock.close()
                 self.lock = None
 
 
-def clear(engine, marker):
+def report_lost(record, marker):
+    warn(
+        f"{marker['work_volume']} is gone, so the partial diff is lost; "
+        f"left an empty directory at {marker['work_dir']}"
+    )
+    if record:
+        found = {
+            "partial_diff_lost": True,
+            "work_dir": marker["work_dir"],
+            "volume": marker["work_volume"],
+            "recovered_at": time.time(),
+        }
+        archive.write_new(record, RECOVERY, archive.json_bytes(found))
+
+
+def volume_lost(marker):
+    work, volume = marker.get("work_dir"), marker.get("work_volume")
+    if not volume or not os.path.islink(work) or os.path.exists(work):
+        return False
+    return Path(os.readlink(work)).parts[-2:] == (volume, "_data")
+
+
+def clear(engine, marker, record=None):
     engine.remove_container(marker["name"])
     present = engine.volumes(marker["name"].removeprefix(NAME_PREFIX).split("-")[0])
     work = marker.get("work_volume")
     if work:
         data = engine.mountpoint(work) if work in present else None
-        restore(Path(marker["work_dir"]), data)
+        lost = volume_lost(marker)
+        if lost or not os.path.islink(marker["work_dir"]) or data:
+            restore(Path(marker["work_dir"]), data)
+        if lost:
+            report_lost(record, marker)
     for volume in (work, marker["io_volume"]):
         if volume in present:
             engine.remove_volume(volume)
@@ -410,7 +449,8 @@ def recover(settings, scenario):
     recovered, claimed = [], set()
     for record, marker in markers(scenario):
         names = {marker["io_volume"], marker.get("work_volume")}
-        if marker["name"] not in containers and not names & volumes:
+        present = marker["name"] in containers or names & volumes
+        if not present and not volume_lost(marker):
             continue
         claimed |= names | {marker["name"]}
         with open(record / LOCK, "ab") as lock:
@@ -420,7 +460,7 @@ def recover(settings, scenario):
                 continue
             engine.remove_container(marker["name"])
             salvage(engine, record, marker, volumes)
-            clear(engine, marker)
+            clear(engine, marker, record)
             recovered.append(marker["name"])
     for name in sorted(containers - claimed):
         engine.remove_container(name)

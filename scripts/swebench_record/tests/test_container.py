@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -213,6 +214,30 @@ class Attempt(Case):
         self.assertEqual(len(chats), 1)
         self.assert_clean()
 
+    def test_a_server_blip_does_not_reach_the_agent(self):
+        result = self.prepare(
+            extra=[*self.podman.prepare_args(), "--chat-retry-pauses", "0.05,0.05"]
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((self.scenario / "run.json").read_text())
+        self.assertEqual(
+            manifest["chat_retry"], {"pauses_s": [0.05, 0.05], "window_s": 3600}
+        )
+        answered, working = [], self.fake.reply
+
+        def reply(handler, body):
+            if handler.path == "/api/chat" and not answered:
+                answered.append(True)
+                return FakeOllama.send_json(handler, {"error": "blip"}, 500)
+            working(handler, body)
+
+        self.fake.reply = reply
+        child = self.start("done")
+        _, err = child.communicate(timeout=60)
+        self.assertEqual(child.returncode, 0, err)
+        events = (self.attempt() / "transcript.jsonl").read_text()
+        self.assertEqual(events.count('"upstream_retry"'), 1)
+
     def test_the_exit_code_of_the_agent_is_kept(self):
         self.prepared()
         child = self.start("exit")
@@ -317,6 +342,29 @@ class Attempt(Case):
         self.assertEqual(self.podman.names("volumes"), [])
         self.assertEqual(list(self.work.parent.iterdir()), [])
 
+    def pruned(self):
+        child, agent = self.hanging()
+        os.killpg(child.pid, signal.SIGKILL)
+        child.communicate(timeout=60)
+        wait_for(lambda: not alive(agent))
+        shutil.rmtree(self.podman.root / "volumes")
+        shutil.rmtree(self.podman.root / "containers")
+        self.assertTrue(self.work.is_symlink() and not self.work.exists())
+
+    def test_a_volume_removed_before_recovery_is_reported_and_recorded(self):
+        self.pruned()
+        result = self.cli("recover", "--shim", self.shim_dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("partial diff is lost", result.stderr)
+        recorded = json.loads((self.attempt() / "recovery.json").read_text())
+        self.assertTrue(recorded["partial_diff_lost"])
+        self.assertEqual(recorded["work_dir"], str(self.work))
+        self.assertFalse(self.work.is_symlink())
+        self.assertEqual(list(self.work.iterdir()), [])
+        self.assertEqual([p.name for p in self.work.parent.iterdir()], [self.work.name])
+        again = self.cli("recover", "--shim", self.shim_dir)
+        self.assertNotIn("lost", again.stderr)
+
     def test_only_containers_and_volumes_of_this_run_are_removed(self):
         self.prepared()
         other = self.podman.root / "volumes" / "other"
@@ -346,7 +394,7 @@ class Workspace(TempCase):
         container.adopt(self.work, self.data)
         self.assertTrue(self.work.is_symlink())
         (self.work / "a").write_text("changed")
-        container.restore(self.work, self.data)
+        self.assertFalse(container.restore(self.work, self.data))
         self.assertFalse(self.work.is_symlink())
         self.assertEqual((self.work / "a").read_text(), "changed")
         self.assertEqual(self.names(), ["data", "work"])
@@ -367,6 +415,13 @@ class Workspace(TempCase):
         container.restore(self.work, None)
         self.assertEqual((self.work / "a").read_text(), "changed")
         self.assertEqual(self.names(), ["data", "work"])
+
+    def test_a_lost_volume_leaves_an_empty_directory_and_no_stale_copy(self):
+        container.adopt(self.work, self.data)
+        shutil.rmtree(self.data)
+        self.assertTrue(container.restore(self.work, None))
+        self.assertEqual(list(self.work.iterdir()), [])
+        self.assertEqual(self.names(), ["work"])
 
     def test_a_discarded_workspace_stays_discarded(self):
         container.adopt(self.work, self.data)

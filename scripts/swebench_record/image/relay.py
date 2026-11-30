@@ -89,8 +89,17 @@ class Relay:
     def accept_agent(self):
         while True:
             client, _ = self.tcp.accept()
-            host = self.idle.get()
-            threading.Thread(target=splice, args=(client, host), daemon=True).start()
+            threading.Thread(target=self.serve, args=(client,), daemon=True).start()
+
+    def serve(self, client):
+        try:
+            spoke = client.recv(1, socket.MSG_PEEK)
+        except OSError:
+            spoke = b""
+        if not spoke:
+            client.close()
+            return
+        splice(client, self.idle.get())
 
 
 def main(argv=None):
