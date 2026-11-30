@@ -701,17 +701,16 @@ def add_resources(rows, inputs, sittings, agent, run, in_flight, pulled_peak):
             if tag.get("digest") == digest:
                 model = tag.get("size")
     rows.add("model_storage_bytes", model, "ollama")
-    loaded = [
-        m
-        for s in agent
-        for item in s.samples
-        for m in item.get("ollama") or []
-        if m.get("digest") == digest
-    ]
+    loaded, resident = False, resources.Peak()
+    for sitting in agent:
+        for item in sitting.samples:
+            for entry in item.get("ollama") or []:
+                if entry.get("digest") == digest:
+                    loaded = True
+                    resident.add(entry.get("size"))
     if agent:
-        rows.add("model_observed_loaded", bool(loaded), "ollama")
-    sizes = [m["size"] for m in loaded if m.get("size") is not None]
-    rows.add("model_resident_peak_bytes", max(sizes) if sizes else None, "ollama")
+        rows.add("model_observed_loaded", loaded, "ollama")
+    rows.add("model_resident_peak_bytes", resident.value, "ollama")
     archived = [inputs.archive, *inputs.state_dirs]
     final = tree_size(archived)
     rows.add("archive_final_bytes", final, "export_host")

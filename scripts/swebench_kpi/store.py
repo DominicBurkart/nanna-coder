@@ -28,14 +28,19 @@ class Log:
             os.close(handle)
 
 
-def read(path):
-    events = []
+def scan(path, start=0):
+    position = start
     with open(path, "rb") as handle:
+        handle.seek(start)
         for line in handle:
+            offset, position = position, position + len(line)
             try:
                 value = json.loads(line)
             except ValueError:
                 continue
             if isinstance(value, dict):
-                events.append(value)
-    return events
+                yield offset, value
+
+
+def read(path):
+    return [value for _, value in scan(path)]

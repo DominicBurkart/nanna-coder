@@ -1,5 +1,7 @@
 import bisect
 import dataclasses
+from array import array
+from collections.abc import Sequence
 from operator import itemgetter
 from pathlib import Path
 
@@ -37,22 +39,66 @@ class Sitting:
         return round(self.samples[-1]["mono"] - self.samples[0]["mono"], 3)
 
 
+class Samples(Sequence):
+    def __init__(self, path, offsets, times, chosen=None):
+        self.path = path
+        self.offsets = offsets
+        self.times = times
+        self.chosen = range(len(offsets)) if chosen is None else chosen
+
+    def __len__(self):
+        return len(self.chosen)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            chosen = self.chosen[index]
+            return Samples(self.path, self.offsets, self.times, chosen)
+        return next(store.scan(self.path, self.offsets[self.chosen[index]]))[1]
+
+    def __iter__(self):
+        if not self.chosen:
+            return
+        if self.chosen.step != 1:
+            yield from (self[i] for i in range(len(self)))
+            return
+        number = self.chosen.start
+        for offset, value in store.scan(self.path, self.offsets[number]):
+            if offset != self.offsets[number]:
+                continue
+            yield value
+            number += 1
+            if number >= self.chosen.stop:
+                return
+
+    def position(self, moment_s, after):
+        find = bisect.bisect_right if after else bisect.bisect_left
+        low, high = self.chosen.start, self.chosen.stop
+        return find(self.times, moment_s, low, high) - low
+
+
+def load_sitting(path):
+    start, storage, ended = None, [], False
+    offsets, times = array("q"), array("d")
+    for offset, event in store.scan(path):
+        kind = event.get("type")
+        if kind == "sample":
+            offsets.append(offset)
+            times.append(event["t"])
+        elif kind == "storage":
+            storage.append(event)
+        elif kind == "end":
+            ended = True
+        elif kind == "start" and start is None:
+            start = event
+    if not start:
+        return None
+    samples = Samples(path, offsets, times)
+    return Sitting(path.parent.name, start, samples, storage, not ended)
+
+
 def load_sittings(run_dir):
-    found = []
-    for path in Path(run_dir).glob("sittings/*/samples.jsonl"):
-        events = store.read(path)
-        start = next((e for e in events if e.get("type") == "start"), None)
-        if not start:
-            continue
-        found.append(
-            Sitting(
-                path.parent.name,
-                start,
-                [e for e in events if e.get("type") == "sample"],
-                [e for e in events if e.get("type") == "storage"],
-                not any(e.get("type") == "end" for e in events),
-            )
-        )
+    paths = Path(run_dir).glob("sittings/*/samples.jsonl")
+    found = [sitting for path in paths if (sitting := load_sitting(path))]
     return sorted(found, key=lambda s: (s.began, s.name))
 
 
@@ -131,12 +177,18 @@ def moment(item):
     return item["t"]
 
 
+def position(samples, moment_s, after):
+    if isinstance(samples, Samples):
+        return samples.position(moment_s, after)
+    find = bisect.bisect_right if after else bisect.bisect_left
+    return find(samples, moment_s, key=moment)
+
+
 def inside(samples, window):
     if window is None:
         return samples
-    low = bisect.bisect_left(samples, window[0], key=moment)
-    high = bisect.bisect_right(samples, window[1], key=moment)
-    return samples[low:high]
+    low = position(samples, window[0], False)
+    return samples[low : position(samples, window[1], True)]
 
 
 def merged(pairs):
@@ -154,26 +206,37 @@ def overlaps(requests, start, end):
     return first < len(requests) and requests[first][0] - REQUEST_SLACK_S < end
 
 
+def pairs(samples, window):
+    first = 0
+    if window:
+        first = max(position(samples, window[0], True) - 1, 0)
+    before = None
+    for after in samples[first:]:
+        if before is not None:
+            yield before, after
+        before = after
+
+
+def used_between(before, after, window):
+    if window and after["t"] <= window[0]:
+        return None
+    dt = after["mono"] - before["mono"]
+    if dt <= 0:
+        return None
+    used = {}
+    for name, path in COUNTERS.items():
+        a, b = get(before, *path), get(after, *path)
+        used[name] = None if a is None or b is None else max(b - a, 0)
+    return dt, used
+
+
 def intervals(sittings, window):
     for sitting in sittings:
-        samples = sitting.samples
-        first = 0
-        if window:
-            first = max(bisect.bisect_right(samples, window[0], key=moment) - 1, 0)
-        for index in range(first, len(samples) - 1):
-            before, after = samples[index], samples[index + 1]
+        for before, after in pairs(sitting.samples, window):
             if window and before["t"] >= window[1]:
                 break
-            if window and after["t"] <= window[0]:
-                continue
-            dt = after["mono"] - before["mono"]
-            if dt <= 0:
-                continue
-            used = {}
-            for name, path in COUNTERS.items():
-                a, b = get(before, *path), get(after, *path)
-                used[name] = None if a is None or b is None else max(b - a, 0)
-            yield before, after, dt, used
+            if found := used_between(before, after, window):
+                yield before, after, *found
 
 
 def background_core_s(used):
@@ -183,8 +246,26 @@ def background_core_s(used):
     return max(used["device_cpu_core_s"] - ours, 0)
 
 
-def fraction(flags):
-    return round(sum(flags) / len(flags), 4) if flags else None
+class Share:
+    def __init__(self):
+        self.count = 0
+        self.true = 0
+
+    def add(self, flag):
+        self.count += 1
+        self.true += bool(flag)
+
+    def value(self):
+        return round(self.true / self.count, 4) if self.count else None
+
+
+class Peak:
+    def __init__(self):
+        self.value = None
+
+    def add(self, found):
+        if found is not None and (self.value is None or found > self.value):
+            self.value = found
 
 
 AGENT_ONLY = ("agent_", "footprint_")
@@ -204,49 +285,73 @@ def model_entry(item, digest):
     )
 
 
-def model_gpu(samples, digest):
-    own, kfd, others = [], [], []
-    for item in samples:
-        entry = model_entry(item, digest)
-        if entry and entry.get("size_vram") is not None:
-            own.append(entry["size_vram"])
-            if get(item, "gpu", "model_kfd_vram") is not None:
-                kfd.append(item["gpu"]["model_kfd_vram"])
-        others += [
-            m["size_vram"]
-            for m in item.get("ollama") or []
-            if m.get("digest") != digest and m.get("size_vram") is not None
-        ]
-    found = {}
-    if digest:
-        found["model_vram_observed_sample_fraction"] = round(
-            len(own) / len(samples), 4
-        )
-    for name, values in (
-        ("model_vram_peak_bytes", own),
-        ("model_kfd_vram_peak_bytes", kfd),
-        ("other_models_vram_peak_bytes", others if digest else []),
-    ):
-        if values:
-            found[name] = max(values)
-    return found
+class ModelGpu:
+    def __init__(self, digest):
+        self.digest = digest
+        self.seen = Share()
+        self.peaks = {
+            name: Peak()
+            for name in (
+                "model_vram_peak_bytes",
+                "model_kfd_vram_peak_bytes",
+                "other_models_vram_peak_bytes",
+            )
+        }
+
+    def add(self, item):
+        own, kfd, others = self.peaks.values()
+        entry = model_entry(item, self.digest)
+        measured = bool(entry) and entry.get("size_vram") is not None
+        self.seen.add(measured)
+        if measured:
+            own.add(entry["size_vram"])
+            kfd.add(get(item, "gpu", "model_kfd_vram"))
+        if self.digest:
+            for model in item.get("ollama") or []:
+                if model.get("digest") != self.digest:
+                    others.add(model.get("size_vram"))
+
+    def values(self):
+        found = {}
+        if self.digest:
+            found["model_vram_observed_sample_fraction"] = self.seen.value()
+        for name, peak in self.peaks.items():
+            if peak.value is not None:
+                found[name] = peak.value
+        return found
 
 
 def summarize(sittings, window=None, model_digest=None, in_flight=None):
-    samples = [s for sitting in sittings for s in inside(sitting.samples, window)]
-    if not samples:
+    peaks = {name: Peak() for name in PEAKS}
+    model = ModelGpu(model_digest)
+    seen, listed, clients = Share(), Share(), Share()
+    count = 0
+    for sitting in sittings:
+        for item in inside(sitting.samples, window):
+            count += 1
+            for name, read in PEAKS.items():
+                peaks[name].add(read(item))
+            model.add(item)
+            seen.add(agent_seen(item))
+            models = item.get("ollama")
+            if models is not None:
+                listed.add(any(m.get("digest") != model_digest for m in models))
+            if (foreign := item.get("foreign_clients")) is not None:
+                clients.add(foreign > 0)
+    if not count:
         return {}
-    values = {"samples": len(samples)}
-    for name, read in PEAKS.items():
-        found = [v for s in samples if (v := read(s)) is not None]
-        if found:
-            values[name] = max(found)
-    values.update(model_gpu(samples, model_digest))
+    values = {"samples": count}
+    values.update(
+        {name: peak.value for name, peak in peaks.items() if peak.value is not None}
+    )
+    values.update(model.values())
     gpus = [
         len(sitting.start["hardware"]["gpus"]) for sitting in sittings if sitting.start
     ]
     values["gpu_present_count"] = max(gpus)
-    sums, spans, background, foreign_load = {}, {}, [], []
+    sums, spans = {}, {}
+    background_sum, background_span, busy = 0.0, 0.0, Share()
+    foreign_load = Share()
     measured = 0.0
     for before, after, dt, used in intervals(sittings, window):
         measured += dt
@@ -256,39 +361,31 @@ def summarize(sittings, window=None, model_digest=None, in_flight=None):
                 spans[name] = spans.get(name, 0) + dt
         other = background_core_s(used)
         if other is not None:
-            background.append((other, dt))
+            background_sum += other
+            background_span += dt
+            busy.add(other / dt > BUSY_BACKGROUND_CORES)
         server = used["server_cpu_core_s"]
         if in_flight is not None and server is not None:
             asked = overlaps(in_flight, before["t"], after["t"])
-            foreign_load.append(not asked and server / dt > BUSY_SERVER_CORES)
+            foreign_load.add(not asked and server / dt > BUSY_SERVER_CORES)
     values["measured_s"] = round(measured, 3)
     for name, value in sums.items():
         values[name] = round(value, 3)
         values[name.replace("_core_s", "_mean_cores")] = round(value / spans[name], 4)
-    if background:
-        span = sum(dt for _, dt in background)
+    if busy.count:
         values["background_cpu_mean_cores"] = round(
-            sum(v for v, _ in background) / span, 4
+            background_sum / background_span, 4
         )
-        values["background_busy_sample_fraction"] = fraction(
-            [v / dt > BUSY_BACKGROUND_CORES for v, dt in background]
-        )
-    seen = [agent_seen(s) for s in samples]
-    if not any(seen):
+        values["background_busy_sample_fraction"] = busy.value()
+    if not seen.true:
         values = {k: v for k, v in values.items() if not k.startswith(AGENT_ONLY)}
-    values["agent_observed_sample_fraction"] = fraction(seen)
-    if foreign_load:
-        values["foreign_server_load_fraction"] = fraction(foreign_load)
-    listed = [s["ollama"] for s in samples if s.get("ollama") is not None]
-    if listed and model_digest:
-        values["other_model_sample_fraction"] = fraction(
-            [any(m.get("digest") != model_digest for m in models) for models in listed]
-        )
-    clients = [
-        s["foreign_clients"] for s in samples if s.get("foreign_clients") is not None
-    ]
-    if clients:
-        values["foreign_client_sample_fraction"] = fraction([c > 0 for c in clients])
+    values["agent_observed_sample_fraction"] = seen.value()
+    if foreign_load.count:
+        values["foreign_server_load_fraction"] = foreign_load.value()
+    if listed.count and model_digest:
+        values["other_model_sample_fraction"] = listed.value()
+    if clients.count:
+        values["foreign_client_sample_fraction"] = clients.value()
     return values
 
 
@@ -323,41 +420,53 @@ SERIES = {
 }
 
 
-def series(sittings, limit=1000):
-    points, offset = [], 0.0
+def points(sittings):
+    offset = 0.0
     for number, sitting in enumerate(sittings, 1):
-        previous = None
+        previous, began = None, None
         for item in sitting.samples:
+            began = item["mono"] if began is None else began
             point = {
                 "sitting": number,
                 "kind": sitting.kind,
-                "offset_s": offset + item["mono"] - sitting.samples[0]["mono"],
+                "offset_s": offset + item["mono"] - began,
             }
             for column, peak in SERIES.items():
                 point[column] = PEAKS[peak](item)
+            found = None if previous is None else used_between(previous, item, None)
             for column, counter in (
                 ("agent_cores", "agent_cpu_core_s"),
                 ("server_cores", "server_cpu_core_s"),
                 ("background_cores", None),
             ):
                 point[column] = None
-                if previous is None:
-                    continue
-                pair = dataclasses.replace(sitting, samples=[previous, item])
-                for _, _, dt, used in intervals([pair], None):
+                if found:
+                    dt, used = found
                     value = used[counter] if counter else background_core_s(used)
                     point[column] = None if value is None else round(value / dt, 3)
             previous = item
-            points.append(point)
+            yield point
         offset += sitting.active_s
-    size = -(-len(points) // limit) or 1
-    rows = []
-    for start in range(0, len(points), size):
-        bucket = points[start : start + size]
-        row = {k: bucket[0][k] for k in ("sitting", "kind")}
-        row["offset_s"] = round(bucket[0]["offset_s"], 3)
-        for column in list(bucket[0])[3:]:
-            found = [p[column] for p in bucket if p[column] is not None]
-            row[column] = max(found) if found else None
-        rows.append(row)
+
+
+def row_of(bucket):
+    row = {k: bucket[0][k] for k in ("sitting", "kind")}
+    row["offset_s"] = round(bucket[0]["offset_s"], 3)
+    for column in list(bucket[0])[3:]:
+        found = [p[column] for p in bucket if p[column] is not None]
+        row[column] = max(found) if found else None
+    return row
+
+
+def series(sittings, limit=1000):
+    total_points = sum(len(sitting.samples) for sitting in sittings)
+    size = -(-total_points // limit) or 1
+    rows, bucket = [], []
+    for point in points(sittings):
+        bucket.append(point)
+        if len(bucket) == size:
+            rows.append(row_of(bucket))
+            bucket = []
+    if bucket:
+        rows.append(row_of(bucket))
     return rows
