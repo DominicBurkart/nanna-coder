@@ -2,7 +2,7 @@
 
 Runs nanna on a local ollama `gemma4:e4b` over `scripts/swebench_record/manifests/lite-pilot-50.json`, records every attempt, samples resources, scores with `swebench` 5.0.2 on rootless podman and writes a failure report and the development KPIs.
 
-On 2026-11-30 steps 1 to 5 were run on this host in `$HOME/.local/share/nanna-swebench/pilot-1`, with `--no-model-parameters` in step 5 and without the full image pull of step 3. The command blocks of steps 1, 4, 5, 6, 8 and 9 and `kpi-export.sh` were also run end to end with the built binaries, the real scorer and a fake model server on two instances: one reached the 200 turn limit and was resolved, one finished after 3 turns and was unresolved. Attempts were stopped by `SIGTERM` and `SIGINT` to `harness-score`, `SIGINT` to its process group, `SIGKILL` of `harness-score` and of its supervisor, a 45 s instance timeout, and a simulated reboot that also killed the podman service; none left a running agent and each kept its partial diff. A real reboot, a real model, the full pilot and the `watch` command of step 7 have not been run.
+On 2026-11-30 steps 1 to 5 were run on this host in `$HOME/.local/share/nanna-swebench/pilot-1`, with `--no-model-parameters` in step 5 and without the full image pull of step 3, and the install command of step 6. In a scratch directory, with the built binaries, the real scorer and a fake model server, two instances ran through `sittings.sh` under the `systemd-run` command of step 6 with an injected server error and connection reset: one reached the 200 turn limit and was resolved, one finished after 3 turns and was unresolved; steps 8 and 9 and `kpi-export.sh` followed. Attempts were stopped by `systemctl --user stop`, `SIGTERM` and `SIGINT` to `harness-score`, `SIGINT` to its process group, `SIGKILL` of `harness-score` and of its supervisor, a 45 s instance timeout, a simulated reboot that also killed the podman service, and a stop followed by removal of the volumes; none left a running agent, and each but the last kept its partial diff. Five failed sittings in a row stopped `sittings.sh`. A real reboot, running with lingering on and logged out, a real model, the full pilot and the `watch` command of step 7 have not been run.
 
 On 2026-11-29 `matplotlib` scoring was run on this host with `pull_images.sh`, `run_batch.sh` and the finalize adapter, called as `harness-score --finalize` calls it but not by `harness-score`: gold patches of matplotlib 18869 and 23964 and of pytest 7490 were resolved, a wrong patch for 18869 was unresolved, and `merge_reports.py`, `audit.py` and the report reader of `kpi.py` read the run directories.
 
@@ -136,76 +136,16 @@ The preflight does not load the model and runs `nanna` only in the container. `-
 
 ## 6. Score loop
 
-    cat > score.sh <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . "$(dirname "$(readlink -f "$0")")/pilot.env"
-    [ -z "${PILOT_GIT_DIR:-}" ] || export GIT_DIR=$PILOT_GIT_DIR
-    setsid -w "$SC/service.sh" start >&2
-    mkdir -p "$PILOT/state"
-    if flock -n "$PILOT/state/.lock" true; then
-        python3 -I "$REC/record.py" recover --shim "$PILOT/shim" >&2
-    fi
-    cd "$PILOT/cwd"
-    NANNA_HARNESS_BIN="$PILOT/shim/nanna" exec "$PILOT/bin/harness-score" \
-        --dataset "$PILOT/data/pilot.jsonl" --state-dir "$PILOT/state" \
-        --category nanna_solo --orchestrator-model "$MODEL" \
-        --dataset-name SWE-bench/SWE-bench_Lite --run-id "$RUNID" \
-        --ollama-url "$URL" --timeout-secs 604800 --max-iterations 200 \
-        --max-workers 1 "$@"
-    EOF
-    cat > ingest.sh <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . "$(dirname "$(readlink -f "$0")")/pilot.env"
-    cd "$PILOT"
-    if flock -n state/.lock true; then
-        { setsid -w "$SC/service.sh" start && python3 -I "$REC/record.py" recover --shim "$PILOT/shim"; } >&2 ||
-            echo "could not remove leftover containers" >&2
-    fi
-    args=(--run "$(cat "$PILOT/run-dir")" --state-dir "$PILOT/state")
-    for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
-    python3 -I "$REC/record.py" ingest "${args[@]}"
-    if ! flock -n state/.lock true; then
-        echo "a sitting is running: ingested only, reports and KPIs not refreshed" >&2
-        exit 0
-    fi
-    out=report-$(date +%Y%m%dT%H%M%S)-$$
-    python3 -I "$REC/analyze.py" --run "$(cat run-dir)" --dataset data/pilot.jsonl \
-        --manifest "$MANIFEST" --out "$out"
-    sleep 5
-    ./kpi-export.sh || echo "the KPI export failed; the ingest and $out/report.md are complete" >&2
-    EOF
-    cat > kpi-export.sh <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . "$(dirname "$(readlink -f "$0")")/pilot.env"
-    cd "$PILOT"
-    args=(--data "$PILOT/kpi" --dataset "$KPI_DATASET" --run-id "$RUNID"
-        --archive "$(cat run-dir)" --manifest "$MANIFEST" --state-dir "$PILOT/state"
-        --scorer-version swebench-5.0.2)
-    [ ! -s logs/audit.json ] || args+=(--audit logs/audit.json)
-    for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
-    [ ! -f "$ROOT/runs/pull_times.tsv" ] || args+=(--pull-times "$ROOT/runs/pull_times.tsv")
-    for f in report-*/features.jsonl; do [ ! -f "$f" ] || features=$f; done
-    [ -z "${features:-}" ] || args+=(--features "$features")
-    [ "${ACCEPT_AMBIGUOUS:-0}" != 1 ] || args+=(--accept-ambiguous)
-    python3 -I "$KPI" export "${args[@]}" "$@"
-    python3 -I "$KPI" report --dataset "$KPI_DATASET" --out "kpi-page-$(date +%Y%m%dT%H%M%S)"
-    EOF
-    cat > sittings.sh <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd "$(dirname "$(readlink -f "$0")")"
-    while :; do
-        status=0
-        ./sample.sh agent "$PWD/score.sh" --max-instances 1 2>&1 | tee logs/sitting.log | tee -a logs/score.log || status=$?
-        ./ingest.sh
-        [ "$status" = 0 ] || exit "$status"
-        grep -qF "score-loop done: 1 instance(s) run in this invocation, 0 infrastructure failure(s)" logs/sitting.log || break
-    done
-    EOF
-    chmod +x score.sh ingest.sh kpi-export.sh sittings.sh
+    "$SC/pilot_scripts.sh"
+
+writes four scripts into `$PILOT` from `$SC/pilot/`; run it again after `$SRC` changes, before a run:
+
+| script | what it does |
+|---|---|
+| `score.sh` | starts the podman service, recovers leftovers of stopped attempts and runs `harness-score` with the pilot's limits; arguments are passed on |
+| `ingest.sh` | recovers, archives the harness state and scorer output and, between sittings, refreshes the failure report and the KPIs |
+| `kpi-export.sh` | appends the run to the KPI dataset and draws the page |
+| `sittings.sh` | runs one instance per sitting, with an ingest after each, until nothing is left (`$SC/sittings.py`) |
 
 ### Limits
 
@@ -220,6 +160,7 @@ An instance ends after at most 200 turns (`--max-iterations 200`, one turn per m
 | recorder proxy | no request timeout; `--runner-timeout-secs` is only recorded | none |
 | agent container | no memory, CPU, PIDs or time limit (`--pids-limit=-1`) | none |
 | ollama unreachable | 600 s in the proxy, then nanna's 10 connection retries | ends the attempt as an infrastructure failure |
+| a chat request fails with 500, 502, 503, 504 or a reset | the proxy sends it again after 5, 15, 30, 60, 120 and 240 s; none starts after 3600 s | each of nanna's 3 further tries of the turn gets the same again |
 
 An instance can still stop below 200 turns because the agent finishes, reports it is blocked, stops calling tools after a nudge, or sends 5 cut-off or empty replies in a row. A model error that outlasts nanna's retries is an infrastructure failure: the instance is run again from its first turn and the failed attempt stays recorded. `--max-attempts` (3) does not count infrastructure failures.
 
@@ -227,31 +168,49 @@ While an attempt runs, its checkout `state/work/<id>` is a symlink into a podman
 
 The failure report and the KPI page say for each instance the turns used, whether and when the limit was hit, and whether any attempt ended by time (`timeout`, `wall_clock_exceeded`, `inactivity_timeout`, `model_request_timeout`).
 
-Start with one instance, ingest, and read its transcript and `state/state/*.json` before continuing:
+### One supervised instance
 
     systemd-inhibit --what=sleep:idle --why="swebench pilot" ./sample.sh agent "$PILOT/score.sh" --max-instances 1 2>&1 | tee -a logs/score.log
     ./ingest.sh
 
-Then run one instance per sitting, with an ingest after each, until nothing is left or a sitting fails; the same command resumes. Run it in `tmux` or another session that outlives the terminal:
+Read its transcript and `state/state/*.json` before continuing.
 
-    systemd-inhibit --what=sleep:idle --why="swebench pilot" ./sittings.sh
+### The unattended run
 
-Each ingest writes `report-*/report.md` and `kpi-page-*/section.md` with the results so far. Every export appends a revision to `$KPI_DATASET`; the latest one counts. Do not run `./kpi-export.sh` by hand while a sitting runs: a value exported from a half-finished attempt can make a later export refuse. `./ingest.sh` is safe at any time.
+The run must outlive the login session. This needs lingering, which the owner of the host switches on once with `loginctl enable-linger`; do not go on until `loginctl show-user "$USER" -p Linger` prints `Linger=yes`. Then, from `$PILOT` with `pilot.env` sourced:
 
-Ingest after every sitting. An attempt whose state is overwritten before an ingest keeps its transcript but no harness state.
+    "$SC/service.sh" stop
+    systemd-run --user --unit=swebench-pilot --collect --working-directory="$PILOT" \
+        --property=OOMPolicy=continue --property=TimeoutStopSec=120 \
+        systemd-inhibit --what=sleep:idle --who=swebench-pilot --why="swebench pilot" "$PILOT/sittings.sh"
 
-| what happens | what it means |
+This is a transient unit: nothing is installed and it does not return after a reboot. The service is stopped first so that `score.sh` starts it inside the unit. Watch with `journalctl --user -u swebench-pilot -f` and `cat sittings.status`; stop with `systemctl --user stop swebench-pilot`. **Resume** with the same two commands. After a reboot run them again.
+
+The sleep inhibitor does not keep the host awake when the lid is closed: `logind` has `LidSwitchIgnoreInhibited=yes` by default. Keep the lid open, or have the owner change how the host treats the lid. Running out of battery is not prevented either.
+
+`sittings.sh` goes on after a failed sitting, after a pause of 2, 4, 8 and 16 minutes, and ends with exit status
+
+| ends | when |
 |---|---|
-| exit 0 | the sitting finished; instances listed as `InfraFailure` are retried next time |
-| exit 2, `consecutive infrastructure failures` | something systematic; read the warnings and the attempt's `stderr.log`, fix it, run again |
+| 0, `complete` | a sitting ran `0 instance(s)`; the reason lists instances still without a result |
+| 1, `stopped` | 5 sittings failed in a row (a non-zero exit, an infrastructure failure or no summary line), one instance has 5 infrastructure failures, or `ingest.sh` failed 5 times in a row |
+| 128 + signal, `stopped` | it was stopped; it ends the running sitting and starts no other |
+| 2 | another run holds `sittings.lock`; `sittings.status` is left alone |
+
+`sittings.status` says the state, the reason, the counters and the last 20 lines of the last sitting; the unit's journal and `logs/sitting.log`, `logs/score.log` and `logs/ingest.log` have the rest. An attempt stopped by hand counts as an infrastructure failure of its instance. After fixing the cause of a stop, raise a limit if needed with `--setenv=SITTINGS_MAX_INSTANCE_INFRA_FAILURES=8` on `systemd-run`; the other settings are `SITTINGS_MAX_FAILURES`, `SITTINGS_MAX_INGEST_FAILURES`, `SITTINGS_BACKOFF_SECS` (120) and `SITTINGS_BACKOFF_LIMIT_SECS` (1800).
+
+Each ingest writes `report-*/report.md` and `kpi-page-*/section.md` with the results so far. Every export appends a revision to `$KPI_DATASET`; the latest one counts. Do not run `./kpi-export.sh` by hand while a sitting runs: a value exported from a half-finished attempt can make a later export refuse. `./ingest.sh` is safe at any time. An attempt whose state is overwritten before an ingest keeps its transcript but no harness state.
+
+| in `logs/sitting.log` | what it means |
+|---|---|
+| exit 2, `consecutive infrastructure failures` | something systematic; read the warnings and the attempt's `stderr.log` |
 | exit 2, `model server is not available` | ollama is down |
 | exit 2, `refusing to resume` | the setup changed; restore it, or start a new `$PILOT` |
 | exit 2, `in use` | another `harness-score` holds the state directory |
 | `recovered an interrupted attempt` | an earlier sitting was stopped; its partial diff is in `state/predictions/<id>.attempt-<n>.diff` |
+| `the partial diff is lost` | a stopped attempt's volume was removed before recovery |
 
 Infrastructure failures never use up attempts and are never accepted as unresolved. The partial diff of a stopped attempt is captured at the next invocation, so keep `state/work` until then.
-
-The loop is finished when a sitting reports `0 instance(s) run`.
 
 ## 7. KPI sampling
 
@@ -322,6 +281,7 @@ After a rescore, repeat steps 9 and 10: the latest scoring of each instance wins
 | `$PILOT/state/` | harness state, `predictions.jsonl`, `instances.jsonl`, `run.json` |
 | `$PILOT/cwd/evals/scorecards/index.jsonl` | one scorecard line per finalize |
 | `$ROOT/runs/` | official reports and test logs |
+| `$PILOT/sittings.status` | why the unattended run is running, waiting or ended |
 | `$PILOT/logs/agent-image` | ID of the image the agent ran in, also in `run.json` and each `attempt.json` |
 | `~/.cache/nanna-swebench/oci` | downloaded `matplotlib` images; can be deleted |
 | `$PILOT/kpi/`, `$KPI_DATASET` | raw resource samples; the append-only KPI dataset |
