@@ -190,7 +190,7 @@ jobs:
           # that run mark their own lines as covered, which is what codecov's patch
           # metric rewards. `#[ignore]` tests still surface as uncovered, which is the
           # correct signal — they're explicitly opt-in.
-          nix develop --command cargo tarpaulin --workspace --all-features --skip-clean --out Lcov --output-dir . --timeout 1800
+          nix develop --command cargo tarpaulin --workspace --all-features --follow-exec --skip-clean --out Lcov --output-dir . --timeout 1800
         else
           echo "⚠️ Security checks skipped on ${{ runner.os }}"
         fi
