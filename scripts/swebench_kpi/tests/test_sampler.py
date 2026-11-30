@@ -197,6 +197,25 @@ class Containers(Base):
         self.assertEqual(containers["other"]["memory"], 5 * GIB)
         self.assertEqual(containers["other"]["cpu_s"], 0)
 
+    def test_the_checkout_volume_of_an_agent_container_is_the_workspace(self):
+        data = self.root / "volumes" / "nanna-swe-x-work" / "_data"
+        write(data / "file", "x" * 100_000)
+        io = self.root / "volumes" / "nanna-swe-x-io" / "_data"
+        write(io / "nanna", "y" * 900_000)
+
+        def listing():
+            found = {AGENT_ID: dict(LISTING[AGENT_ID], mounts=[str(io), str(data)])}
+            return found
+
+        sampler = self.make(agent_containers=(LISTING[AGENT_ID]["name"],))
+        sampler.config.container_listing = listing
+        sampler.config.image_listing = lambda: []
+        self.scope(AGENT_ID, GIB, 1)
+        sampler.sample()
+        measured = sampler.storage()["workspace_bytes"]
+        self.assertGreaterEqual(measured, 100_000)
+        self.assertLess(measured, 500_000)
+
     def test_a_nanna_container_of_someone_else_is_not_charged_to_the_agent(self):
         sampler = self.make()
         sampler.sample()

@@ -7,7 +7,7 @@ from pathlib import Path
 import charts
 import dataset
 import svg3d
-import turns
+from runs import turns
 
 ASSET_BASE = "/assets/nanna/imagery/"
 RECENT = 12
@@ -28,6 +28,10 @@ LIMITS = {
     "foreign_client_sample_fraction": 0.10,
 }
 PARTLY_MEASURED = 0.9
+SPLIT_BY_CONTAINER = {
+    "agent_cpu_core_s": "agent_containers_cpu_core_s",
+    "agent_cpu_mean_cores": "agent_containers_cpu_mean_cores",
+}
 
 
 class View:
@@ -170,7 +174,17 @@ class Series:
 
 
 def metric(name, scale=1):
-    return lambda view: view.get(name, scale)
+    return lambda view: agent_total(view, name, scale)
+
+
+def agent_total(view, name, scale=1):
+    value = view.get(name, scale)
+    if name not in SPLIT_BY_CONTAINER:
+        return value
+    inside = view.get(SPLIT_BY_CONTAINER[name], scale)
+    if value is None or inside is None:
+        return inside if value is None else value
+    return value + inside
 
 
 def share(name, size):
@@ -452,9 +466,9 @@ def footprint_tables(series):
                 cell(view.get("server_memory_peak_bytes", GIB)),
                 cell(view.get("server_anon_peak_bytes", GIB)),
                 cell(view.get("footprint_memory_peak_bytes", GIB)),
-                cell(view.get("agent_cpu_core_s", 3600), "{:.3f}"),
+                cell(agent_total(view, "agent_cpu_core_s", 3600), "{:.3f}"),
                 cell(view.get("server_cpu_core_s", 3600)),
-                cell(view.get("agent_cpu_mean_cores")),
+                cell(agent_total(view, "agent_cpu_mean_cores")),
                 cell(view.get("server_cpu_mean_cores")),
                 cell(view.get("model_vram_peak_bytes", GIB)),
                 cell(view.get("agent_vram_peak_bytes", GIB)),

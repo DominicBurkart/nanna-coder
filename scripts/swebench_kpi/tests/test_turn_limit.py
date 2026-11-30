@@ -203,5 +203,46 @@ class Report(Base):
         self.assertIn("##### Turn limit", self.render())
 
 
+class ContainerisedAgent(unittest.TestCase):
+    def view(self, **values):
+        import dataset
+        import kpi_report
+
+        rows = [
+            {"scope": "run", "metric": name, "value": value, "instance_id": ""}
+            for name, value in values.items()
+        ]
+        return kpi_report.View(dataset.Run("run-1", 1, {}, rows))
+
+    def test_the_agent_cpu_includes_its_containers(self):
+        import kpi_report
+
+        view = self.view(agent_cpu_core_s="0", agent_containers_cpu_core_s="7200")
+        self.assertEqual(
+            kpi_report.metric("agent_cpu_core_s", 3600)(view), 2
+        )
+        means = self.view(agent_cpu_mean_cores="0.5", agent_containers_cpu_mean_cores="1")
+        self.assertEqual(kpi_report.metric("agent_cpu_mean_cores")(means), 1.5)
+        self.assertEqual(
+            kpi_report.metric("agent_cpu_core_s")(self.view(agent_cpu_core_s="3")), 3
+        )
+        self.assertIsNone(kpi_report.metric("agent_cpu_core_s")(self.view()))
+
+    def test_images_used_by_id_are_counted_once(self):
+        import sampler
+
+        listed = [
+            {"Id": "ab12", "Names": ["localhost/x:1", "localhost/x:2"], "Size": 5},
+            {"Id": "ab12", "Names": ["localhost/x:1", "localhost/x:2"], "Size": 5},
+        ]
+        original = sampler.podman_json
+        sampler.podman_json = lambda *args: listed
+        self.addCleanup(setattr, sampler, "podman_json", original)
+        self.assertEqual(
+            sampler.podman_images(["podman"])(),
+            [{"names": ["localhost/x:1", "localhost/x:2", "sha256:ab12"], "size": 5}],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

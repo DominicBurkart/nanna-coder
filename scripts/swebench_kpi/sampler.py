@@ -15,6 +15,7 @@ OLLAMA_TIMEOUT_S = 2
 PODMAN_TIMEOUT_S = 30
 UNKNOWN_RETRY_S = 60
 ROLES = ("agent", "scorer", "unattributed", "other", "unknown")
+CHECKOUT_VOLUME = "-work/_data"
 AGENT_PATTERN = "nanna"
 TRANSCRIPTS = ("transcript.jsonl", "agent_transcript.jsonl")
 SCORER_IMAGE = "swebench/"
@@ -77,10 +78,17 @@ def podman_containers(command):
 
 def podman_images(command):
     def listing():
-        return [
-            {"names": entry.get("Names") or [], "size": entry.get("Size") or 0}
-            for entry in podman_json(command, "images")
-        ]
+        found = {}
+        for number, entry in enumerate(podman_json(command, "images")):
+            identifier = entry.get("Id")
+            names = list(entry.get("Names") or [])
+            if identifier:
+                names.append(f"sha256:{identifier}")
+            found[identifier or number] = {
+                "names": names,
+                "size": entry.get("Size") or 0,
+            }
+        return list(found.values())
 
     return listing
 
@@ -296,6 +304,11 @@ class Sampler:
             roles[role]["memory"] += stats["memory"]
             if role == "agent":
                 self.used_images.add(self.container_info[cid]["image"])
+                self.workspaces.update(
+                    source
+                    for source in self.container_info[cid].get("mounts") or []
+                    if source.endswith(CHECKOUT_VOLUME)
+                )
             usage = stats["cpu_s"] or 0
             before = self.container_seen.get(cid, usage if self.first else 0)
             self.container_cpu[role] += max(usage - before, 0)
