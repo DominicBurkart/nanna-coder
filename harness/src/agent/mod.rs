@@ -1209,7 +1209,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     /// Task Complete? (ARCHITECTURE.md) — determine whether the user's
     /// request has been fully satisfied.
     async fn check_task_completion(&self, context: &AgentContext) -> AgentResult<bool> {
-        if self.progress.refused {
+        if self.progress.refused || self.progress.write_calls > 0 {
             return Ok(true);
         }
         if let Some(provider) = &self.llm_provider {
@@ -4309,17 +4309,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cutoff_after_an_edit_proceeds_to_completion() {
+    async fn the_cutoff_after_an_edit_completes_without_asking_the_model() {
         let dir = cutoff_dir();
-        let responses = planned(vec![
-            vec![write_call()],
-            reads(32),
-            vec![plain_response("COMPLETE")],
-        ]);
+        let responses = planned(vec![vec![write_call()], reads(32)]);
         let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
         let result = agent.run(progress_context()).await.unwrap();
         assert!(result.task_completed);
         assert_eq!(result.tool_calls_made.len(), 33);
+    }
+
+    #[tokio::test]
+    async fn a_pass_with_an_edit_is_not_followed_by_another_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let responses = planned(vec![vec![
+            edit_call(),
+            plain_response("done"),
+            plain_response("INCOMPLETE"),
+            plain_response("PROCEED"),
+            plain_response("Plan: do it again"),
+            write_call(),
+            plain_response("done twice"),
+            plain_response("COMPLETE"),
+        ]]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.result_summary, "done");
+        assert_eq!(result.tool_calls_made.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "beta\n"
+        );
+        assert_eq!(
+            agent.state_history(),
+            [
+                AgentState::PlanningEntityModification,
+                AgentState::PerformingEntityModification,
+                AgentState::UpdatingEntities,
+                AgentState::CheckingTaskCompletion,
+                AgentState::Completed,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_pass_on_a_card_that_reaches_the_repository_asks_nothing_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let responses = planned(vec![vec![write_call(), plain_response("done")]]);
+        let mut agent =
+            progress_agent(responses, crate::tools::create_tool_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.result_summary, "done");
+    }
+
+    #[tokio::test]
+    async fn an_empty_response_after_an_edit_completes_without_asking_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = ChatResponse {
+            choices: vec![],
+            usage: None,
+        };
+        let responses = planned(vec![vec![write_call(), empty]]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
     }
 
     #[tokio::test]
@@ -4342,7 +4396,6 @@ mod tests {
     async fn a_pass_after_a_cutoff_starts_with_a_fresh_count() {
         let dir = cutoff_dir();
         let responses = planned(vec![
-            vec![write_call()],
             reads(32),
             vec![
                 plain_response("INCOMPLETE"),
@@ -4352,9 +4405,10 @@ mod tests {
             reads(3),
             vec![plain_response("done"), plain_response("COMPLETE")],
         ]);
-        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let registry = crate::tools::create_tool_registry(dir.path());
+        let mut agent = progress_agent(responses, registry, 2);
         let result = agent.run(progress_context()).await.unwrap();
-        assert_eq!(result.tool_calls_made.len(), 36);
+        assert_eq!(result.tool_calls_made.len(), 35);
         assert_eq!(result.result_summary, "done");
     }
 
@@ -4405,11 +4459,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_inactivity_window_runs_from_the_last_edit_and_then_completes() {
         let dir = cutoff_dir();
-        let responses = planned(vec![
-            vec![write_call()],
-            reads(5),
-            vec![plain_response("COMPLETE")],
-        ]);
+        let responses = planned(vec![vec![write_call()], reads(5)]);
         let mut agent = slow_agent(dir.path(), responses);
         let result = agent.run(progress_context()).await.unwrap();
         assert!(result.task_completed);
