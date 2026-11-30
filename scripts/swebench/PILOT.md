@@ -13,10 +13,11 @@ The KPI parts were added later. On 2026-11-29 the `sample.sh` and `kpi-export.sh
 Do not start until all of these hold:
 
 - `harness-score` comes from a checkout holding #1198, #1204, #1203, #1208 and #1214.
-- `nanna` follows the report schema 2 contract (`nanna agent --help` lists `--model-timeout-secs` and `--transcript-jsonl`) and sends the task to the model. `record.py prepare` (step 5) checks both and refuses otherwise.
+- The pipeline commit records turn limits: `$REC/turns.py` exists.
+- `nanna` is built from `b181b70be679ebc0e3d6e851e0f0b5ddac083eb2` (`redesign/w6-cli`), follows the report schema 2 contract (`nanna agent --help` lists `--model-timeout-secs` and `--transcript-jsonl`) and sends the task to the model. `record.py prepare` (step 5) checks the last two and refuses otherwise.
 - ollama answers on `http://localhost:11434` and `ollama list` shows `gemma4:e4b`.
-- At least 160 GB is free for 50 scoring images, binaries and results. This is an estimate from images of about 3 GB each; shared layers make the real use smaller.
-- About 20 GB of memory is available while a `matplotlib` instance is scored (the image is held in `/dev/shm`, see step 8).
+- At least 160 GB is free to keep all 50 scoring images beside binaries and results. This is an estimate from images of about 3 GB each; shared layers make the real use smaller. Without the full pull of step 3, and with images removed after each batch, 100 GB is enough.
+- About 20 GB of memory is available while a `matplotlib` instance is scored (the image is held in `/dev/shm`, see step 8). The agent needs no scoring image, so a `matplotlib` instance runs like any other; its image is only downloaded and loaded when it is scored.
 - On btrfs, `btrfs filesystem usage /` shows free metadata or unallocated space. Unpacking images can exhaust metadata while `df` still shows free space.
 
 Needs `git`, `cargo`, `uv`, `podman`, `skopeo`, `flock`, `curl`, `bc`, `python3` 3.10 or later, and Linux.
@@ -79,7 +80,7 @@ Until the five pull requests are on `main`, combine their branches in this clone
 
 Set `AGENT_COMMIT` to the commit of nanna under test (it may live on another branch) and build both binaries once:
 
-    export AGENT_COMMIT=FULL_SHA_OF_NANNA_UNDER_TEST
+    export AGENT_COMMIT=b181b70be679ebc0e3d6e851e0f0b5ddac083eb2
     git clone "$SRC" "$AGENT_SRC"
     git -C "$AGENT_SRC" remote set-url origin https://github.com/DominicBurkart/nanna-coder.git
     git -C "$AGENT_SRC" fetch origin
@@ -101,6 +102,8 @@ Do not rebuild or replace anything in `bin/` or change `$SRC` during a run. `har
     "$SC/service.sh" start
     BUDGET_BYTES=200000000000 MIN_FREE_BYTES=40000000000 ./sample.sh download "$SC/pull_images.sh"
 
+The pull may be skipped: leave out the third command and score with `KEEP_IMAGES=0` in step 8, which pulls the images of each batch, scores them and removes them.
+
 `setup.sh` downloads Lite at the pinned revision, checks its sha256 and lists the 50 images of the manifest in `$ROOT/image_manifest.txt`. Without `MANIFEST` it lists all 300. `pull_images.sh` skips images already present; its default 30 GB budget counts every `swebench` image in the podman store and is too small here. Two images took 362 s and 461 s to pull on this host, so allow most of a day. Re-run the command after a failure.
 
 `matplotlib` images cannot be pulled into a rootless store whose user has 65536 subordinate ids. `pull_images.sh` downloads them instead into `~/.cache/nanna-swebench/oci` (`ISOLATED_CACHE`), about 8 GB for the four of the pilot, and records their download times in the same file. The cache is not part of the results: delete it at any time and it is downloaded again.
@@ -121,7 +124,7 @@ Check the scorer on known answers before spending model time (uses two of the pi
         --model "$MODEL" --upstream "$URL" --dataset "$PILOT/data/pilot.jsonl" \
         --dataset-id SWE-bench/SWE-bench_Lite \
         --dataset-revision b0dde1093fe417d83b7184254edf8199c1f0dff5 \
-        --runner-timeout-secs 86400 --root "$PILOT/archive" | tee logs/prepare.log
+        --runner-timeout-secs 604800 --root "$PILOT/archive" | tee logs/prepare.log
     sed -n 's/^run directory: //p' logs/prepare.log > run-dir
 
 The preflight does not load the model. If it refuses the binary, stop.
@@ -138,7 +141,7 @@ The preflight does not load the model. If it refuses the binary, stop.
         --dataset "$PILOT/data/pilot.jsonl" --state-dir "$PILOT/state" \
         --category nanna_solo --orchestrator-model "$MODEL" \
         --dataset-name SWE-bench/SWE-bench_Lite --run-id "$RUNID" \
-        --ollama-url "$URL" --timeout-secs 86400 --max-iterations 100 \
+        --ollama-url "$URL" --timeout-secs 604800 --max-iterations 200 \
         --max-workers 1 "$@"
     EOF
     cat > ingest.sh <<'EOF'
@@ -147,21 +150,76 @@ The preflight does not load the model. If it refuses the binary, stop.
     . "$(dirname "$(readlink -f "$0")")/pilot.env"
     args=(--run "$(cat "$PILOT/run-dir")" --state-dir "$PILOT/state")
     for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
-    exec python3 -I "$REC/record.py" ingest "${args[@]}"
+    python3 -I "$REC/record.py" ingest "${args[@]}"
+    cd "$PILOT"
+    if ! flock -n state/.lock true; then
+        echo "a sitting is running: ingested only, reports and KPIs not refreshed" >&2
+        exit 0
+    fi
+    out=report-$(date +%Y%m%dT%H%M%S)-$$
+    python3 -I "$REC/analyze.py" --run "$(cat run-dir)" --dataset data/pilot.jsonl \
+        --manifest "$MANIFEST" --out "$out"
+    sleep 5
+    ./kpi-export.sh || echo "the KPI export failed; the ingest and $out/report.md are complete" >&2
     EOF
-    chmod +x score.sh ingest.sh
+    cat > kpi-export.sh <<'EOF'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    . "$(dirname "$(readlink -f "$0")")/pilot.env"
+    cd "$PILOT"
+    args=(--data "$PILOT/kpi" --dataset "$KPI_DATASET" --run-id "$RUNID"
+        --archive "$(cat run-dir)" --manifest "$MANIFEST" --state-dir "$PILOT/state"
+        --scorer-version swebench-5.0.2)
+    [ ! -s logs/audit.json ] || args+=(--audit logs/audit.json)
+    for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
+    [ ! -f "$ROOT/runs/pull_times.tsv" ] || args+=(--pull-times "$ROOT/runs/pull_times.tsv")
+    for f in report-*/features.jsonl; do [ ! -f "$f" ] || features=$f; done
+    [ -z "${features:-}" ] || args+=(--features "$features")
+    [ "${ACCEPT_AMBIGUOUS:-0}" != 1 ] || args+=(--accept-ambiguous)
+    python3 -I "$KPI" export "${args[@]}" "$@"
+    python3 -I "$KPI" report --dataset "$KPI_DATASET" --out "kpi-page-$(date +%Y%m%dT%H%M%S)"
+    EOF
+    cat > sittings.sh <<'EOF'
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "$(dirname "$(readlink -f "$0")")"
+    while :; do
+        status=0
+        ./sample.sh agent "$PWD/score.sh" --max-instances 1 2>&1 | tee logs/sitting.log | tee -a logs/score.log || status=$?
+        ./ingest.sh
+        [ "$status" = 0 ] || exit "$status"
+        grep -qF "score-loop done: 1 instance(s) run in this invocation, 0 infrastructure failure(s)" logs/sitting.log || break
+    done
+    EOF
+    chmod +x score.sh ingest.sh kpi-export.sh sittings.sh
 
-`--max-iterations 100` is the default of both binaries. It is the only turn limit passed; `--timeout-secs 86400` is also the largest model timeout nanna accepts, and no wall-clock cap is passed.
+### Limits
+
+An instance ends after at most 200 turns (`--max-iterations 200`, one turn per model reply). No time limit is meant to end it first:
+
+| limit | value | effect |
+|---|---|---|
+| `harness-score --timeout-secs`, per instance | 604800 s (7 days) | 200 turns would need 3024 s per turn to reach it |
+| nanna model request timeout | 86400 s, set by `harness-score`; the largest nanna accepts | per request |
+| nanna inactivity window | off: `harness-score` sets `NANNA_MAX_INACTIVITY_SECS=0` | none |
+| nanna wall clock | `--max-wall-clock-secs` is not passed | none |
+| recorder proxy | no request timeout; `--runner-timeout-secs` is only recorded | none |
+| ollama unreachable | 600 s in the proxy, then nanna's 10 connection retries | ends the attempt as an infrastructure failure |
+
+An instance can still stop below 200 turns because the agent finishes, reports it is blocked, stops calling tools after a nudge, or sends 5 cut-off or empty replies in a row. A model error that outlasts nanna's retries is an infrastructure failure: the instance is run again from its first turn and the failed attempt stays recorded. `--max-attempts` (3) does not count infrastructure failures.
+
+The failure report and the KPI page say for each instance the turns used, whether and when the limit was hit, and whether any attempt ended by time (`timeout`, `wall_clock_exceeded`, `inactivity_timeout`, `model_request_timeout`).
 
 Start with one instance, ingest, and read its transcript and `state/state/*.json` before continuing:
 
     systemd-inhibit --what=sleep:idle --why="swebench pilot" ./sample.sh agent "$PILOT/score.sh" --max-instances 1 2>&1 | tee -a logs/score.log
     ./ingest.sh
 
-Then run in sittings. `--max-instances` bounds a sitting; the same command resumes:
+Then run one instance per sitting, with an ingest after each, until nothing is left or a sitting fails; the same command resumes. Run it in `tmux` or another session that outlives the terminal:
 
-    systemd-inhibit --what=sleep:idle --why="swebench pilot" ./sample.sh agent "$PILOT/score.sh" --max-instances 5 2>&1 | tee -a logs/score.log
-    ./ingest.sh
+    systemd-inhibit --what=sleep:idle --why="swebench pilot" ./sittings.sh
+
+Each ingest writes `report-*/report.md` and `kpi-page-*/section.md` with the results so far. Every export appends a revision to `$KPI_DATASET`; the latest one counts. Do not run `./kpi-export.sh` by hand while a sitting runs: a value exported from a half-finished attempt can make a later export refuse. `./ingest.sh` is safe at any time.
 
 Ingest after every sitting. An attempt whose state is overwritten before an ingest keeps its transcript but no harness state.
 
@@ -206,6 +264,8 @@ Other work on this host during a run labels it contended.
 
 Instances whose id starts with one of `ISOLATED_PREFIXES` (`matplotlib__`) are scored after the others, each in a batch and a run directory of its own, through `isolated.sh`: it loads the image from the cache into a second podman store in `/dev/shm/nanna-swebench-$(id -u)`, scores it there with a service of its own, and removes the store. One such instance is scored at a time. Nothing in the user's podman configuration or default store changes. If it fails for lack of memory, free some and run the command again. After a killed run, `"$SC/isolated.sh" purge` removes what is left; the next scoring does so too.
 
+After skipping the full pull, run `finalize.sh` as `KEEP_IMAGES=0 ./sample.sh score "$PILOT/finalize.sh"`.
+
 `is_complete: true` in `$PILOT/cwd/evals/scorecards/index.jsonl` means every instance has a verdict.
 
 `--accept-exhausted` only closes instances whose workspace could not be captured `--max-attempts` times.
@@ -225,25 +285,8 @@ Instances whose id starts with one of `ISOLATED_PREFIXES` (`matplotlib__`) are s
 
 ## 10. KPI export
 
-Run after step 9, a few seconds or more after the last sitting ended.
+Run after step 9, a few seconds or more after the last sitting ended, with `kpi-export.sh` from step 6:
 
-    cat > kpi-export.sh <<'EOF'
-    #!/usr/bin/env bash
-    set -euo pipefail
-    . "$(dirname "$(readlink -f "$0")")/pilot.env"
-    cd "$PILOT"
-    args=(--data "$PILOT/kpi" --dataset "$KPI_DATASET" --run-id "$RUNID"
-        --archive "$(cat run-dir)" --manifest "$MANIFEST" --state-dir "$PILOT/state"
-        --scorer-version swebench-5.0.2 --audit logs/audit.json)
-    for d in "$ROOT"/runs/"$RUNID"-*; do args+=(--scorer-dir "$d"); done
-    [ ! -f "$ROOT/runs/pull_times.tsv" ] || args+=(--pull-times "$ROOT/runs/pull_times.tsv")
-    for f in report-*/features.jsonl; do [ ! -f "$f" ] || features=$f; done
-    [ -z "${features:-}" ] || args+=(--features "$features")
-    [ "${ACCEPT_AMBIGUOUS:-0}" != 1 ] || args+=(--accept-ambiguous)
-    python3 -I "$KPI" export "${args[@]}" "$@"
-    python3 -I "$KPI" report --dataset "$KPI_DATASET" --out "kpi-page-$(date +%Y%m%dT%H%M%S)"
-    EOF
-    chmod +x kpi-export.sh
     ./kpi-export.sh
 
 The KPI sampler reads the default podman store, so the memory, CPU and image-size figures of the scorer do not include the `matplotlib` instances.
