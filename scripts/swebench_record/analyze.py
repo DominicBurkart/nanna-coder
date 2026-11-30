@@ -11,6 +11,8 @@ sys.path.insert(0, str(HERE))
 
 import archive
 import transcript
+import turns
+from turns import agent_events, latest, latest_state, load_json
 
 TOOL_ERRORS = (
     ("Invalid arguments:", "invalid_arguments"),
@@ -32,32 +34,6 @@ BYTES_PER_TOKEN = 4
 EXCERPT_TURNS = 3
 EXCERPT_CHARS = 300
 LISTED = 50
-
-
-def load_json(path):
-    try:
-        return json.loads(path.read_bytes())
-    except (OSError, ValueError):
-        return None
-
-
-def numbered(directory, stem, suffix):
-    pattern = re.compile(re.escape(stem) + r"(?:-(\d+))?" + re.escape(suffix))
-    found = []
-    for path in directory.glob(f"{stem}*{suffix}"):
-        if match := pattern.fullmatch(path.name):
-            found.append((int(match.group(1) or 1), path))
-    return [path for _, path in sorted(found)]
-
-
-def latest(directory, stem, suffix):
-    found = numbered(directory, stem, suffix)
-    return found[-1] if found else None
-
-
-def latest_state(directory):
-    path = latest(directory / "harness", "state", ".json")
-    return (load_json(path) or {}) if path else {}
 
 
 def error_code(content):
@@ -256,23 +232,6 @@ def patch_files(text):
     return sorted(set(re.findall(r"^diff --git a/.+? b/(.+)$", text, re.M)))
 
 
-def agent_events(attempt):
-    path = attempt / "agent_transcript.jsonl"
-    try:
-        lines = path.read_bytes().splitlines()
-    except OSError:
-        return None
-    events = []
-    for line in lines:
-        try:
-            value = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(value, dict) and isinstance(value.get("event"), str):
-            events.append(value)
-    return events
-
-
 def agent_features(attempt):
     events = agent_events(attempt)
     if events is None:
@@ -343,6 +302,14 @@ def instance_features(run, directory, gold):
         "identified": not instance.startswith(archive.UNIDENTIFIED),
         "attempts": len(attempts),
         "history": [summary_of(path) for path in attempts],
+        "attempts_ended_by_time": [
+            p.name for p in attempts if turns.attempt_facts(p)["ended_by_time"]
+        ],
+        **{
+            key: value
+            for key, value in turns.attempt_facts(attempt).items()
+            if key != "terminal_reason"
+        },
         **agent_features(attempt),
         "attempt": attempt.name,
         "transcript": log.relative_to(run).as_posix() if log.is_file() else None,
@@ -473,6 +440,79 @@ def fenced(lines):
     return [fence + "text", *lines, fence]
 
 
+def yes(value):
+    return "n/a" if value is None else "yes" if value else "no"
+
+
+def known(value):
+    return "n/a" if value is None else value
+
+
+def turn_limit_section(found):
+    summary = turns.summarize(
+        [
+            {
+                **f,
+                "patch_empty": None if f["patch"] == "none" else f["patch"] == "empty",
+                "ended_by_time": bool(f["attempts_ended_by_time"]),
+                "infrastructure_failure": f["history"][-1]["infrastructure_failure"]
+                is True,
+            }
+            for f in found
+        ]
+    )
+    timed = [f["instance_id"] for f in found if f["attempts_ended_by_time"]]
+    named = f" ({', '.join(timed)})" if timed else ""
+    used = [
+        f["turns_used"]
+        for f in found
+        if f["turns_used"] is not None
+        and f["history"][-1]["infrastructure_failure"] is not True
+    ]
+    spread = ", ".join(
+        f"{name}: {number}"
+        for name, number in zip(turns.BINS, turns.distribution(used))
+        if number
+    )
+    lines = [
+        "",
+        "## Turn limit",
+        "",
+        f"- turn limit: {known(summary['turn_limit'])}",
+        f"- hit the turn limit: {summary['instances_hit_turn_limit']} of "
+        f"{summary['instances_turns_measured']}",
+        f"- resolved among hits: {summary['instances_hit_turn_limit_resolved']} of "
+        f"{summary['instances_hit_turn_limit_judged']} judged",
+        f"- resolved among the others: {summary['instances_other_resolved']} of "
+        f"{summary['instances_other_judged']} judged",
+        "- hits with an empty patch: "
+        f"{summary['instances_hit_turn_limit_empty_patch']}",
+        f"- ended by time rather than turns: {len(timed)}{named}",
+        f"- turns used, instances per range: {spread or 'n/a'}",
+        "",
+        "The last edit is the latest turn in which an edit tool changed a file "
+        "(0: none). Changes made by commands are not counted.",
+        "",
+        "| instance | turns | limit | hit | wall s at hit | patch | resolved "
+        "| last edit turn | ended by time |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for f in found:
+        cells = [
+            f["instance_id"],
+            known(f["turns_used"]),
+            known(f["turn_limit"]),
+            yes(f["hit_turn_limit"]),
+            "" if f["turn_limit_wall_s"] is None else f["turn_limit_wall_s"],
+            f["patch"],
+            yes(f["resolved"]),
+            known(f["last_edit_turn"]),
+            yes(f["instance_id"] in timed),
+        ]
+        lines.append("| " + " | ".join(str(c) for c in cells) + " |")
+    return lines
+
+
 def render(found, run, missing):
     unidentified = [f for f in found if not f["identified"]]
     found = [f for f in found if f["identified"]]
@@ -521,6 +561,7 @@ def render(found, run, missing):
             s["prompt_sent"],
         ]
         lines.append("| " + " | ".join(str(c).replace("|", "/") for c in cells) + " |")
+    lines += turn_limit_section(found)
     by_id = {f["instance_id"]: f for f in found}
     for number, group in enumerate(clusters, 1):
         chosen = by_id[group["representative"]]
