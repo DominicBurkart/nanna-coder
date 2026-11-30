@@ -24,6 +24,7 @@ pub mod impact;
 pub mod leases;
 pub mod marker;
 pub mod mcp;
+pub mod model_lifecycle;
 pub mod monitoring;
 pub mod observability;
 pub mod onboarding;
