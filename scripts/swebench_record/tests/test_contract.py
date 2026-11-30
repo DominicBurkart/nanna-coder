@@ -88,7 +88,9 @@ class SchemaTwoWrapper(Wrapper):
         self.assertIn("run_start", archived)
         self.assertEqual((self.root / "ok.agent.jsonl").read_text(), archived)
         passed = self.load("attempt-001", "agent_report.json")["argv"]
-        self.assertEqual(passed[passed.index("--transcript-jsonl") + 1], str(attempt / "agent_transcript.jsonl"))
+        given = passed[passed.index("--transcript-jsonl") + 1]
+        self.assertEqual(os.path.basename(given), "agent_transcript.jsonl")
+        self.assertNotIn(given, (str(attempt / "agent_transcript.jsonl"), str(self.root / "ok.agent.jsonl")))
         self.assertEqual(self.load("attempt-001", "attempt.json")["limits"]["client_request_timeout_secs"], 86400)
         finish = self.load("attempt-001", "finish.json")
         self.assertEqual((finish["terminal_reason"], finish["infrastructure_failure"]), ("completed", False))
@@ -100,6 +102,7 @@ class SchemaTwoWrapper(Wrapper):
 
     def test_a_killed_run_keeps_the_agent_transcript(self):
         self.killed_attempt_with(self.flags("hang"))
+        self.assertEqual(self.cli("recover", "--shim", self.shim_dir).returncode, 0)
         self.assertIn("run_start", (self.scenario / IID / "attempt-001" / "agent_transcript.jsonl").read_text())
 
     def killed_attempt_with(self, extra):

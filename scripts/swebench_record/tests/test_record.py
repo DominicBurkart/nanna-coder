@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from support import PACKAGE, FakeOllama, TempCase, clean_env
+from support import PACKAGE, FakeOllama, FakePodman, TempCase, clean_env
 
 import archive
 import record
@@ -138,6 +138,7 @@ class PrepareMetadata(TempCase):
                     "r",
                     "--root",
                     str(self.root / "archive"),
+                    *FakePodman(self.root).prepare_args(),
                     *extra,
                 ]
             )
@@ -178,6 +179,7 @@ class Wrapper(TempCase):
             "--commit", "c0ffee", "--bench", "swe-bench-lite", "--scenario", "nanna__laptop",
             "--dataset", self.dataset, "--dataset-id", "org/lite", "--dataset-revision", "rev1",
             "--upstream", self.fake.url, "--runner-timeout-secs", "86400", "--model", "m:1",
+            *FakePodman(self.root).prepare_args(),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.shim = self.shim_dir / "nanna"
@@ -240,7 +242,11 @@ class Wrapper(TempCase):
         passed = self.load("attempt-001", "agent_report.json")["argv"]
         original = self.argv("ok")[1:]
         index = passed.index("--ollama-url")
-        self.assertEqual(passed[:index] + passed[index + 2:], original)
+        passed = passed[:index] + passed[index + 2:]
+        report = passed.index("--output-json") + 1
+        self.assertEqual(os.path.basename(passed[report]), "report.json")
+        passed[report] = original[report]
+        self.assertEqual(passed, original)
 
     def test_an_existing_ollama_url_becomes_the_upstream(self):
         other = FakeOllama()

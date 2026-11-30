@@ -8,6 +8,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import container
+
 SENTINEL = "swebench-record preflight: this task prompt must reach the model"
 TIMEOUT_SECONDS = 600
 TAIL_CHARS = 2000
@@ -93,12 +95,11 @@ def prompt_problem(body):
     )
 
 
-def observe(real_bin, model, timeout, scratch, capture):
+def observe(real_bin, model, timeout, scratch, capture, settings):
     work = scratch / "work"
     work.mkdir()
     empty_repository(work)
     argv = [
-        str(real_bin),
         "agent",
         "--prompt",
         SENTINEL,
@@ -109,37 +110,43 @@ def observe(real_bin, model, timeout, scratch, capture):
         "--work-dir",
         str(work),
         "--output-json",
-        str(scratch / "report.json"),
+        f"{container.IO}/{container.REPORT_NAME}",
         "--tools",
         "--model-timeout-secs",
         str(MODEL_TIMEOUT_SECONDS),
         "--transcript-jsonl",
-        str(scratch / "agent_transcript.jsonl"),
+        f"{container.IO}/{container.TRANSCRIPT_NAME}",
         "--ollama-url",
-        capture.url,
+        container.PLACEHOLDER,
     ]
     log = scratch / "output.log"
-    with open(log, "wb") as out:
-        child = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=out,
-            env={**without_git_variables(), "NANNA_NO_ENSURE_POD": "1"},
-            start_new_session=True,
-        )
-        try:
-            deadline = time.monotonic() + timeout
-            while not capture.seen.wait(0.05):
-                if child.poll() is not None or time.monotonic() > deadline:
-                    break
-            code = child.poll()
-        finally:
+    sandbox = container.Sandbox(settings, scratch / "record", work)
+    try:
+        sandbox.open(real_bin)
+        with open(log, "wb") as out:
+            bridge = sandbox.bridge(capture.server.server_address)
+            child = subprocess.Popen(
+                sandbox.command(argv, {"NANNA_NO_ENSURE_POD": "1"}),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=out,
+                start_new_session=True,
+            )
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
+                deadline = time.monotonic() + timeout
+                while not capture.seen.wait(0.05):
+                    if child.poll() is not None or time.monotonic() > deadline:
+                        break
+                code = sandbox.exit_code() if child.poll() is not None else None
+            finally:
+                bridge.stop()
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+    finally:
+        sandbox.close()
     if capture.seen.wait(0.2):
         return prompt_problem(capture.body)
     ended = f"exit code {code}" if code is not None else f"nothing in {timeout} s"
@@ -147,30 +154,33 @@ def observe(real_bin, model, timeout, scratch, capture):
     return f"it made no model request ({ended}):\n{output}"
 
 
-def contract_problem(real_bin):
+def contract_problem(real_bin, settings):
     try:
-        result = subprocess.run(
-            [str(real_bin), "agent", "--help"],
-            stdin=subprocess.DEVNULL,
+        code, result = container.invoke(
+            settings,
+            real_bin,
+            ["agent", "--help"],
+            {"NANNA_NO_ENSURE_POD": "1"},
             capture_output=True,
-            env={**without_git_variables(), "NANNA_NO_ENSURE_POD": "1"},
             timeout=HELP_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as error:
-        return f"`agent --help` could not be run: {error}"
+        return f"`agent --help` could not be run in the container: {error}"
     listed = result.stdout.decode("utf-8", "replace")
     if missing := [flag for flag in CONTRACT_FLAGS if flag not in listed]:
         return (
             "it predates the report schema 2 agent contract: `agent --help` "
-            f"(exit code {result.returncode}) does not list {', '.join(missing)}"
+            f"(exit code {code}) does not list {', '.join(missing)}"
         )
     return None
 
 
-def check(real_bin, model, timeout=TIMEOUT_SECONDS):
-    if problem := contract_problem(real_bin):
+def check(real_bin, model, timeout, settings):
+    if problem := contract_problem(real_bin, settings):
         raise SystemExit(f"preflight refused {real_bin}: {problem}")
     with tempfile.TemporaryDirectory() as scratch, Capture() as capture:
-        problem = observe(real_bin, model, timeout, Path(scratch), capture)
+        problem = observe(
+            real_bin, model, timeout, Path(scratch), capture, settings
+        )
     if problem:
         raise SystemExit(f"preflight refused {real_bin}: {problem}")

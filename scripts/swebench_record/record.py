@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import shlex
 import subprocess
@@ -10,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import archive
+import container
 import ingest
 import preflight
 import wrapper
@@ -38,7 +40,20 @@ def prepare(args):
             raise SystemExit(f"{path} is not a file")
     if (out / "config.json").exists():
         raise SystemExit(f"{out} is already prepared; choose a new directory")
-    preflight.check(real, args.model, args.preflight_timeout_secs)
+    if not args.image:
+        raise SystemExit(
+            "containerisation is off: give --image, the agent never runs on the host"
+        )
+    engine = shlex.split(args.podman)
+    try:
+        image = container.Engine(engine).image(args.image)
+    except (OSError, ValueError, LookupError) as error:
+        raise SystemExit(f"cannot use the image {args.image}: {error}") from error
+    settings = {
+        "podman": engine,
+        "image_id": image["image_id"],
+        "run_label": container.run_label(out),
+    }
     dirty = None
     commit = args.commit
     if args.source_dir:
@@ -46,6 +61,7 @@ def prepare(args):
         dirty = bool(git(args.source_dir, "status", "--porcelain"))
     root = Path(args.root).resolve() if args.root else archive.default_root(os.environ)
     scenario = archive.scenario_dir(root, commit, args.bench, args.scenario)
+    preflight.check(real, args.model, args.preflight_timeout_secs, settings)
     config = {
         "real_bin": str(real),
         "binary_sha256": archive.file_sha256(real),
@@ -53,8 +69,14 @@ def prepare(args):
         "scenario_dir": str(scenario),
         "upstream": args.upstream,
         "runner_timeout_secs": args.runner_timeout_secs,
+        "container": settings,
     }
     manifest = {
+        "container": {
+            **image,
+            "options": list(container.HARDENING),
+            "label_option": container.LABEL_OPTION,
+        },
         "commit": commit,
         "source_dirty": dirty,
         "bench": args.bench,
@@ -121,6 +143,12 @@ def main(argv=None):
         "--preflight-timeout-secs", type=int, default=preflight.TIMEOUT_SECONDS
     )
     make.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
+    make.add_argument("--image", help="the image the agent runs in")
+    make.add_argument("--podman", default="podman", help="the container engine")
+    clean = commands.add_parser(
+        "recover", help="remove containers left by attempts that were killed"
+    )
+    clean.add_argument("--shim", required=True)
     take = commands.add_parser("ingest")
     take.add_argument("--run", required=True)
     take.add_argument("--state-dir", action="append", default=[])
@@ -128,6 +156,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "prepare":
         prepare(args)
+    elif args.command == "recover":
+        config = json.loads((Path(args.shim) / "config.json").read_bytes())
+        try:
+            for name in container.recover(
+                config["container"], config["scenario_dir"]
+            ):
+                print(f"recovered {name}")
+        except OSError as error:
+            raise SystemExit(f"recovery failed: {error}") from error
     else:
         for note in ingest.ingest(args.run, args.state_dir, args.scorer_dir):
             print(note)

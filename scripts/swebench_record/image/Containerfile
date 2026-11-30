@@ -1,0 +1,4 @@
+FROM registry.fedoraproject.org/fedora-minimal@sha256:a310b353c8a76ec031797c94d61ed94b07e547219a2bc57e971cc5317d530e7d
+RUN microdnf install -y --setopt=install_weak_deps=False git-core python3 openssl-libs zlib-ng-compat libgcc \
+    && microdnf clean all
+LABEL nanna.swebench.base="registry.fedoraproject.org/fedora-minimal@sha256:a310b353c8a76ec031797c94d61ed94b07e547219a2bc57e971cc5317d530e7d"

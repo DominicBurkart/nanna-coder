@@ -113,3 +113,29 @@ class FakeOllama:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+FAKE_IMAGE = "sha256:" + "ab" * 32
+
+
+class FakePodman:
+    def __init__(self, root):
+        self.root = Path(root) / "podman"
+        self.root.mkdir(parents=True, exist_ok=True)
+        script = Path(__file__).resolve().parent / "fake_podman.py"
+        self.command = f"{sys.executable} -I {script} {self.root}"
+
+    def prepare_args(self):
+        return ["--image", FAKE_IMAGE, "--podman", self.command]
+
+    def calls(self):
+        path = self.root / "calls.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def names(self, kind):
+        return sorted(p.name for p in (self.root / kind).glob("*"))
+
+    def refuse_runs(self):
+        (self.root / "refuse-run").touch()

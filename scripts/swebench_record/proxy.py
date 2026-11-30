@@ -348,7 +348,8 @@ class RecordingProxy:
         self.thread = None
         self.server = Server((host, port), Handler)
         self.server.owner = self
-        self.url = f"http://{host}:{self.server.server_address[1]}"
+        self.address = (host, self.server.server_address[1])
+        self.url = f"http://{host}:{self.address[1]}"
 
     def connect(self):
         kind = http.client.HTTPSConnection if self.secure else http.client.HTTPConnection
