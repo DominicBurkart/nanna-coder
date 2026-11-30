@@ -2,18 +2,16 @@
 
 Runs nanna on a local ollama `gemma4:e4b` over `scripts/swebench_record/manifests/lite-pilot-50.json`, records every attempt, samples resources, scores with `swebench` 5.0.2 on rootless podman and writes a failure report and the development KPIs.
 
-On 2026-11-29 the command blocks of steps 1, 3 to 6, 8 and 9 were run on this host with a fake model server, a three-instance manifest, prebuilt binaries and a scratch source tree; step 6 ran one instance. Step 2, the pull of all 50 images, `systemd-inhibit` over a long run, a real model and the full pilot have not been run.
+On 2026-11-30 steps 1 to 5 were run on this host in `$HOME/.local/share/nanna-swebench/pilot-1`, with `--no-model-parameters` in step 5 and without the full image pull of step 3. The command blocks of steps 1, 4, 5, 6, 8 and 9 and `kpi-export.sh` were also run end to end with the built binaries, the real scorer and a fake model server on two instances: one reached the 200 turn limit and was resolved, one finished after 3 turns and was unresolved. Attempts were stopped by `SIGTERM` and `SIGINT` to `harness-score`, `SIGINT` to its process group, `SIGKILL` of `harness-score` and of its supervisor, a 45 s instance timeout, and a simulated reboot that also killed the podman service; none left a running agent and each kept its partial diff. A real reboot, a real model, the full pilot and the `watch` command of step 7 have not been run.
 
 On 2026-11-29 `matplotlib` scoring was run on this host with `pull_images.sh`, `run_batch.sh` and the finalize adapter, called as `harness-score --finalize` calls it but not by `harness-score`: gold patches of matplotlib 18869 and 23964 and of pytest 7490 were resolved, a wrong patch for 18869 was unresolved, and `merge_reports.py`, `audit.py` and the report reader of `kpi.py` read the run directories.
-
-The KPI parts were added later. On 2026-11-29 the `sample.sh` and `kpi-export.sh` blocks of steps 1 and 10 were run, with paths, model and server address substituted, against stand-ins for `pull_images.sh`, `score.sh`, `finalize.sh`, `nanna` and the model server, and a hand-written scorer report and audit. They have not been run with `harness-score` or the scorer, and the `watch` command of step 7 has not been run.
 
 ## 0. Gate
 
 Do not start until all of these hold:
 
 - `harness-score` comes from a checkout holding #1198, #1204, #1203, #1208 and #1214.
-- The pipeline commit records turn limits: `$REC/turns.py` exists.
+- The pipeline commit records turn limits and runs the agent in a container: `$REC/turns.py` and `$REC/container.py` exist. `nanna` is never run on the host; the shim refuses without the image of step 2.
 - `nanna` is built from `b181b70be679ebc0e3d6e851e0f0b5ddac083eb2` (`redesign/w6-cli`), follows the report schema 2 contract (`nanna agent --help` lists `--model-timeout-secs` and `--transcript-jsonl`) and sends the task to the model. `record.py prepare` (step 5) checks the last two and refuses otherwise.
 - ollama answers on `http://localhost:11434` and `ollama list` shows `gemma4:e4b`.
 - At least 160 GB is free to keep all 50 scoring images beside binaries and results. This is an estimate from images of about 3 GB each; shared layers make the real use smaller. Without the full pull of step 3, and with images removed after each batch, 100 GB is enough.
@@ -61,7 +59,8 @@ Everything durable is under `$PILOT`. Nothing goes to `/tmp` or a cargo target d
     kind=$1
     shift
     args=(--data "$PILOT/kpi" --run-id "$RUNID" --kind "$kind" --model "$MODEL"
-        --ollama-url "$URL" --agent-bin "$PILOT/bin/nanna" --archive "$PILOT/state")
+        --ollama-url "$URL" --agent-bin "$PILOT/bin/nanna" --archive "$PILOT/state"
+        --agent-container 'nanna-swe-*')
     [ ! -s "$PILOT/run-dir" ] || args+=(--archive "$(cat "$PILOT/run-dir")")
     exec python3 -I "$KPI" sit "${args[@]}" -- "$@"
     EOF
@@ -91,6 +90,9 @@ Set `AGENT_COMMIT` to the commit of nanna under test (it may live on another bra
     cp "$PILOT/target-agent/release/nanna" bin/
     sha256sum bin/* | tee logs/binaries.sha256
     git -C "$SRC" rev-parse HEAD | tee logs/pipeline-commit
+    podman build -t "localhost/nanna-swebench-agent:$RUNID" --iidfile logs/agent-image "$REC/image"
+
+The last command builds the image every `nanna` invocation runs in (`$REC/README.md` describes the container). Its ID in `logs/agent-image` is what the run records and uses; the base is pinned by digest and must match the libraries of the host that built `nanna`.
 
 Use the two target directories as written: checkouts that share one can link stale builds of each other.
 
@@ -119,7 +121,10 @@ Check the scorer on known answers before spending model time (uses two of the pi
 
 ## 5. Recorder and preflight
 
+    setsid -w "$SC/service.sh" start
     python3 -I "$REC/record.py" prepare --out "$PILOT/shim" --real-bin "$PILOT/bin/nanna" \
+        --image "$(cat logs/agent-image)" --no-model-parameters \
+        --podman "podman --remote --url unix://$ROOT/podman.sock" \
         --source-dir "$AGENT_SRC" --bench swe-bench-lite-pilot --scenario nanna__x86_laptop \
         --model "$MODEL" --upstream "$URL" --dataset "$PILOT/data/pilot.jsonl" \
         --dataset-id SWE-bench/SWE-bench_Lite \
@@ -127,7 +132,7 @@ Check the scorer on known answers before spending model time (uses two of the pi
         --runner-timeout-secs 604800 --root "$PILOT/archive" | tee logs/prepare.log
     sed -n 's/^run directory: //p' logs/prepare.log > run-dir
 
-The preflight does not load the model. If it refuses the binary, stop.
+The preflight does not load the model and runs `nanna` only in the container. `--no-model-parameters` sends ollama only `GET` requests while preparing; each attempt records the model parameters. If it refuses the binary, stop.
 
 ## 6. Score loop
 
@@ -136,6 +141,11 @@ The preflight does not load the model. If it refuses the binary, stop.
     set -euo pipefail
     . "$(dirname "$(readlink -f "$0")")/pilot.env"
     [ -z "${PILOT_GIT_DIR:-}" ] || export GIT_DIR=$PILOT_GIT_DIR
+    setsid -w "$SC/service.sh" start >&2
+    mkdir -p "$PILOT/state"
+    if flock -n "$PILOT/state/.lock" true; then
+        python3 -I "$REC/record.py" recover --shim "$PILOT/shim" >&2
+    fi
     cd "$PILOT/cwd"
     NANNA_HARNESS_BIN="$PILOT/shim/nanna" exec "$PILOT/bin/harness-score" \
         --dataset "$PILOT/data/pilot.jsonl" --state-dir "$PILOT/state" \
@@ -148,10 +158,14 @@ The preflight does not load the model. If it refuses the binary, stop.
     #!/usr/bin/env bash
     set -euo pipefail
     . "$(dirname "$(readlink -f "$0")")/pilot.env"
+    cd "$PILOT"
+    if flock -n state/.lock true; then
+        { setsid -w "$SC/service.sh" start && python3 -I "$REC/record.py" recover --shim "$PILOT/shim"; } >&2 ||
+            echo "could not remove leftover containers" >&2
+    fi
     args=(--run "$(cat "$PILOT/run-dir")" --state-dir "$PILOT/state")
     for d in "$ROOT"/runs/"$RUNID"-*; do [ ! -d "$d" ] || args+=(--scorer-dir "$d"); done
     python3 -I "$REC/record.py" ingest "${args[@]}"
-    cd "$PILOT"
     if ! flock -n state/.lock true; then
         echo "a sitting is running: ingested only, reports and KPIs not refreshed" >&2
         exit 0
@@ -204,9 +218,12 @@ An instance ends after at most 200 turns (`--max-iterations 200`, one turn per m
 | nanna inactivity window | off: `harness-score` sets `NANNA_MAX_INACTIVITY_SECS=0` | none |
 | nanna wall clock | `--max-wall-clock-secs` is not passed | none |
 | recorder proxy | no request timeout; `--runner-timeout-secs` is only recorded | none |
+| agent container | no memory, CPU, PIDs or time limit (`--pids-limit=-1`) | none |
 | ollama unreachable | 600 s in the proxy, then nanna's 10 connection retries | ends the attempt as an infrastructure failure |
 
 An instance can still stop below 200 turns because the agent finishes, reports it is blocked, stops calling tools after a nudge, or sends 5 cut-off or empty replies in a row. A model error that outlasts nanna's retries is an infrastructure failure: the instance is run again from its first turn and the failed attempt stays recorded. `--max-attempts` (3) does not count infrastructure failures.
+
+While an attempt runs, its checkout `state/work/<id>` is a symlink into a podman volume. A stopped or killed sitting, a harness timeout or a reboot leaves no running agent: the partial diff is captured through the link, and the next `score.sh` or `ingest.sh` restores the checkout and removes the stopped container and its volumes. A container that cannot start is an infrastructure failure. Do not prune podman volumes or containers during a run.
 
 The failure report and the KPI page say for each instance the turns used, whether and when the limit was hit, and whether any attempt ended by time (`timeout`, `wall_clock_exceeded`, `inactivity_timeout`, `model_request_timeout`).
 
@@ -305,6 +322,7 @@ After a rescore, repeat steps 9 and 10: the latest scoring of each instance wins
 | `$PILOT/state/` | harness state, `predictions.jsonl`, `instances.jsonl`, `run.json` |
 | `$PILOT/cwd/evals/scorecards/index.jsonl` | one scorecard line per finalize |
 | `$ROOT/runs/` | official reports and test logs |
+| `$PILOT/logs/agent-image` | ID of the image the agent ran in, also in `run.json` and each `attempt.json` |
 | `~/.cache/nanna-swebench/oci` | downloaded `matplotlib` images; can be deleted |
 | `$PILOT/kpi/`, `$KPI_DATASET` | raw resource samples; the append-only KPI dataset |
 | `$PILOT/logs/`, `$PILOT/report-*/` | console logs, merged and audit results, failure clusters |
