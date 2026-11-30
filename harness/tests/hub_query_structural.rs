@@ -6,6 +6,7 @@ const QUERY_FILE: &str = "hub/query_flow.rs";
 const TOOLS_FILE: &str = "hub/tools.rs";
 const SEAM_FILE: &str = "hub/librarian.rs";
 const TASK_FILE: &str = "task/librarian.rs";
+const RUNTIME_FILE: &str = "hub/runtime.rs";
 const HUB_FILES: [&str; 2] = [QUERY_FILE, SEAM_FILE];
 const NO_SPAWN: [&str; 15] = [
     "TaskManager",
@@ -154,11 +155,34 @@ fn the_librarian_seam_is_implemented_once_and_only_by_the_task_layer() {
 }
 
 #[test]
-fn the_hub_installs_a_librarian_from_nowhere_in_production_yet() {
+fn the_hub_installs_a_librarian_only_from_the_runtime_that_opens_it() {
     let tree = tree();
     assert_eq!(files_using(&tree, "with_librarian"), [QUERY_FILE]);
+    assert_eq!(
+        files_using(&tree, "install_librarian"),
+        [QUERY_FILE, RUNTIME_FILE]
+    );
     assert_eq!(files_using(&tree, "librarian_gate"), [SEAM_FILE]);
+    assert_eq!(
+        files_using(&tree, "librarian_gate_with_hook"),
+        [SEAM_FILE, RUNTIME_FILE]
+    );
     assert_eq!(files_using(&tree, "TaskLibrarian"), [TASK_FILE]);
+}
+
+#[test]
+fn the_host_binds_the_librarian_seam_to_the_manager_weakly_and_only_in_the_task_layer() {
+    let tree = tree();
+    let text = &tree[TASK_FILE];
+    assert!(text.contains("OnceLock<Weak<TaskManager>>"));
+    let weak: Vec<&str> = words(text)
+        .into_iter()
+        .filter(|word| *word == "downgrade")
+        .collect();
+    assert_eq!(weak, ["downgrade"]);
+    assert_eq!(files_using(&tree, "ManagerLibrarian").len(), 2);
+    let impls = text.matches("impl Librarian for").count();
+    assert_eq!(impls, 3);
 }
 
 #[test]

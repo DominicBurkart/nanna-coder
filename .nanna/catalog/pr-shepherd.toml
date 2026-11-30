@@ -11,7 +11,7 @@ paths = ["harness/**", "image-builder/**", "model/**", "framing/**", "evals/**",
 read_paths = ["harness/**", "image-builder/**", "model/**", "framing/**", "evals/**", "tests/**", "nanna-effects/**", "docs/**", "Cargo.toml", "Cargo.lock", "CLAUDE.md", "AGENTS.md", "ARCHITECTURE.md", "TESTING.md", "README.md"]
 max_effect = "repository"
 message_reach = "root"
-tools = ["read_file", "write_file", "list_directory", "search", "git_status", "git_diff", "cargo_check", "cargo_test", "git_commit", "git_push_branch", "github_pr_open", "github_pr_status", "github_pr_comments", "github_pr_close", "github_issue_read", "github_issue_comment", "msg_send", "msg_recv", "session_set_note", "sessions_list", "session_describe", "sessions_tree"]
+tools = ["read_file", "write_file", "list_directory", "search", "git_status", "git_diff", "cargo_check", "cargo_test", "git_commit", "git_push_branch", "github_pr_open", "github_pr_status", "github_pr_comments", "github_pr_close", "github_issue_read", "github_issue_comment", "msg_send", "msg_recv", "session_set_note", "sessions_list", "session_describe", "sessions_tree", "sessions_query"]
 
 [limits]
 max_iterations = 100
