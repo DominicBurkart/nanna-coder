@@ -1,5 +1,4 @@
 [config]
-follow-exec = true
 exclude-files = [
     "model/tests/*_integration.rs",
     "harness/tests/auditor_eval_integration.rs"
