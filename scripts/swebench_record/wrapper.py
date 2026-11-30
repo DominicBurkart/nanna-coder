@@ -140,13 +140,12 @@ def named(listing, model):
     return {}
 
 
-def model_facts(upstream, model):
+def model_facts(upstream, model, parameters=True):
+    shown = query(upstream, "/api/show", {"model": model}) if parameters else {}
     return {
         "model_digest": named(query(upstream, "/api/tags"), model).get("digest"),
         "ollama_version": query(upstream, "/api/version").get("version"),
-        "model_parameters": query(upstream, "/api/show", {"model": model}).get(
-            "parameters"
-        ),
+        "model_parameters": shown.get("parameters"),
     }
 
 

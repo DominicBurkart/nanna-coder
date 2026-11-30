@@ -7,6 +7,7 @@ It changes nothing in nanna: it sits between `harness-score` and the `nanna` bin
 ## Before a run
 
 - `prepare` refuses a binary whose `agent --help` does not list `--model-timeout-secs` and `--transcript-jsonl` (the report schema 2 agent contract).
+- `prepare --no-model-parameters` sends the model server only `GET` requests; each attempt still records the parameters.
 - `prepare` then runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
 - `nanna` from `main` at `d04ead83` does not put the prompt in any request, so `prepare` refuses it. Fixing that is outside this directory and blocks the pilot.
 - `nanna`'s model client gives each request 300 s by default and the agent does not retry. The shim passes through whatever `--model-timeout-secs` the caller sends and records it per attempt.
@@ -83,7 +84,7 @@ With a schema 2 report and exit 0 the reason is the report's `terminal_reason`, 
 
 Each attempt also carries the event counts of its `agent_transcript.jsonl` (`agent_events`, `model_retries`, `truncated_replies` by reason, `run_ended`); unknown events and fields are accepted, and a missing file gives null.
 
-`analyze.py` writes `features.jsonl` (one row per instance, from its latest attempt), `clusters.json` and `report.md`. Instances not known to be resolved are grouped by outcome, terminal reason, patch (none, empty, nonempty), test pattern, most frequent tool error, whether one identical call was made 3 or more times, suspected context overflow, whether the client dropped a model request, and whether any request contained the task prompt. The representative is the member with the median turn count.
+`analyze.py` writes `features.jsonl` (one row per instance, from its latest attempt), `clusters.json` and `report.md`. The report's turn limit section gives, per instance, the turns used, the limit in force, whether it was hit, the wall time when it was, the patch, the verdict, the last turn in which an edit tool changed a file, and whether any attempt ended by a time limit instead (`timeout`, `wall_clock_exceeded`, `inactivity_timeout`, `model_request_timeout`). Instances not known to be resolved are grouped by outcome, terminal reason, patch (none, empty, nonempty), test pattern, most frequent tool error, whether one identical call was made 3 or more times, suspected context overflow, whether the client dropped a model request, and whether any request contained the task prompt. The representative is the member with the median turn count.
 
 Gold patches are read only to count how many gold files the agent's patch touches, and none of their content is written. The scorer's `eval.sh` is not archived because it embeds the gold test patch, but test output and scorer logs can quote test code. Keep the archive and the dataset where the agent cannot read them.
 

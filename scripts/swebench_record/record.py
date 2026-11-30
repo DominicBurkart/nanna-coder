@@ -65,7 +65,7 @@ def prepare(args):
         "dataset_sha256": archive.file_sha256(dataset),
         "upstream": args.upstream,
         "model": args.model,
-        **wrapper.model_facts(args.upstream, args.model),
+        **wrapper.model_facts(args.upstream, args.model, args.model_parameters),
         "default_client_request_timeout_secs": wrapper.CLIENT_TIMEOUT_SECONDS,
         "runner_timeout_secs": args.runner_timeout_secs,
         "settings": dict(item.split("=", 1) for item in args.setting),
@@ -110,6 +110,12 @@ def main(argv=None):
     source.add_argument("--commit")
     make.add_argument("--root")
     make.add_argument("--upstream", default=DEFAULT_UPSTREAM)
+    make.add_argument(
+        "--no-model-parameters",
+        dest="model_parameters",
+        action="store_false",
+        help="send the model server only GET requests while preparing",
+    )
     make.add_argument("--runner-timeout-secs", type=int)
     make.add_argument(
         "--preflight-timeout-secs", type=int, default=preflight.TIMEOUT_SECONDS

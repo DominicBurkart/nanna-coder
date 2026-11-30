@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from support import PACKAGE, FakeOllama, TempCase, clean_env
 
 import archive
+import record
 import transcript
 
 IID = "repo__repo-1"
@@ -99,6 +101,62 @@ class Classification(unittest.TestCase):
         for code, stderr, report, expected in cases:
             with self.subTest(expected=expected):
                 self.assertEqual(archive.classify_exit(code, "noise\n" + stderr, report), expected)
+
+
+class PrepareMetadata(TempCase):
+    def prepare(self, *extra):
+        fake = FakeOllama()
+        self.addCleanup(fake.close)
+        binary = self.root / "nanna-real"
+        binary.write_text(f"#!{sys.executable}\n{FAKE_NANNA}")
+        binary.chmod(0o755)
+        data = self.root / "data.jsonl"
+        data.write_text("{}\n")
+        with unittest.mock.patch.object(record.preflight, "check"):
+            record.main(
+                [
+                    "prepare",
+                    "--out",
+                    str(self.root / "shim"),
+                    "--real-bin",
+                    str(binary),
+                    "--commit",
+                    "abc",
+                    "--bench",
+                    "b",
+                    "--scenario",
+                    "s",
+                    "--model",
+                    "m:1",
+                    "--upstream",
+                    fake.url,
+                    "--dataset",
+                    str(data),
+                    "--dataset-id",
+                    "d",
+                    "--dataset-revision",
+                    "r",
+                    "--root",
+                    str(self.root / "archive"),
+                    *extra,
+                ]
+            )
+        manifest = json.loads(
+            (self.root / "archive" / "abc" / "b" / "s" / "run.json").read_text()
+        )
+        return [(r["method"], r["path"]) for r in fake.requests], manifest
+
+    def test_without_model_parameters_only_get_requests_are_sent(self):
+        sent, manifest = self.prepare("--no-model-parameters")
+        self.assertEqual(sorted(sent), [("GET", "/api/tags"), ("GET", "/api/version")])
+        self.assertEqual(manifest["model_digest"], "d1g")
+        self.assertEqual(manifest["ollama_version"], "0.0.test")
+        self.assertIsNone(manifest["model_parameters"])
+
+    def test_by_default_the_model_parameters_are_recorded(self):
+        sent, manifest = self.prepare()
+        self.assertIn(("POST", "/api/show"), sent)
+        self.assertEqual(manifest["model_parameters"], "num_ctx 4096")
 
 
 class Wrapper(TempCase):

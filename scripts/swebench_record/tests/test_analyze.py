@@ -347,5 +347,83 @@ class Report(RunCase):
         self.assertEqual(text.count("\n" + fence), 2)
 
 
+
+class TurnLimit(RunCase):
+    def hit(self):
+        path = self.attempt(
+            "r__r-1",
+            finish="max_iterations",
+            patch="diff --git a/pkg/core.py b/pkg/core.py\n+x\n",
+            report=report(True, f2p_ok=1, f2p_bad=0),
+        )
+        (path / "agent_report.json").write_text(
+            json.dumps(
+                {
+                    "iterations": 200,
+                    "terminal_reason": "max_iterations",
+                    "limits": {"max_iterations": 200},
+                }
+            )
+        )
+        (path / "agent_transcript.jsonl").write_text(
+            json.dumps(
+                {"event": "tool_call", "iteration": 150, "name": "edit_file", "ok": True}
+            )
+            + "\n"
+        )
+
+    def render(self):
+        return analyze.render(
+            analyze.collect(self.run_dir, self.rows), self.run_dir, []
+        )
+
+    def test_features_carry_the_turn_limit_facts(self):
+        self.hit()
+        found = self.features("r__r-1")
+        self.assertEqual(
+            {
+                key: found[key]
+                for key in (
+                    "turns_used",
+                    "turn_limit",
+                    "hit_turn_limit",
+                    "turn_limit_wall_s",
+                    "last_edit_turn",
+                    "ended_by_time",
+                    "resolved",
+                )
+            },
+            {
+                "turns_used": 200,
+                "turn_limit": 200,
+                "hit_turn_limit": True,
+                "turn_limit_wall_s": 9,
+                "last_edit_turn": 150,
+                "ended_by_time": False,
+                "resolved": True,
+            },
+        )
+
+    def test_the_report_summarises_the_limit_and_lists_every_instance(self):
+        self.hit()
+        self.attempt("r__r-2", finish="timeout", patch="")
+        markdown = self.render()
+        self.assertIn("## Turn limit", markdown)
+        self.assertIn("- turn limit: 200", markdown)
+        self.assertIn("- hit the turn limit: 1 of 1", markdown)
+        self.assertIn("- resolved among hits: 1 of 1 judged", markdown)
+        self.assertIn("- resolved among the others: 0 of 0 judged", markdown)
+        self.assertIn("- ended by time rather than turns: 1 (r__r-2)", markdown)
+        self.assertIn(
+            "| r__r-1 | 200 | 200 | yes | 9 | nonempty | yes | 150 | no |", markdown
+        )
+
+    def test_an_earlier_attempt_ended_by_time_is_still_reported(self):
+        self.attempt("r__r-1", number=1, finish="model_request_timeout")
+        self.attempt("r__r-1", number=2, finish="completed")
+        markdown = self.render()
+        self.assertIn("- ended by time rather than turns: 1 (r__r-1)", markdown)
+
+
 if __name__ == "__main__":
     unittest.main()
