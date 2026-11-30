@@ -7,6 +7,7 @@ from pathlib import Path
 import charts
 import dataset
 import svg3d
+import turns
 
 ASSET_BASE = "/assets/nanna/imagery/"
 RECENT = 12
@@ -45,6 +46,19 @@ class View:
     def get(self, metric, scale=1):
         value = self.values.get(metric)
         return None if value is None else float(value) / scale
+
+    @property
+    def limit(self):
+        return self.values.get("turn_limit_count")
+
+    def turns_used(self):
+        return [
+            int(values["turns_used_count"])
+            for values in self.instances.values()
+            if "turns_used_count" in values
+            and values.get("infra_failed") != "1"
+            and values.get("agent_reported_infra") != "1"
+        ]
 
     def count(self, metric):
         value = self.values.get(metric)
@@ -130,6 +144,9 @@ class Series:
         self.views = views
         self.shown = views[-RECENT:]
         self.labels = dict(zip((v.run_id for v in views), run_labels(views)))
+        if len({v.limit for v in views}) > 1:
+            for view in views:
+                self.labels[view.run_id] += f" L{view.limit or '?'}"
         self.tag = "" if self.kind == "full" else f"{self.kind.upper()} "
         self.name = f"SWE-bench {FAMILIES[self.family]}"
 
@@ -299,6 +316,101 @@ def time_table(series):
         "interrupted sittings",
     ]
     return table(header, rows)
+
+
+def turn_table(series):
+    def judged(view, group):
+        resolved = view.values.get(f"instances_{group}_resolved")
+        total = view.values.get(f"instances_{group}_judged")
+        return "n/a" if resolved is None else f"{resolved}/{total}"
+
+    rows = []
+    for view in series.views:
+        rows.append(
+            [
+                series.labels[view.run_id],
+                view.count("turn_limit_count"),
+                view.count("instances_turns_measured"),
+                view.count("instances_hit_turn_limit"),
+                cell(view.get("turn_limit_hit_share_pct"), "{:.1f}"),
+                judged(view, "hit_turn_limit"),
+                judged(view, "other"),
+                view.count("instances_hit_turn_limit_empty_patch"),
+                view.count("turns_used_min_count"),
+                view.count("turns_used_median_count"),
+                view.count("turns_used_p90_count"),
+                view.count("turns_used_max_count"),
+                view.count("instances_ended_by_time"),
+            ]
+        )
+    header = [
+        "label",
+        "turn limit",
+        "measured",
+        "hit the limit",
+        "hit %",
+        "resolved / judged, hit",
+        "resolved / judged, others",
+        "hits with empty patch",
+        "turns min",
+        "turns median",
+        "turns p90",
+        "turns max",
+        "ended by time",
+    ]
+    return table(header, rows)
+
+
+def turn_distribution(series):
+    for view in reversed(series.views):
+        if used := view.turns_used():
+            chart = charts.xychart(
+                series.title(
+                    f"turns used, {series.labels[view.run_id]}, "
+                    f"turn limit {view.limit or 'unknown'}"
+                ),
+                list(turns.BINS),
+                "instances",
+                [("bar", turns.distribution(used))],
+            )
+            return chart + "\n\nThe x-axis is turns used per instance."
+    return "No data for turns used."
+
+
+def turn_section(series):
+    return [
+        "##### Turn limit",
+        turn_table(series),
+        series.chart(
+            "instances hitting the turn limit",
+            "% of measured",
+            [("bar", metric("turn_limit_hit_share_pct"))],
+        ),
+        series.chart(
+            "resolved share, hit the limit or not",
+            "% of judged",
+            [
+                ("bar", metric("hit_resolved_share_pct")),
+                ("line", metric("other_resolved_share_pct")),
+            ],
+        ),
+        "orange bars: instances that hit the turn limit. lilac line: the others.",
+        series.chart(
+            "turns used over time",
+            "turns",
+            [
+                ("bar", metric("turns_used_median_count")),
+                ("line", metric("turns_used_p90_count")),
+            ],
+        ),
+        "orange bars: median. lilac line: 90th percentile.",
+        turn_distribution(series),
+        series.chart(
+            "instances ended by time",
+            "instances",
+            [("bar", metric("instances_ended_by_time"))],
+        ),
+    ]
 
 
 def behaviour_table(series):
@@ -541,6 +653,7 @@ def section(directory, out, device, series, base):
         )
         parts.append("orange line: median. lilac line: 90th percentile.")
     parts += figure(directory, out, device, series, base)
+    parts += turn_section(series)
     parts += ["##### Agent behaviour", behaviour_table(series)]
     parts += ["##### Developer footprint", footprint_tables(series)]
     for title, axis, name, scale in (

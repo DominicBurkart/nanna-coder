@@ -11,6 +11,7 @@ import runs
 import sampler
 import scores
 import store
+import turns
 
 HERE = Path(__file__).resolve().parent
 MANIFESTS = HERE.parent / "swebench_record" / "manifests"
@@ -28,6 +29,19 @@ EVENT_TOTALS = (
     ("nudges_count", "nudges_count"),
 )
 LIMITS = ("limit_model_retries", "limit_model_connection_retries")
+JUDGED = {
+    "resolved": True,
+    "unresolved": False,
+    "empty_patch": False,
+    "empty_not_scored": False,
+}
+TURN_METRICS = (
+    ("turn_limit", "turn_limit_count"),
+    ("hit_turn_limit", "hit_turn_limit"),
+    ("turn_limit_wall_s", "turn_limit_wall_s"),
+    ("last_edit_turn", "last_edit_turn_count"),
+    ("ended_by_time", "ended_by_time"),
+)
 FAMILIES = {"SWE-bench_Lite": "lite", "SWE-bench_Verified": "verified"}
 ATTEMPT_METRICS = (
     "samples",
@@ -314,6 +328,36 @@ def outcome_of(instance, found, state, attempted):
     return ("unscored" if attempted else "not_attempted"), infra
 
 
+def add_instance_turns(rows, instance, recorded, state, resolved, infra):
+    last = recorded[-1]
+    facts = dict(last.turn_facts)
+    facts["ended_by_time"] = any(a.turn_facts["ended_by_time"] for a in recorded)
+    if state and state["status"] in TERMINAL:
+        empty = state["patch_empty"]
+    else:
+        empty = None if last.patch is None else not last.patch.strip()
+    for key, metric in (("turns_used", "turns_used_count"), *TURN_METRICS):
+        rows.add(metric, facts[key], "recorder", instance)
+    rows.add("patch_empty", empty, "harness_state" if state else "recorder", instance)
+    return {
+        **facts,
+        "patch_empty": empty,
+        "resolved": resolved,
+        "infrastructure_failure": infra or agent_verdict(last) is True,
+    }
+
+
+def add_turn_summary(rows, items, included):
+    for key, value in turns.summarize(items).items():
+        name = "turn_limit_count" if key == "turn_limit" else key
+        rows.add(name, value, "recorder")
+    rows.add(
+        "attempts_ended_by_time_count",
+        sum(a.turn_facts["ended_by_time"] for a in included),
+        "recorder",
+    )
+
+
 def tree_size(paths, only=None):
     return sampler.disk_usage(paths, only)
 
@@ -453,6 +497,7 @@ def collect(inputs):
             rows.add(
                 "instances_resolved_unflagged", len(resolved - set(flagged)), "audit"
             )
+    turn_items = []
     for instance in sorted(bench_set):
         mine = attempts.get(instance, [])
         outcome = outcomes[instance]
@@ -474,6 +519,16 @@ def collect(inputs):
         if not mine:
             continue
         rows.add("attempts_count", len(mine), "recorder", instance)
+        turn_items.append(
+            add_instance_turns(
+                rows,
+                instance,
+                mine,
+                states.get(instance),
+                JUDGED.get(outcome) if found else None,
+                instance in infra,
+            )
+        )
         last = mine[-1]
         rows.add("agent_reported_infra", agent_verdict(last), "agent_report", instance)
         rows.add("final_attempt_s", last.duration_s, "recorder", instance)
@@ -495,6 +550,7 @@ def collect(inputs):
     ]
     if verdicts:
         rows.add("instances_agent_reported_infra", sum(verdicts), "agent_report")
+    add_turn_summary(rows, turn_items, included)
     add_events(rows, included)
     add_state_counters(rows, states, bench_set)
     if inputs.features:
@@ -528,6 +584,8 @@ def collect(inputs):
             if item.upstream_retries is not None:
                 add("upstream_retries_count", item.upstream_retries[0], "recorder")
                 add("upstream_retry_pause_s", item.upstream_retries[1], "recorder")
+            for key, metric in TURN_METRICS:
+                add(metric, item.turn_facts[key], "recorder")
             if item.finished_at is None:
                 continue
             window = (item.started_at, item.finished_at)

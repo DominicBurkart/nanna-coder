@@ -1,10 +1,15 @@
 import dataclasses
 import json
 import re
+import sys
 from pathlib import Path
 
 import agent_report
 import store
+
+sys.path.append(str(Path(__file__).resolve().parent.parent / "swebench_record"))
+
+import turns
 
 ATTEMPT = re.compile(r"attempt-(\d+)")
 UNIDENTIFIED = "unidentified-"
@@ -27,6 +32,7 @@ class Attempt:
     agent_log: dict
     recorder_infrastructure_failure: bool | None
     upstream_retries: tuple | None
+    turn_facts: dict
 
 
 def load_json(path):
@@ -91,6 +97,7 @@ def load_attempt(path, instance, number):
         agent_report.read_transcript(own) if own else {},
         (finish or {}).get("infrastructure_failure"),
         (len(pauses), sum(pauses)) if events else None,
+        turns.attempt_facts(path),
     )
 
 
