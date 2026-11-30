@@ -1344,6 +1344,44 @@ fn to_crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+const QUOTED_CHAR_LITERALS: [&str; 3] = [r"'\n'", r#"'"'"#, r#"'\"'"#];
+
+fn has_stray_escaped_newline(text: &str) -> bool {
+    if text.contains('\n') {
+        return false;
+    }
+    let mut quoted = false;
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let literal = QUOTED_CHAR_LITERALS
+            .iter()
+            .find(|literal| !quoted && text[at..].starts_with(*literal));
+        if let Some(literal) = literal {
+            chars.nth(literal.len() - 2);
+            continue;
+        }
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => {
+                let escaped = chars.next();
+                if !quoted && matches!(escaped, Some((_, 'n'))) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn literal_newline(key: &str) -> ToolError {
+    invalid(&format!(
+        "{key} contains a literal backslash-n (the two characters \\ and n) outside a quoted \
+         string and no real line break, so it would be written into the file as text. Nothing was \
+         written. Send real line breaks in {key}."
+    ))
+}
+
 fn line_list(lines: &[usize]) -> String {
     lines
         .iter()
@@ -1681,6 +1719,9 @@ impl Tool for EditFileTool {
                  Put the corrected text in new_string.",
             ));
         }
+        if !old_string.contains("\\n") && has_stray_escaped_newline(new_string) {
+            return Err(literal_newline("new_string"));
+        }
 
         let path = Path::new(path_str);
         let safe_path = resolve_write_target(
@@ -1874,6 +1915,9 @@ impl Tool for InsertLineTool {
                 "'content' is empty. Send the line to insert; a single line break inserts \
                  a blank line. Nothing was written.",
             ));
+        }
+        if has_stray_escaped_newline(text) {
+            return Err(literal_newline("content"));
         }
 
         let safe_path = resolve_write_target(

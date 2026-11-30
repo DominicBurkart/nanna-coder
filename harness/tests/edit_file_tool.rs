@@ -888,3 +888,51 @@ fn the_read_file_description_does_not_promise_line_numbers() {
     );
     assert!(!description.contains("with line numbers"), "{description}");
 }
+
+const LITERAL_NEWLINE: &str = r#"#![forbid(unsafe_code)]\n#[cfg(feature = "cli")]"#;
+
+#[tokio::test]
+async fn the_recorded_literal_newline_replacement_is_refused_and_nothing_changes() {
+    for line in [None, Some(1)] {
+        let content = format!("{FEATURE}\nuse anyhow::Result;\n");
+        let dir = workspace_with("a.rs", content.as_bytes());
+        let mut args =
+            json!({"path": "a.rs", "old_string": FEATURE, "new_string": LITERAL_NEWLINE});
+        if let Some(line) = line {
+            args["line"] = json!(line);
+        }
+        let text = refused(dir.path(), args).await;
+        for needle in [
+            "new_string",
+            "literal backslash-n",
+            "Nothing was written",
+            "real line breaks",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn legitimate_backslash_n_replacements_are_applied_unchanged() {
+    for (old, new) in [
+        ("let x = 1;", r#"println!("a\n");"#),
+        ("let x = 1;", r"let c = '\n';"),
+        (r"a\nb", r"c\nd"),
+        ("let x = 1;", "let y = 1;\n// splits on \\n"),
+    ] {
+        let content = format!("{old}\n");
+        let dir = workspace_with("a.rs", content.as_bytes());
+        edit(
+            dir.path(),
+            json!({"path": "a.rs", "old_string": old, "new_string": new}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+            format!("{new}\n"),
+            "{new}"
+        );
+    }
+}

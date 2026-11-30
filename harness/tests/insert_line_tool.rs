@@ -249,6 +249,15 @@ async fn missing_files_directories_binaries_and_oversize_files_are_refused() {
     assert!(grown.contains("too large for insert_line"), "{grown}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_through_a_file_is_an_error_and_writes_nothing() {
+    let dir = workspace_with("a.rs", b"1\n");
+    let args = json!({"path": "a.rs/b.rs", "line": 1, "content": "x"});
+    insert(dir.path(), args).await.unwrap_err();
+    assert_eq!(std::fs::read(dir.path().join("a.rs")).unwrap(), b"1\n");
+}
+
 #[tokio::test]
 async fn paths_outside_scope_paths_are_denied_like_write_file() {
     let dir = workspace_with("api/a.rs", b"old\n");
@@ -395,5 +404,52 @@ proptest! {
         expected.extend_from_slice(&old[line - 1..]);
         prop_assert_eq!(new, expected);
         prop_assert!(after.len() >= before.len());
+    }
+}
+
+#[tokio::test]
+async fn a_literal_backslash_n_outside_a_quoted_string_is_refused() {
+    for content in [
+        r#"#![forbid(unsafe_code)]\n#[cfg(feature = "cli")]"#,
+        r"#![forbid(unsafe_code)]\n",
+        r"mod a;\r\nmod b;",
+        r#"let a = "x";\nlet b = "y";"#,
+        r#"#[cfg(feature = \"cli\")]\nfn main() {}"#,
+        r#"let q = '"'; a\nb"#,
+        r#"let q = '\"'; a\nb"#,
+        r#"é("é")é\n"#,
+    ] {
+        let args = json!({"path": "a.rs", "line": 1, "content": content});
+        let message = refused(b"1\n", args).await;
+        for needle in [
+            "content",
+            "literal backslash-n",
+            "Nothing was written",
+            "real line breaks",
+        ] {
+            assert!(message.contains(needle), "{content} {needle}: {message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn legitimate_backslash_n_content_is_written_unchanged() {
+    for content in [
+        r#"println!("a\n");"#,
+        r#"let s = "line\nline";"#,
+        r#"let s = "say \"hi\"\n";"#,
+        r"let c = '\n';",
+        r"let b = text.split(b'\n');",
+        r#"if c == '"' { s.push_str("\n"); }"#,
+        r"let path = a\\nb;",
+        r#"let open = "unterminated\n"#,
+        r"trailing backslash \",
+        "real\nbreak then \\n",
+    ] {
+        assert_eq!(
+            inserted("", 1, content).await,
+            format!("{content}\n"),
+            "{content}"
+        );
     }
 }
