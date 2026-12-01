@@ -1,6 +1,7 @@
 pub mod action_auditor;
 pub mod agent;
 pub mod apprun;
+pub mod artifacts;
 pub mod assets;
 pub mod auditor;
 pub mod backlog;
