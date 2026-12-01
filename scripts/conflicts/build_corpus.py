@@ -15,8 +15,8 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = 1
-VERSIONS = ("base", "ours", "theirs", "conflicted", "gold")
-CLASSES = ("trivial", "semantic")
+VERSIONS = ("base", "ours", "theirs", "gold")
+CLASSES = ("trivial", "semantic", "outside")
 OUTCOMES = (None, "resolved", "partial", "refused")
 LICENSES = (
     "0BSD",
@@ -88,6 +88,22 @@ SECRETS = (
     re.compile(r"\bsk-[A-Za-z0-9]{40,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bxox[abp]-[0-9A-Za-z-]{20,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{30,}"),
+    re.compile(
+        r"[A-Za-z0-9._%+-]+@"
+        r"(?!(?:[A-Za-z0-9-]+\.)*(?:example\.(?:com|org|net|invalid)|github\.com|"
+        r"anthropic\.com|test\.com|localhost)(?![A-Za-z0-9-]))"
+        r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    ),
+    re.compile(
+        r"(?<![\d.])"
+        r"(?!(?:127|10|0)\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.|"
+        r"192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)"
+        r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+        r"(?!\d|\.\d)"
+    ),
     re.compile(
         r"/(?:home|Users)/"
         r"(?!(?:alice|bob|dev|me|nanna|runner|user|username|work|you)/)"
@@ -102,7 +118,7 @@ CASE_KEYS = {
     "languages",
     "size",
     "class",
-    "edits_outside_conflicts",
+    "needs_outside_edits",
     "source",
     "files",
 }
@@ -113,7 +129,7 @@ MIN_SHA = 8
 MIN_LINE = 40
 MIN_LETTERS = 12
 MIN_PATH = 16
-MAX_LINES_PER_CASE = 200
+MAX_LINES_PER_CASE = 1000
 DEFAULT_LIMITS = {"files": 10, "hunks": 40, "bytes": 200_000}
 
 
@@ -150,7 +166,7 @@ def git_env():
     return env
 
 
-def git(location, *args, stdin=None, allowed=(0,)):
+def git_raw(location, *args, stdin=None):
     command = [
         "git",
         "-c",
@@ -171,9 +187,52 @@ def git(location, *args, stdin=None, allowed=(0,)):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    if done.returncode not in allowed:
-        raise Skip("git-failed")
-    return done.returncode, done.stdout
+    return done.returncode, done.stdout, done.stderr
+
+
+def git(location, *args, stdin=None, allowed=(0,)):
+    code, out, _ = git_raw(location, *args, stdin=stdin)
+    if code not in allowed:
+        raise Skip("object-read-failed")
+    return code, out
+
+
+def merged_conflict(base, ours, theirs):
+    with tempfile.TemporaryDirectory() as directory:
+        paths = []
+        for name, data in (("ours", ours), ("base", base), ("theirs", theirs)):
+            path = Path(directory) / name
+            path.write_bytes(data)
+            paths.append(str(path))
+        _, out = git(
+            [],
+            "merge-file",
+            "-p",
+            "--diff3",
+            "-L",
+            "ours",
+            "-L",
+            "base",
+            "-L",
+            "theirs",
+            *paths,
+            allowed=tuple(range(128)),
+        )
+    return out
+
+
+def conflict_text(directory):
+    directory = Path(directory)
+    return merged_conflict(
+        (directory / "base").read_bytes(),
+        (directory / "ours").read_bytes(),
+        (directory / "theirs").read_bytes(),
+    )
+
+
+def licence_ok(expression):
+    terms = expression.split(" OR ")
+    return bool(expression) and all(term in LICENSES for term in terms)
 
 
 def private_dir(path):
@@ -249,6 +308,16 @@ def github_slug(url):
     return "%s/%s" % match.groups() if match else None
 
 
+def config_entries(path):
+    _, out = git(["-C", str(path)], "config", "--includes", "--list", "-z")
+    entries = []
+    for record in out.split(b"\0"):
+        if record:
+            key, _, value = record.decode(errors="replace").partition("\n")
+            entries.append((key, value))
+    return entries
+
+
 def source_info(path, gh):
     path = Path(path).resolve()
     _, out = git(["-C", str(path)], "rev-parse", "--git-common-dir")
@@ -256,31 +325,41 @@ def source_info(path, gh):
     if not common.is_absolute():
         common = path / common
     common = common.resolve()
-    _, out = git(
-        ["--git-dir", str(common)],
-        "config",
-        "--local",
-        "--includes",
-        "--get-regexp",
-        r"^remote\..*\.(url|pushurl)$",
-        allowed=(0, 1),
-    )
+    unsafe = any((common / legacy).exists() for legacy in ("remotes", "branches"))
+    try:
+        entries = config_entries(path)
+    except Skip:
+        entries = []
+        unsafe = True
+    names, with_url, urls = set(), set(), []
+    for key, value in entries:
+        if key.startswith("url."):
+            unsafe = True
+        match = re.match(r"^remote\.(.+)\.([^.]+)$", key)
+        if not match:
+            continue
+        names.add(match.group(1))
+        if match.group(2) == "url":
+            with_url.add(match.group(1))
+        if match.group(2) in ("url", "pushurl"):
+            urls.append((match.group(1), value))
+    if names - with_url:
+        unsafe = True
     remotes = {}
     verdicts = []
-    for line in out.decode(errors="replace").splitlines():
-        key, _, url = line.partition(" ")
+    for name, url in urls:
         slug = github_slug(url)
         if slug is None:
             verdicts.append(False)
             continue
-        remotes[key] = slug
+        remotes.setdefault(name, slug)
         verdicts.append(gh(["api", "repos/" + slug, "--jq", ".private"]) == (True, "false"))
     slugs = sorted(set(remotes.values()))
-    primary = remotes.get("remote.origin.url") or (slugs[0] if slugs else None)
+    primary = remotes.get("origin") or (slugs[0] if slugs else None)
     return {
         "path": path,
         "common": common,
-        "public": bool(verdicts) and all(verdicts),
+        "public": not unsafe and bool(verdicts) and all(verdicts),
         "slugs": slugs,
         "slug": primary,
     }
@@ -360,6 +439,29 @@ def classify(segments, gold):
     return "trivial" if len(target) in positions else "semantic"
 
 
+def context_preserved(segments, gold):
+    target = normalise(gold.split("\n"))
+    count = len(target)
+    positions = {0}
+    for kind, body in segments:
+        if kind == "context":
+            option = normalise(body)
+            positions = {
+                start + len(option)
+                for start in positions
+                if target[start : start + len(option)] == option
+            }
+        else:
+            positions = set(range(min(positions), count + 1))
+        if not positions:
+            return False
+    return count in positions
+
+
+def dominant_language(weights):
+    return min(weights, key=lambda name: (name == "other", -weights[name], name))
+
+
 def read_blob(repo, spec, limit):
     _, size = git(repo, "cat-file", "-s", spec)
     if int(size) > limit:
@@ -385,15 +487,21 @@ def tree_entry(repo, commit, path):
 
 
 def replay(repo, merge, parents, limits=DEFAULT_LIMITS):
-    code, out = git(
+    code, out, err = git_raw(
         repo,
         "merge-tree",
         "--write-tree",
         "-z",
         "--no-messages",
         *parents,
-        allowed=(0, 1),
     )
+    if code not in (0, 1):
+        text = err.decode(errors="replace").lower()
+        if "unrelated histories" in text:
+            raise Skip("unrelated-histories")
+        if any(word in text for word in ("unable to read", "could not read", "bad object", "not a valid object", "missing")):
+            raise Skip("missing-objects")
+        raise Skip("merge-failed")
     if code == 0:
         return None
     records = out.split(b"\0")
@@ -423,6 +531,7 @@ def replay(repo, merge, parents, limits=DEFAULT_LIMITS):
         raise Skip("too-large")
     files = []
     labels = []
+    contexts = []
     total = 0
     for index, (path, entry) in enumerate(stages.items()):
         resolved = tree_entry(repo, merge, path)
@@ -446,6 +555,7 @@ def replay(repo, merge, parents, limits=DEFAULT_LIMITS):
         blobs["conflicted"] = render_conflicted(segments, text).encode()
         total += len(hunks)
         labels.append(classify(segments, blobs["gold"].decode()))
+        contexts.append(context_preserved(segments, blobs["gold"].decode()))
         files.append(
             {
                 "path": path,
@@ -454,8 +564,14 @@ def replay(repo, merge, parents, limits=DEFAULT_LIMITS):
                 "hunks": len(hunks),
                 "add_add": 1 not in entry,
                 "blobs": blobs,
-                "hunk_lines": [
-                    line for body in hunks for side in body.values() for line in side
+                "hunk_keys": [
+                    json.dumps(
+                        [
+                            body["base"],
+                            sorted([body["ours"], body["theirs"]]),
+                        ]
+                    )
+                    for body in hunks
                 ],
             }
         )
@@ -477,13 +593,17 @@ def replay(repo, merge, parents, limits=DEFAULT_LIMITS):
     weights = collections.Counter()
     for item in files:
         weights[item["language"]] += item["hunks"]
-    dominant = min(weights, key=lambda name: (name == "other", -weights[name], name))
+    needs_outside = outside or not all(contexts)
+    if needs_outside:
+        label = "outside"
+    else:
+        label = "semantic" if "semantic" in labels else "trivial"
     return {
-        "language": dominant,
+        "language": dominant_language(weights),
         "languages": sorted(weights),
         "size": {"files": len(files), "hunks": total},
-        "class": "semantic" if outside or "semantic" in labels else "trivial",
-        "edits_outside_conflicts": outside,
+        "class": label,
+        "needs_outside_edits": needs_outside,
         "files": files,
     }
 
@@ -495,13 +615,20 @@ def manifest_of(result):
     return manifest
 
 
+def case_bytes(result):
+    return sum(len(item["blobs"][v]) for item in result["files"] for v in VERSIONS)
+
+
 def fingerprint(result):
-    digests = sorted(
-        hashlib.sha256(item["blobs"]["conflicted"]).hexdigest()
-        + hashlib.sha256(item["blobs"]["gold"]).hexdigest()
-        for item in result["files"]
+    return tuple(
+        sorted(
+            (
+                hashlib.sha256("".join(sorted(item["hunk_keys"])).encode()).hexdigest(),
+                hashlib.sha256(item["blobs"]["gold"]).hexdigest(),
+            )
+            for item in result["files"]
+        )
     )
-    return tuple(digests)
 
 
 def ref_tips(source):
@@ -583,7 +710,7 @@ def private_names(sources):
             {
                 "path": str(source["path"]),
                 "slugs": source["slugs"],
-                "names": sorted(n for n in names if n.lower() not in shared),
+                "names": sorted(names),
             }
         )
     return entries, shared
@@ -666,6 +793,7 @@ def build(paths, local_dir, gh=run_gh, max_merges=None, progress=None):
                 contents.add(fingerprint(result))
                 case = manifest_of(result)
                 case["id"] = case_id
+                case["bytes"] = case_bytes(result)
                 case["visibility"] = "public" if public else "private"
                 case["source"] = {
                     "path": str(source["path"]),
@@ -678,11 +806,13 @@ def build(paths, local_dir, gh=run_gh, max_merges=None, progress=None):
                         public_paths.add(item["path"])
                         for blob in item["blobs"].values():
                             public_lines.update(significant(blob.decode().split("\n")))
+                    case["bytes"] = case_bytes(result)
                     store(local_dir, case)
                 else:
                     lines = set()
                     for item in result["files"]:
-                        lines |= significant(item["hunk_lines"])
+                        for version in VERSIONS:
+                            lines |= significant(item["blobs"][version].decode().split("\n"))
                     pending.append(
                         (
                             case,
@@ -750,16 +880,26 @@ def replay_case(local_dir, case):
         if result is None:
             raise Refused("the merge no longer conflicts")
         licences = {}
+        declared = None
         _, out = git(repo, "ls-tree", "-z", case["source"]["merge"])
         for record in out.split(b"\0"):
             meta, _, name = record.partition(b"\t")
             name = name.decode(errors="replace")
-            if LICENSE_FILE.match(name) and meta.split()[0].decode() in REGULAR:
-                licences[name] = git(repo, "cat-file", "blob", meta.split()[2].decode())[1]
+            fields = meta.split()
+            if len(fields) != 3 or fields[0].decode() not in REGULAR:
+                continue
+            if LICENSE_FILE.match(name):
+                licences[name] = git(repo, "cat-file", "blob", fields[2].decode())[1]
+            if name == "Cargo.toml":
+                text = git(repo, "cat-file", "blob", fields[2].decode())[1]
+                found = re.search(
+                    r'^license\s*=\s*"([^"]+)"', text.decode(errors="replace"), re.MULTILINE
+                )
+                declared = found.group(1) if found else None
     expected = {k: case[k] for k in manifest_of(result)}
     if manifest_of(result) != expected:
         raise Refused("the replay does not match the manifest")
-    return result, licences
+    return result, licences, declared
 
 
 def write_files(directory, result, mkdir, write):
@@ -778,7 +918,7 @@ def materialize(local_dir, case_id, out=None):
     inside = local_dir in target.parents
     if case["visibility"] != "public" and not inside:
         raise Refused("private material stays in the local directory")
-    result, _ = replay_case(local_dir, case)
+    result, _, _ = replay_case(local_dir, case)
     if inside:
         mkdir, write = private_dir, private_write
     else:
@@ -786,7 +926,10 @@ def materialize(local_dir, case_id, out=None):
         write = lambda path, data: path.write_bytes(data)
     mkdir(target)
     write_files(target, result, mkdir, write)
-    write(target / "case.json", dump({k: v for k, v in case.items() if k != "terms"}))
+    write(
+        target / "case.json",
+        dump({k: v for k, v in case.items() if k not in ("terms", "bytes")}),
+    )
     return target
 
 
@@ -799,7 +942,12 @@ def selection_queues(cases):
         repos = [
             sorted(
                 queues[language][repo],
-                key=lambda c: (c["size"]["hunks"], c["size"]["files"], c["id"]),
+                key=lambda c: (
+                    c["size"]["hunks"],
+                    c["size"]["files"],
+                    c.get("bytes", 0),
+                    c["id"],
+                ),
             )
             for repo in sorted(queues[language])
         ]
@@ -810,18 +958,39 @@ def selection_queues(cases):
     return ordered
 
 
-class Publisher:
-    def __init__(self, local_dir, repo_root, gh, owners, allow_forks, max_file_bytes):
-        self.local_dir = local_dir
-        self.repo_root = repo_root
-        self.gh = gh
-        self.owners = {o.lower() for o in owners} if owners else None
-        self.allow_forks = allow_forks
-        self.max_file_bytes = max_file_bytes
-        self.sources = {}
-        self.counts = collections.Counter()
+def clone_remote(slug, dest):
+    git(
+        [],
+        "clone",
+        "--quiet",
+        "--bare",
+        "--filter=tree:0",
+        "https://github.com/%s.git" % slug,
+        str(dest),
+    )
 
-    def licence_for(self, path, slug):
+
+def tree_licence(expression):
+    return expression if expression and licence_ok(expression) else None
+
+
+class Publisher:
+    def __init__(self, local_dir, scratch, gh, options, clone):
+        self.local_dir = local_dir
+        self.scratch = scratch
+        self.gh = gh
+        self.owners = {o.lower() for o in options["owners"]} if options["owners"] else None
+        self.allow_forks = options["allow_forks"]
+        self.max_file_bytes = options["max_file_bytes"]
+        self.max_total_bytes = options["max_total_bytes"]
+        self.clone = clone
+        self.sources = {}
+        self.clones = {}
+        self.counts = collections.Counter()
+        self.total = 0
+        self.staged = scratch / "staged"
+
+    def remote_licence(self, path, slug):
         if (path, slug) not in self.sources:
             licence = None
             if Path(path).is_dir():
@@ -837,44 +1006,82 @@ class Publisher:
                     ok, answer = self.gh(
                         ["api", "repos/" + slug, "--jq", ".license.spdx_id"]
                     )
-                    if ok and answer in LICENSES:
+                    if ok and licence_ok(answer):
                         licence = answer
             self.sources[(path, slug)] = licence
         return self.sources[(path, slug)]
 
+    def in_remote(self, slug, merge):
+        key = slug.lower()
+        if key not in self.clones:
+            destination = self.scratch / ("clone-%d" % len(self.clones))
+            try:
+                self.clone(slug, destination)
+                self.clones[key] = destination
+            except (Refused, Skip, OSError):
+                self.clones[key] = None
+        location = self.clones[key]
+        if location is None:
+            return False
+        try:
+            _, out = git(
+                ["--git-dir", str(location)],
+                "for-each-ref",
+                "--count=1",
+                "--contains",
+                merge,
+                "refs/heads",
+                "refs/tags",
+            )
+        except Skip:
+            return False
+        return bool(out.strip())
+
     def publish(self, case):
         source = case["source"]
         slug, merge = source["repo"], source["merge"]
-        licence = self.licence_for(source["path"], slug)
-        if licence is None:
+        remote = self.remote_licence(source["path"], slug)
+        if remote is None:
             self.counts["ineligible_source"] += 1
             return False
         try:
-            result, licences = replay_case(self.local_dir, case)
+            result, licences, declared = replay_case(self.local_dir, case)
         except Refused:
             self.counts["replay_failed"] += 1
             return False
+        if not licences:
+            self.counts["no_licence_at_merge"] += 1
+            return False
         if any(
-            len(blob) > self.max_file_bytes
+            len(item["blobs"][v]) > self.max_file_bytes
             for item in result["files"]
-            for blob in item["blobs"].values()
+            for v in VERSIONS
         ):
             self.counts["over_size_limit"] += 1
             return False
-        query = ["api", "repos/%s/commits/%s" % (slug, merge), "--jq", ".sha"]
-        if self.gh(query) != (True, merge):
-            self.counts["not_on_remote"] += 1
+        size = case_bytes(result)
+        if self.total + size > self.max_total_bytes:
+            self.counts["over_total_limit"] += 1
             return False
+        if not self.in_remote(slug, merge):
+            self.counts["not_published"] += 1
+            return False
+        for item in result["files"]:
+            blobs = item["blobs"]
+            rebuilt = merged_conflict(blobs["base"], blobs["ours"], blobs["theirs"])
+            if rebuilt != blobs["conflicted"]:
+                self.counts["not_reproducible"] += 1
+                return False
         public = dict(manifest_of(result), id=case["id"], visibility="public")
         public["source"] = {
             "repo": slug,
             "merge": merge,
             "parents": source["parents"],
-            "license": licence,
+            "license": tree_licence(declared) or remote,
         }
-        with tempfile.TemporaryDirectory(dir=private_dir(self.local_dir / "tmp")) as raw:
-            staging = Path(raw)
-            directory = staging / "evals" / "cases" / case["id"]
+        with tempfile.TemporaryDirectory(dir=self.scratch) as raw:
+            candidate = Path(raw)
+            directory = candidate / "evals" / "cases" / case["id"]
             directory.mkdir(parents=True)
             write_files(
                 directory,
@@ -883,21 +1090,25 @@ class Publisher:
                 lambda path, data: path.write_bytes(data),
             )
             (directory / "case.json").write_bytes(dump(public))
-            notices = staging / "evals" / "conflict-licenses" / slug.replace("/", "__")
+            notices = candidate / "evals" / "conflict-licenses" / slug.replace("/", "__")
             notices.mkdir(parents=True)
             for name, data in licences.items():
                 (notices / name).write_bytes(data)
-            if leak_scan(staging, self.local_dir):
+            if leak_scan(candidate, self.local_dir):
                 self.counts["withheld_for_leaks"] += 1
                 return False
-            for relative in [directory, notices]:
-                target = self.repo_root / relative.relative_to(staging)
-                for path in sorted(relative.rglob("*")):
-                    if path.is_file():
-                        destination = target / path.relative_to(relative)
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        destination.write_bytes(path.read_bytes())
+            shutil.copytree(candidate / "evals", self.staged / "evals", dirs_exist_ok=True)
+        self.total += size
         return True
+
+
+def conflict_directories(repo_root):
+    cases = Path(repo_root) / "evals" / "cases"
+    if not cases.is_dir():
+        return []
+    return sorted(
+        d for d in cases.iterdir() if d.is_dir() and d.name.lower().startswith("conflict-")
+    )
 
 
 def publish(
@@ -908,36 +1119,62 @@ def publish(
     allow_forks=False,
     max_trivial=30,
     max_semantic=10,
+    max_outside=0,
     max_file_bytes=40_000,
+    max_total_bytes=2_000_000,
+    clone=clone_remote,
 ):
     local_dir = ensure_local(local_dir)
     repo_root = Path(repo_root).resolve()
     cases = [case for _, case in stored_cases(local_dir, "public")]
-    for old in (repo_root / "evals" / "cases").glob("conflict-*"):
-        shutil.rmtree(old)
-    shutil.rmtree(repo_root / "evals" / "conflict-licenses", ignore_errors=True)
-    publisher = Publisher(
-        local_dir, repo_root, gh, owners, allow_forks, max_file_bytes
-    )
+    options = {
+        "owners": owners,
+        "allow_forks": allow_forks,
+        "max_file_bytes": max_file_bytes,
+        "max_total_bytes": max_total_bytes,
+    }
     published = collections.Counter()
-    for label, limit in (("trivial", max_trivial), ("semantic", max_semantic)):
-        chosen = [c for c in cases if c["class"] == label]
-        for unrecognised in (False, True):
-            queues = selection_queues(
-                [c for c in chosen if (c["language"] == "other") == unrecognised]
-            )
-            while published[label] < limit and any(queues):
-                for queue in queues:
-                    while queue and published[label] < limit:
-                        if publisher.publish(queue.popleft()):
-                            published[label] += 1
-                            break
-    report = {"published": sum(published.values()), "by_class": dict(published)}
+    with tempfile.TemporaryDirectory(dir=private_dir(local_dir / "tmp")) as raw:
+        publisher = Publisher(local_dir, Path(raw), gh, options, clone)
+        publisher.staged.mkdir()
+        for label, limit in (
+            ("trivial", max_trivial),
+            ("semantic", max_semantic),
+            ("outside", max_outside),
+        ):
+            chosen = [c for c in cases if c["class"] == label]
+            for unrecognised in (False, True):
+                queues = selection_queues(
+                    [c for c in chosen if (c["language"] == "other") == unrecognised]
+                )
+                while published[label] < limit and any(queues):
+                    for queue in queues:
+                        while queue and published[label] < limit:
+                            if publisher.publish(queue.popleft()):
+                                published[label] += 1
+                                break
+        existing = conflict_directories(repo_root)
+        if sum(published.values()):
+            for old in existing:
+                shutil.rmtree(old)
+            shutil.rmtree(repo_root / "evals" / "conflict-licenses", ignore_errors=True)
+            shutil.copytree(publisher.staged / "evals", repo_root / "evals", dirs_exist_ok=True)
+            kept = 0
+        else:
+            kept = len(existing)
+    report = {
+        "published": sum(published.values()),
+        "by_class": dict(published),
+        "kept_existing": kept,
+    }
     for name in (
         "ineligible_source",
         "replay_failed",
+        "no_licence_at_merge",
         "over_size_limit",
-        "not_on_remote",
+        "over_total_limit",
+        "not_published",
+        "not_reproducible",
         "withheld_for_leaks",
     ):
         report[name] = publisher.counts[name]
@@ -1059,21 +1296,32 @@ class Denylist:
             yield "content"
 
 
+SKIPPED_PARTS = ("__pycache__", ".git", "node_modules")
+
+
 def scan_targets(repo_root):
     roots = [
-        *sorted((repo_root / "evals" / "cases").glob("conflict-*")),
-        repo_root / "evals" / "conflict-licenses",
-        repo_root / "evals" / "scorecards",
+        repo_root / "evals",
         repo_root / "scripts" / "conflicts",
-        *sorted((repo_root / "harness" / "tests").glob("conflict_*.rs")),
         repo_root / "docs" / "conflict-cases.md",
+        *sorted((repo_root / "harness" / "tests").glob("conflict_*.rs")),
     ]
     for root in roots:
-        candidates = [root] if not root.is_dir() else sorted(root.rglob("*"))
-        for path in candidates:
-            if path.is_symlink() or path.is_file():
-                if "__pycache__" not in path.parts:
-                    yield path
+        if root.is_symlink() or root.is_file():
+            yield root
+            continue
+        for base, directories, names in os.walk(root, followlinks=False):
+            directories[:] = sorted(
+                d for d in directories if d not in SKIPPED_PARTS and not materialised(base, d)
+            )
+            for name in sorted(names + [d for d in directories if os.path.islink(os.path.join(base, d))]):
+                if name not in SKIPPED_PARTS:
+                    yield Path(base) / name
+
+
+def materialised(base, name):
+    parts = Path(base).parts
+    return name == "repo" and any(part.startswith("swebench-") for part in parts)
 
 
 def is_size(value):
@@ -1082,6 +1330,56 @@ def is_size(value):
         and set(value) == {"files", "hunks"}
         and all(type(v) is int and v >= 0 for v in value.values())
     )
+
+
+def safe_relative(path):
+    return (
+        isinstance(path, str)
+        and path != ""
+        and not path.startswith("/")
+        and "\\" not in path
+        and all(part not in ("", ".", "..") for part in path.split("/"))
+    )
+
+
+def integrity(directory, case):
+    findings = []
+    weights = collections.Counter()
+    labels = []
+    contexts = []
+    total = 0
+    for item in case["files"]:
+        if not safe_relative(item["path"]) or language_of(item["path"]) != item["language"]:
+            return ["file path or language does not match in " + directory.name]
+        folder = directory / item["dir"]
+        blobs = {v: (folder / v).read_bytes() for v in VERSIONS}
+        text = merged_conflict(blobs["base"], blobs["ours"], blobs["theirs"]).decode()
+        try:
+            segments = parse_conflicted(text, "ours", "theirs")
+        except Skip:
+            return ["conflict markers do not parse in " + directory.name]
+        hunks = sum(1 for kind, _ in segments if kind == "hunk")
+        if hunks == 0 or hunks != item["hunks"]:
+            return ["hunk count does not match in " + directory.name]
+        total += hunks
+        weights[item["language"]] += hunks
+        gold = blobs["gold"].decode()
+        labels.append(classify(segments, gold))
+        contexts.append(context_preserved(segments, gold))
+    if case["size"] != {"files": len(case["files"]), "hunks": total}:
+        findings.append("size does not match the files in " + directory.name)
+    if case["languages"] != sorted(weights) or case["language"] != dominant_language(weights):
+        findings.append("language does not match the files in " + directory.name)
+    flagged = case["needs_outside_edits"]
+    if (case["class"] == "outside") != (flagged is True):
+        findings.append("outside class and flag disagree in " + directory.name)
+    elif not all(contexts) and not flagged:
+        findings.append("edits outside the hunks are not flagged in " + directory.name)
+    elif not flagged:
+        derived = "semantic" if "semantic" in labels else "trivial"
+        if case["class"] != derived:
+            findings.append("class does not match the content in " + directory.name)
+    return findings
 
 
 def check_case(directory):
@@ -1095,11 +1393,12 @@ def check_case(directory):
             and case["id"] == directory.name
             and PUBLIC_ID.match(case["id"])
             and case["class"] in CLASSES
+            and type(case["needs_outside_edits"]) is bool
             and case["language"] in LANGUAGES
             and set(case["languages"]) <= set(LANGUAGES)
             and is_size(case["size"])
             and set(source) == SOURCE_KEYS
-            and source["license"] in LICENSES
+            and licence_ok(source["license"])
             and re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", source["repo"])
             and all(SHA.match(s) for s in [source["merge"], *source["parents"]])
             and all(
@@ -1124,7 +1423,12 @@ def check_case(directory):
         findings.append("invalid public case manifest in " + directory.name)
     if present != expected:
         findings.append("unexpected or missing files in " + directory.name)
-    return findings
+    if findings:
+        return findings
+    try:
+        return integrity(directory, case)
+    except (OSError, ValueError, KeyError, TypeError, Skip):
+        return ["case content cannot be checked in " + directory.name]
 
 
 def check_rows(relative, text):
@@ -1162,7 +1466,7 @@ def leak_scan(repo_root, local_dir):
     except (OSError, ValueError, KeyError, TypeError):
         denylist = Denylist(None)
         findings.append("unreadable local denylist")
-    for directory in sorted((repo_root / "evals" / "cases").glob("conflict-*")):
+    for directory in conflict_directories(repo_root):
         findings.extend(check_case(directory))
     for path in scan_targets(repo_root):
         relative = path.relative_to(repo_root).as_posix()
@@ -1173,12 +1477,15 @@ def leak_scan(repo_root, local_dir):
         if path.is_symlink():
             findings.append("symlink: " + shown)
             continue
+        if path.stat().st_size > 8_000_000:
+            findings.append("file too large to scan: " + shown)
+            continue
         text = path.read_bytes().decode(errors="replace")
         findings.extend(
             "denylist %s in %s" % (kind, shown) for kind in denylist.kinds(text)
         )
-        artifact = relative.startswith(
-            ("evals/cases/", "evals/conflict-licenses/", "evals/scorecards/conflict")
+        artifact = relative.lower().startswith(
+            ("evals/cases/conflict-", "evals/conflict-licenses/", "evals/scorecards/conflict")
         )
         if artifact and any(pattern.search(text) for pattern in SECRETS):
             findings.append("secret or local path pattern in " + shown)
@@ -1215,7 +1522,9 @@ def main(argv=None):
     sub.add_argument("--allow-forks", action="store_true")
     sub.add_argument("--max-trivial", type=int, default=30)
     sub.add_argument("--max-semantic", type=int, default=10)
+    sub.add_argument("--max-outside", type=int, default=0)
     sub.add_argument("--max-file-bytes", type=int, default=40_000)
+    sub.add_argument("--max-total-bytes", type=int, default=2_000_000)
     sub = commands.add_parser("export")
     sub.add_argument("--outcomes", type=Path)
     commands.add_parser("summary")
@@ -1252,7 +1561,9 @@ def main(argv=None):
                 allow_forks=args.allow_forks,
                 max_trivial=args.max_trivial,
                 max_semantic=args.max_semantic,
+                max_outside=args.max_outside,
                 max_file_bytes=args.max_file_bytes,
+                max_total_bytes=args.max_total_bytes,
             )
             print(json.dumps(report, indent=2, sort_keys=True))
         elif args.command == "export":

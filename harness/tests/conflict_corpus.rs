@@ -12,7 +12,15 @@ fn repo_root() -> PathBuf {
 
 fn script(name: &str) -> Option<PathBuf> {
     let path = repo_root().join("scripts/conflicts").join(name);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        return Some(path);
+    }
+    assert!(
+        std::env::var_os("NIX_BUILD_TOP").is_some(),
+        "{} is missing outside a nix build sandbox",
+        path.display()
+    );
+    None
 }
 
 fn python(args: &[&std::ffi::OsStr]) -> Output {

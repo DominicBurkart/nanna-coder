@@ -118,6 +118,24 @@ class FakeGh:
         return True, info.get("license", "MIT")
 
 
+class FakeRemotes:
+    def __init__(self, repos, rewind=None):
+        self.repos = repos
+        self.rewind = rewind or {}
+        self.cloned = []
+
+    def __call__(self, slug, dest):
+        self.cloned.append(slug)
+        source = self.repos.get(slug.lower())
+        if source is None:
+            raise bc.Refused("no such remote")
+        Path(dest).mkdir(parents=True)
+        git(dest, "init", "-q", "--bare")
+        git(dest, "fetch", "-q", str(source), "+refs/remotes/origin/*:refs/heads/*")
+        if slug.lower() in self.rewind:
+            git(dest, "update-ref", "refs/heads/main", self.rewind[slug.lower()])
+
+
 def snapshot(repo):
     digest = {}
     for path in sorted(Path(repo).rglob("*")):
@@ -200,6 +218,13 @@ class ClassifyTests(unittest.TestCase):
                 bc.classify(segments, "".join(gold) + "extra\n"), "semantic"
             )
 
+    def test_context_preserved_allows_any_hunk_content(self):
+        segments = bc.parse_conflicted(conflicted("o\n", "t\n", "b\n"), "ours", "theirs")
+        for gold in ["a\nz\n", "a\nx\ny\nz\n", "a\no\nz\n"]:
+            self.assertTrue(bc.context_preserved(segments, gold), gold)
+        for gold in ["a2\no\nz\n", "a\no\nz\nextra\n", "o\nz\n", "a\no\n"]:
+            self.assertFalse(bc.context_preserved(segments, gold), gold)
+
     def test_unterminated_markers_are_rejected(self):
         with self.assertRaises(bc.Skip):
             bc.parse_conflicted("<<<<<<< ours\nx\n", "ours", "theirs")
@@ -264,6 +289,34 @@ class VisibilityTests(Temp):
         ]:
             self.assertFalse(self.verdict(remotes, public), remotes)
 
+    def test_unreadable_remote_definitions_make_the_source_private(self):
+        gh = FakeGh({"o/a": {}})
+        repo = make_repo(self.tmp, "plain", "https://github.com/o/a")
+        self.assertTrue(bc.source_info(repo, gh)["public"])
+        legacy = make_repo(self.tmp, "legacy", "https://github.com/o/a")
+        (legacy / ".git" / "remotes").mkdir()
+        (legacy / ".git" / "remotes" / "old").write_text("URL: https://example.invalid/x\n")
+        self.assertFalse(bc.source_info(legacy, gh)["public"])
+        rewritten = make_repo(self.tmp, "rewritten", "https://github.com/o/a")
+        git(rewritten, "config", "url.https://example.invalid/.insteadOf", "https://github.com/")
+        self.assertFalse(bc.source_info(rewritten, gh)["public"])
+        urlless = make_repo(self.tmp, "urlless", "https://github.com/o/a")
+        git(urlless, "config", "remote.extra.fetch", "+refs/heads/*:refs/remotes/extra/*")
+        self.assertFalse(bc.source_info(urlless, gh)["public"])
+
+    def test_remotes_in_the_worktree_config_are_checked(self):
+        gh = FakeGh({"o/a": {}, "o/p": {"private": "true"}})
+        repo = make_repo(self.tmp, "wt", "https://github.com/o/a")
+        git(repo, "config", "extensions.worktreeConfig", "true")
+        git(repo, "config", "--worktree", "remote.hidden.url", "https://github.com/o/p")
+        self.assertFalse(bc.source_info(repo, gh)["public"])
+        linked = self.tmp / "linked"
+        git(repo, "worktree", "add", "-q", "-b", "other", str(linked))
+        git(repo, "config", "--worktree", "--unset", "remote.hidden.url")
+        git(linked, "config", "--worktree", "remote.hidden.url", "https://github.com/o/p")
+        self.assertFalse(bc.source_info(linked, gh)["public"])
+        self.assertTrue(bc.source_info(repo, gh)["public"])
+
     def test_private_push_url_makes_the_source_private(self):
         repo = make_repo(self.tmp, "push", "https://github.com/o/a")
         git(repo, "config", "remote.origin.pushurl", "https://github.com/o/p")
@@ -272,11 +325,17 @@ class VisibilityTests(Temp):
 
 
 class Sources(Temp):
+    def setUp(self):
+        super().setUp()
+        self.remotes = {}
+
     def build(self, sources, gh):
         return bc.build(sources, self.local, gh)
 
     def public_repo(self, name="pubrepo"):
-        return make_repo(self.tmp / "code", name, "https://github.com/me/" + name)
+        repo = make_repo(self.tmp / "code", name, "https://github.com/me/" + name)
+        self.remotes["me/" + name] = repo
+        return repo
 
     def private_repo(self, name="zzhidden-proj"):
         return make_repo(self.tmp / "code", name, "https://github.com/me/" + name)
@@ -336,7 +395,30 @@ class BuildTests(Sources):
         self.assertEqual(report["cases"], 1)
         self.assertEqual(report["skipped"], {"duplicate": 1})
 
-    def test_edits_outside_conflicted_files_are_semantic(self):
+    def test_mirrored_and_parent_swapped_merges_are_kept_once(self):
+        repo = self.public_repo()
+        for tag, ours, theirs in [("m1", "o", "t"), ("m2", "t", "o")]:
+            make_merge(
+                repo,
+                {"a.rs": "x\n"},
+                {"a.rs": ours + "\n"},
+                {"a.rs": theirs + "\n"},
+                {"a.rs": "o\nt\n"},
+                tag,
+            )
+        make_merge(
+            repo,
+            {"a.rs": "x\n"},
+            {"a.rs": "o\n"},
+            {"a.rs": "t\n"},
+            {"a.rs": "t\no\n"},
+            "m3",
+        )
+        report = self.build([repo], self.gh())
+        self.assertEqual(report["cases"], 2)
+        self.assertEqual(report["skipped"], {"duplicate": 1})
+
+    def test_edits_in_other_files_need_outside_edits(self):
         repo = self.public_repo()
         make_merge(
             repo,
@@ -348,8 +430,34 @@ class BuildTests(Sources):
         )
         self.build([repo], self.gh())
         (case,) = self.cases("public")
-        self.assertEqual(case["class"], "semantic")
-        self.assertTrue(case["edits_outside_conflicts"])
+        self.assertEqual(case["class"], "outside")
+        self.assertTrue(case["needs_outside_edits"])
+        self.assertNotIn("edits_outside_conflicts", case)
+
+    def test_edits_outside_the_hunks_of_a_conflicted_file_need_outside_edits(self):
+        repo = self.public_repo()
+        make_merge(
+            repo,
+            {"a.rs": "head\nx\ntail\n"},
+            {"a.rs": "head\no\ntail\n"},
+            {"a.rs": "head\nt\ntail\n"},
+            {"a.rs": "HEAD\no\ntail\n"},
+            "inside",
+        )
+        make_merge(
+            repo,
+            {"b.rs": "head\nx\ntail\n"},
+            {"b.rs": "head\no\ntail\n"},
+            {"b.rs": "head\nt\ntail\n"},
+            {"b.rs": "head\nrewritten\ntail\n"},
+            "inhunk",
+        )
+        self.build([repo], self.gh())
+        found = {c["files"][0]["path"]: c for c in self.cases("public")}
+        self.assertEqual(found["a.rs"]["class"], "outside")
+        self.assertTrue(found["a.rs"]["needs_outside_edits"])
+        self.assertEqual(found["b.rs"]["class"], "semantic")
+        self.assertFalse(found["b.rs"]["needs_outside_edits"])
 
     def test_unsupported_conflicts_are_skipped_with_reasons(self):
         repo = self.public_repo()
@@ -403,6 +511,36 @@ class BuildTests(Sources):
         self.assertEqual(stat.S_IMODE(self.local.stat().st_mode), 0o700)
         for path in self.local.rglob("*"):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode) & 0o077, 0, path)
+
+    def test_the_local_directory_cannot_be_a_symlink_or_inside_a_work_tree(self):
+        repo = make_repo(self.tmp, "worktree")
+        for target in [repo / "inside", repo / "a" / "deeper"]:
+            with self.assertRaises(bc.Refused):
+                bc.ensure_local(target)
+            self.assertFalse(target.exists())
+        real = self.tmp / "real"
+        real.mkdir()
+        link = self.tmp / "link"
+        link.symlink_to(real)
+        with self.assertRaises(bc.Refused):
+            bc.ensure_local(link)
+        self.assertEqual(bc.ensure_local(self.tmp / "fresh"), (self.tmp / "fresh").resolve())
+
+    def test_names_shared_with_public_sources_are_not_denied(self):
+        public = self.public_repo("sharedname")
+        other = make_repo(self.tmp / "elsewhere", "sharedname", "https://github.com/me/hiddenname")
+        simple_merge(public, "a.rs", "c1")
+        simple_merge(other, "b.rs", "c2")
+        gh = FakeGh({"me/sharedname": {}, "me/hiddenname": {"private": "true"}})
+        self.build([public, other], gh)
+        names = json.loads((self.local / "private_sources.json").read_text())["sources"][0]["names"]
+        self.assertIn("me/hiddenname", names)
+        self.assertNotIn("sharedname", [n.lower() for n in names])
+        self.assertNotIn("me", [n.lower() for n in names])
+        self.build([other], gh)
+        self.build([public, other], gh)
+        names = json.loads((self.local / "private_sources.json").read_text())["sources"][0]["names"]
+        self.assertNotIn("sharedname", [n.lower() for n in names])
 
     def test_private_cases_get_keyed_opaque_ids(self):
         repo = self.private_repo()
@@ -483,7 +621,8 @@ class BuildTests(Sources):
         self.assertEqual((files / "base").read_text(), "head\ntail\n")
         self.assertIn("ours value_c1", (files / "ours").read_text())
         self.assertIn("theirs value_c1", (files / "theirs").read_text())
-        text = (files / "conflicted").read_text()
+        self.assertFalse((files / "conflicted").exists())
+        text = bc.conflict_text(files).decode()
         for marker in ["<<<<<<< ours\n", "||||||| base\n", ">>>>>>> theirs\n"]:
             self.assertIn(marker, text)
         self.assertNotIn(case["source"]["merge"], text)
@@ -525,7 +664,7 @@ class BuildTests(Sources):
         self.assertEqual(case["class"], "trivial")
         out = bc.materialize(self.local, case["id"])
         self.assertEqual(
-            (out / "files" / "0" / "conflicted").read_bytes(),
+            bc.conflict_text(out / "files" / "0"),
             b"a\r\n<<<<<<< ours\r\no\r\n||||||| base\r\n=======\r\n"
             b"t\r\n>>>>>>> theirs\r\nz\r\n",
         )
@@ -552,8 +691,9 @@ class BuildTests(Sources):
 
 
 class PublishTests(Sources):
-    def publish(self, gh=None, **kwargs):
-        return bc.publish(self.local, self.root, gh or self.gh(), **kwargs)
+    def publish(self, gh=None, clone=None, **kwargs):
+        clone = clone or FakeRemotes(self.remotes)
+        return bc.publish(self.local, self.root, gh or self.gh(), clone=clone, **kwargs)
 
     def published(self):
         return sorted((self.root / "evals" / "cases").glob("conflict-*"))
@@ -579,6 +719,8 @@ class PublishTests(Sources):
         )
         self.assertNotIn(str(self.tmp), (case_dir / "case.json").read_text())
         self.assertTrue((case_dir / "files" / "0" / "gold").is_file())
+        self.assertFalse((case_dir / "files" / "0" / "conflicted").exists())
+        self.assertEqual(case["needs_outside_edits"], False)
         self.assertTrue(
             (self.root / "evals" / "conflict-licenses" / "me__pubrepo" / "LICENSE").is_file()
         )
@@ -592,7 +734,6 @@ class PublishTests(Sources):
         for gh in [
             FakeGh({}),
             FakeGh({"me/pubrepo": {"private": "true"}}),
-            FakeGh({"me/pubrepo": {}}, commits=False),
             FakeGh({"me/pubrepo": {"license": ""}}),
             FakeGh({"me/pubrepo": {"license": "GPL-3.0"}}),
         ]:
@@ -600,6 +741,151 @@ class PublishTests(Sources):
             self.assertEqual(self.published(), [])
         self.assertEqual(self.publish(owners=["someone-else"])["published"], 0)
         self.assertEqual(self.publish(owners=["me"])["published"], 1)
+
+    def test_a_merge_is_published_only_if_a_fresh_clone_of_the_remote_has_it(self):
+        public = self.public_repo()
+        early = simple_merge(public, "a.rs", "c1")
+        late = simple_merge(public, "b.rs", "c2")
+        self.build([public], self.gh())
+        self.assertEqual(len(self.cases("public")), 2)
+        remotes = FakeRemotes(self.remotes, rewind={"me/pubrepo": early})
+        report = self.publish(clone=remotes)
+        self.assertEqual(report["published"], 1)
+        self.assertEqual(report["not_published"], 1)
+        (case_dir,) = self.published()
+        self.assertTrue(case_dir.name.endswith(early[:12]))
+        self.assertNotIn(late[:12], case_dir.name)
+        self.assertEqual(remotes.cloned, ["me/pubrepo"])
+        self.assertEqual(self.publish(clone=FakeRemotes({}))["published"], 0)
+
+    def test_nothing_is_deleted_before_the_new_set_is_verified(self):
+        public = self.public_repo()
+        simple_merge(public, "a.rs", "c1")
+        self.build([public], self.gh())
+        self.assertEqual(self.publish()["published"], 1)
+        before = snapshot(self.root)
+        for gh in [FakeGh({}), FakeGh({"me/pubrepo": {"license": "GPL-3.0"}})]:
+            report = self.publish(gh)
+            self.assertEqual(report["published"], 0)
+            self.assertEqual(report["kept_existing"], 1)
+            self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(self.publish(clone=FakeRemotes({}))["published"], 0)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_licence_comes_from_the_tree_when_it_declares_one(self):
+        public = self.public_repo()
+        make_merge(
+            public,
+            {"Cargo.toml": 'license = "MIT OR Apache-2.0"\n', "a.rs": "x\n"},
+            {"a.rs": "o\n"},
+            {"a.rs": "t\n"},
+            {"a.rs": "o\nt\n"},
+            "dual",
+        )
+        self.build([public], self.gh())
+        gh = FakeGh({"me/pubrepo": {"license": "MIT"}})
+        self.assertEqual(self.publish(gh)["published"], 1)
+        (case_dir,) = self.published()
+        case = json.loads((case_dir / "case.json").read_text())
+        self.assertEqual(case["source"]["license"], "MIT OR Apache-2.0")
+
+    def test_every_term_of_a_licence_expression_must_be_allowed(self):
+        public = self.public_repo()
+        simple_merge(public, "a.rs", "c1")
+        self.build([public], self.gh())
+        for answer, expected in [
+            ("MIT OR Apache-2.0", 1),
+            ("MIT OR GPL-3.0", 0),
+            ("MIT AND Apache-2.0", 0),
+            ("MIT WITH Exception", 0),
+            ("GPL-3.0-only", 0),
+        ]:
+            report = self.publish(FakeGh({"me/pubrepo": {"license": answer}}))
+            self.assertEqual(report["published"], expected, answer)
+        tree = self.public_repo("invalid")
+        make_merge(
+            tree,
+            {"Cargo.toml": 'license = "MIT AND GPL-3.0"\n', "a.rs": "x\n"},
+            {"a.rs": "o\n"},
+            {"a.rs": "t\n"},
+            {"a.rs": "o\nt\n"},
+            "bad",
+        )
+        self.build([tree], FakeGh({"me/invalid": {"license": "MIT"}}))
+        report = self.publish(FakeGh({"me/invalid": {"license": "MIT"}}))
+        self.assertEqual(report["published"], 1)
+        (case_dir,) = self.published()
+        case = json.loads((case_dir / "case.json").read_text())
+        self.assertEqual(case["source"]["license"], "MIT")
+
+    def test_a_merge_that_predates_any_licence_file_is_not_published(self):
+        public = self.public_repo()
+        make_merge(
+            public,
+            {"LICENSE": None, "a.rs": "x\n"},
+            {"a.rs": "o\n"},
+            {"a.rs": "t\n"},
+            {"a.rs": "o\nt\n"},
+            "bare",
+        )
+        self.build([public], self.gh())
+        report = self.publish()
+        self.assertEqual(report["published"], 0)
+        self.assertEqual(report["no_licence_at_merge"], 1)
+
+    def test_every_remote_owner_must_be_allowed(self):
+        public = self.public_repo()
+        git(public, "remote", "add", "upstream", "https://github.com/other/pubrepo")
+        simple_merge(public, "a.rs", "c1")
+        gh = FakeGh({"me/pubrepo": {}, "other/pubrepo": {}})
+        self.build([public], gh)
+        self.assertEqual(self.publish(gh, owners=["me"])["published"], 0)
+        self.assertEqual(self.publish(gh, owners=["other"])["published"], 0)
+        self.assertEqual(self.publish(gh, owners=["me", "other"])["published"], 1)
+
+    def test_the_total_size_budget_is_respected(self):
+        public = self.public_repo()
+        for index in range(4):
+            simple_merge(public, "f%d.rs" % index, "t%d" % index, line="x" * 500 + str(index))
+        self.build([public], self.gh())
+        self.assertEqual(self.publish()["published"], 4)
+        report = self.publish(max_total_bytes=5000)
+        self.assertEqual(report["published"], 2)
+        self.assertEqual(report["over_total_limit"], 2)
+
+    def test_conflicts_that_merge_file_cannot_reproduce_are_not_published(self):
+        public = self.public_repo()
+        simple_merge(public, "a.rs", "c1")
+        self.build([public], self.gh())
+        original = bc.merged_conflict
+        bc.merged_conflict = lambda base, ours, theirs: b"different"
+        self.addCleanup(setattr, bc, "merged_conflict", original)
+        report = self.publish()
+        self.assertEqual(report["published"], 0)
+        self.assertEqual(report["not_reproducible"], 1)
+
+    def test_the_attributes_file_keeps_case_files_byte_exact(self):
+        text = (SCRIPT.parents[2] / ".gitattributes").read_text().split("\n")
+        self.assertIn("evals/cases/conflict-*/** -text", text)
+
+    def test_outside_cases_are_published_only_on_request(self):
+        public = self.public_repo()
+        make_merge(
+            public,
+            {"a.rs": "head\nx\ntail\n"},
+            {"a.rs": "head\no\ntail\n"},
+            {"a.rs": "head\nt\ntail\n"},
+            {"a.rs": "HEAD\no\ntail\n"},
+            "inside",
+        )
+        self.build([public], self.gh())
+        self.assertEqual(self.publish()["published"], 0)
+        report = self.publish(max_outside=1)
+        self.assertEqual(report["by_class"], {"outside": 1})
+        (case_dir,) = self.published()
+        case = json.loads((case_dir / "case.json").read_text())
+        self.assertTrue(case["needs_outside_edits"])
+        self.assertEqual(bc.leak_scan(self.root, self.local), [])
 
     def test_forks_are_published_only_on_request(self):
         public = self.public_repo()
@@ -655,6 +941,10 @@ class PublishTests(Sources):
 
 
 class LeakScanTests(Temp):
+    def setUp(self):
+        super().setUp()
+        self.blobs = {}
+
     def artifact(self, relative, text):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -669,12 +959,12 @@ class LeakScanTests(Temp):
             "languages": ["rust"],
             "size": {"files": 1, "hunks": 1},
             "class": "trivial",
-            "edits_outside_conflicts": False,
+            "needs_outside_edits": False,
             "source": {
                 "repo": "me/r",
                 "merge": "0" * 40,
                 "parents": ["1" * 40, "2" * 40],
-                "license": "MIT",
+                "license": "MIT OR Apache-2.0",
             },
             "files": [
                 {"path": "a.rs", "dir": "files/0", "language": "rust", "hunks": 1, "add_add": False}
@@ -685,8 +975,10 @@ class LeakScanTests(Temp):
 
     def put_case(self, case, name="conflict-me-r-0123456789ab"):
         self.artifact("evals/cases/%s/case.json" % name, json.dumps(case))
+        blobs = {"base": "a\nx\nz\n", "ours": "a\no\nz\n", "theirs": "a\nt\nz\n", "gold": "a\no\nz\n"}
+        blobs.update(self.blobs)
         for version in bc.VERSIONS:
-            self.artifact("evals/cases/%s/files/0/%s" % (name, version), "x\n")
+            self.artifact("evals/cases/%s/files/0/%s" % (name, version), blobs[version])
 
     def private_local(self):
         repo = make_repo(self.tmp / "code", "zzhidden-proj", "https://github.com/acme-zz/zzhidden-proj")
@@ -722,6 +1014,78 @@ class LeakScanTests(Temp):
         self.assertEqual(self.scan(), [])
         self.artifact("evals/cases/conflict-me-r-0123456789ab/notes", "x")
         self.assertNotEqual(self.scan(), [])
+
+    def test_committed_case_integrity_is_recomputed(self):
+        cases = {
+            "hunk count": self.case(size={"files": 1, "hunks": 2}),
+            "file hunks": self.case(files=[dict(self.case()["files"][0], hunks=2)]),
+            "class": self.case(**{"class": "semantic"}),
+            "outside flag": self.case(needs_outside_edits=True),
+            "language": self.case(language="python", languages=["python"]),
+            "path": self.case(files=[dict(self.case()["files"][0], path="../a.rs")]),
+            "absolute path": self.case(files=[dict(self.case()["files"][0], path="/a.rs")]),
+            "dir": self.case(files=[dict(self.case()["files"][0], dir="files/1")]),
+            "licence expression": self.case(source=dict(self.case()["source"], license="MIT AND GPL-3.0")),
+        }
+        for label, case in cases.items():
+            self.put_case(case)
+            self.assertNotEqual(self.scan(), [], label)
+        self.put_case(self.case())
+        self.assertEqual(self.scan(), [])
+        self.blobs = {"gold": "a\nsomething else\nz\n"}
+        self.put_case(self.case())
+        self.assertNotEqual(self.scan(), [])
+        self.blobs = {"gold": "A\no\nz\n"}
+        self.put_case(self.case(**{"class": "outside", "needs_outside_edits": True}))
+        self.assertEqual(self.scan(), [])
+        self.put_case(self.case(**{"class": "semantic"}))
+        self.assertNotEqual(self.scan(), [])
+
+    def test_case_directories_are_found_whatever_their_case(self):
+        self.put_case(self.case(visibility="private"), name="Conflict-me-r-0123456789ab")
+        self.assertNotEqual(self.scan(), [])
+
+    def test_symlinks_are_findings(self):
+        self.put_case(self.case())
+        target = self.root / "evals/cases/conflict-me-r-0123456789ab/files/0"
+        (target / "link").symlink_to(self.tmp)
+        self.assertTrue(any("symlink" in f for f in self.scan()))
+        (target / "link").unlink()
+        (self.root / "evals/other").mkdir(parents=True)
+        (self.root / "evals/other/link").symlink_to(self.tmp)
+        self.assertTrue(any("symlink" in f for f in self.scan()))
+
+    def test_more_secret_shapes(self):
+        shapes = [
+            "reach me at " + "someone" + "@" + "corp-internal.net",
+            "host 93.184.216" + ".34 and 8.8" + ".4.4",
+            "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "abc123def456ghi789",
+            "Authorization: Bearer " + "abcdefghijklmnopqrstuvwxyz0123456789",
+            "AIza" + "SyA" + "0" * 32,
+        ]
+        for text in shapes:
+            self.blobs = {"gold": "a\no\nz\n" + text + "\n"}
+            self.put_case(self.case())
+            self.assertTrue(any("pattern" in f for f in self.scan()), text)
+        for allowed in ["a@example.com", "git@github.com:o/r.git", "127.0.0.1 and 10.0.0.1", "noreply@anthropic.com"]:
+            self.blobs = {"gold": "a\no\nz\n" + allowed + "\n"}
+            self.put_case(self.case())
+            self.assertFalse(any("pattern" in f for f in self.scan()), allowed)
+
+    def test_private_terms_are_caught_beyond_the_listed_targets(self):
+        self.private_local()
+        for target in ["evals/cases/happy-path-001/notes.txt", "evals/datasets/x.jsonl", "evals/freezes/y.txt"]:
+            self.artifact(target, "zzhidden-proj\n")
+            self.assertTrue(any("denylist" in f for f in self.scan()), target)
+            (self.root / target).unlink()
+
+    def test_gold_only_lines_are_private_terms(self):
+        repo = make_repo(self.tmp / "code", "zzhidden-proj", "https://github.com/acme-zz/zzhidden-proj")
+        gold_line = "let reconciled_confidential_balance = ledger.apply_hidden_adjustments();"
+        simple_merge(repo, "a.rs", "c1", resolved="head\nours value_c1\n" + gold_line + "\ntail\n")
+        bc.build([repo], self.local, FakeGh({"acme-zz/zzhidden-proj": {"private": "true"}}))
+        self.artifact("docs/conflict-cases.md", gold_line + "\n")
+        self.assertTrue(any("denylist" in f for f in self.scan()))
 
     def test_generic_secret_patterns(self):
         for text in [
