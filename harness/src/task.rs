@@ -37,6 +37,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
+pub(crate) mod delegation;
 mod librarian;
 pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
@@ -383,6 +384,7 @@ struct TaskRunner {
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
+    delegations: delegation::Ledger,
 }
 
 const DEFAULT_ACTION_LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
@@ -1104,6 +1106,7 @@ impl TaskManager {
             sessions: std::sync::RwLock::new(None),
             hub: std::sync::RwLock::new(None),
             librarian_tools: std::sync::Mutex::new(HashMap::new()),
+            delegations: delegation::Ledger::default(),
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
@@ -1771,6 +1774,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
             task.clone()
         };
         self.runner.release_leases(task_id);
+        self.runner.delegations.observe(task_id, &cancelled.status);
         self.runner.mirror_session(task_id, &cancelled.status);
         self.runner.take_tools(task_id);
         if dequeued {
@@ -1884,6 +1888,7 @@ impl TaskRunner {
     /// Record a queued entry as a `Pending` task and open its status watch.
     /// The receiver is retained as a keep-alive (see `StatusSenders`).
     async fn register(&self, queued: &QueuedTask, provider: Option<Arc<dyn ModelProvider>>) {
+        self.delegations.open(queued);
         let task = Task {
             id: queued.id.clone(),
             description: queued.description.clone(),
@@ -1930,6 +1935,7 @@ impl TaskRunner {
             self.bound.write().await.remove(task_id);
             self.take_tools(task_id);
         }
+        self.delegations.observe(task_id, &status);
         self.mirror_session(task_id, &status);
         let senders = self.status_senders.read().await;
         if let Some((tx, _keepalive)) = senders.get(task_id) {
@@ -2159,6 +2165,7 @@ impl TaskRunner {
             .await;
             return;
         };
+        let provider = self.delegations.meter(&task_id, provider);
         let bound = match self
             .resolve_identity(&task_id, queued.identity_hint.as_deref(), &queued.repo_path)
             .await

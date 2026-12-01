@@ -425,7 +425,7 @@ impl JsonlExporter {
         std::fs::rename(&self.path, &rotated)
     }
 
-    fn append(&self, lines: Vec<String>) -> Result<(), TelemetryError> {
+    pub(crate) fn append(&self, lines: Vec<String>) -> Result<(), TelemetryError> {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }

@@ -148,6 +148,8 @@ impl NannaMcpServer {
         R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        self.task_manager
+            .record_delegations(crate::task::delegation::process_log_path());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let writer_task = tokio::spawn(async move {
             // Drain and write responses in order. Write errors mean the client
@@ -502,7 +504,11 @@ impl NannaMcpServer {
         match self.task_manager.wait_terminal(&task_id).await {
             Some(status) => JsonRpcResponse::success(
                 id,
-                handlers::task_result_to_call_tool_result(&task_id.0, &status),
+                handlers::task_result_with_metrics(
+                    &task_id.0,
+                    &status,
+                    self.task_manager.run_metrics(&task_id).as_ref(),
+                ),
             ),
             None => JsonRpcResponse::error(
                 id,
