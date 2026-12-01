@@ -1,0 +1,33 @@
+{
+  "class": "trivial",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "rust",
+      "path": "tests/src/lib.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-4600ba24844d",
+  "language": "rust",
+  "languages": [
+    "rust"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "4600ba24844d197b7b03a48fb3525459cae85deb",
+    "parents": [
+      "8c3a51ba35e57bf570dca68f68f6158548d8110c",
+      "7f6e4fca2896229bd9546ea58596f23e40c10fd2"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

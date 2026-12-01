@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 2,
+      "language": "yaml",
+      "path": ".github/workflows/install-test.yml"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-039cd81228cd",
+  "language": "yaml",
+  "languages": [
+    "yaml"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 2
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "039cd81228cd8f3234e794bc301bc559803f97ac",
+    "parents": [
+      "848c5386318f7c137c6aa675c019ba65c3bc8893",
+      "541d61364ba711422ebd964b7177ecc6d46a5a6b"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}

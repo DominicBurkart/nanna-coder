@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "edits_outside_conflicts": true,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "rust",
+      "path": "marigold-impl/src/keep_first_n.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-4e3903c8b9c2",
+  "language": "rust",
+  "languages": [
+    "rust"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "4e3903c8b9c296f466ad987e0479e2b1779723b8",
+    "parents": [
+      "7416f0d7b0fc8118a90efe93bceff79d3557f84d",
+      "5f9aa151a24e7963dcffdaf636bbc7a388a8fd53"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

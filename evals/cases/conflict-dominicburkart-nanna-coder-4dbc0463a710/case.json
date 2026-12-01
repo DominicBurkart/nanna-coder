@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "yaml",
+      "path": "codecov.yml"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-4dbc0463a710",
+  "language": "yaml",
+  "languages": [
+    "yaml"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "4dbc0463a710aae4f414b3796ad9595738928aff",
+    "parents": [
+      "84e83b5f33e67645a0623cc38cd630de2ee5c25a",
+      "b1c5be159504182a50f7d986bb38eaad0c300b16"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}

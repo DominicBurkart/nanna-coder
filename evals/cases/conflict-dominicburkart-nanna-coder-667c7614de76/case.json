@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "edits_outside_conflicts": true,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "toml",
+      "path": "harness/Cargo.toml"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-667c7614de76",
+  "language": "toml",
+  "languages": [
+    "toml"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "667c7614de762904fa0190693e93b788b761dfd9",
+    "parents": [
+      "654d093c1b65a7104813be81421bd62e543c3be0",
+      "196c39f3f8800ed1953b3af0e2adeaa18e7eab86"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}

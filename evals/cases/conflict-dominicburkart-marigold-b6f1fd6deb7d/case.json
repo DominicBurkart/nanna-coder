@@ -1,0 +1,40 @@
+{
+  "class": "semantic",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "toml",
+      "path": ".nanna/protected.toml"
+    },
+    {
+      "add_add": true,
+      "dir": "files/1",
+      "hunks": 1,
+      "language": "toml",
+      "path": "inchworm.toml"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-b6f1fd6deb7d",
+  "language": "toml",
+  "languages": [
+    "toml"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 2,
+    "hunks": 2
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "b6f1fd6deb7d6e61b1b1c87368fbc5ad430a7c41",
+    "parents": [
+      "b2773c04cae489bddba7199d7cb8f511057fa984",
+      "c7d6abe1cd2f72f581ffb78e6e4400e74617057d"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

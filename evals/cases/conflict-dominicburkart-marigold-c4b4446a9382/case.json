@@ -1,0 +1,40 @@
+{
+  "class": "trivial",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 2,
+      "language": "rust",
+      "path": "marigold-grammar/src/complexity.rs"
+    },
+    {
+      "add_add": false,
+      "dir": "files/1",
+      "hunks": 3,
+      "language": "rust",
+      "path": "marigold-grammar/tests/e2e_complexity.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-c4b4446a9382",
+  "language": "rust",
+  "languages": [
+    "rust"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 2,
+    "hunks": 5
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "c4b4446a93827e7746c80379e55dae8ec7c72227",
+    "parents": [
+      "8af677ca426a4f4c04c53363936542d933d0752f",
+      "c0e638180a0f523b48e4d5136b04340b6a2dfc39"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

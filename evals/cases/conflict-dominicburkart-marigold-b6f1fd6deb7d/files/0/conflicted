@@ -1,0 +1,7 @@
+<<<<<<< ours
+extra = [".inchworm/**", "inchworm.toml", "publish.sh", ".github/**"]
+||||||| base
+extra = [".inchworm/**", "publish.sh", ".github/**"]
+=======
+extra = ["inchworm.toml", ".inchworm/**", "publish.sh", ".github/**", "deny.toml", "codecov.yml", ".cargo-husky/**"]
+>>>>>>> theirs

@@ -1,0 +1,33 @@
+{
+  "class": "trivial",
+  "edits_outside_conflicts": false,
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "markdown",
+      "path": "README.md"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-41aeb6f6bd7f",
+  "language": "markdown",
+  "languages": [
+    "markdown"
+  ],
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "41aeb6f6bd7f1a099c1cdc84e1ae487d0b428e18",
+    "parents": [
+      "5846e61e0d7381bfe56c20d0056a22087b2f67ce",
+      "c4a3288a20f7b0e478803dfbb7a0e0903ee0e50a"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}
