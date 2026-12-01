@@ -1,6 +1,5 @@
 {
   "class": "trivial",
-  "edits_outside_conflicts": false,
   "files": [
     {
       "add_add": false,
@@ -15,13 +14,14 @@
   "languages": [
     "markdown"
   ],
+  "needs_outside_edits": false,
   "schema": 1,
   "size": {
     "files": 1,
     "hunks": 1
   },
   "source": {
-    "license": "Apache-2.0",
+    "license": "MIT OR Apache-2.0",
     "merge": "8bf0ec17da8bb23f42b41919cb087da5286eb015",
     "parents": [
       "41f795f0b61769b3d6070689bab368a782685b0d",

@@ -1,6 +1,5 @@
 {
   "class": "trivial",
-  "edits_outside_conflicts": false,
   "files": [
     {
       "add_add": false,
@@ -15,13 +14,14 @@
   "languages": [
     "rust"
   ],
+  "needs_outside_edits": false,
   "schema": 1,
   "size": {
     "files": 1,
     "hunks": 1
   },
   "source": {
-    "license": "Apache-2.0",
+    "license": "MIT OR Apache-2.0",
     "merge": "8b815ac48ff772aeaf046311272fdc35e8d09915",
     "parents": [
       "45d4b1571d0d4bcb8796d772f26dff53f526043d",

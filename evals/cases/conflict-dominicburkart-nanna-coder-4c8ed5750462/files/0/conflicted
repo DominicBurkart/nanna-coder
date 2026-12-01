@@ -1,6 +1,0 @@
-<<<<<<< ours
-pub mod summary;
-||||||| base
-=======
-pub mod lineage;
->>>>>>> theirs

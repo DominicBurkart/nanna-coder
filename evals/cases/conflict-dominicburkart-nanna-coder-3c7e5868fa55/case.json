@@ -1,6 +1,5 @@
 {
   "class": "semantic",
-  "edits_outside_conflicts": false,
   "files": [
     {
       "add_add": false,
@@ -15,13 +14,14 @@
   "languages": [
     "nix"
   ],
+  "needs_outside_edits": false,
   "schema": 1,
   "size": {
     "files": 1,
     "hunks": 1
   },
   "source": {
-    "license": "Apache-2.0",
+    "license": "MIT OR Apache-2.0",
     "merge": "3c7e5868fa55a899e09275b05c4dc80750ae01bf",
     "parents": [
       "a93aa5fe14135b5835279c0d4207601145248d6f",

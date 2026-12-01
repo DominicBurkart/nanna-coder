@@ -1,6 +1,5 @@
 {
   "class": "semantic",
-  "edits_outside_conflicts": false,
   "files": [
     {
       "add_add": false,
@@ -15,13 +14,14 @@
   "languages": [
     "yaml"
   ],
+  "needs_outside_edits": false,
   "schema": 1,
   "size": {
     "files": 1,
     "hunks": 2
   },
   "source": {
-    "license": "Apache-2.0",
+    "license": "MIT OR Apache-2.0",
     "merge": "039cd81228cd8f3234e794bc301bc559803f97ac",
     "parents": [
       "848c5386318f7c137c6aa675c019ba65c3bc8893",
