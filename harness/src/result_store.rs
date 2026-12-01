@@ -209,6 +209,7 @@ impl Sidecar {
             base_ref: self.base_ref,
             files,
             patch_original_bytes: self.patch_original_bytes,
+            artifacts: vec![],
         })
     }
 }
@@ -1026,6 +1027,7 @@ mod tests {
                 file("unreadable.rs", ChangeStatus::Modified, None),
             ],
             patch_original_bytes: Some(123_456),
+            artifacts: vec![],
         }
     }
 
@@ -1272,6 +1274,7 @@ mod tests {
             base_ref: None,
             files: (0..16).map(file).collect(),
             patch_original_bytes: None,
+            artifacts: vec![],
         };
         store
             .persist(&task("t1", completed_with(Some(capture))))

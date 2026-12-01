@@ -2957,13 +2957,13 @@ impl TaskRunner {
             Some(patch) => bound_patch_to(patch, MAX_DIFF_BYTES),
             None => (None, None),
         };
-        let capture = match &extracted {
-            Ok(_) => crate::changes::capture_staged(&workspace.workspace_path).map(|mut c| {
-                c.patch_original_bytes = patch_original_bytes;
-                c
-            }),
-            Err(_) => None,
-        };
+        let capture = crate::artifacts::capture(
+            &workspace.workspace_path,
+            &workspace.task_id,
+            workspace.protected(),
+            &extracted,
+            patch_original_bytes,
+        );
 
         let format_patch = match &extracted {
             Err(WorkspaceError::ProtectedPath(_)) => None,

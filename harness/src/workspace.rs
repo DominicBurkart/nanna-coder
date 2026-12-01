@@ -140,7 +140,7 @@ fn sanitize_task_dir(task_id: &str) -> String {
         .collect()
 }
 
-fn git_cmd(cwd: &Path) -> Command {
+pub(crate) fn git_cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");

@@ -4,6 +4,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+mod patch;
+
+pub(crate) use patch::capture;
+
 pub const PATCH_ID: &str = "patch";
 pub const PATCH_KIND: &str = "patch";
 pub const PATCH_MEDIA_TYPE: &str = "text/x-diff";

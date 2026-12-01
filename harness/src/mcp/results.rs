@@ -939,6 +939,7 @@ mod tests {
             base_ref: None,
             files: vec![],
             patch_original_bytes: Some(2_500_000),
+            artifacts: vec![],
         };
         let id = finished(&server, completed(big_result()), Some(capture)).await;
         let result = fetch(
@@ -1208,6 +1209,7 @@ mod tests {
             base_ref: Some("abc".to_string()),
             files: vec![file("a.rs", "hello"), binary, deleted, renamed],
             patch_original_bytes: None,
+            artifacts: vec![],
         };
         let id = finished(&server, completed(big_result()), Some(capture)).await;
         let first = body(
@@ -1269,6 +1271,7 @@ mod tests {
                 base_ref: None,
                 files: vec![file("a", "x")],
                 patch_original_bytes: None,
+                artifacts: vec![],
             }),
         )
         .await;
@@ -1322,6 +1325,7 @@ mod tests {
             base_ref: Some("abc".to_string()),
             files: vec![file("a.rs", "hello"), binary, deleted, renamed, truncated],
             patch_original_bytes: Some(70_000),
+            artifacts: vec![],
         }
     }
 

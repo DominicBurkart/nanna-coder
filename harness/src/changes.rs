@@ -53,6 +53,7 @@ pub struct ChangeCapture {
     pub base_ref: Option<String>,
     pub files: Vec<CapturedFile>,
     pub patch_original_bytes: Option<usize>,
+    pub artifacts: Vec<crate::artifacts::Artifact>,
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -175,6 +176,7 @@ pub fn capture_staged(workspace: &Path) -> Option<ChangeCapture> {
         base_ref,
         files,
         patch_original_bytes: None,
+        artifacts: vec![],
     })
 }
 
@@ -370,6 +372,7 @@ mod tests {
             base_ref: Some("abc123".to_string()),
             files,
             patch_original_bytes: None,
+            artifacts: vec![],
         }
     }
 
