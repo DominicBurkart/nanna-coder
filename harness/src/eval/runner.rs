@@ -158,7 +158,7 @@ impl Default for EvalRunnerConfig {
     fn default() -> Self {
         let run_id = default_run_id_from(std::time::SystemTime::now());
         Self {
-            model_name: "qwen3:0.6b".to_string(),
+            model_name: model::default_model::DEFAULT_MODEL.to_string(),
             model_base_url: None,
             verbose: false,
             max_iterations: 100,
@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn test_config_default() {
         let config = EvalRunnerConfig::default();
-        assert_eq!(config.model_name, "qwen3:0.6b");
+        assert_eq!(config.model_name, model::default_model::DEFAULT_MODEL);
         assert!(config.model_base_url.is_none());
         assert!(!config.verbose);
         assert_eq!(config.max_iterations, 100);

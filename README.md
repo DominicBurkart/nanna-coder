@@ -71,7 +71,7 @@ The agent requires a running [Ollama](https://ollama.ai/) instance with a model 
 curl -fsSL https://ollama.ai/install.sh | sh
 
 # Pull the default model
-ollama pull qwen3:0.6b
+ollama pull gemma4:e4b
 
 # Start the Ollama server (must be running for agent commands and evals)
 ollama serve
@@ -87,7 +87,7 @@ nix develop
 cargo run --bin harness -- agent --prompt "Your task description" --tools
 
 # Run with a specific model and verbose output
-cargo run --bin harness -- agent --prompt "Your task" --model qwen3:0.6b --tools --verbose
+cargo run --bin harness -- agent --prompt "Your task" --model gemma4:e4b --tools --verbose
 ```
 
 ### Using as an MCP Server (Claude Code)
