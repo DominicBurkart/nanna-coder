@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 #[derive(Parser)]
 #[command(name = "nanna")]
+#[command(version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("NANNA_GIT_REV"), ")"))]
 #[command(about = "A CLI tool for interacting with language models")]
 struct Cli {
     #[command(subcommand)]
