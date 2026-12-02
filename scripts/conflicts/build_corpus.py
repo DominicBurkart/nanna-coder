@@ -896,6 +896,10 @@ def replay_case(local_dir, case):
                     r'^license\s*=\s*"([^"]+)"', text.decode(errors="replace"), re.MULTILINE
                 )
                 declared = found.group(1) if found else None
+    if declared is None:
+        held = {name.lower() for name in licences}
+        if {"license-mit", "license-apache"} <= held:
+            declared = "MIT OR Apache-2.0"
     expected = {k: case[k] for k in manifest_of(result)}
     if manifest_of(result) != expected:
         raise Refused("the replay does not match the manifest")
@@ -1243,6 +1247,7 @@ def read_list(path):
 class Denylist:
     def __init__(self, local_dir):
         self.names = None
+        self.qualified = None
         self.substrings = set()
         self.shas = set()
         self.lines = set()
@@ -1251,6 +1256,7 @@ class Denylist:
             return
         local_dir = Path(local_dir)
         names = set(read_list(local_dir / "denylist.txt"))
+        names.update(read_list(local_dir / "captures" / "denylist.txt"))
         sources = local_dir / "private_sources.json"
         if sources.exists():
             for entry in json.loads(sources.read_bytes())["sources"]:
@@ -1259,20 +1265,25 @@ class Denylist:
         for name in read_list(local_dir / "generic_names.txt"):
             generic |= name_variants(name)
         bare = set()
+        qualified = set()
         for name in names:
             for variant in name_variants(name):
                 if not variant:
                     continue
                 if variant in generic:
-                    self.substrings.update(
-                        ["code/" + variant, "/" + variant + ".git"]
-                    )
+                    qualified.add(variant)
                 else:
                     bare.add(variant)
         if bare:
             alternatives = "|".join(map(re.escape, sorted(bare, key=len, reverse=True)))
             self.names = re.compile(
                 r"(?<![a-z0-9])(?:%s)(?![a-z0-9])" % alternatives
+            )
+        self.qualified = None
+        if qualified:
+            alternatives = "|".join(map(re.escape, sorted(qualified, key=len, reverse=True)))
+            self.qualified = re.compile(
+                r"[a-z0-9_.-]+/(?:%s)(?![a-z0-9])" % alternatives
             )
         for _, case in stored_cases(local_dir, "private"):
             terms = case["terms"]
@@ -1282,7 +1293,10 @@ class Denylist:
 
     def kinds(self, text):
         lowered = text.lower()
-        if (self.names and self.names.search(lowered)) or any(
+        if (
+            (self.names and self.names.search(lowered))
+            or (self.qualified and self.qualified.search(lowered))
+        ) or any(
             s in lowered for s in self.substrings
         ):
             yield "name"

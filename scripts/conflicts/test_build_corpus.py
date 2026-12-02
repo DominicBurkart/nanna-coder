@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import random
+import shutil
 import stat
 import subprocess
 import sys
@@ -868,6 +869,37 @@ class PublishTests(Sources):
         text = (SCRIPT.parents[2] / ".gitattributes").read_text().split("\n")
         self.assertIn("evals/cases/conflict-*/** -text", text)
 
+    def test_the_per_file_size_cap_is_enforced_exactly(self):
+        public = self.public_repo()
+        simple_merge(public, "a.rs", "c1")
+        self.build([public], self.gh())
+        largest = len("head\nours value_c1\ntheirs value_c1\ntail\n")
+        report = self.publish(max_file_bytes=largest - 1)
+        self.assertEqual(report["published"], 0)
+        self.assertEqual(report["over_size_limit"], 1)
+        self.assertEqual(self.published(), [])
+        report = self.publish(max_file_bytes=largest)
+        self.assertEqual(report["published"], 1)
+        self.assertEqual(report["over_size_limit"], 0)
+
+    def test_dual_licence_files_without_a_declaration_give_a_dual_licence(self):
+        for index, (files, expected) in enumerate([
+            ({"LICENSE-MIT": "m\n", "LICENSE-APACHE": "a\n"}, "MIT OR Apache-2.0"),
+            ({"LICENSE-MIT": "m\n"}, "Apache-2.0"),
+            ({"LICENSE-APACHE": "a\n", "COPYING": "c\n"}, "Apache-2.0"),
+        ]):
+            public = self.public_repo("dual%d" % index)
+            base = dict(files, **{"LICENSE": None, "a.rs": "x\n"})
+            make_merge(public, base, {"a.rs": "o\n"}, {"a.rs": "t\n"}, {"a.rs": "o\nt\n"}, "dual")
+            slug = "me/" + public.name
+            gh = FakeGh({slug: {"license": "Apache-2.0"}})
+            bc.build([public], self.local, gh)
+            self.assertEqual(self.publish(gh)["published"], 1, files)
+            (case_dir,) = [d for d in self.published() if slug.split("/")[1] in d.name]
+            case = json.loads((case_dir / "case.json").read_text())
+            self.assertEqual(case["source"]["license"], expected, files)
+            shutil.rmtree(case_dir)
+
     def test_outside_cases_are_published_only_on_request(self):
         public = self.public_repo()
         make_merge(
@@ -1161,6 +1193,45 @@ class LeakScanTests(Temp):
         self.assertEqual(self.scan(), [])
         self.artifact("docs/conflict-cases.md", "see acme-zz/zzhidden-proj\n")
         self.assertNotEqual(self.scan(), [])
+
+    def test_names_from_either_denylist_are_found_without_being_printed_or_rewritten(self):
+        self.private_local()
+        (self.local / "captures").mkdir()
+        files = {
+            "zzcaptured-proj": self.local / "captures" / "denylist.txt",
+            "zzmanual-proj": self.local / "denylist.txt",
+        }
+        for name, path in files.items():
+            path.write_text(name + "\n")
+        before = {name: path.read_bytes() for name, path in files.items()}
+        for name in files:
+            self.artifact("docs/conflict-cases.md", "mentions %s here\n" % name)
+            findings = self.scan()
+            self.assertTrue(any("denylist" in f for f in findings), name)
+            self.assertFalse(any(name in f for f in findings), name)
+        self.artifact("docs/conflict-cases.md", "nothing here\n")
+        self.assertEqual(self.scan(), [])
+        self.assertEqual({n: p.read_bytes() for n, p in files.items()}, before)
+
+    def test_generic_names_are_matched_when_qualified_by_any_owner(self):
+        self.private_local()
+        (self.local / "generic_names.txt").write_text("zzhidden-proj\n")
+        for text in [
+            "see other-owner/zzhidden-proj",
+            "see Other_Owner/ZZHidden_Proj",
+            "see acme.corp/zzhidden-proj.git",
+            "a/zzhidden-proj",
+        ]:
+            self.artifact("docs/conflict-cases.md", text + "\n")
+            self.assertTrue(any("denylist" in f for f in self.scan()), text)
+        for text in [
+            "the zzhidden-proj word",
+            "other-owner/zzhidden-projx",
+            "other-owner/xzzhidden-proj",
+            "a zzhidden-proj/ directory",
+        ]:
+            self.artifact("docs/conflict-cases.md", text + "\n")
+            self.assertEqual(self.scan(), [], text)
 
     def test_corrupt_local_manifest_fails(self):
         self.private_local()

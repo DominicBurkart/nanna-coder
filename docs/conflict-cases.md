@@ -155,6 +155,7 @@ cases, and only the fields above in private
 scorecard rows. When the local directory exists, the scan also rejects private
 source names, commit shas, longer file paths and distinctive lines of any
 version of a private case, resolution included,
-plus anything listed one per line in `denylist.txt`. A private name that is also
+plus anything listed one per line in `denylist.txt` or
+`captures/denylist.txt`. A private name that is also
 an ordinary word can be listed in `generic_names.txt`; it is then matched only
 in qualified forms such as `owner/name`. Findings never repeat the matched term.

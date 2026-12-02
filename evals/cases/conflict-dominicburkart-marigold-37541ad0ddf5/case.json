@@ -21,7 +21,7 @@
     "hunks": 1
   },
   "source": {
-    "license": "Apache-2.0",
+    "license": "MIT OR Apache-2.0",
     "merge": "37541ad0ddf5f7fa5a2848f4a267f5364f8b8cf8",
     "parents": [
       "e99aa529e648b02f1a6698f43f1bea1d34b8b561",
