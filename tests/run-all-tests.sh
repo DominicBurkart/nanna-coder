@@ -90,7 +90,6 @@ else
     OVERALL_FAILED=1
 fi
 
-# Run ollama minimum version test
 echo ""
 echo "======================================"
 if bash "$SCRIPT_DIR/integration/test-ollama-min-version.sh"; then
