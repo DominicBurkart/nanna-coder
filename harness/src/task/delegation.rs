@@ -9,7 +9,7 @@ use model::types::{ChatRequest, ChatResponse, ModelInfo};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,7 @@ const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 const KEY_FILE: &str = "delegations.key";
 const KEY_BYTES: usize = 32;
+const MAX_FINISHED_RUNS: usize = 1024;
 const MAX_ID_CHARS: usize = 128;
 const PARKED: [&str; 2] = ["RestoreAuditFailed", "RestoreAuditDeferred"];
 
@@ -233,7 +234,7 @@ struct Record {
 }
 
 struct Run {
-    queued: QueuedTask,
+    queued: Option<QueuedTask>,
     caller: Caller,
     started: Option<Instant>,
     meter: Arc<Meter>,
@@ -243,6 +244,7 @@ struct Run {
 #[derive(Default)]
 pub(super) struct Ledger {
     runs: Mutex<HashMap<TaskId, Run>>,
+    finished_order: Mutex<VecDeque<TaskId>>,
     log: Mutex<Option<PathBuf>>,
 }
 
@@ -253,7 +255,7 @@ impl Ledger {
 
     pub(super) fn open(&self, queued: &QueuedTask) {
         let run = Run {
-            queued: queued.clone(),
+            queued: Some(queued.clone()),
             caller: CALLER.try_with(Clone::clone).unwrap_or_default(),
             started: None,
             meter: Arc::default(),
@@ -327,6 +329,7 @@ impl Ledger {
         if run.finished.is_some() {
             return None;
         }
+        let queued = run.queued.take()?;
         let metrics = RunMetrics {
             token_usage: run.meter.totals(),
             wall_time_ms: run
@@ -335,7 +338,6 @@ impl Ledger {
             terminal_reason: reason.to_string(),
         };
         run.finished = Some(metrics.clone());
-        let queued = &run.queued;
         sizes.description_chars = queued.description.chars().count();
         sizes.max_iterations = queued.max_iterations;
         let record = Record {
@@ -353,7 +355,14 @@ impl Ledger {
             metrics,
             sizes,
         };
-        Some((record, queued.repo_path.clone()))
+        let mut order = locked(&self.finished_order);
+        order.push_back(task_id.clone());
+        while order.len() > MAX_FINISHED_RUNS {
+            if let Some(oldest) = order.pop_front() {
+                runs.remove(&oldest);
+            }
+        }
+        Some((record, queued.repo_path))
     }
 }
 
@@ -373,9 +382,8 @@ fn harness_revision() -> String {
     }
 }
 
-fn local_key(log: &Path) -> Option<[u8; KEY_BYTES]> {
-    let path = log.with_file_name(KEY_FILE);
-    std::fs::create_dir_all(path.parent()?).ok()?;
+fn publish_key(path: &Path) -> Option<()> {
+    let tmp = path.with_extension(format!("tmp{}", rand::random::<u64>()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -383,8 +391,22 @@ fn local_key(log: &Path) -> Option<[u8; KEY_BYTES]> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    if let Ok(mut file) = options.open(&path) {
-        file.write_all(&rand::random::<[u8; KEY_BYTES]>()).ok()?;
+    let written = options.open(&tmp).and_then(|mut file| {
+        file.write_all(&rand::random::<[u8; KEY_BYTES]>())?;
+        file.sync_all()
+    });
+    if written.is_ok() && !path.exists() {
+        let _ = std::fs::hard_link(&tmp, path);
+    }
+    let _ = std::fs::remove_file(&tmp);
+    written.ok()
+}
+
+fn local_key(log: &Path) -> Option<[u8; KEY_BYTES]> {
+    let path = log.with_file_name(KEY_FILE);
+    crate::telemetry::create_private_dir(path.parent()?).ok()?;
+    if std::fs::symlink_metadata(&path).is_err() {
+        publish_key(&path)?;
     }
     if !std::fs::symlink_metadata(&path).ok()?.is_file() {
         return None;
@@ -1066,6 +1088,84 @@ mod tests {
         ledger.observe(&queued.id, &failed("StateError"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(pinned_record(text.trim())["repo"], Value::Null);
+    }
+
+    #[test]
+    fn a_closed_run_drops_its_task_text_and_keeps_only_the_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::default();
+        let queued = QueuedTask::new("PROMPT-TEXT", dir.path().to_path_buf(), "HEAD", "m", 3);
+        ledger.open(&queued);
+        assert!(locked(&ledger.runs)[&queued.id].queued.is_some());
+        ledger.observe(&queued.id, &failed("StateError"));
+        assert!(locked(&ledger.runs)[&queued.id].queued.is_none());
+        assert!(ledger.metrics(&queued.id).is_some());
+    }
+
+    #[test]
+    fn finished_runs_are_bounded_and_the_oldest_are_forgotten_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::default();
+        let mut ids = Vec::new();
+        for _ in 0..MAX_FINISHED_RUNS + 5 {
+            let queued = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
+            ledger.open(&queued);
+            ledger.observe(&queued.id, &failed("StateError"));
+            ids.push(queued.id);
+        }
+        assert_eq!(locked(&ledger.runs).len(), MAX_FINISHED_RUNS);
+        assert_eq!(ledger.metrics(&ids[0]), None);
+        assert_eq!(ledger.metrics(&ids[4]), None);
+        assert!(ledger.metrics(&ids[5]).is_some());
+        assert!(ledger.metrics(ids.last().unwrap()).is_some());
+    }
+
+    #[test]
+    fn an_unfinished_run_is_never_evicted_by_finished_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::default();
+        let open = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
+        ledger.open(&open);
+        for _ in 0..MAX_FINISHED_RUNS + 2 {
+            let queued = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
+            ledger.open(&queued);
+            ledger.observe(&queued.id, &failed("StateError"));
+        }
+        assert!(locked(&ledger.runs)[&open.id].queued.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_directory_is_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("a/b/log.jsonl");
+        assert!(local_key(&log).is_some());
+        for sub in ["a", "a/b"] {
+            let mode = std::fs::metadata(dir.path().join(sub))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{sub}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_is_never_visible_in_a_partial_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let log = log.clone();
+                std::thread::spawn(move || local_key(&log))
+            })
+            .collect();
+        let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(keys.iter().all(Option::is_some));
+        assert!(keys.windows(2).all(|pair| pair[0] == pair[1]));
+        let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(leftovers, 1);
     }
 
     async fn assign(logged: &Logged, extra: Value) -> Result<TaskId, String> {

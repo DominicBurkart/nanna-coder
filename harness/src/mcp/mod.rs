@@ -303,6 +303,30 @@ impl NannaMcpServer {
                         "identity": {
                             "type": "string",
                             "description": "Name of a registered agent identity. The task runs under that identity's scope (tools, effect ceiling, paths, repos); an unregistered identity, or a repository outside scope.repos, fails the task."
+                        },
+                        "episode_id": {
+                            "type": "string",
+                            "description": "Optional correlation id (1-128 characters from letters, digits and ._:-) recorded in the delegation log; it never changes how the task runs."
+                        },
+                        "orchestrator_session_id": {
+                            "type": "string",
+                            "description": "Optional id of the orchestrating session (same format as episode_id), recorded in the delegation log only."
+                        },
+                        "merge_base_sha": {
+                            "type": "string",
+                            "description": "Optional merge base commit (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "merge_ours_sha": {
+                            "type": "string",
+                            "description": "Optional commit of our side of a merge (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "merge_theirs_sha": {
+                            "type": "string",
+                            "description": "Optional commit of their side of a merge (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "shadow": {
+                            "type": "boolean",
+                            "description": "Optional marker that the task is a shadow run, recorded in the delegation log only."
                         }
                     },
                     "required": ["description", "repo_path", "identity"]
@@ -656,6 +680,19 @@ mod tests {
             .collect();
         assert!(required.contains(&"identity"));
         assert!(assign["inputSchema"]["properties"]["identity"].is_object());
+        let properties = &assign["inputSchema"]["properties"];
+        for name in [
+            "episode_id",
+            "orchestrator_session_id",
+            "merge_base_sha",
+            "merge_ours_sha",
+            "merge_theirs_sha",
+            "shadow",
+        ] {
+            assert!(properties[name].is_object(), "{name}");
+            assert!(!required.contains(&name), "{name}");
+        }
+        assert_eq!(properties["shadow"]["type"], "boolean");
         // onboard_repo does not declare task support (forbidden by default).
         let onboard = arr
             .iter()
