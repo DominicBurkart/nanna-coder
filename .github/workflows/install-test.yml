@@ -15,6 +15,16 @@ jobs:
       - run: sudo apt-get update -y && sudo apt-get install -y shellcheck
       - run: shellcheck -x scripts/install.sh
 
+  ollama-min-version:
+    name: locked ollama can pull gemma4
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+      - run: bash tests/integration/test-ollama-min-version.sh
+
   ps1-lint:
     name: PSScriptAnalyzer install.ps1
     runs-on: windows-latest
