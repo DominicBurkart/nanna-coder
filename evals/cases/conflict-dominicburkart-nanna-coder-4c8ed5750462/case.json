@@ -1,0 +1,33 @@
+{
+  "class": "trivial",
+  "files": [
+    {
+      "add_add": true,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "rust",
+      "path": "harness/src/hub/mod.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-4c8ed5750462",
+  "language": "rust",
+  "languages": [
+    "rust"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "MIT OR Apache-2.0",
+    "merge": "4c8ed5750462c4477f31edfb166ed21bea94a307",
+    "parents": [
+      "1a76bb9596469f5d891dfa1210e868139047850b",
+      "0e832a4681877936fb3964b7dd6920b7cf447bbd"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}

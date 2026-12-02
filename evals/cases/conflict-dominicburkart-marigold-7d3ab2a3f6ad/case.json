@@ -1,0 +1,41 @@
+{
+  "class": "semantic",
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "markdown",
+      "path": "examples/algorithms/README.md"
+    },
+    {
+      "add_add": false,
+      "dir": "files/1",
+      "hunks": 1,
+      "language": "rust",
+      "path": "examples/algorithms/tests/complexity.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-7d3ab2a3f6ad",
+  "language": "markdown",
+  "languages": [
+    "markdown",
+    "rust"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 2,
+    "hunks": 2
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "7d3ab2a3f6ad8bb53b8c672084ff1cf678247dff",
+    "parents": [
+      "679a42fba058078b6ed8f72572e48b74284db187",
+      "e927caeeb3fcdbad02e4dfa6c06ed39d4c48d23f"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

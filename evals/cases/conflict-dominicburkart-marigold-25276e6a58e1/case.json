@@ -1,0 +1,33 @@
+{
+  "class": "trivial",
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "rust",
+      "path": "marigold-grammar/benches/parser_bench.rs"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-25276e6a58e1",
+  "language": "rust",
+  "languages": [
+    "rust"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "25276e6a58e18997acacef64f3cc8c8ed78e7833",
+    "parents": [
+      "41e5ee7b0befaba2ed0a2fb74d5b0540d7566351",
+      "46abf91be2d75d654900a4a941fbae5175b48c02"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}

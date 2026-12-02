@@ -1,0 +1,33 @@
+{
+  "class": "trivial",
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "toml",
+      "path": "tests/Cargo.toml"
+    }
+  ],
+  "id": "conflict-dominicburkart-marigold-837c72b22a69",
+  "language": "toml",
+  "languages": [
+    "toml"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "Apache-2.0",
+    "merge": "837c72b22a69f5acdb29bf5cd80043b9bdd3cca2",
+    "parents": [
+      "0f09ede386b7c574a46af2d7db1d89441effa6e5",
+      "1320db617a1abac9fca73bb5d87295d0c8abaf9a"
+    ],
+    "repo": "DominicBurkart/marigold"
+  },
+  "visibility": "public"
+}
