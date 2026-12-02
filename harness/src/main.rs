@@ -81,6 +81,12 @@ enum Commands {
         /// Maximum agent iterations
         #[arg(long, default_value = "100")]
         max_iterations: usize,
+        /// Maximum tool-calling turns per request
+        #[arg(long, default_value_t = harness::agent::DEFAULT_MAX_TOOL_ITERATIONS, value_parser = parse_positive_usize)]
+        max_tool_iterations: usize,
+        /// Maximum accepted length in bytes of keyword-parsed LLM responses
+        #[arg(long, default_value_t = harness::agent::DEFAULT_MAX_LLM_RESPONSE_LENGTH, value_parser = parse_positive_usize)]
+        max_llm_response_length: usize,
         /// Enable verbose output
         #[arg(short, long)]
         verbose: bool,
@@ -587,6 +593,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             prompt,
             model,
             max_iterations,
+            max_tool_iterations,
+            max_llm_response_length,
             verbose,
             tools,
             work_dir,
@@ -603,6 +611,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &prompt,
                 &model,
                 max_iterations,
+                max_tool_iterations,
+                max_llm_response_length,
                 verbose,
                 tools,
                 &workspace_root,
@@ -1652,11 +1662,21 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
     }
 }
 
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_string()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_agent(
     prompt: &str,
     model: &str,
     max_iterations: usize,
+    max_tool_iterations: usize,
+    max_llm_response_length: usize,
     verbose: bool,
     tools: bool,
     workspace_root: &std::path::Path,
@@ -1678,6 +1698,8 @@ async fn run_agent(
         verbose,
         system_prompt: build_session_system_prompt(workspace_root),
         model_name: model.to_string(),
+        max_tool_iterations,
+        max_llm_response_length,
     };
 
     // Match the eval-runner shape: prompt enters via `user_prompt`, not via
@@ -4010,6 +4032,49 @@ mod tests {
             parse(&["--audit-model", "big-model"]).as_deref(),
             Some("big-model")
         );
+    }
+
+    #[test]
+    fn agent_limit_flags_default_override_and_reject_zero() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["nanna", "agent", "--prompt", "hi"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        match parse(&[]).unwrap().command {
+            Commands::Agent {
+                max_tool_iterations,
+                max_llm_response_length,
+                ..
+            } => {
+                assert_eq!(max_tool_iterations, 50);
+                assert_eq!(max_llm_response_length, 8000);
+            }
+            _ => panic!("not agent"),
+        }
+        match parse(&[
+            "--max-tool-iterations",
+            "1",
+            "--max-llm-response-length",
+            "123",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Agent {
+                max_tool_iterations,
+                max_llm_response_length,
+                ..
+            } => {
+                assert_eq!(max_tool_iterations, 1);
+                assert_eq!(max_llm_response_length, 123);
+            }
+            _ => panic!("not agent"),
+        }
+        assert!(parse(&["--max-tool-iterations", "0"]).is_err());
+        assert!(parse(&["--max-llm-response-length", "0"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "-1"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "abc"]).is_err());
     }
 
     #[test]

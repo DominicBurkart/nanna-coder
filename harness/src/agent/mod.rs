@@ -40,14 +40,14 @@ use model::types::{
     ChatMessage, ChatRequest, ChatResponse, FinishReason, MessageRole, ToolCall, Usage,
 };
 
-const MAX_LLM_RESPONSE_LENGTH: usize = 2000;
+pub const DEFAULT_MAX_LLM_RESPONSE_LENGTH: usize = 8000;
 const DEFAULT_PLANNING_RAG_LIMIT: usize = 10;
 const DEFAULT_QUERY_RAG_LIMIT: usize = 5;
 const PLANNING_TEMPERATURE: f32 = 0.7;
 const COMPLETION_TEMPERATURE: f32 = 0.2;
 const DECISION_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MODEL: &str = "qwen2.5:0.5b";
-const MAX_TOOL_ITERATIONS: usize = 10;
+pub const DEFAULT_MAX_TOOL_ITERATIONS: usize = 50;
 
 /// Errors that can occur in the agent
 #[derive(Error, Debug)]
@@ -193,6 +193,20 @@ pub struct AgentConfig {
     pub verbose: bool,
     pub system_prompt: String,
     pub model_name: String,
+    pub max_tool_iterations: usize,
+    pub max_llm_response_length: usize,
+}
+
+impl AgentConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_tool_iterations == 0 {
+            return Err("max_tool_iterations must be at least 1".to_string());
+        }
+        if self.max_llm_response_length == 0 {
+            return Err("max_llm_response_length must be at least 1".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl Default for AgentConfig {
@@ -202,6 +216,8 @@ impl Default for AgentConfig {
             verbose: false,
             system_prompt: String::new(),
             model_name: DEFAULT_MODEL.to_string(),
+            max_tool_iterations: DEFAULT_MAX_TOOL_ITERATIONS,
+            max_llm_response_length: DEFAULT_MAX_LLM_RESPONSE_LENGTH,
         }
     }
 }
@@ -676,9 +692,16 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         unreachable!()
     }
 
+    fn tool_limit_reached(&self) -> bool {
+        matches!(
+            self.conversation_history.last().map(|m| &m.role),
+            Some(MessageRole::Tool)
+        )
+    }
+
     /// Validate LLM response meets basic criteria
     fn validate_llm_response(&self, response: &str, expected_keywords: &[&str]) -> bool {
-        if response.trim().is_empty() || response.len() > MAX_LLM_RESPONSE_LENGTH {
+        if response.trim().is_empty() || response.len() > self.config.max_llm_response_length {
             return false;
         }
 
@@ -1171,7 +1194,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 .push(ChatMessage::user(&context.user_prompt));
         }
 
-        for _ in 0..MAX_TOOL_ITERATIONS {
+        for _ in 0..self.config.max_tool_iterations {
             let request =
                 ChatRequest::new(&self.config.model_name, self.conversation_history.clone())
                     .with_tools(tool_defs.clone())
@@ -1227,6 +1250,13 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 self.conversation_history.push(choice.message);
                 break;
             }
+        }
+
+        if self.tool_limit_reached() {
+            tracing::warn!(
+                "Tool iteration limit of {} reached before the model finished",
+                self.config.max_tool_iterations
+            );
         }
 
         self.performed_actions += 1;
@@ -1712,7 +1742,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_perform_entity_modification_with_tools_max_iterations() {
-        let responses: Vec<ChatResponse> = (0..MAX_TOOL_ITERATIONS + 5)
+        let responses: Vec<ChatResponse> = (0..DEFAULT_MAX_TOOL_ITERATIONS + 5)
             .map(|_| tool_call_response("echo", serde_json::json!({"message": "loop"})))
             .collect();
 
@@ -1764,6 +1794,121 @@ mod tests {
         let config = AgentConfig::default();
         let agent = AgentLoop::new(config);
         assert_eq!(agent.state(), &AgentState::EnrichingEntities);
+    }
+
+    #[test]
+    fn test_limit_defaults_are_raised() {
+        let config = AgentConfig::default();
+        assert_eq!(config.max_tool_iterations, 50);
+        assert_eq!(config.max_llm_response_length, 8000);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_limit_validation_rejects_zero() {
+        let config = AgentConfig {
+            max_tool_iterations: 0,
+            ..AgentConfig::default()
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("max_tool_iterations"));
+        let config = AgentConfig {
+            max_llm_response_length: 0,
+            ..AgentConfig::default()
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("max_llm_response_length"));
+        let config = AgentConfig {
+            max_tool_iterations: 1,
+            max_llm_response_length: 1,
+            ..AgentConfig::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_response_length_boundary_is_configurable() {
+        let config = AgentConfig {
+            max_llm_response_length: 10,
+            ..AgentConfig::default()
+        };
+        let agent = AgentLoop::new(config);
+        assert!(agent.validate_llm_response("PROCEED000", &["PROCEED"]));
+        assert!(!agent.validate_llm_response("PROCEED0000", &["PROCEED"]));
+        let default_agent = AgentLoop::new(AgentConfig::default());
+        let at_limit = format!("PROCEED{}", "x".repeat(8000 - 7));
+        assert!(default_agent.validate_llm_response(&at_limit, &["PROCEED"]));
+        assert!(!default_agent.validate_llm_response(&format!("{at_limit}x"), &["PROCEED"]));
+        assert!(default_agent
+            .validate_llm_response(&format!("PROCEED{}", "x".repeat(2500)), &["PROCEED"]));
+    }
+
+    async fn run_tool_loop_with_cap(cap: usize, available: usize) -> usize {
+        let responses: Vec<ChatResponse> = (0..available)
+            .map(|_| tool_call_response("echo", serde_json::json!({"message": "loop"})))
+            .collect();
+        let provider = MockProvider::new(responses);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool::new()));
+        let config = AgentConfig {
+            max_tool_iterations: cap,
+            ..AgentConfig::default()
+        };
+        let mut agent =
+            AgentLoop::with_tools(config, InMemoryEntityStore::new(), provider, registry);
+        agent.conversation_history.push(ChatMessage::user("go"));
+        let context = AgentContext {
+            user_prompt: "go".to_string(),
+            conversation_history: vec![],
+            app_state_id: "test".to_string(),
+        };
+        let provider_clone = agent.llm_provider.as_ref().unwrap().clone();
+        agent
+            .perform_entity_modification_with_tools(&context, &provider_clone)
+            .await
+            .unwrap();
+        let count = agent
+            .conversation_history
+            .iter()
+            .filter(|m| matches!(m.role, MessageRole::Tool))
+            .count();
+        assert!(available > cap && agent.tool_limit_reached());
+        count
+    }
+
+    #[test]
+    fn test_tool_limit_reached_only_when_history_ends_in_tool_response() {
+        let mut agent = AgentLoop::new(AgentConfig::default());
+        assert!(!agent.tool_limit_reached());
+        agent.conversation_history.push(ChatMessage::tool_response(
+            "id".to_string(),
+            "ok".to_string(),
+        ));
+        assert!(agent.tool_limit_reached());
+        agent
+            .conversation_history
+            .push(ChatMessage::assistant("done"));
+        assert!(!agent.tool_limit_reached());
+    }
+
+    #[tokio::test]
+    async fn test_tool_iteration_cap_is_configurable() {
+        assert_eq!(run_tool_loop_with_cap(3, 10).await, 3);
+        assert_eq!(run_tool_loop_with_cap(1, 10).await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_default_tool_iteration_cap_exceeds_old_limit() {
+        let defaults = AgentConfig::default().max_tool_iterations;
+        assert_eq!(
+            run_tool_loop_with_cap(defaults, defaults + 5).await,
+            defaults
+        );
+        assert!(defaults > 10);
     }
 
     #[test]
