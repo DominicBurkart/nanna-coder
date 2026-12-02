@@ -2379,6 +2379,7 @@ impl TaskRunner {
                     .any(|(name, _)| name == crate::sidecar::DATABASE_URL_VAR),
             ),
             model_name: queued.model.clone(),
+            ..AgentConfig::default()
         };
         let context = AgentContext {
             user_prompt: queued.description.clone(),

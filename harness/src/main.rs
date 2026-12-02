@@ -81,6 +81,12 @@ enum Commands {
         /// Maximum agent iterations
         #[arg(long, default_value = "100")]
         max_iterations: usize,
+        /// Maximum tool-calling turns per request
+        #[arg(long, default_value_t = harness::agent::DEFAULT_MAX_TOOL_ITERATIONS, value_parser = parse_tool_iterations)]
+        max_tool_iterations: usize,
+        /// Maximum accepted length in bytes of keyword-parsed LLM responses
+        #[arg(long, default_value_t = harness::agent::DEFAULT_MAX_LLM_RESPONSE_LENGTH, value_parser = parse_response_length)]
+        max_llm_response_length: usize,
         /// Enable verbose output
         #[arg(short, long)]
         verbose: bool,
@@ -587,6 +593,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             prompt,
             model,
             max_iterations,
+            max_tool_iterations,
+            max_llm_response_length,
             verbose,
             tools,
             work_dir,
@@ -603,6 +611,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &prompt,
                 &model,
                 max_iterations,
+                max_tool_iterations,
+                max_llm_response_length,
                 verbose,
                 tools,
                 &workspace_root,
@@ -1652,18 +1662,57 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
     }
 }
 
+fn parse_bounded_usize(raw: &str, ceiling: usize) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(0) => Err("must be at least 1".to_string()),
+        Ok(n) if n > ceiling => Err(format!("must be at most {ceiling}")),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn parse_tool_iterations(raw: &str) -> Result<usize, String> {
+    parse_bounded_usize(raw, harness::agent::MAX_TOOL_ITERATIONS_CEILING)
+}
+
+fn parse_response_length(raw: &str) -> Result<usize, String> {
+    parse_bounded_usize(raw, harness::agent::MAX_LLM_RESPONSE_LENGTH_CEILING)
+}
+
+fn build_agent_config(
+    max_iterations: usize,
+    max_tool_iterations: usize,
+    max_llm_response_length: usize,
+    verbose: bool,
+    system_prompt: String,
+    model: &str,
+) -> Result<harness::agent::AgentConfig, String> {
+    let config = harness::agent::AgentConfig {
+        max_iterations,
+        verbose,
+        system_prompt,
+        model_name: model.to_string(),
+        max_tool_iterations,
+        max_llm_response_length,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_agent(
     prompt: &str,
     model: &str,
     max_iterations: usize,
+    max_tool_iterations: usize,
+    max_llm_response_length: usize,
     verbose: bool,
     tools: bool,
     workspace_root: &std::path::Path,
     output_json: Option<&std::path::Path>,
     ollama_url: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use harness::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
+    use harness::agent::{AgentContext, AgentLoop, AgentRunReport};
     use std::sync::Arc;
 
     let mut config = OllamaConfig::default();
@@ -1673,12 +1722,14 @@ async fn run_agent(
     let provider = Arc::new(OllamaProvider::new(config)?);
     let entity_store = initialize_workspace(workspace_root).await;
 
-    let agent_config = AgentConfig {
+    let agent_config = build_agent_config(
         max_iterations,
+        max_tool_iterations,
+        max_llm_response_length,
         verbose,
-        system_prompt: build_session_system_prompt(workspace_root),
-        model_name: model.to_string(),
-    };
+        build_session_system_prompt(workspace_root),
+        model,
+    )?;
 
     // Match the eval-runner shape: prompt enters via `user_prompt`, not via
     // pre-seeded `conversation_history`. `run_tool_loop` builds the user
@@ -4010,6 +4061,68 @@ mod tests {
             parse(&["--audit-model", "big-model"]).as_deref(),
             Some("big-model")
         );
+    }
+
+    #[test]
+    fn the_agent_config_carries_the_flag_values_and_rejects_invalid_ones() {
+        let config = build_agent_config(100, 7, 321, true, "sp".to_string(), "m").unwrap();
+        assert_eq!(config.max_iterations, 100);
+        assert_eq!(config.max_tool_iterations, 7);
+        assert_eq!(config.max_llm_response_length, 321);
+        assert!(config.verbose);
+        assert_eq!(config.system_prompt, "sp");
+        assert_eq!(config.model_name, "m");
+        assert!(build_agent_config(100, 0, 321, false, String::new(), "m").is_err());
+        assert!(build_agent_config(100, 7, 0, false, String::new(), "m").is_err());
+        assert!(build_agent_config(100, 1001, 321, false, String::new(), "m").is_err());
+    }
+
+    #[test]
+    fn agent_limit_flags_default_override_and_reject_zero() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["nanna", "agent", "--prompt", "hi"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        match parse(&[]).unwrap().command {
+            Commands::Agent {
+                max_tool_iterations,
+                max_llm_response_length,
+                ..
+            } => {
+                assert_eq!(max_tool_iterations, 50);
+                assert_eq!(max_llm_response_length, 8000);
+            }
+            _ => panic!("not agent"),
+        }
+        match parse(&[
+            "--max-tool-iterations",
+            "1",
+            "--max-llm-response-length",
+            "123",
+        ])
+        .unwrap()
+        .command
+        {
+            Commands::Agent {
+                max_tool_iterations,
+                max_llm_response_length,
+                ..
+            } => {
+                assert_eq!(max_tool_iterations, 1);
+                assert_eq!(max_llm_response_length, 123);
+            }
+            _ => panic!("not agent"),
+        }
+        assert!(parse(&["--max-tool-iterations", "0"]).is_err());
+        assert!(parse(&["--max-llm-response-length", "0"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "-1"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "1000"]).is_ok());
+        assert!(parse(&["--max-tool-iterations", "1001"]).is_err());
+        assert!(parse(&["--max-llm-response-length", "1048576"]).is_ok());
+        assert!(parse(&["--max-llm-response-length", "1048577"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "18446744073709551615"]).is_err());
+        assert!(parse(&["--max-tool-iterations", "abc"]).is_err());
     }
 
     #[test]
