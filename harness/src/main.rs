@@ -76,7 +76,7 @@ enum Commands {
         #[arg(short, long)]
         prompt: String,
         /// The model to use
-        #[arg(short, long, default_value = "qwen3:0.6b")]
+        #[arg(short, long, default_value = model::default_model::DEFAULT_MODEL)]
         model: String,
         /// Maximum agent iterations
         #[arg(long, default_value = "100")]
@@ -185,7 +185,7 @@ enum Commands {
         #[arg(long)]
         identity: String,
         /// The model the tasks run with
-        #[arg(short, long, default_value = "qwen3:0.6b")]
+        #[arg(short, long, default_value = model::default_model::DEFAULT_MODEL)]
         model: String,
         #[arg(
             long,
@@ -338,7 +338,7 @@ enum AuditorAction {
         /// Identity catalog (defaults to <cases>/catalog, else the shipped one)
         #[arg(long)]
         catalog: Option<std::path::PathBuf>,
-        /// Model to evaluate (defaults to NANNA_EVAL_MODEL, then MODEL)
+        /// Model to evaluate (defaults to NANNA_EVAL_MODEL, then MODEL; one of them is required)
         #[arg(short, long)]
         model: Option<String>,
         /// Largest number of false allows that still passes
