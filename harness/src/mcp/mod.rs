@@ -222,7 +222,7 @@ impl NannaMcpServer {
         Ok(Some(body))
     }
 
-    async fn handle_request(&self, req: JsonRpcRequest) -> JsonRpcResponse {
+    pub(crate) async fn handle_request(&self, req: JsonRpcRequest) -> JsonRpcResponse {
         if req.jsonrpc != "2.0" {
             return JsonRpcResponse::error(req.id, -32600, "Invalid JSON-RPC version".to_string());
         }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub mod access;
 pub mod admin;
+pub mod audit;
 pub mod gate;
 mod patch;
 pub mod probes;

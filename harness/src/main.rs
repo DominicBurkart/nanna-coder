@@ -22,6 +22,31 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ArtifactAction {
+    /// List artifacts, optionally only those in one state
+    List {
+        #[arg(long, value_name = "quarantined|escalated|released|rejected")]
+        state: Option<String>,
+    },
+    /// Show one task's artifact: state, verdict, probes, findings and coverage
+    Show { task_id: String },
+    /// Release an escalated artifact as a human
+    #[command(name = "release")]
+    Approve {
+        task_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Reject an artifact as a human
+    #[command(name = "reject")]
+    Deny {
+        task_id: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Have a conversation with the model
     Chat {
@@ -129,6 +154,18 @@ enum Commands {
             help = "Run audited tasks on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+    },
+    /// List, inspect, release or reject held task artifacts through the
+    /// daemon's private admin socket. Run it inside the daemon container, for
+    /// example with `podman exec`. Only this command can release an
+    /// escalated artifact.
+    Artifact {
+        #[command(subcommand)]
+        action: ArtifactAction,
+        /// Admin socket of the daemon (default: NANNA_ADMIN_SOCKET, else
+        /// NANNA_STATE_DIR/admin/artifacts.sock)
+        #[arg(long, value_name = "SOCKET", global = true)]
+        socket: Option<std::path::PathBuf>,
     },
     /// Bridge stdin/stdout to a running `mcp-serve --listen` daemon.
     ///
@@ -664,6 +701,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::McpAttach { socket, client } => {
             run_mcp_attach(&socket, &client).await?;
+        }
+        Commands::Artifact { action, socket } => {
+            use harness::artifacts::admin::{
+                default_socket_path, parse_state, run_command, Request,
+            };
+            let socket =
+                socket.unwrap_or_else(|| default_socket_path(|key| std::env::var(key).ok()));
+            let request = match action {
+                ArtifactAction::List { state } => {
+                    Request::List {
+                        state: match state.as_deref().map(parse_state) {
+                            Some(None) => {
+                                eprintln!("unknown state; use quarantined, escalated, released or rejected");
+                                std::process::exit(2);
+                            }
+                            Some(parsed) => parsed,
+                            None => None,
+                        },
+                    }
+                }
+                ArtifactAction::Show { task_id } => Request::Show { task_id },
+                ArtifactAction::Approve { task_id, reason } => Request::Approve { task_id, reason },
+                ArtifactAction::Deny { task_id, reason } => Request::Deny { task_id, reason },
+            };
+            match run_command(&socket, request).await {
+                Ok(text) => print!("{text}"),
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
         }
         Commands::Delegate {
             description,
@@ -2378,7 +2446,7 @@ async fn run_mcp_server(
         timeout_secs = config.timeout.as_secs(),
         "model settings"
     );
-    let provider = Arc::new(OllamaProvider::new(config)?);
+    let provider = Arc::new(OllamaProvider::new(config.clone())?);
     let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
         audit_model,
@@ -2416,6 +2484,17 @@ async fn run_mcp_server(
         .with_pi_route(pi_route_from_env(pi_route, bell)?),
     );
     seam.attach(&task_manager);
+    let state_dir = queue_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let _artifact_audit = harness::artifacts::audit::launch(
+        Arc::clone(&task_manager),
+        provider.clone() as Arc<dyn model::ModelProvider>,
+        |name| u64::from(config.num_ctx_for(name)),
+        &state_dir,
+        &|key| std::env::var(key).ok(),
+    )?;
 
     let telemetry = export_action_audit(
         &task_manager.action_gate(),

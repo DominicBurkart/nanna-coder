@@ -28,7 +28,12 @@ const FREE_CONSTRUCTORS: [&str; 4] = [
     "create_container_tool_registry_for",
 ];
 
-const SHIPPED_ONLY_SITES: [(&str, &str, &str); 13] = [
+const SHIPPED_ONLY_SITES: [(&str, &str, &str); 14] = [
+    (
+        "src/artifacts/audit.rs",
+        "probes",
+        "ProtectedPaths::for_repo",
+    ),
     ("src/tools.rs", "scoped", "ProtectedPaths::for_repo"),
     (
         "src/tools.rs",

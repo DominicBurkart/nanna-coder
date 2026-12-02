@@ -146,6 +146,15 @@ impl TaskManager {
         listing
     }
 
+    #[cfg(test)]
+    pub(crate) async fn insert_for_test(&self, task: super::Task) {
+        self.runner
+            .tasks
+            .write()
+            .await
+            .insert(task.id.clone(), task);
+    }
+
     pub fn attach_audit_trigger(&self, trigger: tokio::sync::mpsc::Sender<TaskId>) {
         *self
             .runner

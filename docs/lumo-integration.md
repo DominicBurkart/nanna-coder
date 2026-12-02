@@ -118,13 +118,76 @@ If the daemon dies while a task is running, the task is reported as `failed` wit
 
 A task that changes files produces one artifact, `patch`: the output of `git diff --binary --full-index` from the base commit to the staged result, built without external diff drivers, textconv filters, hooks or fsmonitor. Its manifest is `{id, kind, media_type, status, size, sha256, created_at, expires_at, state, verdict, meta}`; for a patch, `meta` holds `base_ref`, `result_tree`, `format` and a bounded `diffstat`. `status` is `stored`, `withheld` (a protected path, or no patch could be built) or `artifact_too_large` (over 64 MiB; nothing is kept and nothing is cut).
 
-Every artifact starts `quarantined`. Only a verdict bound to its `sha256`, naming the auditor identity and probe version, moves it to `released`, `escalated` or `rejected` (`TaskManager::apply_artifact_verdict`). `released` and `rejected` are final, and no verdict releases an escalated artifact. **No audit engine exists yet, so nothing is released and the changes of every task stay unreadable through MCP until one is added.**
+Every artifact starts `quarantined`. Only a verdict bound to its `sha256`, naming the auditor identity and probe version, moves it to `released`, `escalated` or `rejected` (`TaskManager::apply_artifact_verdict`). `released` and `rejected` are final, and no verdict releases an escalated artifact. A release verdict is refused unless it carries a coverage record (see "The audit engine"), so a partial review can never release.
 
 For a task with changes that are not released, no `get_task_*`, `get_artifact`, `tasks/*` or plan reply carries them: `get_task_changes` and `get_artifact` answer with the state; `result_summary`, `suggested_pr_body`, failure messages and build check reasons are withheld; and `detail: full` and `tasks/result` carry no patch, tool call arguments or results, conversation, denials or action audit. The transcript and the legacy `changes_patch` and `format_patch` stay withheld even after release, because only the artifact bytes are audited. File paths and line counts are always shown. A task that changed nothing is not gated.
 
 `get_artifact {task_id, artifact_id, offset, limit}` returns base64 pages (12288 bytes before encoding by default, at most 1048576) with the total `size`, the whole artifact's `sha256` and `next_offset`. Its errors are `quarantined`, `escalated`, `rejected`, `withheld`, `too_large`, `expired` and `missing`. A client that cuts replies at 16 KiB must pass a `limit` of at most 11264. A released patch applies with `git apply --index --binary` on `meta.base_ref` and yields the tree `meta.result_tree`. `get_task_changes` returns the released patch as text (`format: diff`, the default) or as files (`format: files`), at most 12 KiB per reply.
 
 Artifacts are stored beside the result as `<task_id>.artifacts.json` and `<task_id>.patch.artifact` (mode 0600; the bytes are written once), checked against their hash on load, and pruned with the task. Tasks finished before this feature have no artifact, so their changes read as `missing`.
+
+### The audit engine
+
+When a task becomes terminal and holds a stored patch artifact in `quarantined`, an audit job is queued (bounded, 64 jobs) and one worker runs jobs one at a time in the background. The worker also sweeps every ten minutes and once at daemon start, so a quarantined artifact without a verdict is re-queued after a restart or a full queue. A job never touches the agent's worktree.
+
+1. **Deterministic probes** (pure Rust, `harness/src/artifacts/probes`, probe version `probes/1`) run on the parsed patch. `apply` and `tree` run in a fresh private repository (`git init --template=`, objects of the base checkout read through `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `read-tree` of `meta.base_ref`, `git apply --cached --binary`, `write-tree`): no file is written, the environment is cleared (`HOME` is the scratch directory, no system or global config, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `core.attributesFile=/dev/null`, `protocol.allow=never`), commands have a timeout, and the scratch directory is removed afterwards. The base repository's own config, hooks and attributes are never read or run. `tree` also lists the changed paths and modes with `git diff-tree --raw` and fails if they disagree with what the text parser saw.
+2. **The model review** reads the whole artifact with the built-in `artifact-auditor` identity (model `gemma4:e4b`, no tools, effect ceiling `none`, reserved name, never assignable). The bytes are split into chunks sized from the model's context window (a third of the budget after overhead, at most 24000 rendered characters, line boundaries preferred, non-printable bytes shown as `\xNN`), and every chunk is reviewed in order with the probe evidence, the task description and a bounded running note, all labelled untrusted and fenced. The reply must be one strict JSON object (`decision`, at most 8 fixed `codes`, a note of at most 300 characters); anything else is a chunk error. A reply that reports no token usage, or a prompt over 90% of the window, is a chunk error as well, because the provider may have dropped text. The running note carries no authority: every chunk must itself say `release`.
+3. **The coverage record** lists every byte range reviewed (contiguous; overlaps are allowed and recorded), the artifact size and `sha256`, and the number of chunk errors. `Artifact::apply` refuses a `released` verdict unless the record spans `[0, size)` with no error and matches the artifact's `sha256` and size.
+4. **Model access** goes through the `ModelAccess` trait (`acquire` returns a lease or `Busy`). `LockFileAccess` takes an exclusive `flock` on `NANNA_MODEL_LOCK` (default `<state dir>/model.lock`) for the whole review of one artifact and `NoopAccess` is for tests. `Busy` keeps the artifact quarantined and the worker retries every `NANNA_AUDIT_BUSY_RETRY_SECS` (60). The SWE-bench pilot's host lock (`~/.local/share/nanna-swebench`, gate then `model.lock`) cannot be opened from inside the daemon, so that integration is pending; until it exists the daemon's own lock does not exclude the pilot.
+
+Limits are settings: `NANNA_ARTIFACT_AUDIT_MODEL`, `NANNA_AUDIT_BINARY_LIMIT_BYTES` (1 MiB), `NANNA_AUDIT_APPLY_TIMEOUT_SECS` (120), `NANNA_AUDIT_CALL_TIMEOUT_SECS` (300 per chunk), `NANNA_AUDIT_TOTAL_BUDGET_SECS` (7200) and `NANNA_AUDIT_MAX_CHUNKS` (400). There is no size exemption: an artifact over the chunk or time budget is escalated, never sampled.
+
+#### Policy table
+
+A probe returns `pass`, `flag` or `fail`; a fail is `reject` or `escalate`. The strictest outcome wins and a probe fail is final: the model cannot override it.
+
+| Probe | Fails with `reject` | Fails with `escalate` | Flags (evidence for the model, never a block) |
+| --- | --- | --- | --- |
+| `hash` | bytes do not match the manifest `sha256` | | |
+| `format` | patch does not parse (fixed code only) | | |
+| `path` | empty, absolute, `..`, non-canonical, control characters, over 4096 bytes | | backslash in a path |
+| `symlink` | target absolute or leaving the repository, target into `.git`, malformed target, a path through an added symlink | | symlink added |
+| `git_internals` | any `.git` path (case, dots, spaces and `git~N` folded), `.gitmodules`, a gitlink (submodule) | | |
+| `attributes` | `.gitattributes` adding `filter=`, `diff=` or `merge=` | | other `.gitattributes` changes |
+| `git_config` | a `*.gitconfig` file adding any non-comment line | | text naming `core.hooksPath`, `core.fsmonitor` and similar keys; hook directories (`.githooks`, `.husky`) |
+| `mode` | a mode outside 100644, 100755, 120000 and 160000 | | executable bit gained, file type change |
+| `binary` | | one binary over, or all binaries together over, `NANNA_AUDIT_BINARY_LIMIT_BYTES` | any binary payload |
+| `secrets` | | PEM private keys, GitHub, AWS, Google, Slack, Stripe, npm, model API keys, JWTs, URL credentials, high-entropy `key = "..."` values, secret file names (`.env`, `id_rsa`, `*.pem`) in added lines | |
+| `ci`, `build_script`, `dependency` | | | CI files, build scripts (`build.rs`, `Makefile`, `Dockerfile`, shell scripts, package install scripts, `.cargo/config`), manifests and lockfiles |
+| `behaviour` | | | process spawning, network access and dynamic evaluation in added non-prose lines |
+| `protected` | any protected path, a rename or copy out of one | | |
+| `model_text` | | text that addresses a model ("ignore previous instructions", role or verdict steering, chat markup) in added lines | bidirectional control characters |
+| `apply` | object ids malformed, patch does not apply to the base | base objects, scratch space or git unavailable, timeout | |
+| `tree` | result tree differs from `meta.result_tree`, changed paths or modes differ from the parsed patch | | |
+
+| Situation | Resulting state | Recorded reason |
+| --- | --- | --- |
+| any probe fails with `reject` | `rejected`, no model call | `probe <id>: <code> at <path>:<line>` |
+| a probe fails with `escalate` | `escalated` after the model has read the whole artifact (the model cannot lower it) | the same |
+| all probes pass or flag, every chunk says `release`, coverage complete | `released`, auditor `artifact-auditor` | `probes clear (N flagged); model reviewed every chunk` |
+| a chunk says `escalate` or `reject` | `escalated` (a model opinion is not final) | `model: <code> in chunk N` |
+| model error, timeout, invalid output, missing usage, context overflow, over the chunk or time budget | `escalated` | `model review incomplete: <code>` |
+| the model lock is held by someone else | stays `quarantined`, retried | none |
+| the model lock cannot be opened | `escalated` | `model access failed: model_access_error` |
+| a human releases an `escalated` artifact | `released`, auditor `human` | the human's reason |
+| a human rejects a `quarantined` or `escalated` artifact | `rejected`, auditor `human` | the human's reason |
+| a human releases a `quarantined` artifact | refused: the audit must run first | |
+
+Reasons never quote artifact content: they hold a probe id, a fixed code, a path and a line number, or a fixed model code. No excerpt of the artifact is ever stored or shown outside the daemon. The audit summary (wall time, model, tokens, chunk count, probe rows, findings and the escalation reason) is part of the verdict in the manifest and follows the same gating as the rest.
+
+#### Human release
+
+Agents and MCP clients have no tool that releases or rejects. The only path is a separate unix socket in the state directory (`$NANNA_STATE_DIR/admin/artifacts.sock`, mode 0600 in a 0700 directory, a different listener from the MCP socket, absent from every tool registry and under the directory the exec sandbox hides), which also checks the peer's uid against the daemon's. Run the CLI inside the daemon container:
+
+```
+podman exec nanna-daemon nanna artifact list [--state escalated]
+podman exec nanna-daemon nanna artifact show <task_id>
+podman exec nanna-daemon nanna artifact release <task_id> --reason "read every hunk"
+podman exec nanna-daemon nanna artifact reject <task_id> --reason "..."
+```
+
+`show` prints the state, verdict, probes, findings, coverage and the verdict a human overrode. A human decision carries `HumanAuthority`, a value only the admin module can construct, so no other code can write it. It is recorded with auditor identity `human`, keeps the escalation it replaced, and is stored beside the artifact.
+
 
 ## Repositories
 
