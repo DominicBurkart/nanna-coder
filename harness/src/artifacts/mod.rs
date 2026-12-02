@@ -4,9 +4,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub mod access;
 pub mod admin;
 pub mod gate;
 mod patch;
+pub mod probes;
+pub mod review;
 mod summary;
 
 pub use gate::{artifacts_of, client_error, client_view, gate, Gate, WITHHELD_TEXT};
