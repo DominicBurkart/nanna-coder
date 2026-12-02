@@ -92,9 +92,12 @@ async fn probe(url: &str, model: &str) -> Result<ProbeOutcome, String> {
 }
 
 async fn ready_provider() -> Option<OllamaProvider> {
-    let url = tags_url();
     let strict = strict_from(std::env::var(REQUIRE_ENV).ok().as_deref());
-    match probe(&url, MODEL).await {
+    ready_provider_at(&tags_url(), strict).await
+}
+
+async fn ready_provider_at(url: &str, strict: bool) -> Option<OllamaProvider> {
+    match probe(url, MODEL).await {
         Ok(ProbeOutcome::Ready) => Some(make_provider()),
         Ok(ProbeOutcome::ModelMissing) => skip_or_fail(
             strict,
@@ -112,8 +115,11 @@ mod probe_tests {
     use super::*;
 
     #[test]
-    fn tags_url_derives_from_default_config() {
-        assert_eq!(tags_url(), "http://localhost:11434/api/tags");
+    fn tags_url_derives_from_default_config_base() {
+        assert_eq!(
+            tags_url_for(&OllamaConfig::default().base_url),
+            "http://localhost:11434/api/tags"
+        );
     }
 
     #[test]
@@ -216,6 +222,62 @@ mod probe_tests {
         });
         let r = probe(&format!("http://{addr}/api/tags"), "m:1").await;
         assert_eq!(r.unwrap(), ProbeOutcome::Ready);
+    }
+
+    async fn serve_once(body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        format!("http://{addr}/api/tags")
+    }
+
+    #[tokio::test]
+    async fn wrong_service_probe_is_unreadable() {
+        let url = serve_once(r#"{"ok":true}"#).await;
+        assert_eq!(probe(&url, MODEL).await.unwrap(), ProbeOutcome::Unreadable);
+    }
+
+    #[tokio::test]
+    async fn wrong_service_skips_when_not_strict() {
+        let url = serve_once(r#"{"ok":true}"#).await;
+        assert!(ready_provider_at(&url, false).await.is_none());
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "did not return an Ollama tag list")]
+    async fn wrong_service_panics_when_strict() {
+        let url = serve_once(r#"{"ok":true}"#).await;
+        let _ = ready_provider_at(&url, true).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "does not have model")]
+    async fn missing_model_panics_when_strict() {
+        let url = serve_once(r#"{"models":[{"name":"other:1"}]}"#).await;
+        let _ = ready_provider_at(&url, true).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "no Ollama reachable")]
+    async fn dead_port_panics_when_strict() {
+        let _ = ready_provider_at("http://127.0.0.1:1/api/tags", true).await;
+    }
+
+    #[tokio::test]
+    async fn model_key_only_entry_is_ready() {
+        let url = serve_once(r#"{"models":[{"model":"qwen3:0.6b"}]}"#).await;
+        assert!(ready_provider_at(&url, true).await.is_some());
     }
 }
 
