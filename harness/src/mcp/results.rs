@@ -1,7 +1,10 @@
+use crate::artifacts::{self, Artifact, Blocked, Gate};
 use crate::auditor::SpawnGate;
 use crate::changes;
+use crate::mcp::artifact_tool;
 use crate::mcp::handlers;
 use crate::task::{Task, TaskId, TaskManager, TaskStatus};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
 pub const MAX_CLOSES_CHARS: usize = 200;
@@ -10,6 +13,10 @@ const SUMMARY_CHARS: usize = 3000;
 const FILES_BUDGET_BYTES: usize = 1500;
 const MESSAGE_CHARS: usize = 1000;
 const PR_TITLE_CHARS: usize = 72;
+const LISTED_ARTIFACTS: usize = 8;
+const MANIFEST_BUDGET_BYTES: usize = 4096;
+const DIFF_PAGE_BYTES: usize = 11 * 1024;
+const NO_REWRITE: &str = "Do not rewrite or reconstruct the files yourself.";
 
 pub fn parse_closes(params: &Value) -> Result<Option<String>, String> {
     match params.get("closes") {
@@ -38,7 +45,7 @@ pub fn extend_tool_list(tools: &mut Vec<Value>) {
                 });
             }
             Some("get_task_result") => {
-                tool["description"] = json!("Return the outcome of a task created by assign_task. Never blocks: while the task is still working it returns its status instead, so call it again later. By default the answer is a compact summary (status, identity, repo, result_summary, files_modified, suggested_branch, suggested_pr_title, suggested_pr_body); call get_task_changes for the file contents. When it is completed, `next` tells you how to open the pull request with your own GitHub tools. Pass detail=\"full\" for the complete payload (patches, tool calls, audits), which can be very large. Takes the `task_id` returned by assign_task.");
+                tool["description"] = json!("Return the outcome of a task created by assign_task. Never blocks: while the task is still working it returns its status instead, so call it again later. By default the answer is a compact summary (status, identity, repo, artifacts, content_state, files_modified, result_summary, suggested_branch, suggested_pr_title, suggested_pr_body). result_summary and suggested_pr_body are null until the task's artifacts are released. A released patch that fits is returned as a second plain-text block; otherwise download it with get_artifact. When the task is completed, `next` says what can be done. Pass detail=\"full\" for the complete payload (tool calls, audits), which can be very large and withholds content for tasks that changed files. Takes the `task_id` returned by assign_task.");
                 tool["inputSchema"]["properties"]["detail"] = json!({
                     "type": "string",
                     "enum": ["compact", "full"],
@@ -46,25 +53,27 @@ pub fn extend_tool_list(tools: &mut Vec<Value>) {
                 });
             }
             Some("get_task_status") => {
-                tool["description"] = json!("Return the status of a task created by assign_task (working, completed, failed or cancelled) without waiting, with its identity and repo. A failed task also reports reason_code, message, retryable and a short fix hint. Takes the `task_id` returned by assign_task.");
+                tool["description"] = json!("Return the status of a task created by assign_task (working, completed, failed or cancelled) without waiting, with its identity and repo. A failed task also reports reason_code, message, retryable and a short fix hint; the message is withheld while the task's changes are not released. Takes the `task_id` returned by assign_task.");
             }
             _ => {}
         }
     }
     tools.push(changes_tool_definition());
+    tools.push(artifact_tool::definition());
 }
 
 fn changes_tool_definition() -> Value {
     json!({
         "name": "get_task_changes",
-        "description": "Return the files a finished task changed, with their final contents, so they can be written into a branch or pull request: per file {path, status (added, modified, deleted, renamed), binary, content (UTF-8) or content_base64, bytes, truncated}, plus base_ref and next_offset for paging. A failed task that left partial changes also answers. Without `path`, `offset` is a file index and `limit` a file count (default 50, max 200), and about 200 KB of content is returned per call. With `path`, `offset` and `limit` are byte offsets into that one file (limit max 200000); use it to fetch a file reported with truncated=true.",
+        "description": "Return the changes of a finished task once its patch artifact is released; before that it answers with an error naming the state (quarantined, escalated, rejected, withheld, too_large or missing). format `diff` (default) returns the patch as a second plain-text block, paged by bytes with offset and limit. format `files` returns per file {path, status (added, modified, deleted, renamed), binary, content (UTF-8) or content_base64, bytes, truncated}; without `path`, `offset` is a file index and `limit` a file count (default 50, max 200), and with `path` they are byte offsets into that one file. Every reply has base_ref and next_offset and is at most 12 KiB. Use get_artifact for a byte-exact download.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": { "type": "string", "description": "The task_id returned by assign_task" },
-                "path": { "type": "string", "description": "Return only this changed file, paged by bytes" },
-                "offset": { "type": "integer", "minimum": 0, "description": "File index, or byte offset when path is given" },
-                "limit": { "type": "integer", "minimum": 1, "description": "File count, or byte count when path is given" }
+                "format": { "type": "string", "enum": ["diff", "files"], "description": "diff (default) or files; giving path implies files" },
+                "path": { "type": "string", "description": "Return only this changed file, paged by bytes (format files)" },
+                "offset": { "type": "integer", "minimum": 0, "description": "Byte offset (diff, or with path) or file index (files)" },
+                "limit": { "type": "integer", "minimum": 1, "description": "Byte count (diff, or with path) or file count (files)" }
             },
             "required": ["task_id"]
         }
@@ -156,7 +165,7 @@ pub fn classify_failure(error_type: &str, message: &str) -> (String, bool, Strin
         "BuildRegressed" => (
             "build_regressed".to_string(),
             true,
-            "The build passed before the task and fails after it. Read the compiler errors in the message and the files with get_task_changes, then submit again with a new client_ref and a smaller task that names the change to make.".to_string(),
+            "The build passed before the task and fails after it. The compiler errors and the changes stay withheld until an audit releases the artifact; get_task_changes then returns them. Submit again with a new client_ref and a smaller task that names the change to make.".to_string(),
         ),
         "ProtectedPathViolation" => (
             error_type.to_string(),
@@ -252,6 +261,82 @@ fn merge_tools_unavailable(value: &mut Value, task: &Task) {
     }
 }
 
+fn recorded_error(task: &Task) -> String {
+    match &task.status {
+        TaskStatus::Failed { error, .. } => error.clone(),
+        _ => String::new(),
+    }
+}
+
+fn shown_error(task: &Task) -> String {
+    artifacts::client_error(&task.status).unwrap_or_default()
+}
+
+fn manifests(artifacts: &[Artifact], expires_at: Option<DateTime<Utc>>) -> Value {
+    let mut used = 0;
+    let mut listed = Vec::new();
+    for artifact in artifacts.iter().take(LISTED_ARTIFACTS) {
+        let manifest = json!(artifact.manifest(expires_at));
+        used += manifest.to_string().len();
+        if !listed.is_empty() && used > MANIFEST_BUDGET_BYTES {
+            break;
+        }
+        listed.push(manifest);
+    }
+    json!(listed)
+}
+
+fn artifact_fields(task: &Task, expires_at: Option<DateTime<Utc>>) -> Value {
+    let held = artifacts::artifacts_of(&task.status);
+    let state = match artifacts::gate(&task.status) {
+        Gate::Open => None,
+        Gate::Released => Some("released"),
+        Gate::Closed(blocked) => Some(blocked.code()),
+    };
+    json!({
+        "artifacts": manifests(&held, expires_at),
+        "artifacts_total": held.len(),
+        "content_state": state,
+    })
+}
+
+fn next_step(task: &Task) -> String {
+    match artifacts::gate(&task.status) {
+        Gate::Open => "The task finished without changing any files, so it did not implement anything and there is no pull request to open. Read result_summary to see what it did, then either assign a more specific task (name the file, the function and the exact change) or make the change yourself.".to_string(),
+        Gate::Released => format!(
+            "The patch is released. Download it with get_artifact (task_id {}, artifact_id patch), check size and sha256, apply it with `git apply --index --binary` on meta.base_ref and confirm the tree equals meta.result_tree. Then push that commit to branch nanna/{} and open a draft pull request with suggested_pr_title and suggested_pr_body, or give the user the patch. Never retype the files. Nanna cannot push or open pull requests.",
+            task.id.0, task.id.0
+        ),
+        Gate::Closed(blocked) => {
+            let advice = match blocked {
+                Blocked::Quarantined => "Tell the user the task_id, and call get_task_result again later.",
+                Blocked::Escalated => "Show the user the verdict reasons in artifacts; only the user can release it.",
+                Blocked::Rejected => "Show the user the verdict reasons; to try again, assign a new task with a new client_ref.",
+                Blocked::Withheld => "Assign a new task that avoids protected paths.",
+                Blocked::TooLarge => "Assign a smaller task.",
+                Blocked::Missing | Blocked::Expired => "Assign the task again with a new client_ref.",
+            };
+            format!(
+                "Artifact state: {}. {} {advice} {NO_REWRITE}",
+                blocked.code(),
+                artifact_tool::explain(blocked)
+            )
+        }
+    }
+}
+
+fn inline_diff(task: &Task, used: usize) -> Option<String> {
+    if artifacts::gate(&task.status) != Gate::Released {
+        return None;
+    }
+    let held = artifacts::artifacts_of(&task.status);
+    let bytes = held.first()?.released_bytes().ok()?;
+    if used + bytes.len() >= COMPACT_LIMIT_BYTES {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_string)
+}
+
 pub fn status_view(gate: &SpawnGate, task: &Task) -> Value {
     let mut view = handlers::task_to_wire(task);
     merge(&mut view, identity_fields(gate, task));
@@ -265,7 +350,7 @@ pub fn status_view(gate: &SpawnGate, task: &Task) -> Value {
             &mut view,
             json!({
                 "reason_code": reason_code,
-                "message": truncate_chars(error, MESSAGE_CHARS).0,
+                "message": truncate_chars(&shown_error(task), MESSAGE_CHARS).0,
                 "retryable": retryable,
                 "fix": fix,
             }),
@@ -310,16 +395,21 @@ pub struct ResultInputs<'a> {
     pub task: &'a Task,
     pub closes: Option<String>,
     pub capture: Option<changes::ChangeCapture>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 pub fn compact_result(inputs: &ResultInputs<'_>) -> Value {
     let task = inputs.task;
     let closes = inputs.closes.as_deref();
     let patch_original = inputs.capture.as_ref().and_then(|c| c.patch_original_bytes);
-    let changes_available = inputs.capture.as_ref().is_some_and(|c| !c.files.is_empty());
+    let released = artifacts::gate(&task.status) == Gate::Released;
+    let changes_available = released && inputs.capture.is_some();
+    let shown = artifacts::client_view(&task.status);
+    let content_closed = matches!(artifacts::gate(&task.status), Gate::Closed(_));
     let build_common = |value: &mut Value| {
         merge(value, identity_fields(inputs.gate, task));
         merge_tools_unavailable(value, task);
+        merge(value, artifact_fields(task, inputs.expires_at));
         merge(
             value,
             json!({
@@ -331,31 +421,25 @@ pub fn compact_result(inputs: &ResultInputs<'_>) -> Value {
             }),
         );
     };
-    match &task.status {
+    match shown.as_ref() {
         TaskStatus::Completed { result, .. } => {
             let (files, total) = compact_files(&result.files_modified);
-            let no_changes = result.files_modified.is_empty();
+            let no_changes = artifacts::gate(&task.status) == Gate::Open;
             let text = bounded(|limit| {
                 let (summary, summary_truncated) = truncate_chars(&result.result_summary, limit);
+                let body = suggested_pr_body(&summary, closes);
                 let mut value = json!({
                     "status": "completed",
-                    "result_summary": summary,
-                    "result_summary_truncated": summary_truncated,
+                    "result_summary": (!content_closed).then_some(&summary),
+                    "result_summary_truncated": !content_closed && summary_truncated,
                     "files_modified": files,
                     "files_modified_total": total,
                     "iterations": result.iterations,
                     "max_effect_class": result.max_effect_class(),
                     "suggested_pr_title": suggested_pr_title(&task.description),
-                    "suggested_pr_body": suggested_pr_body(&summary, closes),
+                    "suggested_pr_body": (!content_closed).then_some(body),
                     "no_changes": no_changes,
-                    "next": if no_changes {
-                        "The task finished without changing any files, so it did not implement anything and there is no pull request to open. Read result_summary to see what it did, then either assign a more specific task (name the file, the function and the exact change) or make the change yourself.".to_string()
-                    } else {
-                        format!(
-                            "To open the pull request, use your own GitHub tools: 1. call get_task_changes for the files; 2. create branch nanna/{} from the repository's default branch; 3. write each file on it (remove the deleted ones); 4. open a draft pull request using suggested_pr_title and suggested_pr_body; 5. give the user the PR link. Nanna cannot push or open pull requests. If you have no GitHub tool connected, show the user the files, the title and the body, and say a GitHub connection is needed.",
-                            task.id.0
-                        )
-                    },
+                    "next": next_step(task),
                 });
                 if let Some(build_check) = &result.build_check {
                     value["build_check"] = json!(build_check);
@@ -363,15 +447,19 @@ pub fn compact_result(inputs: &ResultInputs<'_>) -> Value {
                 build_common(&mut value);
                 value
             });
+            let diff = inline_diff(task, text.len());
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            content.extend(diff.map(|diff| json!({ "type": "text", "text": diff })));
             json!({
-                "content": [{ "type": "text", "text": text }],
+                "content": content,
                 "isError": false,
             })
         }
         TaskStatus::Failed {
             error, diagnostics, ..
         } => {
-            let (reason_code, retryable, fix) = classify_failure(&diagnostics.error_type, error);
+            let (reason_code, retryable, fix) =
+                classify_failure(&diagnostics.error_type, &recorded_error(task));
             let text = bounded(|limit| {
                 let mut value = json!({
                     "status": "failed",
@@ -407,11 +495,16 @@ pub fn compact_result(inputs: &ResultInputs<'_>) -> Value {
     }
 }
 
-pub fn full_result(task: &Task, capture: Option<&changes::ChangeCapture>) -> Value {
-    let extra = json!({
+pub fn full_result(
+    task: &Task,
+    capture: Option<&changes::ChangeCapture>,
+    expires_at: Option<DateTime<Utc>>,
+) -> Value {
+    let mut extra = json!({
         "patch_truncated": capture.is_some_and(|c| c.patch_original_bytes.is_some()),
         "patch_original_bytes": capture.and_then(|c| c.patch_original_bytes),
     });
+    merge(&mut extra, artifact_fields(task, expires_at));
     handlers::task_result_with_extra(&task.id.0, &task.status, &extra)
 }
 
@@ -430,8 +523,9 @@ pub async fn handle_get_task_result(
         return Ok(text_result(&status_view(gate, &task), false));
     }
     let capture = manager.captured_changes(&task.id).await;
+    let expires_at = manager.artifact_expiry(&task.id);
     if detail == "full" {
-        return Ok(full_result(&task, capture.as_ref()));
+        return Ok(full_result(&task, capture.as_ref(), expires_at));
     }
     let closes = manager.closes(&task.id);
     Ok(compact_result(&ResultInputs {
@@ -439,6 +533,7 @@ pub async fn handle_get_task_result(
         task: &task,
         closes,
         capture,
+        expires_at,
     }))
 }
 
@@ -463,7 +558,7 @@ async fn find_task(manager: &TaskManager, params: &Value) -> Result<Task, String
         .ok_or_else(|| format!("Task not found: {task_id}"))
 }
 
-fn optional_index(params: &Value, key: &str) -> Result<Option<usize>, String> {
+pub(super) fn optional_index(params: &Value, key: &str) -> Result<Option<usize>, String> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -483,6 +578,16 @@ pub async fn handle_get_task_changes(
         Some(Value::String(path)) => Some(path.as_str()),
         Some(_) => return Err("path must be a string".to_string()),
     };
+    let diff = match params.get("format") {
+        None | Some(Value::Null) => path.is_none(),
+        Some(Value::String(format)) if format == "files" => false,
+        Some(Value::String(format)) if format == "diff" && path.is_none() => true,
+        Some(_) => {
+            return Err(
+                "format must be \"diff\" or \"files\", and path needs format \"files\"".to_string(),
+            )
+        }
+    };
     let offset = optional_index(params, "offset")?.unwrap_or(0);
     let limit = optional_index(params, "limit")?;
     if !task.status.is_terminal() {
@@ -494,26 +599,97 @@ pub async fn handle_get_task_changes(
             true,
         ));
     }
-    let Some(capture) = manager.captured_changes(&task.id).await else {
-        if manager.changes_not_retained(&task.id) {
-            return Ok(text_result(
-                &json!({
-                    "status": "changes_not_retained",
-                    "message": "This task changed files, but the contents were not retained (the stored copy was missing, unreadable, oversize or corrupt). The result itself is intact; get_task_result with detail=full still carries the patch when one was recorded.",
-                }),
-                true,
-            ));
-        }
+    let gate = artifacts::gate(&task.status);
+    if manager.changes_not_retained(&task.id) && !(diff && gate == Gate::Released) {
         return Ok(text_result(
+            &json!({
+                "status": "changes_not_retained",
+                "message": "This task changed files, but the contents were not retained (the stored copy was missing, unreadable, oversize or corrupt). The result itself is intact.",
+            }),
+            true,
+        ));
+    }
+    let held = artifacts::artifacts_of(&task.status);
+    match gate {
+        Gate::Open => Ok(text_result(
             &json!({
                 "status": "no_changes",
                 "message": "This task recorded no file changes.",
             }),
             true,
+        )),
+        Gate::Closed(blocked) => Ok(text_result(
+            &json!({
+                "status": blocked.code(),
+                "message": artifact_tool::explain(blocked),
+                "artifacts": manifests(&held, manager.artifact_expiry(&task.id)),
+            }),
+            true,
+        )),
+        Gate::Released => {
+            let capture = manager.captured_changes(&task.id).await.unwrap_or_default();
+            if diff {
+                diff_page(&task.id, &held, &capture, offset, limit)
+            } else {
+                let body = changes::page(&capture, path, offset, limit)?;
+                Ok(text_result(&body, false))
+            }
+        }
+    }
+}
+
+fn diff_page(
+    task_id: &TaskId,
+    held: &[Artifact],
+    capture: &changes::ChangeCapture,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let (patch, bytes) = held
+        .iter()
+        .find_map(|a| a.released_bytes().ok().map(|bytes| (a, bytes)))
+        .ok_or_else(|| artifact_tool::explain(Blocked::Missing).to_string())?;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(text_result(
+            &json!({
+                "status": "not_text",
+                "message": "The patch holds bytes that are not UTF-8; download it with get_artifact.",
+            }),
+            true,
         ));
     };
-    let body = changes::page(&capture, path, offset, limit)?;
-    Ok(text_result(&body, false))
+    if !text.is_char_boundary(offset) {
+        return Err(format!(
+            "offset {offset} is past the end or inside a character of the patch"
+        ));
+    }
+    let budget = limit.unwrap_or(DIFF_PAGE_BYTES).clamp(1, DIFF_PAGE_BYTES);
+    let mut end = text.len().min(offset + budget);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == offset {
+        end += text[offset..].chars().next().map_or(0, char::len_utf8);
+    }
+    let head = json!({
+        "format": "diff",
+        "task_id": task_id.0,
+        "artifact_id": patch.id(),
+        "base_ref": patch.meta()["base_ref"],
+        "result_tree": patch.meta()["result_tree"],
+        "size": text.len(),
+        "sha256": patch.sha256(),
+        "offset": offset,
+        "next_offset": (end < text.len()).then_some(end),
+        "total_files": capture.files.len(),
+    });
+    Ok(json!({
+        "content": [
+            { "type": "text", "text": head.to_string() },
+            { "type": "text", "text": &text[offset..end] },
+        ],
+        "isError": false,
+    }))
 }
 
 #[cfg(test)]
@@ -717,6 +893,20 @@ mod tests {
         }
     }
 
+    fn released(mut capture: ChangeCapture) -> Option<ChangeCapture> {
+        capture.artifacts = vec![crate::artifacts::gate::tests::artifact(Some(
+            crate::artifacts::Decision::Released,
+        ))];
+        Some(capture)
+    }
+
+    fn unchanged(mut result: TaskResult) -> TaskResult {
+        result.files_modified = vec![];
+        result.changes_patch = None;
+        result.format_patch = None;
+        result
+    }
+
     async fn finished(
         server: &NannaMcpServer,
         status: TaskStatus,
@@ -754,7 +944,12 @@ mod tests {
     #[tokio::test]
     async fn the_compact_view_omits_bulky_fields_and_stays_under_8_kb() {
         let server = server();
-        let id = finished(&server, completed(big_result()), None).await;
+        let id = finished(
+            &server,
+            completed(big_result()),
+            released(Default::default()),
+        )
+        .await;
         let result = fetch(&server, "get_task_result", json!({"task_id": id.0})).await;
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.len() < COMPACT_LIMIT_BYTES, "{} bytes", text.len());
@@ -785,10 +980,15 @@ mod tests {
     #[tokio::test]
     async fn a_completed_result_tells_the_client_how_to_open_the_pull_request() {
         let server = server();
-        let id = finished(&server, completed(big_result()), None).await;
+        let id = finished(
+            &server,
+            completed(big_result()),
+            released(Default::default()),
+        )
+        .await;
         let view = body(&fetch(&server, "get_task_result", json!({"task_id": id.0})).await);
         let next = view["next"].as_str().unwrap();
-        assert!(next.contains("get_task_changes"), "{next}");
+        assert!(next.contains("get_artifact"), "{next}");
         assert!(next.contains(&format!("nanna/{}", id.0)), "{next}");
         assert!(next.contains("draft pull request"), "{next}");
         assert!(next.contains("suggested_pr_title"), "{next}");
@@ -796,7 +996,7 @@ mod tests {
             next.contains("Nanna cannot push or open pull requests"),
             "{next}"
         );
-        assert!(next.contains("no GitHub tool"), "{next}");
+        assert!(next.contains("Never retype"), "{next}");
         assert!(next.len() < 900, "{}", next.len());
     }
 
@@ -860,6 +1060,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_withheld_failure_message_still_classifies_from_the_recorded_error() {
+        let server = server();
+        let id = assign(&server, "d", json!({})).await;
+        let status = TaskStatus::Failed {
+            finished_at: chrono::Utc::now(),
+            error: "LLM perform failed: Service unavailable: Request timeout".to_string(),
+            diagnostics: crate::artifacts::gate::tests::secret_diagnostics("StateError", None),
+        };
+        server.task_manager.finish_for_test(&id, status).await;
+        for tool in ["get_task_status", "get_task_result"] {
+            let view = body(&fetch(&server, tool, json!({"task_id": id.0})).await);
+            assert_eq!(view["reason_code"], "model_unavailable", "{tool}");
+            assert_eq!(view["retryable"], true, "{tool}");
+            assert!(view["message"].as_str().unwrap().contains("withheld"));
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_result_does_not_offer_pull_request_steps() {
         let server = server();
         let id = assign(&server, "d", json!({})).await;
@@ -892,14 +1110,14 @@ mod tests {
         let server = server();
         let mut result = big_result();
         result.result_summary = "Added the thing.".to_string();
-        let id = finished(&server, completed(result), None).await;
+        let id = finished(&server, completed(result), released(Default::default())).await;
         let view = body(&fetch(&server, "get_task_result", json!({"task_id": id.0})).await);
         assert_eq!(view["closes"], "#462");
         assert_eq!(view["suggested_pr_body"], "Added the thing.\n\nCloses #462");
         let plain = assign(&server, "no ref", json!({})).await;
         server
             .task_manager
-            .finish_for_test(&plain, completed(big_result()))
+            .finish_for_test(&plain, completed(unchanged(big_result())))
             .await;
         let view = body(&fetch(&server, "get_task_result", json!({"task_id": plain.0})).await);
         assert_eq!(view["closes"], Value::Null);
@@ -949,8 +1167,8 @@ mod tests {
         )
         .await;
         let full = body(&result);
-        assert!(full["format_patch"].is_string());
-        assert!(full["changes_patch"].is_string());
+        assert_eq!(full["format_patch"], Value::Null);
+        assert_eq!(full["changes_patch"], Value::Null);
         assert!(full["tool_calls_made"].is_array());
         assert!(full["action_audit"].is_array());
         assert_eq!(full["patch_truncated"], true);
@@ -981,7 +1199,8 @@ mod tests {
         let result = handlers::task_result_to_call_tool_result(&id.0, &status);
         let full: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(full["format_patch"].is_string());
+        assert_eq!(full["format_patch"], Value::Null);
+        assert!(full["tool_calls_made"].is_array());
         assert!(full.get("patch_truncated").is_none());
         assert!(result["_meta"]["io.modelcontextprotocol/related-task"].is_object());
     }
@@ -1001,8 +1220,13 @@ mod tests {
         with.build_check = Some(crate::task::BuildCheck::Inconclusive {
             reason: "before the task: cargo check timed out".to_string(),
         });
-        let flagged = finished(&server, completed(with), None).await;
-        let plain = finished(&server, completed(big_result()), None).await;
+        let flagged = finished(&server, completed(with), released(Default::default())).await;
+        let plain = finished(
+            &server,
+            completed(big_result()),
+            released(Default::default()),
+        )
+        .await;
         let expected = json!({
             "status": "inconclusive",
             "reason": "before the task: cargo check timed out",
@@ -1211,12 +1435,12 @@ mod tests {
             patch_original_bytes: None,
             artifacts: vec![],
         };
-        let id = finished(&server, completed(big_result()), Some(capture)).await;
+        let id = finished(&server, completed(big_result()), released(capture)).await;
         let first = body(
             &fetch(
                 &server,
                 "get_task_changes",
-                json!({"task_id": id.0, "limit": 2}),
+                json!({"task_id": id.0, "format": "files", "limit": 2}),
             )
             .await,
         );
@@ -1228,7 +1452,7 @@ mod tests {
             &fetch(
                 &server,
                 "get_task_changes",
-                json!({"task_id": id.0, "offset": 2}),
+                json!({"task_id": id.0, "format": "files", "offset": 2}),
             )
             .await,
         );
@@ -1260,14 +1484,14 @@ mod tests {
         let result = fetch(&server, "get_task_changes", json!({"task_id": working.0})).await;
         assert_eq!(result["isError"], true);
         assert_eq!(body(&result)["status"], "working");
-        let empty = finished(&server, completed(big_result()), None).await;
+        let empty = finished(&server, completed(unchanged(big_result())), None).await;
         let result = fetch(&server, "get_task_changes", json!({"task_id": empty.0})).await;
         assert_eq!(result["isError"], true);
         assert_eq!(body(&result)["status"], "no_changes");
         let with_capture = finished(
             &server,
             completed(big_result()),
-            Some(ChangeCapture {
+            released(ChangeCapture {
                 base_ref: None,
                 files: vec![file("a", "x")],
                 patch_original_bytes: None,
@@ -1332,9 +1556,9 @@ mod tests {
     async fn every_page(server: &NannaMcpServer, id: &TaskId) -> Vec<Value> {
         let mut pages = Vec::new();
         for args in [
-            json!({"task_id": id.0, "limit": 2}),
-            json!({"task_id": id.0, "offset": 2, "limit": 2}),
-            json!({"task_id": id.0, "offset": 4}),
+            json!({"task_id": id.0, "format": "files", "limit": 2}),
+            json!({"task_id": id.0, "format": "files", "offset": 2, "limit": 2}),
+            json!({"task_id": id.0, "format": "files", "offset": 4}),
             json!({"task_id": id.0, "path": "big.txt", "offset": 3, "limit": 5}),
             json!({"task_id": id.0, "path": "img.bin"}),
         ] {
@@ -1347,7 +1571,7 @@ mod tests {
     async fn get_task_changes_and_closes_survive_a_restart_with_identical_paging() {
         let dir = tempfile::tempdir().unwrap();
         let first = server_over(dir.path()).await;
-        let id = finished(&first, completed(big_result()), Some(mixed_capture())).await;
+        let id = finished(&first, completed(big_result()), released(mixed_capture())).await;
         let before = every_page(&first, &id).await;
         let result_before = body(&fetch(&first, "get_task_result", json!({"task_id": id.0})).await);
         drop(first);
@@ -1401,7 +1625,8 @@ mod tests {
             tools[1]["inputSchema"]["properties"]["detail"]["enum"],
             json!(["compact", "full"])
         );
-        let changes = tools.last().unwrap();
+        assert_eq!(tools.last().unwrap()["name"], "get_artifact");
+        let changes = &tools[tools.len() - 2];
         assert_eq!(changes["name"], "get_task_changes");
         assert_eq!(changes["inputSchema"]["required"], json!(["task_id"]));
     }

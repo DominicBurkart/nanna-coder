@@ -335,13 +335,34 @@ mod tests {
         assert_eq!(view["reason_code"], "build_regressed");
         assert_eq!(view["retryable"], true);
         assert!(view["fix"].as_str().unwrap().contains("get_task_changes"));
-        assert!(view["message"].as_str().unwrap().contains(errors));
+        let message = view["message"].as_str().unwrap();
+        assert!(!message.contains(errors), "{message}");
+        assert!(message.contains("withheld"), "{message}");
 
+        let held =
+            crate::mcp::results::handle_get_task_changes(&manager, &json!({ "task_id": id.0 }))
+                .await
+                .unwrap();
+        assert_eq!(held["isError"], true);
+        let text = held["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("quarantined"), "{text}");
+        assert!(!text.contains("fn broken() {}"), "{text}");
+
+        let artifact = manager.artifact_lookup(&id).await.unwrap().1.remove(0);
+        let verdict =
+            crate::artifacts::tests::verdict_for(&artifact, crate::artifacts::Decision::Released);
+        manager
+            .apply_artifact_verdict(&id, "patch", verdict)
+            .await
+            .unwrap();
+        let task = manager.poll(&id).await.unwrap();
+        let view = crate::mcp::results::status_view(&gate, &task);
+        assert!(view["message"].as_str().unwrap().contains(errors));
         let changes =
             crate::mcp::results::handle_get_task_changes(&manager, &json!({ "task_id": id.0 }))
                 .await
                 .unwrap();
-        let text = changes["content"][0]["text"].as_str().unwrap();
+        let text = changes["content"][1]["text"].as_str().unwrap();
         assert!(text.contains("src/new.rs"), "{text}");
         assert!(text.contains("fn broken() {}"), "{text}");
     }

@@ -9,6 +9,8 @@ mod patch;
 
 pub use gate::{artifacts_of, client_error, client_view, gate, Gate, WITHHELD_TEXT};
 pub(crate) use patch::capture;
+#[cfg(test)]
+pub(crate) use patch::tests as patch_tests;
 
 pub const PATCH_ID: &str = "patch";
 pub const PATCH_KIND: &str = "patch";

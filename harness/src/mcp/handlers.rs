@@ -302,7 +302,7 @@ pub(crate) fn wire_status(status: &TaskStatus) -> (&'static str, Option<String>)
             Some(format!("Working ({} iterations completed).", iterations)),
         ),
         TaskStatus::Completed { .. } => ("completed", None),
-        TaskStatus::Failed { error, .. } => ("failed", Some(error.clone())),
+        TaskStatus::Failed { .. } => ("failed", crate::artifacts::client_error(status)),
         TaskStatus::Cancelled { .. } => (
             "cancelled",
             Some("The task was cancelled by request.".to_string()),
@@ -369,7 +369,7 @@ pub(crate) fn task_result_with_extra(task_id: &str, status: &TaskStatus, extra: 
     let related = serde_json::json!({
         "io.modelcontextprotocol/related-task": { "taskId": task_id }
     });
-    match status {
+    match crate::artifacts::client_view(status).as_ref() {
         TaskStatus::Completed { result, .. } => serde_json::json!({
             "content": [{
                 "type": "text",
@@ -1466,7 +1466,12 @@ max_concurrent = 1
             "wire-test",
             &TaskStatus::Completed {
                 finished_at: Utc::now(),
-                result: sample_result(),
+                result: {
+                    let mut result = sample_result();
+                    result.changes_patch = None;
+                    result.files_modified.clear();
+                    result
+                },
             },
         );
         assert_eq!(r["isError"], false);

@@ -535,16 +535,15 @@ async fn start_child(child: &mut Child, runner: &dyn ChildRunner, target: &Dispa
 }
 
 fn settle(status: Option<TaskStatus>, task: TaskId) -> ChildState {
+    let shown = status.as_ref().and_then(crate::artifacts::client_error);
     match status {
         Some(TaskStatus::Completed { result, .. }) => ChildState::Completed {
             task,
             result: Box::new(result),
         },
-        Some(TaskStatus::Failed {
-            error, diagnostics, ..
-        }) => ChildState::Failed {
+        Some(TaskStatus::Failed { diagnostics, .. }) => ChildState::Failed {
             task,
-            error,
+            error: shown.unwrap_or_default(),
             diagnostics: Box::new(diagnostics),
         },
         Some(TaskStatus::Cancelled { .. }) => ChildState::Cancelled(task),
@@ -809,6 +808,23 @@ mod tests {
                 action_audit: vec![],
             },
         }
+    }
+
+    #[test]
+    fn a_failed_childs_error_is_withheld_while_its_changes_are_unreleased() {
+        let mut status = failed_with(vec![]);
+        if let TaskStatus::Failed {
+            error, diagnostics, ..
+        } = &mut status
+        {
+            *error = "S3CRET-CONTENT".to_string();
+            diagnostics.partial_changes = Some("diff".to_string());
+        }
+        let ChildState::Failed { error, .. } = settle(Some(status), TaskId::new()) else {
+            panic!("failed child");
+        };
+        assert!(!error.contains("S3CRET-CONTENT"), "{error}");
+        assert!(error.contains("withheld"), "{error}");
     }
 
     fn failed() -> TaskStatus {

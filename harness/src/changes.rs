@@ -4,7 +4,9 @@ use std::process::Command;
 
 pub const MAX_FILE_CAPTURE_BYTES: usize = 4_000_000;
 pub const MAX_TOTAL_CAPTURE_BYTES: usize = 32_000_000;
-pub const PAGE_CONTENT_BYTES: usize = 200_000;
+pub const PAGE_REPLY_BYTES: usize = 12 * 1024;
+pub const PAGE_CONTENT_BYTES: usize = PAGE_REPLY_BYTES;
+const MIN_SHRUNK_CONTENT_BYTES: usize = 64;
 pub const DEFAULT_FILES_PER_PAGE: usize = 50;
 pub const MAX_FILES_PER_PAGE: usize = 200;
 
@@ -279,6 +281,32 @@ pub fn page(
     offset: usize,
     limit: Option<usize>,
 ) -> Result<Value, String> {
+    let mut content = PAGE_CONTENT_BYTES;
+    let mut files = limit
+        .unwrap_or(DEFAULT_FILES_PER_PAGE)
+        .clamp(1, MAX_FILES_PER_PAGE);
+    loop {
+        let reply = sized_page(capture, path, offset, limit, content, files)?;
+        let smallest = content <= MIN_SHRUNK_CONTENT_BYTES && files == 1;
+        if smallest || reply.to_string().len() <= PAGE_REPLY_BYTES {
+            return Ok(reply);
+        }
+        if content > MIN_SHRUNK_CONTENT_BYTES {
+            content = content * 3 / 4;
+        } else {
+            files = (files / 2).max(1);
+        }
+    }
+}
+
+fn sized_page(
+    capture: &ChangeCapture,
+    path: Option<&str>,
+    offset: usize,
+    limit: Option<usize>,
+    content_budget: usize,
+    per_page: usize,
+) -> Result<Value, String> {
     let patch_truncated = capture.patch_original_bytes.is_some();
     if let Some(path) = path {
         let file = capture
@@ -286,9 +314,7 @@ pub fn page(
             .iter()
             .find(|f| f.path == path)
             .ok_or_else(|| format!("No changed file `{path}` in this task"))?;
-        let budget = limit
-            .unwrap_or(PAGE_CONTENT_BYTES)
-            .clamp(1, PAGE_CONTENT_BYTES);
+        let budget = limit.unwrap_or(content_budget).clamp(1, content_budget);
         let (value, _, end) = entry(file, offset, budget);
         let held = file.content.as_ref().map_or(0, Vec::len);
         return Ok(json!({
@@ -299,10 +325,7 @@ pub fn page(
             "patch_truncated": patch_truncated,
         }));
     }
-    let per_page = limit
-        .unwrap_or(DEFAULT_FILES_PER_PAGE)
-        .clamp(1, MAX_FILES_PER_PAGE);
-    let mut remaining = PAGE_CONTENT_BYTES;
+    let mut remaining = content_budget;
     let mut files = Vec::new();
     let mut index = offset;
     while index < capture.files.len() && files.len() < per_page {
@@ -465,16 +488,27 @@ mod tests {
         let big_entry = &first["files"][0];
         assert_eq!(big_entry["truncated"], true);
         assert_eq!(big_entry["bytes"], big.len());
-        assert_eq!(
-            big_entry["content"].as_str().unwrap().len(),
-            PAGE_CONTENT_BYTES
-        );
+        assert!(first.to_string().len() <= PAGE_REPLY_BYTES);
+        assert!(!big_entry["content"].as_str().unwrap().is_empty());
         assert_eq!(first["files"][1]["content"], "");
         assert_eq!(first["files"][1]["truncated"], true);
         let rest = page(&c, Some("big"), PAGE_CONTENT_BYTES, None).unwrap();
         assert_eq!(rest["files"][0]["content"].as_str().unwrap().len(), 500);
         assert_eq!(rest["files"][0]["truncated"], false);
         assert_eq!(rest["next_offset"], Value::Null);
+    }
+
+    #[test]
+    fn a_listing_of_long_paths_shrinks_its_file_count_to_fit_the_reply() {
+        let files = (0..MAX_FILES_PER_PAGE)
+            .map(|i| text(&format!("{}{i}", "p".repeat(300)), ""))
+            .collect();
+        let c = capture(files);
+        let first = page(&c, None, 0, Some(MAX_FILES_PER_PAGE)).unwrap();
+        assert!(first.to_string().len() <= PAGE_REPLY_BYTES);
+        let shown = first["files"].as_array().unwrap().len();
+        assert!((1..MAX_FILES_PER_PAGE).contains(&shown), "{shown}");
+        assert_eq!(first["next_offset"], shown);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod artifact_tool;
 #[cfg(unix)]
 pub mod attach;
 pub mod client;
@@ -286,7 +287,7 @@ impl NannaMcpServer {
         let mut tools = serde_json::json!([
             {
                 "name": "assign_task",
-                "description": "Delegate ONE coding change to a nanna agent. It works in an isolated copy of the repository and hands back the changed files and a patch. Nanna does not push or open pull requests: when the task completes, open the pull request yourself with your own GitHub tools (the `next` field of get_task_result lists the steps). Good: one issue or bug, a few files, the expected tests named in the description. Bad: a multi-step project, vague 'improve everything', or anything that needs pushing or deploying. Agents are slow: expect minutes to an hour. Flow: (1) if unsure, call list_repos and list_identities; (2) call assign_task, which only registers the task and returns {task_id, status} immediately; tell the user the task_id; (3) do not poll in a loop: call get_task_status when the user asks or after several minutes; (4) when it is completed call get_task_result, then get_task_changes to get file contents for a branch or pull request. Requests nanna can refuse on the rules (unknown identity, repository outside the identity's scope, effect above its ceiling) come back immediately as an error result with a `fix`; the model audit runs after the reply, so a task can still end failed later with its reason in get_task_status. Leave requested_effect unset. If a call times out, repeat it with the same client_ref: the same identity and client_ref return the existing task instead of creating another. Clients that support the MCP Tasks extension may pass a `task` field and read tasks/result.",
+                "description": "Delegate ONE coding change to a nanna agent. It works in an isolated copy of the repository and records the change as a patch artifact. Every artifact starts quarantined: nanna serves none of the changed content until an audit releases it. Nanna does not push or open pull requests. Never rewrite or reconstruct the changed files yourself; follow the `next` field of get_task_result. Good: one issue or bug, a few files, the expected tests named in the description. Bad: a multi-step project, vague 'improve everything', or anything that needs pushing or deploying. Agents are slow: expect minutes to an hour. Flow: (1) if unsure, call list_repos and list_identities; (2) call assign_task, which only registers the task and returns {task_id, status} immediately; tell the user the task_id; (3) do not poll in a loop: call get_task_status when the user asks or after several minutes; (4) when it is completed call get_task_result; its artifacts list shows the state of each artifact, and a released patch is downloaded with get_artifact. Requests nanna can refuse on the rules (unknown identity, repository outside the identity's scope, effect above its ceiling) come back immediately as an error result with a `fix`; the model audit runs after the reply, so a task can still end failed later with its reason in get_task_status. Leave requested_effect unset. If a call times out, repeat it with the same client_ref: the same identity and client_ref return the existing task instead of creating another. Clients that support the MCP Tasks extension may pass a `task` field and read tasks/result.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -501,7 +502,7 @@ impl NannaMcpServer {
                     Err(msg) => JsonRpcResponse::error(id, -32602, msg),
                 }
             }
-            "get_task_changes" => {
+            "get_task_changes" | "get_artifact" => {
                 if task_field.is_some() {
                     return JsonRpcResponse::error(
                         id,
@@ -509,7 +510,12 @@ impl NannaMcpServer {
                         format!("Tool '{tool_name}' does not support task augmentation"),
                     );
                 }
-                match results::handle_get_task_changes(&self.task_manager, &tool_params).await {
+                let outcome = if tool_name == "get_artifact" {
+                    artifact_tool::handle_get_artifact(&self.task_manager, &tool_params).await
+                } else {
+                    results::handle_get_task_changes(&self.task_manager, &tool_params).await
+                };
+                match outcome {
                     Ok(result) => JsonRpcResponse::success(id, result),
                     Err(msg) => JsonRpcResponse::error(id, -32602, msg),
                 }
@@ -779,7 +785,7 @@ mod tests {
         assert!(resp.error.is_none());
         let tools = &resp.result.unwrap()["tools"];
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 9);
+        assert_eq!(arr.len(), 10);
         assert!(arr.iter().any(|t| t["name"] == "list_repos"));
         assert!(arr.iter().any(|t| t["name"] == "get_task_changes"));
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -875,7 +881,7 @@ mod tests {
             .unwrap();
         let v = parse_response(&bytes);
         assert_eq!(v["id"], 2);
-        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 10);
     }
 
     #[tokio::test]
