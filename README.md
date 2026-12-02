@@ -100,6 +100,17 @@ install -D target/release/nanna ~/.local/share/nanna-mcp/nanna
 claude mcp add nanna -- ~/.local/share/nanna-mcp/nanna mcp-serve --model gemma4:e4b
 ```
 
+To repoint an existing registration without touching anything else in `~/.claude.json`, back it up, change only `mcpServers.nanna.command`, and diff:
+
+```bash
+cp -p ~/.claude.json ~/.claude.json.bak-$(date +%s)
+jq --arg c "$HOME/.local/share/nanna-mcp/nanna" '.mcpServers.nanna.command = $c' ~/.claude.json > ~/.claude.json.new
+diff <(jq -S . ~/.claude.json) <(jq -S . ~/.claude.json.new)
+mv ~/.claude.json.new ~/.claude.json
+```
+
+Running Claude sessions only re-read the MCP configuration when they restart.
+
 `nanna --version` prints the git revision it was built from. `scripts/check-mcp-binary.sh` reads the registered command from `~/.claude.json` and exits 1 when that binary predates a change to a build input (`harness`, `image-builder`, `model`, `nanna-effects`, `Cargo.toml`, `Cargo.lock`) at the checkout's HEAD, and 2 when it is missing or carries no revision. A binary built from a dirty tree counts as stale. A build without git metadata (a nix build) reports `unknown` unless `NANNA_GIT_REV` is set in the build environment, and the check then exits 2. Run it from cron or a shell prompt hook; rebuild and re-run the `install` line when it reports stale.
 
 ### Running Tests and Evals

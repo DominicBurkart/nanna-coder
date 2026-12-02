@@ -16,4 +16,16 @@ fn version_reports_the_revision_the_binary_was_built_from() {
         base == "unknown" || (base.len() == 40 && base.chars().all(|c| c.is_ascii_hexdigit())),
         "{rev}"
     );
+
+    if base != "unknown" {
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .env_remove("GIT_INDEX_FILE")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        if head.status.success() {
+            assert_eq!(base, String::from_utf8_lossy(&head.stdout).trim());
+        }
+    }
 }
