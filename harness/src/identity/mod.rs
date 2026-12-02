@@ -39,7 +39,10 @@ mod catalog;
 mod dev_loop;
 mod pattern;
 
-pub use builtin::{librarian_identity, LIBRARIAN_CARD, LIBRARIAN_IDENTITY};
+pub use builtin::{
+    artifact_auditor_identity, librarian_identity, ARTIFACT_AUDITOR_CARD,
+    ARTIFACT_AUDITOR_IDENTITY, LIBRARIAN_CARD, LIBRARIAN_IDENTITY,
+};
 pub use catalog::{
     config_dir_from, IdentityCatalog, AGENTS_SUBDIR, AUDITOR_IDENTITY, CONFIG_DIR_ENV,
     REPO_AGENTS_DIR,

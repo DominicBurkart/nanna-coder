@@ -168,7 +168,7 @@ pub fn discover(root: &Path) -> Vec<RepoEntry> {
 }
 
 pub fn is_assignable(name: &str) -> bool {
-    name != AUDITOR_IDENTITY
+    name != AUDITOR_IDENTITY && name != crate::identity::ARTIFACT_AUDITOR_IDENTITY
 }
 
 pub fn assignable_identities(catalog: &IdentityCatalog) -> Vec<&crate::identity::AgentIdentity> {

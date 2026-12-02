@@ -41,6 +41,7 @@ mod build_check;
 mod librarian;
 mod release;
 pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
+pub use release::{ArtifactListing, AuditJobInfo};
 
 pub use build_check::BuildCheck;
 
@@ -454,6 +455,7 @@ struct TaskRunner {
     cost_accountant: std::sync::RwLock<Arc<CostAccountant>>,
     ci_client: std::sync::RwLock<Option<Arc<dyn crate::backlog::GithubActionsClient>>>,
     results: std::sync::RwLock<Option<Arc<crate::result_store::ResultStore>>>,
+    audit_trigger: std::sync::RwLock<Option<tokio::sync::mpsc::Sender<TaskId>>>,
     pi_route: std::sync::RwLock<Option<Arc<crate::harness_adapter::PiRoute>>>,
     check_runner: std::sync::RwLock<Option<Arc<dyn crate::verify::CheckRunner>>>,
     build_checker: std::sync::RwLock<Option<Arc<dyn build_check::BuildChecker>>>,
@@ -1236,6 +1238,7 @@ impl TaskManager {
             cost_accountant: std::sync::RwLock::new(cost_accountant),
             ci_client: std::sync::RwLock::new(None),
             results: std::sync::RwLock::new(None),
+            audit_trigger: std::sync::RwLock::new(None),
             pi_route: std::sync::RwLock::new(None),
             check_runner: std::sync::RwLock::new(None),
             build_checker: std::sync::RwLock::new(None),
@@ -2317,9 +2320,25 @@ impl TaskRunner {
         }
         self.mirror_session(task_id, &status);
         self.persist_snapshot(task_id).await;
+        if status.is_terminal() {
+            self.notify_audit(task_id);
+        }
         let senders = self.status_senders.read().await;
         if let Some((tx, _keepalive)) = senders.get(task_id) {
             let _ = tx.send(status);
+        }
+    }
+
+    fn notify_audit(&self, task_id: &TaskId) {
+        let trigger = self
+            .audit_trigger
+            .read()
+            .expect("audit trigger lock poisoned")
+            .clone();
+        if let Some(trigger) = trigger {
+            if trigger.try_send(task_id.clone()).is_err() {
+                tracing::warn!(task_id = %task_id, "audit queue full; the next sweep will pick the artifact up");
+            }
         }
     }
 

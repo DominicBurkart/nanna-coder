@@ -1,7 +1,11 @@
 use super::{TaskId, TaskManager, TaskStatus};
-use crate::artifacts::{artifacts_of, Artifact, ReleaseError, Verdict};
+use crate::artifacts::admin::HumanAuthority;
+use crate::artifacts::{
+    artifacts_of, Artifact, ArtifactState, Availability, Decision, ReleaseError, Verdict,
+};
 use crate::result_store::ResultStore;
 use chrono::{DateTime, Utc};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn held<'a>(status: &'a mut TaskStatus, artifact_id: &str) -> Option<&'a mut Artifact> {
@@ -41,20 +45,20 @@ impl TaskManager {
         self.retained_in()?.expires_at(task_id)
     }
 
-    pub async fn apply_artifact_verdict(
+    async fn amend_artifact<T>(
         &self,
         task_id: &TaskId,
         artifact_id: &str,
-        verdict: Verdict,
-    ) -> Result<Artifact, ReleaseError> {
+        change: impl FnOnce(&mut Artifact) -> Result<T, ReleaseError>,
+    ) -> Result<(Artifact, T), ReleaseError> {
         let _turn = VERDICTS.lock().await;
-        let (applied, candidate) = {
+        let (applied, outcome, candidate) = {
             let tasks = self.runner.tasks.read().await;
             let mut candidate = tasks.get(task_id).cloned().ok_or(ReleaseError::NotFound)?;
             let artifact =
                 held(&mut candidate.status, artifact_id).ok_or(ReleaseError::NotFound)?;
-            artifact.apply(verdict)?;
-            (artifact.clone(), candidate)
+            let outcome = change(artifact)?;
+            (artifact.clone(), outcome, candidate)
         };
         if let Some(store) = self.retained_in() {
             let id = task_id.clone();
@@ -69,8 +73,99 @@ impl TaskManager {
             .and_then(|task| held(&mut task.status, artifact_id))
             .ok_or(ReleaseError::NotFound)?;
         *live = applied.clone();
-        Ok(applied)
+        Ok((applied, outcome))
     }
+
+    pub async fn apply_artifact_verdict(
+        &self,
+        task_id: &TaskId,
+        artifact_id: &str,
+        verdict: Verdict,
+    ) -> Result<Artifact, ReleaseError> {
+        self.amend_artifact(task_id, artifact_id, |artifact| artifact.apply(verdict))
+            .await
+            .map(|(artifact, ())| artifact)
+    }
+
+    pub async fn apply_human_decision(
+        &self,
+        authority: &HumanAuthority,
+        task_id: &TaskId,
+        artifact_id: &str,
+        decision: Decision,
+        reason: &str,
+    ) -> Result<(Artifact, Verdict), ReleaseError> {
+        self.amend_artifact(task_id, artifact_id, |artifact| {
+            artifact.apply_human(authority, decision, reason)
+        })
+        .await
+    }
+
+    pub async fn audit_job_info(&self, task_id: &TaskId) -> Option<AuditJobInfo> {
+        let tasks = self.runner.tasks.read().await;
+        let task = tasks.get(task_id)?;
+        Some(AuditJobInfo {
+            description: task.description.clone(),
+            repo_path: PathBuf::from(&task.repo_path),
+        })
+    }
+
+    pub async fn unaudited_tasks(&self) -> Vec<TaskId> {
+        let tasks = self.runner.tasks.read().await;
+        let mut ids: Vec<(DateTime<Utc>, TaskId)> = tasks
+            .values()
+            .filter(|task| task.status.is_terminal())
+            .filter(|task| {
+                artifacts_of(&task.status).iter().any(|artifact| {
+                    artifact.status() == Availability::Stored
+                        && artifact.state() == ArtifactState::Quarantined
+                })
+            })
+            .map(|task| (task.created_at, task.id.clone()))
+            .collect();
+        ids.sort();
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    pub async fn artifact_overview(&self) -> Vec<ArtifactListing> {
+        let tasks = self.runner.tasks.read().await;
+        let mut listing: Vec<ArtifactListing> = tasks
+            .values()
+            .filter(|task| task.status.is_terminal())
+            .flat_map(|task| {
+                artifacts_of(&task.status)
+                    .into_iter()
+                    .map(|artifact| ArtifactListing {
+                        task_id: task.id.clone(),
+                        created_at: task.created_at,
+                        artifact,
+                    })
+            })
+            .collect();
+        listing.sort_by(|a, b| (a.created_at, &a.task_id.0).cmp(&(b.created_at, &b.task_id.0)));
+        listing
+    }
+
+    pub fn attach_audit_trigger(&self, trigger: tokio::sync::mpsc::Sender<TaskId>) {
+        *self
+            .runner
+            .audit_trigger
+            .write()
+            .expect("audit trigger lock poisoned") = Some(trigger);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditJobInfo {
+    pub description: String,
+    pub repo_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ArtifactListing {
+    pub task_id: TaskId,
+    pub created_at: DateTime<Utc>,
+    pub artifact: Artifact,
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! A directory of identity files, with repo-local overrides.
 
-use super::builtin::{librarian_identity, LIBRARIAN_IDENTITY};
+use super::builtin::{librarian_identity, ARTIFACT_AUDITOR_IDENTITY, LIBRARIAN_IDENTITY};
 use super::{AgentIdentity, IdentityError};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -283,25 +283,31 @@ fn load_dir(dir: &Path, untrusted: bool) -> Result<Vec<AgentIdentity>, IdentityE
     let mut identities = Vec::with_capacity(files.len());
     for file in &files {
         let stem = file.file_stem().unwrap_or_default();
-        if is_reserved(stem) {
-            return Err(reserved(file, untrusted));
+        if let Some(name) = reserved_name(stem) {
+            return Err(reserved(name, file, untrusted));
         }
         let identity = AgentIdentity::load(file)?;
-        if is_reserved(OsStr::new(identity.name())) {
-            return Err(reserved(file, untrusted));
+        if let Some(name) = reserved_name(OsStr::new(identity.name())) {
+            return Err(reserved(name, file, untrusted));
         }
         identities.push(identity);
     }
     Ok(identities)
 }
 
-fn is_reserved(name: &OsStr) -> bool {
+fn reserved_name(name: &OsStr) -> Option<&'static str> {
     let folded = name.to_string_lossy().replace('_', "-");
-    folded.eq_ignore_ascii_case(LIBRARIAN_IDENTITY)
+    if folded.eq_ignore_ascii_case(LIBRARIAN_IDENTITY) {
+        Some(LIBRARIAN_IDENTITY)
+    } else if folded.eq_ignore_ascii_case(ARTIFACT_AUDITOR_IDENTITY) {
+        Some(ARTIFACT_AUDITOR_IDENTITY)
+    } else {
+        None
+    }
 }
 
-fn reserved(file: &Path, untrusted: bool) -> IdentityError {
-    let (name, file) = (LIBRARIAN_IDENTITY.to_string(), file.to_path_buf());
+fn reserved(name: &str, file: &Path, untrusted: bool) -> IdentityError {
+    let (name, file) = (name.to_string(), file.to_path_buf());
     if untrusted {
         return IdentityError::ProtectedIdentity { name, file };
     }
@@ -679,6 +685,45 @@ mod tests {
             "expected ProtectedIdentity, got {err:?}"
         );
         assert!(err.to_string().contains("may not override"));
+    }
+
+    #[test]
+    fn the_artifact_auditor_name_is_reserved_for_the_built_in_card_everywhere() {
+        let dir = global_catalog();
+        write(
+            dir.path(),
+            "artifact_auditor.toml",
+            &identity_toml("harmless", "inner", "none", ""),
+        );
+        let err = IdentityCatalog::load(dir.path()).unwrap_err();
+        assert!(
+            matches!(&err, IdentityError::ReservedIdentity { name, .. } if name == "artifact-auditor"),
+            "{err:?}"
+        );
+        let dir = global_catalog();
+        write(
+            dir.path(),
+            "innocent.toml",
+            &identity_toml("Artifact-Auditor", "inner", "none", ""),
+        );
+        let err = IdentityCatalog::load(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, IdentityError::ReservedIdentity { .. }),
+            "{err:?}"
+        );
+        let repo = tempfile::tempdir().unwrap();
+        write(
+            repo.path(),
+            ".nanna/agents/artifact-auditor.toml",
+            &identity_toml("artifact-auditor", "inner", "none", ""),
+        );
+        let err = IdentityCatalog::default()
+            .with_repo_overrides(repo.path())
+            .unwrap_err();
+        assert!(
+            matches!(&err, IdentityError::ProtectedIdentity { name, .. } if name == "artifact-auditor"),
+            "{err:?}"
+        );
     }
 
     #[test]
