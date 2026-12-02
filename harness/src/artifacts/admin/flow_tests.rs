@@ -125,6 +125,43 @@ async fn listing_shows_every_artifact_with_its_state_and_filters_by_state() {
 }
 
 #[tokio::test]
+async fn an_artifact_waiting_for_model_access_says_so_and_since_when_in_list_and_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let none = handle(&manager, Request::List { state: None }).await;
+    assert!(none.data["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["waiting_for_model_since"].is_null()));
+    manager.mark_waiting_for_model(&id("q1"));
+    let since = manager.waiting_for_model_since(&id("q1")).unwrap();
+    let listing = handle(&manager, Request::List { state: None }).await;
+    let row = listing.data["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["task_id"] == "q1")
+        .unwrap();
+    assert_eq!(row["waiting_for_model_since"], json!(since));
+    let shown = handle(&manager, show("q1")).await;
+    assert_eq!(shown.data["waiting_for_model_since"], json!(since));
+    let rendered_list = render(&Request::List { state: None }, &listing);
+    assert!(
+        rendered_list.contains("[waiting for model access since"),
+        "{rendered_list}"
+    );
+    let rendered_show = render(&show("q1"), &shown);
+    assert!(
+        rendered_show.contains("waiting: for model access since"),
+        "{rendered_show}"
+    );
+    manager.clear_waiting_for_model(&id("q1"));
+    let after = handle(&manager, show("q1")).await;
+    assert!(!render(&show("q1"), &after).contains("waiting:"));
+}
+
+#[tokio::test]
 async fn showing_a_task_gives_the_manifest_the_description_and_no_artifact_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;

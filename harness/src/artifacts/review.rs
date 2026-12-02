@@ -89,6 +89,7 @@ pub enum Failure {
     UsageMissing,
     OverBudget,
     TooManyChunks,
+    LeaseExpired,
 }
 
 impl Failure {
@@ -101,6 +102,7 @@ impl Failure {
             Failure::UsageMissing => "model_usage_missing",
             Failure::OverBudget => "over_time_budget",
             Failure::TooManyChunks => "over_size_budget",
+            Failure::LeaseExpired => "lease_expired",
         }
     }
 }
@@ -151,6 +153,7 @@ pub struct ReviewInput<'a> {
     pub sha256: &'a str,
     pub task: &'a str,
     pub evidence: &'a [ProbeResult],
+    pub deadline: Option<Instant>,
 }
 
 struct Unit {
@@ -405,6 +408,10 @@ pub async fn review(
             fail(&mut review, Failure::OverBudget);
             return review;
         }
+        if input.deadline.is_some_and(|due| Instant::now() >= due) {
+            fail(&mut review, Failure::LeaseExpired);
+            return review;
+        }
         let messages = prompt(input, index, planned.len(), *range, &note);
         let answer = match ask(provider, config, messages).await {
             Ok(answer) => answer,
@@ -560,6 +567,7 @@ pub(crate) mod tests {
             sha256: "0123456789abcdef0123456789abcdef",
             task: "Rename the function foo to bar.",
             evidence,
+            deadline: None,
         }
     }
 
@@ -856,6 +864,21 @@ pub(crate) mod tests {
         assert!(fake.requests.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn no_model_call_starts_after_the_lease_deadline() {
+        let bytes = text_of(40);
+        let fake = Fake::releasing(100);
+        let mut past = input(&bytes, &[]);
+        past.deadline = Some(Instant::now() - Duration::from_millis(1));
+        let result = review(&fake, &config(300), &past).await;
+        assert_eq!(result.verdict, Verdict::Incomplete(Failure::LeaseExpired));
+        assert!(fake.requests.lock().unwrap().is_empty());
+        let mut future = input(&bytes, &[]);
+        future.deadline = Some(Instant::now() + Duration::from_secs(60));
+        let result = review(&fake, &config(300), &future).await;
+        assert_eq!(result.verdict, Verdict::Release);
+    }
+
     #[test]
     fn failure_codes_are_fixed_and_distinct() {
         let all = [
@@ -866,6 +889,7 @@ pub(crate) mod tests {
             Failure::UsageMissing,
             Failure::OverBudget,
             Failure::TooManyChunks,
+            Failure::LeaseExpired,
         ];
         let codes: std::collections::BTreeSet<_> = all.iter().map(|f| f.code()).collect();
         assert_eq!(codes.len(), all.len());

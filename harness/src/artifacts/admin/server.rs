@@ -31,6 +31,7 @@ fn row(listing: &crate::task::ArtifactListing) -> Value {
         "size": artifact.size(),
         "sha256": artifact.sha256(),
         "created_at": listing.created_at,
+        "waiting_for_model_since": listing.waiting_since,
         "auditor": verdict.map(|v| v.auditor.identity.clone()),
         "reasons": verdict.map(|v| v.reasons.clone()).unwrap_or_default(),
         "escalation_reason": verdict
@@ -57,6 +58,7 @@ async fn show(manager: &TaskManager, task_id: &str) -> Response {
         "description": description,
         "manifest": artifact.manifest(manager.artifact_expiry(&id)),
         "prior_verdict": artifact.prior_verdict(),
+        "waiting_for_model_since": manager.waiting_for_model_since(&id),
         "overlapping_coverage": artifact
             .verdict()
             .and_then(|v| v.coverage.as_ref())

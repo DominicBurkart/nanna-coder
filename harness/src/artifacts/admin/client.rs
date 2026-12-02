@@ -76,13 +76,18 @@ pub fn render(request: &Request, response: &Response) -> String {
                     .as_array()
                     .map(|reasons| reasons.iter().map(text).collect::<Vec<_>>().join("; "))
                     .unwrap_or_default();
+                let waiting = match &row["waiting_for_model_since"] {
+                    Value::Null => String::new(),
+                    since => format!("  [waiting for model access since {}]", text(since)),
+                };
                 out.push_str(&format!(
-                    "{}  {:<11} {:>9}  {}  {}\n",
+                    "{}  {:<11} {:>9}  {}  {}{}\n",
                     text(&row["task_id"]),
                     text(&row["state"]),
                     text(&row["size"]),
                     short(&row["sha256"]),
-                    reasons
+                    reasons,
+                    waiting
                 ));
             }
             out
@@ -101,6 +106,12 @@ pub fn render(request: &Request, response: &Response) -> String {
                 text(&manifest["meta"]["base_ref"]),
                 text(&manifest["meta"]["result_tree"]),
             );
+            if !data["waiting_for_model_since"].is_null() {
+                out.push_str(&format!(
+                    "waiting: for model access since {}\n",
+                    text(&data["waiting_for_model_since"])
+                ));
+            }
             if verdict.is_null() {
                 out.push_str("verdict: none (still quarantined)\n");
                 return out;

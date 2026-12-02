@@ -127,8 +127,28 @@ impl TaskManager {
         ids.into_iter().map(|(_, id)| id).collect()
     }
 
+    fn waits(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<TaskId, DateTime<Utc>>> {
+        self.runner
+            .model_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn mark_waiting_for_model(&self, task_id: &TaskId) {
+        self.waits().entry(task_id.clone()).or_insert_with(Utc::now);
+    }
+
+    pub fn clear_waiting_for_model(&self, task_id: &TaskId) {
+        self.waits().remove(task_id);
+    }
+
+    pub fn waiting_for_model_since(&self, task_id: &TaskId) -> Option<DateTime<Utc>> {
+        self.waits().get(task_id).copied()
+    }
+
     pub async fn artifact_overview(&self) -> Vec<ArtifactListing> {
         let tasks = self.runner.tasks.read().await;
+        let waits = self.waits().clone();
         let mut listing: Vec<ArtifactListing> = tasks
             .values()
             .filter(|task| task.status.is_terminal())
@@ -138,6 +158,7 @@ impl TaskManager {
                     .map(|artifact| ArtifactListing {
                         task_id: task.id.clone(),
                         created_at: task.created_at,
+                        waiting_since: waits.get(&task.id).copied(),
                         artifact,
                     })
             })
@@ -174,6 +195,7 @@ pub struct AuditJobInfo {
 pub struct ArtifactListing {
     pub task_id: TaskId,
     pub created_at: DateTime<Utc>,
+    pub waiting_since: Option<DateTime<Utc>>,
     pub artifact: Artifact,
 }
 
@@ -236,6 +258,26 @@ mod tests {
 
     async fn state_of(manager: &TaskManager, id: &TaskId) -> ArtifactState {
         manager.artifact_lookup(id).await.unwrap().1[0].state()
+    }
+
+    #[tokio::test]
+    async fn the_wait_for_model_access_keeps_its_first_time_until_cleared() {
+        let manager = TaskManager::new(0);
+        let id = TaskId("w1".into());
+        assert_eq!(manager.waiting_for_model_since(&id), None);
+        manager.mark_waiting_for_model(&id);
+        let first = manager.waiting_for_model_since(&id).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        manager.mark_waiting_for_model(&id);
+        assert_eq!(manager.waiting_for_model_since(&id), Some(first));
+        manager
+            .insert_for_test(task("w1", completed(vec![artifact(None)])))
+            .await;
+        let overview = manager.artifact_overview().await;
+        assert_eq!(overview[0].waiting_since, Some(first));
+        manager.clear_waiting_for_model(&id);
+        assert_eq!(manager.waiting_for_model_since(&id), None);
+        assert_eq!(manager.artifact_overview().await[0].waiting_since, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

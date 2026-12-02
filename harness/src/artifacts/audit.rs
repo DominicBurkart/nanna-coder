@@ -1,4 +1,4 @@
-use super::access::{AccessError, ModelAccess};
+use super::access::{AccessError, LockDirAccess, ModelAccess, ModelLease};
 use super::probes::{
     self, decision as probe_decision, finding_rows, parse, rows, run_apply, run_static, Base,
     Decision as ProbeDecision, Outcome, ProbeConfig, ProbeResult, StaticInput, PROBE_VERSION,
@@ -23,6 +23,7 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 64;
 pub const DEFAULT_BUSY_RETRY: Duration = Duration::from_secs(60);
 pub const DEFAULT_RESCAN: Duration = Duration::from_secs(600);
 pub const MAX_ATTEMPTS: u32 = 3;
+pub const DEFAULT_LOCK_DIR: &str = "model-lock";
 
 #[derive(Debug, Clone)]
 pub struct AuditSettings {
@@ -74,6 +75,13 @@ impl AuditSettings {
 pub enum EngineError {
     #[error("the artifact auditor identity is not the built-in inert card: {0}")]
     NotInert(&'static str),
+    #[error(
+        "the audit model {configured} differs from {expected}, the model the pilot holds; set NANNA_ARTIFACT_AUDIT_ALLOW_OTHER_MODEL=1 to allow it"
+    )]
+    ForeignModel {
+        configured: String,
+        expected: String,
+    },
 }
 
 pub struct Job {
@@ -86,6 +94,27 @@ pub struct Job {
 pub enum AuditResult {
     Decided(Box<Verdict>),
     Busy,
+    LeaseExpired,
+}
+
+pub struct Session {
+    lease: Option<Box<dyn ModelLease>>,
+    reviewed: u32,
+    granted: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Session {
+    pub fn new(granted: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            lease: None,
+            reviewed: 0,
+            granted: Box::new(granted),
+        }
+    }
+
+    pub fn detached() -> Self {
+        Self::new(|| {})
+    }
 }
 
 fn crashed_probe() -> Vec<ProbeResult> {
@@ -252,7 +281,7 @@ impl AuditEngine {
         blocking.unwrap_or_else(|_| crashed_probe())
     }
 
-    pub async fn audit(&self, job: &Job) -> AuditResult {
+    pub async fn audit(&self, job: &Job, session: &mut Session) -> AuditResult {
         let started_at = Utc::now();
         let clock = Instant::now();
         let results = self.probes(job).await;
@@ -260,27 +289,41 @@ impl AuditEngine {
         let mut review_result = None;
         let mut access_failure = None;
         if probe != ProbeDecision::Reject {
-            match self.access.acquire().await {
-                Err(AccessError::Busy) => return AuditResult::Busy,
-                Err(AccessError::Unavailable(_)) => access_failure = Some("model_access_error"),
-                Ok(lease) => {
-                    let bytes = job.artifact.bytes_for_audit().unwrap_or_default();
-                    let sha = job.artifact.sha256().unwrap_or_default();
-                    review_result = Some(
-                        review::review(
-                            self.provider.as_ref(),
-                            &self.settings.review,
-                            &ReviewInput {
-                                bytes,
-                                sha256: sha,
-                                task: &job.description,
-                                evidence: &results,
-                            },
-                        )
-                        .await,
-                    );
-                    drop(lease);
+            if session.lease.is_none() {
+                match self.access.acquire().await {
+                    Err(AccessError::Busy) => return AuditResult::Busy,
+                    Err(AccessError::Unavailable(_)) => access_failure = Some("model_access_error"),
+                    Ok(lease) => {
+                        session.lease = Some(lease);
+                        (session.granted)();
+                    }
                 }
+            }
+            if let Some(lease) = session.lease.as_ref() {
+                if session.reviewed > 0 && lease.expired() {
+                    return AuditResult::LeaseExpired;
+                }
+                let bytes = job.artifact.bytes_for_audit().unwrap_or_default();
+                let sha = job.artifact.sha256().unwrap_or_default();
+                let done = review::review(
+                    self.provider.as_ref(),
+                    &self.settings.review,
+                    &ReviewInput {
+                        bytes,
+                        sha256: sha,
+                        task: &job.description,
+                        evidence: &results,
+                        deadline: lease.deadline(),
+                    },
+                )
+                .await;
+                if session.reviewed > 0
+                    && done.verdict == ReviewVerdict::Incomplete(review::Failure::LeaseExpired)
+                {
+                    return AuditResult::LeaseExpired;
+                }
+                session.reviewed += 1;
+                review_result = Some(done);
             }
         }
         let mut conclusion = conclude(probe, &results, review_result.as_ref());
@@ -356,12 +399,19 @@ async fn needs_audit(manager: &TaskManager, id: &TaskId) -> Vec<Artifact> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Done,
+    Expired,
+}
+
 async fn process(
     manager: &TaskManager,
     engine: &AuditEngine,
     id: &TaskId,
     attempts: &mut HashMap<TaskId, u32>,
-) {
+    session: &mut Session,
+) -> Flow {
     for artifact in needs_audit(manager, id).await {
         let tried = attempts.entry(id.clone()).or_default();
         if *tried >= MAX_ATTEMPTS {
@@ -376,12 +426,18 @@ async fn process(
             artifact,
         };
         loop {
-            match engine.audit(&job).await {
+            match engine.audit(&job, session).await {
                 AuditResult::Busy => {
                     tokio::time::sleep(engine.settings.busy_retry).await;
                     if needs_audit(manager, id).await.is_empty() {
                         break;
                     }
+                }
+                AuditResult::LeaseExpired => {
+                    if let Some(tried) = attempts.get_mut(id) {
+                        *tried = tried.saturating_sub(1);
+                    }
+                    return Flow::Expired;
                 }
                 AuditResult::Decided(verdict) => {
                     let decision = verdict.decision;
@@ -399,6 +455,58 @@ async fn process(
             }
         }
     }
+    Flow::Done
+}
+
+async fn batch_once(
+    manager: &Arc<TaskManager>,
+    engine: &AuditEngine,
+    ids: &[TaskId],
+    attempts: &mut HashMap<TaskId, u32>,
+) -> Vec<TaskId> {
+    for id in ids {
+        manager.mark_waiting_for_model(id);
+    }
+    let everyone = ids.to_vec();
+    let waiting = Arc::clone(manager);
+    let mut session = Session::new(move || {
+        for id in &everyone {
+            waiting.clear_waiting_for_model(id);
+        }
+    });
+    let mut remaining = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        if process(manager, engine, id, attempts, &mut session).await == Flow::Expired {
+            remaining = ids[index..].to_vec();
+            break;
+        }
+        manager.clear_waiting_for_model(id);
+    }
+    drop(session);
+    for id in &remaining {
+        manager.mark_waiting_for_model(id);
+    }
+    remaining
+}
+
+async fn batch(
+    manager: &Arc<TaskManager>,
+    engine: &AuditEngine,
+    mut ids: Vec<TaskId>,
+    attempts: &mut HashMap<TaskId, u32>,
+) {
+    while !ids.is_empty() {
+        ids = batch_once(manager, engine, &ids, attempts).await;
+    }
+}
+
+async fn queued(manager: &TaskManager, mut ids: Vec<TaskId>) -> Vec<TaskId> {
+    for id in manager.unaudited_tasks().await {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 async fn run(
@@ -410,14 +518,23 @@ async fn run(
     let mut ticker = tokio::time::interval(engine.settings.rescan);
     loop {
         tokio::select! {
-            queued = rx.recv() => match queued {
-                Some(id) => process(&manager, &engine, &id, &mut attempts).await,
+            biased;
+            received = rx.recv() => match received {
+                Some(first) => {
+                    let mut ids = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        if !ids.contains(&more) {
+                            ids.push(more);
+                        }
+                    }
+                    let ids = queued(&manager, ids).await;
+                    batch(&manager, &engine, ids, &mut attempts).await;
+                }
                 None => break,
             },
             _ = ticker.tick() => {
-                for id in manager.unaudited_tasks().await {
-                    process(&manager, &engine, &id, &mut attempts).await;
-                }
+                let ids = queued(&manager, Vec::new()).await;
+                batch(&manager, &engine, ids, &mut attempts).await;
             }
         }
     }
@@ -434,7 +551,7 @@ pub fn start(manager: Arc<TaskManager>, engine: Arc<AuditEngine>) -> AuditHandle
 pub struct Launched {
     pub audit: AuditHandle,
     pub admin: tokio::task::JoinHandle<()>,
-    pub lock_path: PathBuf,
+    pub lock_dir: PathBuf,
     pub socket: PathBuf,
     pub model: String,
 }
@@ -459,10 +576,22 @@ pub fn launch(
         .unwrap_or_else(|| card.identity.model.clone());
     let budget_chars = crate::agent::context_budget_chars_from(&model, lookup);
     let settings = AuditSettings::from_lookup(&model, context_tokens(&model), budget_chars, lookup);
-    let lock_path = lookup("NANNA_MODEL_LOCK")
-        .filter(|path| !path.is_empty())
-        .map_or_else(|| state_dir.join("model.lock"), PathBuf::from);
-    let access = Arc::new(super::access::LockFileAccess::new(lock_path.clone()));
+    let allowed = lookup("NANNA_ARTIFACT_AUDIT_ALLOW_OTHER_MODEL")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
+    if model != card.identity.model && !allowed {
+        return Err(EngineError::ForeignModel {
+            configured: model,
+            expected: card.identity.model.clone(),
+        });
+    }
+    let (access, lock_dir) = match lookup("NANNA_MODEL_LOCK_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => (LockDirAccess::new(&dir), PathBuf::from(dir)),
+        None => {
+            let dir = state_dir.join(DEFAULT_LOCK_DIR);
+            (LockDirAccess::new(&dir).creating(), dir)
+        }
+    };
+    let access = Arc::new(access);
     let engine = Arc::new(AuditEngine::new(provider, access, &card, settings)?);
     let socket = lookup("NANNA_ADMIN_SOCKET")
         .filter(|path| !path.is_empty())
@@ -484,7 +613,7 @@ pub fn launch(
     Ok(Launched {
         audit: start(manager, engine),
         admin,
-        lock_path,
+        lock_dir,
         socket,
         model,
     })
@@ -554,7 +683,7 @@ mod tests {
     fn decided(result: AuditResult) -> Verdict {
         match result {
             AuditResult::Decided(verdict) => *verdict,
-            AuditResult::Busy => panic!("busy"),
+            AuditResult::Busy | AuditResult::LeaseExpired => panic!("not decided"),
         }
     }
 
@@ -592,7 +721,11 @@ three
         );
         let fake = Arc::new(Fake::releasing(50));
         let engine = engine(Arc::clone(&fake), Arc::new(NoopAccess));
-        let verdict = decided(engine.audit(&job(&repo, artifact.clone())).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, artifact.clone()), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Released, "{verdict:?}");
         assert_eq!(verdict.auditor.identity, "artifact-auditor");
         assert_eq!(verdict.auditor.probe_version, PROBE_VERSION);
@@ -630,7 +763,11 @@ three
         );
         let fake = Arc::new(Fake::releasing(50));
         let engine = engine(Arc::clone(&fake), Arc::new(NoopAccess));
-        let verdict = decided(engine.audit(&job(&repo, artifact)).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, artifact), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Released, "{verdict:?}");
         let audit = verdict.audit.unwrap();
         for flagged in ["build_script", "dependency", "behaviour"] {
@@ -696,7 +833,11 @@ three
             let artifact = real_artifact(&repo, &files);
             let fake = Arc::new(Fake::releasing(50));
             let engine = engine(Arc::clone(&fake), Arc::new(NoopAccess));
-            let verdict = decided(engine.audit(&job(&repo, artifact)).await);
+            let verdict = decided(
+                engine
+                    .audit(&job(&repo, artifact), &mut Session::detached())
+                    .await,
+            );
             assert_eq!(verdict.decision, expected, "{probe}: {verdict:?}");
             let audit = verdict.audit.as_ref().unwrap();
             let row = audit.probes.iter().find(|r| r.probe == probe).unwrap();
@@ -728,7 +869,11 @@ three
             let fake = Arc::new(Fake::releasing(5));
             let engine = engine(Arc::clone(&fake), Arc::new(NoopAccess));
             let artifact = synthetic(&repo, patch);
-            let verdict = decided(engine.audit(&job(&repo, artifact)).await);
+            let verdict = decided(
+                engine
+                    .audit(&job(&repo, artifact), &mut Session::detached())
+                    .await,
+            );
             assert_eq!(verdict.decision, Decision::Rejected, "{probe}");
             let audit = verdict.audit.unwrap();
             assert!(
@@ -748,7 +893,11 @@ three
         let forged = Artifact::patch(artifact.bytes_for_audit().unwrap().to_vec(), meta);
         let fake = Arc::new(Fake::releasing(5));
         let engine = engine(Arc::clone(&fake), Arc::new(NoopAccess));
-        let verdict = decided(engine.audit(&job(&repo, forged)).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, forged), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Rejected);
         assert!(verdict
             .audit
@@ -757,7 +906,11 @@ three
             .iter()
             .any(|f| f.code == "tree_mismatch"));
         let incomplete = Artifact::patch(artifact.bytes_for_audit().unwrap().to_vec(), json!({}));
-        let verdict = decided(engine.audit(&job(&repo, incomplete)).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, incomplete), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Rejected);
         assert_eq!(fake.requests.lock().unwrap().len(), 0);
     }
@@ -770,7 +923,11 @@ three
         let note = format!("{{\"decision\":\"escalate\",\"codes\":[\"secrets\"],\"note\":\"found {SECRET_VALUE}\"}}");
         let fake = Arc::new(Fake::new(vec![Step::Reply(note)]));
         let engine = engine(fake, Arc::new(NoopAccess));
-        let verdict = decided(engine.audit(&job(&repo, artifact.clone())).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, artifact.clone()), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Escalated);
         artifact.apply(verdict).unwrap();
         let shown = serde_json::to_string(&artifact.manifest(None)).unwrap();
@@ -794,7 +951,11 @@ three
             let repo = base_repo();
             let mut artifact = real_artifact(&repo, &[("src/a.rs", b"fn bar() {}\n".as_slice())]);
             let engine = engine(Arc::new(Fake::new(vec![step])), Arc::new(NoopAccess));
-            let verdict = decided(engine.audit(&job(&repo, artifact.clone())).await);
+            let verdict = decided(
+                engine
+                    .audit(&job(&repo, artifact.clone()), &mut Session::detached())
+                    .await,
+            );
             assert_eq!(verdict.decision, Decision::Escalated, "{code}");
             assert_eq!(
                 verdict.audit.as_ref().unwrap().escalation_reason.as_deref(),
@@ -824,7 +985,11 @@ three
             small,
         )
         .unwrap();
-        let verdict = decided(engine.audit(&job(&repo, artifact)).await);
+        let verdict = decided(
+            engine
+                .audit(&job(&repo, artifact), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Escalated);
         assert_eq!(
             verdict.audit.unwrap().escalation_reason.as_deref(),
@@ -843,7 +1008,9 @@ three
         )])));
         let engine_busy = engine(Arc::clone(&fake), busy);
         assert_eq!(
-            engine_busy.audit(&job(&repo, artifact.clone())).await,
+            engine_busy
+                .audit(&job(&repo, artifact.clone()), &mut Session::detached())
+                .await,
             AuditResult::Busy
         );
         assert!(fake.requests.lock().unwrap().is_empty());
@@ -851,7 +1018,11 @@ three
             AccessError::Unavailable("x".into()),
         )])));
         let engine_broken = engine(Arc::clone(&fake), broken);
-        let verdict = decided(engine_broken.audit(&job(&repo, artifact)).await);
+        let verdict = decided(
+            engine_broken
+                .audit(&job(&repo, artifact), &mut Session::detached())
+                .await,
+        );
         assert_eq!(verdict.decision, Decision::Escalated);
         assert_eq!(
             verdict.audit.unwrap().escalation_reason.as_deref(),
@@ -918,7 +1089,7 @@ three
         )
         .unwrap();
         assert_eq!(launched.model, "gemma4:e4b");
-        assert_eq!(launched.lock_path, state.path().join("model.lock"));
+        assert_eq!(launched.lock_dir, state.path().join("model-lock"));
         assert_eq!(
             launched.socket,
             state.path().join("admin").join("artifacts.sock")
@@ -939,17 +1110,18 @@ three
         drop(launched);
 
         let other = tempfile::tempdir().unwrap();
-        let lock = other.path().join("host.lock");
+        let lock = other.path().join("locks");
         let socket = other.path().join("s").join("a.sock");
         let lookup = |key: &str| match key {
             "NANNA_ARTIFACT_AUDIT_MODEL" => Some("tiny:1b".to_string()),
-            "NANNA_MODEL_LOCK" => Some(lock.display().to_string()),
+            "NANNA_ARTIFACT_AUDIT_ALLOW_OTHER_MODEL" => Some("1".to_string()),
+            "NANNA_MODEL_LOCK_DIR" => Some(lock.display().to_string()),
             "NANNA_ADMIN_SOCKET" => Some(socket.display().to_string()),
             _ => None,
         };
         let launched = launch(manager, provider, |_| 8_192, state.path(), &lookup).unwrap();
         assert_eq!(launched.model, "tiny:1b");
-        assert_eq!(launched.lock_path, lock);
+        assert_eq!(launched.lock_dir, lock);
         assert_eq!(launched.socket, socket);
         launched.audit.stop();
         drop(launched);
@@ -976,6 +1148,329 @@ three
         assert!(broken.admin.is_finished());
     }
 
+    #[tokio::test]
+    async fn a_different_audit_model_is_refused_unless_explicitly_allowed() {
+        let state = tempfile::tempdir().unwrap();
+        let manager = Arc::new(TaskManager::new(0));
+        let provider: Arc<dyn ModelProvider> = Arc::new(Fake::releasing(0));
+        let socket = state.path().join("s.sock").display().to_string();
+        let refusal = |extra: Option<&'static str>| {
+            let socket = socket.clone();
+            let lookup = move |key: &str| match key {
+                "NANNA_ARTIFACT_AUDIT_MODEL" => Some("other:7b".to_string()),
+                "NANNA_ADMIN_SOCKET" => Some(socket.clone()),
+                "NANNA_ARTIFACT_AUDIT_ALLOW_OTHER_MODEL" => extra.map(str::to_string),
+                _ => None,
+            };
+            launch(
+                Arc::clone(&manager),
+                Arc::clone(&provider),
+                |_| 8_192,
+                state.path(),
+                &lookup,
+            )
+        };
+        for blocked in [None, Some(""), Some("0"), Some("no")] {
+            let error = refusal(blocked).err().expect("refused");
+            assert_eq!(
+                error,
+                EngineError::ForeignModel {
+                    configured: "other:7b".into(),
+                    expected: "gemma4:e4b".into(),
+                }
+            );
+        }
+        let message = refusal(None).err().unwrap().to_string();
+        assert!(message.contains("NANNA_ARTIFACT_AUDIT_ALLOW_OTHER_MODEL"));
+        for allowed in ["1", "true", " yes "] {
+            let launched = refusal(Some(allowed)).unwrap();
+            assert_eq!(launched.model, "other:7b");
+            launched.audit.stop();
+        }
+        let same =
+            |key: &str| (key == "NANNA_ARTIFACT_AUDIT_MODEL").then(|| "gemma4:e4b".to_string());
+        let launched = launch(
+            Arc::new(TaskManager::new(0)),
+            Arc::new(Fake::releasing(0)),
+            |_| 8_192,
+            state.path(),
+            &same,
+        )
+        .unwrap();
+        assert_eq!(launched.model, "gemma4:e4b");
+    }
+
+    struct Hourly {
+        grants: std::sync::Mutex<Vec<u32>>,
+        acquired: std::sync::atomic::AtomicU32,
+        released: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    struct Ticking {
+        checks_left: std::sync::atomic::AtomicU32,
+        released: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl ModelLease for Ticking {
+        fn deadline(&self) -> Option<Instant> {
+            let left = self
+                .checks_left
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| Some(n.saturating_sub(1)),
+                )
+                .unwrap();
+            Some(if left > 0 {
+                Instant::now() + Duration::from_secs(3600)
+            } else {
+                Instant::now() - Duration::from_secs(1)
+            })
+        }
+    }
+
+    impl Drop for Ticking {
+        fn drop(&mut self) {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelAccess for Hourly {
+        async fn acquire(&self) -> Result<Box<dyn ModelLease>, AccessError> {
+            self.acquired
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let checks = {
+                let mut grants = self.grants.lock().unwrap();
+                if grants.is_empty() {
+                    u32::MAX
+                } else {
+                    grants.remove(0)
+                }
+            };
+            Ok(Box::new(Ticking {
+                checks_left: std::sync::atomic::AtomicU32::new(checks),
+                released: Arc::clone(&self.released),
+            }))
+        }
+    }
+
+    fn hourly(grants: Vec<u32>) -> Arc<Hourly> {
+        Arc::new(Hourly {
+            grants: std::sync::Mutex::new(grants),
+            acquired: std::sync::atomic::AtomicU32::new(0),
+            released: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        })
+    }
+
+    fn counted(counter: &std::sync::atomic::AtomicU32) -> u32 {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn three_tasks(
+        dir: &std::path::Path,
+        repo: &tempfile::TempDir,
+    ) -> (Arc<TaskManager>, Vec<TaskId>) {
+        let names = ["b1", "b2", "b3"];
+        let tasks = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let artifact = real_artifact(
+                    repo,
+                    &[(
+                        format!("src/f{n}.rs").as_str(),
+                        format!("fn f{n}() {{}}\n").as_bytes(),
+                    )],
+                );
+                repo_task(name, repo, artifact)
+            })
+            .collect();
+        let manager = manager_with(dir, tasks).await;
+        let ids = names.iter().map(|n| TaskId((*n).into())).collect();
+        (manager, ids)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_lease_covers_every_queued_artifact_in_a_batch() {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, ids) = three_tasks(dir.path(), &repo).await;
+        let access = hourly(vec![]);
+        let fake = Arc::new(Fake::releasing(50));
+        let engine = engine(
+            Arc::clone(&fake),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        );
+        let mut attempts = HashMap::new();
+        batch(&manager, &engine, ids.clone(), &mut attempts).await;
+        assert_eq!(counted(&access.acquired), 1);
+        assert_eq!(counted(&access.released), 1);
+        for name in ["b1", "b2", "b3"] {
+            assert_eq!(state_of(&manager, name).await, ArtifactState::Released);
+        }
+        for id in &ids {
+            assert_eq!(manager.waiting_for_model_since(id), None);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_lease_expiry_the_rest_stays_quarantined_in_order_and_the_next_lease_finishes_them()
+    {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, ids) = three_tasks(dir.path(), &repo).await;
+        let access = hourly(vec![2, 2]);
+        let fake = Arc::new(Fake::releasing(50));
+        let engine = engine(
+            Arc::clone(&fake),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        );
+        let mut attempts = HashMap::new();
+        let remaining = batch_once(&manager, &engine, &ids, &mut attempts).await;
+        assert_eq!(remaining, ids[1..].to_vec());
+        assert_eq!(counted(&access.acquired), 1);
+        assert_eq!(counted(&access.released), 1);
+        assert_eq!(state_of(&manager, "b1").await, ArtifactState::Released);
+        assert_eq!(state_of(&manager, "b2").await, ArtifactState::Quarantined);
+        assert_eq!(state_of(&manager, "b3").await, ArtifactState::Quarantined);
+        assert!(manager.waiting_for_model_since(&ids[1]).is_some());
+        assert!(manager.waiting_for_model_since(&ids[2]).is_some());
+        assert_eq!(manager.waiting_for_model_since(&ids[0]), None);
+        assert_eq!(attempts.get(&ids[1]).copied().unwrap_or(0), 0);
+        batch(&manager, &engine, remaining, &mut attempts).await;
+        assert_eq!(counted(&access.acquired), 3);
+        assert_eq!(counted(&access.released), 3);
+        for name in ["b2", "b3"] {
+            assert_eq!(state_of(&manager, name).await, ArtifactState::Released);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "not decided")]
+    fn only_a_decided_result_yields_a_verdict() {
+        decided(AuditResult::LeaseExpired);
+    }
+
+    #[test]
+    #[should_panic(expected = "not decided")]
+    fn a_busy_result_yields_no_verdict() {
+        decided(AuditResult::Busy);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn triggers_waiting_in_the_queue_are_drained_deduplicated_and_audited_under_one_lease() {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, ids) = three_tasks(dir.path(), &repo).await;
+        let access = hourly(vec![]);
+        let engine = Arc::new(engine(
+            Arc::new(Fake::releasing(50)),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        ));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for id in [&ids[2], &ids[0], &ids[2]] {
+            tx.send(id.clone()).await.unwrap();
+        }
+        drop(tx);
+        run(Arc::clone(&manager), engine, rx).await;
+        assert_eq!(counted(&access.acquired), 1);
+        for name in ["b1", "b2", "b3"] {
+            assert_eq!(state_of(&manager, name).await, ArtifactState::Released);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_expired_lease_is_noticed_before_the_next_artifact_starts() {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, ids) = three_tasks(dir.path(), &repo).await;
+        let access = hourly(vec![3]);
+        let fake = Arc::new(Fake::releasing(50));
+        let engine = engine(
+            Arc::clone(&fake),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        );
+        let remaining = batch_once(&manager, &engine, &ids, &mut HashMap::new()).await;
+        assert_eq!(remaining, ids[2..].to_vec());
+        assert_eq!(state_of(&manager, "b2").await, ArtifactState::Released);
+        assert_eq!(state_of(&manager, "b3").await, ArtifactState::Quarantined);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_artifact_that_cannot_fit_a_fresh_lease_escalates_instead_of_looping() {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, ids) = three_tasks(dir.path(), &repo).await;
+        let access = hourly(vec![0]);
+        let fake = Arc::new(Fake::releasing(50));
+        let engine = engine(
+            Arc::clone(&fake),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        );
+        let mut attempts = HashMap::new();
+        batch(&manager, &engine, ids, &mut attempts).await;
+        let first = manager
+            .artifact_lookup(&TaskId("b1".into()))
+            .await
+            .unwrap()
+            .1;
+        assert_eq!(first[0].state(), ArtifactState::Escalated);
+        let reasons = &first[0].verdict().unwrap().reasons;
+        assert!(
+            reasons.iter().any(|r| r.contains("lease_expired")),
+            "{reasons:?}"
+        );
+        assert_eq!(state_of(&manager, "b2").await, ArtifactState::Released);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probe_rejects_need_no_lease_and_waiting_is_cleared_when_decided() {
+        let repo = base_repo();
+        let dir = tempfile::tempdir().unwrap();
+        let bad = synthetic(&repo, "not a patch at all\n");
+        let manager = manager_with(dir.path(), vec![repo_task("bad", &repo, bad)]).await;
+        let access = hourly(vec![]);
+        let engine = engine(
+            Arc::new(Fake::releasing(5)),
+            Arc::clone(&access) as Arc<dyn ModelAccess>,
+        );
+        let ids = vec![TaskId("bad".into())];
+        batch(&manager, &engine, ids.clone(), &mut HashMap::new()).await;
+        assert_eq!(counted(&access.acquired), 0);
+        assert_eq!(state_of(&manager, "bad").await, ArtifactState::Rejected);
+        assert_eq!(manager.waiting_for_model_since(&ids[0]), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_model_marks_the_artifact_waiting_since_the_first_attempt() {
+        let repo = base_repo();
+        let artifact = real_artifact(&repo, &[("src/a.rs", b"fn bar() {}\n".as_slice())]);
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_with(dir.path(), vec![repo_task("t1", &repo, artifact)]).await;
+        let always_busy = Arc::new(Scripted(std::sync::Mutex::new(
+            (0..1000).map(|_| Err(AccessError::Busy)).collect(),
+        )));
+        let _handle = start(
+            Arc::clone(&manager),
+            Arc::new(engine(Arc::new(Fake::releasing(5)), always_busy)),
+        );
+        let id = TaskId("t1".into());
+        let mut first = None;
+        for _ in 0..100 {
+            first = manager.waiting_for_model_since(&id);
+            if first.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = first.expect("the artifact is marked as waiting");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(manager.waiting_for_model_since(&id), Some(first));
+        assert_eq!(state_of(&manager, "t1").await, ArtifactState::Quarantined);
+    }
+
     #[test]
     fn a_crashed_probe_runner_escalates() {
         let results = crashed_probe();
@@ -992,7 +1487,15 @@ three
         let engine = Arc::new(engine(Arc::clone(&fake), Arc::new(NoopAccess)));
         let mut attempts = HashMap::new();
         attempts.insert(TaskId("t1".into()), MAX_ATTEMPTS);
-        process(&manager, &engine, &TaskId("t1".into()), &mut attempts).await;
+        let flow = process(
+            &manager,
+            &engine,
+            &TaskId("t1".into()),
+            &mut attempts,
+            &mut Session::detached(),
+        )
+        .await;
+        assert_eq!(flow, Flow::Done);
         assert!(fake.requests.lock().unwrap().is_empty());
         assert!(needs_audit(&manager, &TaskId("ghost".into()))
             .await
