@@ -1,0 +1,265 @@
+use super::{TaskId, TaskManager, TaskStatus};
+use crate::artifacts::{artifacts_of, Artifact, ReleaseError, Verdict};
+use crate::result_store::ResultStore;
+use chrono::{DateTime, Utc};
+use std::sync::Arc;
+
+fn held<'a>(status: &'a mut TaskStatus, artifact_id: &str) -> Option<&'a mut Artifact> {
+    let capture = match status {
+        TaskStatus::Completed { result, .. } => result.changes.as_mut(),
+        TaskStatus::Failed { diagnostics, .. } => diagnostics.changes.as_mut(),
+        _ => None,
+    };
+    capture?
+        .artifacts
+        .iter_mut()
+        .find(|artifact| artifact.id() == artifact_id)
+}
+
+static VERDICTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn not_durable(error: impl std::fmt::Display) -> ReleaseError {
+    ReleaseError::NotDurable(error.to_string())
+}
+
+impl TaskManager {
+    pub async fn artifact_lookup(&self, task_id: &TaskId) -> Option<(bool, Vec<Artifact>)> {
+        let tasks = self.runner.tasks.read().await;
+        let task = tasks.get(task_id)?;
+        Some((task.status.is_terminal(), artifacts_of(&task.status)))
+    }
+
+    fn retained_in(&self) -> Option<Arc<ResultStore>> {
+        self.runner
+            .results
+            .read()
+            .expect("result store lock poisoned")
+            .clone()
+    }
+
+    pub fn artifact_expiry(&self, task_id: &TaskId) -> Option<DateTime<Utc>> {
+        self.retained_in()?.expires_at(task_id)
+    }
+
+    pub async fn apply_artifact_verdict(
+        &self,
+        task_id: &TaskId,
+        artifact_id: &str,
+        verdict: Verdict,
+    ) -> Result<Artifact, ReleaseError> {
+        let _turn = VERDICTS.lock().await;
+        let (applied, candidate) = {
+            let tasks = self.runner.tasks.read().await;
+            let mut candidate = tasks.get(task_id).cloned().ok_or(ReleaseError::NotFound)?;
+            let artifact =
+                held(&mut candidate.status, artifact_id).ok_or(ReleaseError::NotFound)?;
+            artifact.apply(verdict)?;
+            (artifact.clone(), candidate)
+        };
+        if let Some(store) = self.retained_in() {
+            let id = task_id.clone();
+            tokio::task::spawn_blocking(move || store.persist_artifacts(&id, || Some(candidate)))
+                .await
+                .map_err(not_durable)?
+                .map_err(not_durable)?;
+        }
+        let mut tasks = self.runner.tasks.write().await;
+        let live = tasks
+            .get_mut(task_id)
+            .and_then(|task| held(&mut task.status, artifact_id))
+            .ok_or(ReleaseError::NotFound)?;
+        *live = applied.clone();
+        Ok(applied)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::gate::tests::{
+        artifact, capture_with, secret_diagnostics, secret_result,
+    };
+    use crate::artifacts::tests::verdict_for;
+    use crate::artifacts::{ArtifactState, Decision};
+    use crate::result_store::{ResultStore, RESULTS_DIR};
+    use crate::task::{Task, TaskStatus};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const DAY: Duration = Duration::from_secs(86400);
+
+    fn task(id: &str, status: TaskStatus) -> Task {
+        let now = Utc::now();
+        Task {
+            id: TaskId(id.to_string()),
+            description: "d".into(),
+            repo_path: "/repos/r".into(),
+            branch: "HEAD".into(),
+            model: "m".into(),
+            status,
+            created_at: now,
+            last_updated_at: now,
+            ttl_ms: None,
+            not_before: None,
+            identity_hint: None,
+            origin: None,
+            lineage: None,
+        }
+    }
+
+    fn completed(artifacts: Vec<Artifact>) -> TaskStatus {
+        TaskStatus::Completed {
+            finished_at: Utc::now(),
+            result: secret_result(Some(capture_with(artifacts))),
+        }
+    }
+
+    async fn restarted(dir: &Path) -> TaskManager {
+        let manager = TaskManager::new(0);
+        let store = Arc::new(ResultStore::open(dir, DAY).unwrap());
+        manager.attach_result_store(store).await;
+        manager
+    }
+
+    async fn stored(dir: &Path, status: TaskStatus) -> (TaskManager, TaskId) {
+        ResultStore::open(dir, DAY)
+            .unwrap()
+            .persist(&task("t1", status))
+            .unwrap();
+        (restarted(dir).await, TaskId("t1".into()))
+    }
+
+    async fn state_of(manager: &TaskManager, id: &TaskId) -> ArtifactState {
+        manager.artifact_lookup(id).await.unwrap().1[0].state()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verdict_releases_the_artifact_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantined = artifact(None);
+        let (manager, id) = stored(dir.path(), completed(vec![quarantined.clone()])).await;
+        assert_eq!(state_of(&manager, &id).await, ArtifactState::Quarantined);
+        let before = manager.artifact_expiry(&id).unwrap();
+        let verdict = verdict_for(&quarantined, Decision::Released);
+        let applied = manager
+            .apply_artifact_verdict(&id, "patch", verdict.clone())
+            .await
+            .unwrap();
+        assert_eq!(applied.state(), ArtifactState::Released);
+        assert_eq!(state_of(&manager, &id).await, ArtifactState::Released);
+        assert_eq!(manager.artifact_expiry(&id), Some(before));
+        drop(manager);
+        let again = restarted(dir.path()).await;
+        let (terminal, artifacts) = again.artifact_lookup(&id).await.unwrap();
+        assert!(terminal);
+        assert_eq!(artifacts[0].verdict(), Some(&verdict));
+        assert_eq!(
+            artifacts[0].released_bytes().unwrap(),
+            quarantined.bytes_for_audit().unwrap()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_tasks_artifact_can_be_judged_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantined = artifact(None);
+        let status = TaskStatus::Failed {
+            finished_at: Utc::now(),
+            error: "e".into(),
+            diagnostics: secret_diagnostics(
+                "BuildRegressed",
+                Some(capture_with(vec![quarantined.clone()])),
+            ),
+        };
+        let (manager, id) = stored(dir.path(), status).await;
+        manager
+            .apply_artifact_verdict(&id, "patch", verdict_for(&quarantined, Decision::Rejected))
+            .await
+            .unwrap();
+        drop(manager);
+        let again = restarted(dir.path()).await;
+        assert_eq!(state_of(&again, &id).await, ArtifactState::Rejected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_targets_and_wrong_hashes_release_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantined = artifact(None);
+        let (manager, id) = stored(dir.path(), completed(vec![quarantined.clone()])).await;
+        let good = verdict_for(&quarantined, Decision::Released);
+        let nobody = TaskId("nobody".into());
+        for (task_id, artifact_id) in [(&nobody, "patch"), (&id, "other")] {
+            let refused = manager
+                .apply_artifact_verdict(task_id, artifact_id, good.clone())
+                .await;
+            assert_eq!(refused.unwrap_err(), ReleaseError::NotFound);
+        }
+        let mut swapped = good.clone();
+        swapped.sha256 = crate::artifacts::sha256_hex(b"swapped");
+        let refused = manager.apply_artifact_verdict(&id, "patch", swapped).await;
+        assert_eq!(refused.unwrap_err(), ReleaseError::HashMismatch);
+        assert_eq!(state_of(&manager, &id).await, ArtifactState::Quarantined);
+        assert!(manager.artifact_lookup(&nobody).await.is_none());
+        assert!(manager.artifact_expiry(&nobody).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_without_a_capture_has_nothing_to_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancelled = TaskStatus::Cancelled {
+            finished_at: Utc::now(),
+            iterations_completed: 0,
+        };
+        let (manager, id) = stored(dir.path(), cancelled).await;
+        let verdict = verdict_for(&artifact(None), Decision::Released);
+        let refused = manager.apply_artifact_verdict(&id, "patch", verdict).await;
+        assert_eq!(refused.unwrap_err(), ReleaseError::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_verdict_that_cannot_be_written_is_reported_as_not_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantined = artifact(None);
+        let (manager, id) = stored(dir.path(), completed(vec![quarantined.clone()])).await;
+        let record = dir.path().join(RESULTS_DIR).join("t1.artifacts.json");
+        let original = std::fs::read(&record).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        let verdict = verdict_for(&quarantined, Decision::Released);
+        let refused = manager.apply_artifact_verdict(&id, "patch", verdict).await;
+        assert!(
+            matches!(refused, Err(ReleaseError::NotDurable(_))),
+            "{refused:?}"
+        );
+        assert_eq!(state_of(&manager, &id).await, ArtifactState::Quarantined);
+        drop(manager);
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, original).unwrap();
+        let again = restarted(dir.path()).await;
+        assert_eq!(state_of(&again, &id).await, ArtifactState::Quarantined);
+    }
+
+    #[tokio::test]
+    async fn without_a_result_store_a_verdict_applies_in_memory_and_nothing_expires() {
+        let manager = TaskManager::new(0);
+        let quarantined = artifact(None);
+        let finished = task("t2", completed(vec![quarantined.clone()]));
+        manager
+            .runner
+            .tasks
+            .write()
+            .await
+            .insert(finished.id.clone(), finished.clone());
+        let verdict = verdict_for(&quarantined, Decision::Released);
+        manager
+            .apply_artifact_verdict(&finished.id, "patch", verdict)
+            .await
+            .unwrap();
+        assert_eq!(
+            state_of(&manager, &finished.id).await,
+            ArtifactState::Released
+        );
+        assert_eq!(manager.artifact_expiry(&finished.id), None);
+    }
+}

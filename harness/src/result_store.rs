@@ -1,3 +1,4 @@
+use crate::artifacts::{Artifact, ArtifactRecord, MAX_ARTIFACT_BYTES};
 use crate::changes::{
     base64_decode, base64_encode, CapturedFile, ChangeCapture, ChangeStatus,
     MAX_FILE_CAPTURE_BYTES, MAX_TOTAL_CAPTURE_BYTES,
@@ -107,6 +108,25 @@ fn valid_id(id: &str) -> bool {
 
 const SIDECAR_SUFFIX: &str = ".changes.json";
 const SIDECAR_VERSION: u32 = 1;
+const ARTIFACTS_SUFFIX: &str = ".artifacts.json";
+const ARTIFACT_BLOB_SUFFIX: &str = ".artifact";
+const ARTIFACTS_VERSION: u32 = 1;
+const COMPANION_SUFFIXES: [&str; 3] = [SIDECAR_SUFFIX, ARTIFACTS_SUFFIX, ARTIFACT_BLOB_SUFFIX];
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ArtifactIndex {
+    version: u32,
+    task_id: String,
+    artifacts: Vec<ArtifactRecord>,
+}
+
+fn companion_stem(name: &str) -> Option<&str> {
+    let companion = COMPANION_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    let stem = name.split('.').next()?;
+    (companion && valid_id(stem)).then_some(stem)
+}
 
 #[derive(Debug, Default, serde::Deserialize)]
 struct Envelope {
@@ -114,6 +134,8 @@ struct Envelope {
     closes: Option<String>,
     #[serde(default)]
     changes_sidecar: Option<usize>,
+    #[serde(default)]
+    artifacts: Option<usize>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -229,6 +251,15 @@ fn capture_of(task: &Task) -> Option<&ChangeCapture> {
     }
 }
 
+fn attach_artifacts(task: &mut Task, artifacts: Vec<Artifact>) {
+    let slot = match &mut task.status {
+        TaskStatus::Completed { result, .. } => &mut result.changes,
+        TaskStatus::Failed { diagnostics, .. } => &mut diagnostics.changes,
+        _ => return,
+    };
+    slot.get_or_insert_with(ChangeCapture::default).artifacts = artifacts;
+}
+
 fn attach_capture(task: &mut Task, capture: ChangeCapture) {
     match &mut task.status {
         TaskStatus::Completed { result, .. } => result.changes = Some(capture),
@@ -328,13 +359,14 @@ impl ResultStore {
         task: &Task,
         closes: Option<String>,
         changes_sidecar: Option<usize>,
+        artifacts: Option<usize>,
         target: &Path,
     ) -> Result<Vec<u8>, ResultStoreError> {
         let parse = |source| ResultStoreError::Parse {
             path: target.to_path_buf(),
             source,
         };
-        if closes.is_none() && changes_sidecar.is_none() {
+        if closes.is_none() && changes_sidecar.is_none() && artifacts.is_none() {
             return serde_json::to_vec(task).map_err(parse);
         }
         let mut value = serde_json::to_value(task).map_err(parse)?;
@@ -344,6 +376,9 @@ impl ResultStore {
             }
             if let Some(files) = changes_sidecar {
                 object.insert("changes_sidecar".to_string(), files.into());
+            }
+            if let Some(count) = artifacts {
+                object.insert("artifacts".to_string(), count.into());
             }
         }
         serde_json::to_vec(&value).map_err(parse)
@@ -377,8 +412,17 @@ impl ResultStore {
             }
             None => None,
         };
+        let artifacts = capture_of(task)
+            .map(|capture| capture.artifacts.as_slice())
+            .filter(|artifacts| !artifacts.is_empty())
+            .map(|artifacts| {
+                if let Err(error) = self.write_artifacts(&task.id, artifacts) {
+                    tracing::error!(task_id = %task.id, %error, "Failed to persist the task artifacts");
+                }
+                artifacts.len()
+            });
         let closes = self.closes_map().get(&task.id).cloned();
-        let body = self.record_bytes(task, closes, changes_sidecar, &target)?;
+        let body = self.record_bytes(task, closes, changes_sidecar, artifacts, &target)?;
         self.write_atomic(&task.id.0, &target, &body)
     }
 
@@ -413,6 +457,108 @@ impl ResultStore {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+
+    pub fn expires_at(&self, id: &TaskId) -> Option<DateTime<Utc>> {
+        let path = self.path_for(id).ok()?;
+        let modified = std::fs::symlink_metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()?;
+        modified.checked_add(self.retention).map(DateTime::from)
+    }
+
+    fn artifacts_path_for(&self, id: &TaskId) -> Result<PathBuf, ResultStoreError> {
+        if !valid_id(&id.0) {
+            return Err(ResultStoreError::BadId(id.0.clone()));
+        }
+        Ok(self.dir.join(format!("{}{ARTIFACTS_SUFFIX}", id.0)))
+    }
+
+    fn blob_path_for(&self, id: &TaskId, artifact: &str) -> Result<PathBuf, ResultStoreError> {
+        for part in [id.0.as_str(), artifact] {
+            if !valid_id(part) {
+                return Err(ResultStoreError::BadId(part.to_string()));
+            }
+        }
+        Ok(self
+            .dir
+            .join(format!("{}.{artifact}{ARTIFACT_BLOB_SUFFIX}", id.0)))
+    }
+
+    fn write_artifacts(&self, id: &TaskId, artifacts: &[Artifact]) -> Result<(), ResultStoreError> {
+        let target = self.artifacts_path_for(id)?;
+        for artifact in artifacts {
+            if let Some(bytes) = artifact.bytes_for_audit() {
+                let blob = self.blob_path_for(id, artifact.id())?;
+                if std::fs::symlink_metadata(&blob).is_err() {
+                    self.write_atomic(&id.0, &blob, bytes)?;
+                }
+            }
+        }
+        let index = ArtifactIndex {
+            version: ARTIFACTS_VERSION,
+            task_id: id.0.clone(),
+            artifacts: artifacts.iter().map(Artifact::record).collect(),
+        };
+        let body = serde_json::to_vec(&index).map_err(|source| ResultStoreError::Parse {
+            path: target.clone(),
+            source,
+        })?;
+        self.write_atomic(&id.0, &target, &body)
+    }
+
+    fn read_artifacts(&self, id: &TaskId, expected: usize) -> Vec<Artifact> {
+        let index = self
+            .artifacts_path_for(id)
+            .and_then(|path| {
+                let body = Self::read_bounded(&path, MAX_SIDECAR_BYTES)?;
+                serde_json::from_slice::<ArtifactIndex>(&body)
+                    .map_err(|source| ResultStoreError::Parse { path, source })
+            })
+            .ok()
+            .filter(|index| {
+                index.version == ARTIFACTS_VERSION
+                    && index.task_id == id.0
+                    && index.artifacts.len() == expected
+            });
+        let restored: Option<Vec<Artifact>> = index.and_then(|index| {
+            index
+                .artifacts
+                .into_iter()
+                .map(|record| {
+                    let bytes = self
+                        .blob_path_for(id, &record.id)
+                        .and_then(|path| Self::read_bounded(&path, MAX_ARTIFACT_BYTES))
+                        .ok();
+                    Artifact::restore(record, bytes)
+                })
+                .collect()
+        });
+        restored.unwrap_or_else(|| {
+            tracing::warn!(task_id = %id, "Ignoring task artifacts that are unreadable or do not match their record");
+            Vec::new()
+        })
+    }
+
+    pub fn persist_artifacts(
+        &self,
+        id: &TaskId,
+        read: impl FnOnce() -> Option<Task>,
+    ) -> Result<(), ResultStoreError> {
+        let _turn = self
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = self.path_for(id)?;
+        std::fs::symlink_metadata(&target).map_err(io_at(&target))?;
+        let task = read();
+        let Some(capture) = task.as_ref().and_then(capture_of) else {
+            return Err(ResultStoreError::Unsafe {
+                path: target,
+                reason: "the task holds no artifacts to record".to_string(),
+            });
+        };
+        self.write_artifacts(id, &capture.artifacts)
     }
 
     pub fn persist_latest(
@@ -517,6 +663,12 @@ impl ResultStore {
                 None => changes_lost = true,
             }
         }
+        if let Some(expected) = envelope.artifacts {
+            let artifacts = self.read_artifacts(id, expected);
+            if !artifacts.is_empty() {
+                attach_artifacts(&mut task, artifacts);
+            }
+        }
         if let Some(closes) = &envelope.closes {
             self.closes_map().insert(id.clone(), closes.clone());
         }
@@ -590,6 +742,15 @@ impl ResultStore {
             .collect()
     }
 
+    fn remove_companions(&self, id: &TaskId) {
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten();
+        for entry in entries.filter_map(Result::ok) {
+            if companion_stem(&entry.file_name().to_string_lossy()) == Some(id.0.as_str()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     pub fn prune(&self, now: SystemTime) -> usize {
         let Some(cutoff) = now.checked_sub(self.retention) else {
             return 0;
@@ -602,9 +763,7 @@ impl ResultStore {
             let modified = std::fs::symlink_metadata(&path).and_then(|meta| meta.modified());
             if matches!(modified, Ok(at) if at < cutoff) && std::fs::remove_file(&path).is_ok() {
                 removed += 1;
-                if let Ok(sidecar) = self.sidecar_path_for(&id) {
-                    let _ = std::fs::remove_file(sidecar);
-                }
+                self.remove_companions(&id);
                 self.closes_map().remove(&id);
             }
         }
@@ -612,10 +771,9 @@ impl ResultStore {
             for entry in entries.filter_map(Result::ok) {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if let Some(stem) = name.strip_suffix(SIDECAR_SUFFIX) {
-                    let orphan = valid_id(stem)
-                        && std::fs::symlink_metadata(self.dir.join(format!("{stem}.json")))
-                            .is_err();
+                if let Some(stem) = companion_stem(&name) {
+                    let orphan =
+                        std::fs::symlink_metadata(self.dir.join(format!("{stem}.json"))).is_err();
                     let stale = entry
                         .metadata()
                         .and_then(|meta| meta.modified())
@@ -1396,5 +1554,214 @@ mod tests {
         assert!(is_parked_failure(&parked));
         assert!(!is_parked_failure(&daemon_restarted_status(Utc::now(), 0)));
         assert!(!is_parked_failure(&cancelled()));
+    }
+
+    fn artifacts_status(artifacts: Vec<crate::artifacts::Artifact>) -> TaskStatus {
+        completed_with(Some(crate::artifacts::gate::tests::capture_with(artifacts)))
+    }
+
+    fn loaded_artifacts(store: &ResultStore, id: &str) -> Vec<crate::artifacts::Artifact> {
+        let record = store.load_record(&TaskId(id.into())).unwrap();
+        crate::artifacts::artifacts_of(&record.task.status)
+    }
+
+    fn stored_artifacts() -> (
+        tempfile::TempDir,
+        ResultStore,
+        Vec<crate::artifacts::Artifact>,
+    ) {
+        use crate::artifacts::gate::tests::artifact;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let artifacts = vec![artifact(Some(crate::artifacts::Decision::Released))];
+        store
+            .persist(&task("t1", artifacts_status(artifacts.clone())))
+            .unwrap();
+        (dir, store, artifacts)
+    }
+
+    fn blob(store: &ResultStore) -> PathBuf {
+        store.dir().join("t1.patch.artifact")
+    }
+
+    fn record(store: &ResultStore) -> PathBuf {
+        store.dir().join("t1.artifacts.json")
+    }
+
+    #[test]
+    fn artifacts_are_private_files_that_load_back_with_their_state() {
+        let (_dir, store, artifacts) = stored_artifacts();
+        for path in [blob(&store), record(&store)] {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(meta.is_file(), "{path:?}");
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{path:?}");
+        }
+        assert_eq!(
+            std::fs::read(blob(&store)).unwrap(),
+            artifacts[0].bytes_for_audit().unwrap()
+        );
+        assert!(!std::fs::read_to_string(record(&store))
+            .unwrap()
+            .contains("S3CRET"));
+        assert_eq!(loaded_artifacts(&store, "t1"), artifacts);
+        assert_eq!(store.load_all().len(), 1);
+    }
+
+    #[test]
+    fn artifacts_without_bytes_persist_without_a_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let artifacts = vec![crate::artifacts::Artifact::withheld(serde_json::json!({}))];
+        store
+            .persist(&task("t1", artifacts_status(artifacts.clone())))
+            .unwrap();
+        assert!(!blob(&store).exists());
+        assert_eq!(loaded_artifacts(&store, "t1"), artifacts);
+    }
+
+    #[test]
+    fn a_stored_blob_is_never_rewritten() {
+        let (_dir, store, artifacts) = stored_artifacts();
+        std::fs::write(blob(&store), b"altered").unwrap();
+        store
+            .persist(&task("t1", artifacts_status(artifacts)))
+            .unwrap();
+        assert_eq!(std::fs::read(blob(&store)).unwrap(), b"altered");
+        assert!(loaded_artifacts(&store, "t1").is_empty());
+    }
+
+    #[test]
+    fn a_swapped_truncated_missing_or_linked_blob_is_refused() {
+        let spoils: [fn(&Path, &[u8]); 4] = [
+            |path, good| {
+                let mut swapped = good.to_vec();
+                swapped[0] ^= 1;
+                std::fs::write(path, swapped).unwrap();
+            },
+            |path, good| std::fs::write(path, &good[1..]).unwrap(),
+            |path, _| std::fs::remove_file(path).unwrap(),
+            |path, good| {
+                let elsewhere = path.with_extension("real");
+                std::fs::write(&elsewhere, good).unwrap();
+                std::fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, path).unwrap();
+            },
+        ];
+        for spoil in spoils {
+            let (_dir, store, artifacts) = stored_artifacts();
+            spoil(&blob(&store), artifacts[0].bytes_for_audit().unwrap());
+            let loaded = store.load_record(&TaskId("t1".into())).unwrap();
+            assert!(crate::artifacts::artifacts_of(&loaded.task.status).is_empty());
+            assert!(!loaded.changes_lost);
+        }
+    }
+
+    #[test]
+    fn a_record_that_is_corrupt_foreign_or_names_a_path_is_ignored() {
+        let spoils: [fn(&mut serde_json::Value); 4] = [
+            |value| value["version"] = 99.into(),
+            |value| value["task_id"] = "other".into(),
+            |value| value["artifacts"] = serde_json::json!([]),
+            |value| value["artifacts"][0]["id"] = "../escape".into(),
+        ];
+        for spoil in spoils {
+            let (_dir, store, _) = stored_artifacts();
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(record(&store)).unwrap()).unwrap();
+            spoil(&mut value);
+            std::fs::write(record(&store), serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(loaded_artifacts(&store, "t1").is_empty());
+        }
+        let (_dir, store, _) = stored_artifacts();
+        std::fs::write(record(&store), b"{broken").unwrap();
+        assert!(loaded_artifacts(&store, "t1").is_empty());
+    }
+
+    #[test]
+    fn artifacts_survive_a_lost_sidecar() {
+        let (_dir, store, artifacts) = stored_artifacts();
+        std::fs::remove_file(store.dir().join("t1.changes.json")).unwrap();
+        let loaded = store.load_record(&TaskId("t1".into())).unwrap();
+        assert!(loaded.changes_lost);
+        assert_eq!(
+            crate::artifacts::artifacts_of(&loaded.task.status),
+            artifacts
+        );
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_written_keeps_the_result_and_loses_only_the_artifact() {
+        use crate::artifacts::gate::tests::artifact;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        std::fs::create_dir(record(&store)).unwrap();
+        store
+            .persist(&task("t1", artifacts_status(vec![artifact(None)])))
+            .unwrap();
+        assert!(loaded_artifacts(&store, "t1").is_empty());
+        assert_eq!(store.load_all().len(), 1);
+    }
+
+    #[test]
+    fn persisting_artifacts_needs_the_task_to_still_be_stored() {
+        let (_dir, store, artifacts) = stored_artifacts();
+        let id = TaskId("t1".into());
+        let current = task("t1", artifacts_status(artifacts));
+        store
+            .persist_artifacts(&id, || Some(current.clone()))
+            .unwrap();
+        assert!(matches!(
+            store.persist_artifacts(&id, || None),
+            Err(ResultStoreError::Unsafe { .. })
+        ));
+        assert!(matches!(
+            store.persist_artifacts(&id, || Some(task("t1", cancelled()))),
+            Err(ResultStoreError::Unsafe { .. })
+        ));
+        std::fs::remove_file(store.dir().join("t1.json")).unwrap();
+        assert!(matches!(
+            store.persist_artifacts(&id, || Some(current.clone())),
+            Err(ResultStoreError::Io { .. })
+        ));
+        assert!(store
+            .persist_artifacts(&TaskId("../x".into()), || Some(current.clone()))
+            .is_err());
+    }
+
+    #[test]
+    fn expiry_follows_the_result_files_age_and_artifacts_are_pruned_with_it() {
+        let (_dir, store, artifacts) = stored_artifacts();
+        let id = TaskId("t1".into());
+        let old = SystemTime::now() - Duration::from_secs(15 * 86400);
+        std::fs::File::options()
+            .write(true)
+            .open(store.dir().join("t1.json"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let expected: DateTime<Utc> = (old + store.retention()).into();
+        let expires = store.expires_at(&id).unwrap();
+        assert!((expires - expected).num_seconds().abs() <= 1);
+        assert!(expires < Utc::now());
+        store
+            .persist_artifacts(&id, || {
+                Some(task("t1", artifacts_status(artifacts.clone())))
+            })
+            .unwrap();
+        assert_eq!(store.expires_at(&id), Some(expires));
+        assert_eq!(store.prune(SystemTime::now()), 1);
+        assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 0);
+        assert_eq!(store.expires_at(&id), None);
+        assert_eq!(store.expires_at(&TaskId("../x".into())), None);
+    }
+
+    #[test]
+    fn orphaned_artifact_files_are_pruned_once_stale() {
+        let (_dir, store, _) = stored_artifacts();
+        std::fs::remove_file(store.dir().join("t1.json")).unwrap();
+        assert_eq!(store.prune(SystemTime::now()), 0);
+        assert!(blob(&store).exists() && record(&store).exists());
+        store.prune(SystemTime::now() + Duration::from_secs(30 * 86400));
+        assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 0);
     }
 }

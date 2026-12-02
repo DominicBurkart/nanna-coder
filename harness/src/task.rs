@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 mod build_check;
 mod librarian;
+mod release;
 pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
 pub use build_check::BuildCheck;

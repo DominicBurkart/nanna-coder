@@ -4,8 +4,10 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
+pub mod gate;
 mod patch;
 
+pub use gate::{artifacts_of, client_error, client_view, gate, Gate, WITHHELD_TEXT};
 pub(crate) use patch::capture;
 
 pub const PATCH_ID: &str = "patch";
@@ -138,6 +140,19 @@ pub struct Manifest {
     pub meta: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ArtifactRecord {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) media_type: String,
+    pub(crate) status: Availability,
+    pub(crate) size: Option<u64>,
+    pub(crate) sha256: Option<String>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) verdict: Option<Verdict>,
+    pub(crate) meta: Value,
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -159,6 +174,11 @@ impl Artifact {
             meta,
             bytes: None,
         }
+    }
+
+    pub(crate) fn dated(mut self, created_at: DateTime<Utc>) -> Self {
+        self.created_at = created_at;
+        self
     }
 
     pub fn patch(bytes: Vec<u8>, meta: Value) -> Self {
@@ -270,6 +290,51 @@ impl Artifact {
             verdict: self.verdict.clone(),
             meta: self.meta.clone(),
         }
+    }
+
+    pub(crate) fn record(&self) -> ArtifactRecord {
+        ArtifactRecord {
+            id: self.id.clone(),
+            kind: self.kind.clone(),
+            media_type: self.media_type.clone(),
+            status: self.status,
+            size: self.size,
+            sha256: self.sha256.clone(),
+            created_at: self.created_at,
+            verdict: self.verdict.clone(),
+            meta: self.meta.clone(),
+        }
+    }
+
+    pub(crate) fn restore(record: ArtifactRecord, bytes: Option<Vec<u8>>) -> Option<Self> {
+        let bytes = match record.status {
+            Availability::Stored => {
+                let bytes = bytes?;
+                if record.size != Some(bytes.len() as u64)
+                    || record.sha256.as_deref() != Some(sha256_hex(&bytes).as_str())
+                {
+                    return None;
+                }
+                Some(Bytes(Arc::new(bytes)))
+            }
+            Availability::Withheld | Availability::ArtifactTooLarge => None,
+        };
+        let mut artifact = Self {
+            id: record.id,
+            kind: record.kind,
+            media_type: record.media_type,
+            status: record.status,
+            size: record.size,
+            sha256: record.sha256.filter(|_| bytes.is_some()),
+            created_at: record.created_at,
+            verdict: None,
+            meta: record.meta,
+            bytes,
+        };
+        if let Some(verdict) = record.verdict {
+            let _ = artifact.apply(verdict);
+        }
+        Some(artifact)
     }
 }
 
@@ -518,6 +583,36 @@ pub(crate) mod tests {
                 "expired"
             ]
         );
+    }
+
+    #[test]
+    fn a_record_restores_with_its_verdict_only_over_the_same_bytes() {
+        let mut artifact = patch();
+        artifact
+            .apply(verdict_for(&artifact, Decision::Released))
+            .unwrap();
+        let bytes = artifact.bytes_for_audit().unwrap().to_vec();
+        let restored = Artifact::restore(artifact.record(), Some(bytes.clone())).unwrap();
+        assert_eq!(restored, artifact);
+        let mut swapped = bytes.clone();
+        swapped[0] ^= 1;
+        assert!(Artifact::restore(artifact.record(), Some(swapped)).is_none());
+        assert!(Artifact::restore(artifact.record(), Some(bytes[1..].to_vec())).is_none());
+        assert!(Artifact::restore(artifact.record(), None).is_none());
+        let mut forged = artifact.record();
+        forged.verdict.as_mut().unwrap().sha256 = sha256_hex(b"other");
+        let restored = Artifact::restore(forged, Some(bytes)).unwrap();
+        assert_eq!(restored.state(), ArtifactState::Quarantined);
+    }
+
+    #[test]
+    fn a_record_without_bytes_restores_without_a_verdict() {
+        let withheld = Artifact::withheld(json!({}));
+        let mut record = withheld.record();
+        record.verdict = Some(verdict_for(&patch(), Decision::Released));
+        let restored = Artifact::restore(record, Some(vec![1])).unwrap();
+        assert_eq!(restored, withheld);
+        assert_eq!(restored.bytes_for_audit(), None);
     }
 
     #[test]
