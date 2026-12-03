@@ -16,12 +16,16 @@ pub mod oracle;
 pub mod quarantine_sink;
 pub mod query;
 pub mod query_flow;
+#[cfg(test)]
+mod query_tool_tests;
 pub mod reach;
 mod readonly;
 pub mod recv;
 pub mod registry;
 pub mod router;
 pub mod runtime;
+#[cfg(test)]
+mod runtime_librarian_tests;
 pub mod send;
 pub mod session;
 pub mod store;

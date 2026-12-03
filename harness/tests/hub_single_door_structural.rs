@@ -8,6 +8,8 @@ const UNIQUE: &[&str] = &[
     "review_note",
     "quarantine_send",
     "quarantine_note",
+    "review_query",
+    "quarantine_query",
     "sessions_list",
     "sessions_tree",
     "session_describe",
@@ -210,8 +212,10 @@ fn the_hub_is_reached_only_from_the_registered_tools_the_gate_router_and_the_hub
         production(),
         expected(&[
             "hub/router.rs: on_quarantine: quarantine_note",
+            "hub/router.rs: on_quarantine: quarantine_query",
             "hub/router.rs: on_quarantine: quarantine_send",
             "hub/router.rs: review: review_note",
+            "hub/router.rs: query_verdict: review_query",
             "hub/router.rs: review: review_send",
             "hub/store/contract.rs: set_note_replaces: set_note(2 arguments)",
             "hub/store/contract.rs: set_note_replaces: set_note(2 arguments)",
@@ -244,6 +248,14 @@ fn the_scanner_rejects_a_second_caller_a_rename_an_alias_a_non_path_callee_and_a
     assert_eq!(
         scan("fn a() { hub.review_send(s, r); }"),
         ["a: review_send"]
+    );
+    assert_eq!(
+        scan("fn a() { hub.review_query(s, q, 5); }"),
+        ["a: review_query"]
+    );
+    assert_eq!(
+        scan("fn a() { hub.quarantine_query(s, q, c); }"),
+        ["a: quarantine_query"]
     );
     assert_eq!(
         scan("fn a() { let _ = view::sessions_list(); }"),

@@ -20,14 +20,17 @@ refuses a patch that touches them.
 ## Message hub reach
 
 Every card in `.nanna/catalog/` except `auditor` sets `message_reach = "root"`
-and lists the six hub tools by name (`msg_send`, `msg_recv`,
-`session_set_note`, `sessions_list`, `session_describe`, `sessions_tree`). The
+and lists the seven hub tools by name (`msg_send`, `msg_recv`,
+`session_set_note`, `sessions_list`, `session_describe`, `sessions_tree`,
+`sessions_query`), always as exact names and never as a pattern. The
 repo-local cards in `.nanna/agents/` repeat both, because narrowing compares
 tool names as exact strings and a card may not widen its base card's reach. The
 `auditor` card keeps `message_reach = "none"` and no tools, and the
 `session-librarian` card (not yet shipped) must too. The tools exist for a task
 only when the hub is live and the task was audited at spawn; see
-`docs/message-hub.md`.
+`docs/message-hub.md`. `sessions_query` is registered only for a card that lists
+that exact name, and it cannot answer a real query until the pi route and the
+gateway are live.
 
 ## Why there is a base catalog
 
