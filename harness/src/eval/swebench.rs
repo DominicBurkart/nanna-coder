@@ -258,6 +258,13 @@ fn with_retries<T, E>(
     operation()
 }
 
+const ISOLATED_GIT_CONFIG: [&str; 4] = [
+    "-c",
+    "core.excludesFile=/dev/null",
+    "-c",
+    "core.attributesFile=/dev/null",
+];
+
 pub(crate) fn isolated_git() -> Command {
     isolated_git_from(std::env::vars_os().map(|(key, _)| key))
 }
@@ -274,12 +281,7 @@ fn isolated_git_from(inherited: impl Iterator<Item = std::ffi::OsString>) -> Com
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.attributesFile=/dev/null",
-        ])
+        .args(ISOLATED_GIT_CONFIG)
         .stdin(Stdio::null());
     cmd
 }

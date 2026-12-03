@@ -903,7 +903,16 @@ echo '{"i-1":{"patch_is_None":false,"patch_exists":true,"patch_successfully_appl
             }
         }
 
-        let out = command.output().unwrap();
+        let mut attempts = 0;
+        let out = loop {
+            match command.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                other => break other.unwrap(),
+            }
+        };
 
         assert!(out.status.success(), "{out:?}");
         for id in ["i-1", "i-2"] {
