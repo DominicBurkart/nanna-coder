@@ -274,14 +274,14 @@ mod tests {
     #[test]
     fn client_ref_round_trips_through_the_store_encoding() {
         let task = QueuedTask::new("d", PathBuf::from("/r"), "HEAD", "m", 1)
-            .with_client_ref(Some("lumo-42".to_string()))
+            .with_client_ref(Some("client-42".to_string()))
             .with_audited_request(
                 Some(crate::effects::EffectClass::Production),
                 Some(crate::identity::DevLoop::Outer),
             );
         let back: QueuedTask =
             serde_json::from_str(&serde_json::to_string(&task).unwrap()).unwrap();
-        assert_eq!(back.client_ref.as_deref(), Some("lumo-42"));
+        assert_eq!(back.client_ref.as_deref(), Some("client-42"));
         assert_eq!(
             back.requested_effect,
             Some(crate::effects::EffectClass::Production)

@@ -1,176 +1,95 @@
-# The persistent MCP daemon
+# Running Nanna as a containerised MCP daemon
 
-Status: design. This document is the contract the implementation is tested against.
+Nanna exposes its task-delegation tools (`assign_task` and the rest, see [ARCHITECTURE.md](../ARCHITECTURE.md)) through `nanna mcp-serve`. Any MCP client can use them. Besides stdio, `mcp-serve` can run as a long-lived daemon that many short-lived clients attach to.
 
-Nanna runs only in containers. An MCP client that speaks stdio expects a process it can start, talk to and, if it dies, start again. Nanna's tasks take minutes to hours and must survive the client. This document describes one first-class, client-neutral way to get both: one long-lived daemon container that owns the work, and one host command that any stdio MCP client runs to reach it.
+Nanna only runs inside containers. The daemon is one container with named volumes only: no published ports, no host bind mounts, no `--privileged`, no `--security-opt` and no `:z`/`:Z` relabelling.
 
-Nothing here is specific to a client. Any MCP host that can run a command and talk newline-delimited JSON-RPC over its stdin and stdout uses the same entry point.
-
-## Why this exists
-
-Today there are two ways in, and neither is right:
-
-- `scripts/install.sh` registers a Claude Code MCP entry that runs `podman run --rm -i --pod nanna-coder-pod <image> /bin/nanna mcp-serve`. The server lives and dies with the client session. Every task, queue entry and lease is owned by a process the client can kill by closing its window.
-- A client-specific wrapper keeps one long-lived container and copies each session into it with `podman exec -i`, with its own reconnect logic in a script. That works, but it is a second installer path, outside the `nanna` binary, tested only by shell and Python harnesses, and named after one client.
-
-The fix is in nanna: the daemon, its lifecycle and the stdio proxy become subcommands of the one `nanna` binary.
-
-## What must persist
-
-Everything the daemon owns already lives under one state directory (`NANNA_STATE_DIR`, defaulting to the directory of `NANNA_QUEUE_PATH`), which the daemon container mounts as the named volume `nanna-state` at `/state`.
-
-| Data | Where | Survives |
-| --- | --- | --- |
-| Queue of tasks not yet terminal | `queue.jsonl` (`JsonlQueueStore`) | restart: re-audited and re-run by the restore path |
-| Running tasks | queue entry marked running | restart: reported `failed`, `error_type: "DaemonRestarted"`, safe to resubmit |
-| Leases | lease log next to the queue | restart |
-| Escalations | escalation log next to the queue | restart |
-| Terminal task records, patches, changes | `results/<task_id>.json` (0600, atomic rename) | restart, upgrade; pruned after `NANNA_RESULT_RETENTION_DAYS` (14) |
-| Telemetry, action audit, budget | `telemetry.jsonl`, `action_audit.jsonl`, budget file | restart |
-| `client_ref` idempotency index | queue entry while queued; result record once terminal | restart (gap for finished and interrupted tasks fixed here) |
-| Per-connection session state | none; the daemon keeps nothing per connection beyond the MCP handshake | n/a |
-
-Gap and fix: `assign_task` documents `client_ref` as the retry key. Tasks still queued at a restart already rebuilt the index from their queue entry, but a task that had finished, or that was running when the daemon died, lost its key, so a retry after a restart created a duplicate. The implementation writes `client_ref` into the result record's envelope (like `closes`) and rebuilds the index from it on load. A retry after a restart returns the existing task, finished or not.
-
-Decision: interrupted running tasks are not resumed automatically. A half-finished agent loop has partial worktree state and a model conversation that is not checkpointed; reporting it as `DaemonRestarted` with a `retryable` flag is the defined, honest outcome. Resumption is a separate feature.
-
-### Across which events
-
-| Event | Tasks queued/auditing | Tasks running | Finished results | Client session |
-| --- | --- | --- | --- | --- |
-| Client disconnects | keep running | keep running | readable by the next session | ends; nothing of the daemon stops |
-| Daemon crash or `daemon restart` | restored | `failed` (`DaemonRestarted`) | kept | proxy errors in-flight calls, restarts the daemon, re-handshakes |
-| Host reboot | restored | `failed` (`DaemonRestarted`) | kept | next client launch starts the daemon (or the installed unit already did) |
-| Nanna upgrade (new image) | restored | `failed` if the daemon is replaced while running | kept | clear version error until the daemon is replaced |
-| Volume removed by the user | lost | lost | lost | the daemon starts empty; nothing is silently recreated for repository or config volumes |
-
-A running daemon is never replaced silently, because that fails its running tasks. `nanna daemon status` reports a stale image; `nanna daemon restart` replaces it and refuses while tasks are running unless `--force` is given.
-
-## Who owns the lifecycle
-
-Three owners, from weakest to strongest, and nothing happens without one of them being invoked:
-
-1. `nanna daemon connect` (what a client runs) ensures the daemon is up: it starts a stopped container or creates a missing one, then waits for readiness. It never replaces a running container and never writes a unit file.
-2. The container's restart policy. A container created by `nanna daemon start` uses `--restart=on-failure:5`, so a crash inside a running podman session restarts it. Rootless podman does not restart containers after a host reboot without a unit.
-3. A systemd user unit, created only by the explicit command `nanna daemon install`. It writes a Quadlet file (`~/.config/containers/systemd/nanna-daemon.container`) that describes exactly the same container as `daemon start`, runs `systemctl --user daemon-reload` and starts it. It never runs unless the user typed that command. `nanna daemon uninstall` removes the file and reloads. After install, `connect` asks systemd (`systemctl --user start nanna-daemon.service`) instead of creating the container itself, so there is one owner at a time. Surviving logout and reboot needs user lingering; `install` reports whether it is enabled and prints the one command to enable it, and only runs it with `--enable-linger`.
-
-Both creation paths build the container from one function, `DaemonSpec`, so the unit file and the `podman run` arguments cannot drift. `DaemonSpec` rejects at construction (and tests assert it) anything outside the security invariants below.
-
-### Security invariants (unchanged)
-
-- Containers only. The host never runs nanna's agent loop.
-- Named volumes only. No host bind mounts, so no host path resolves inside the daemon.
-- No published ports. The daemon's socket is a file inside the container (0600 in a 0700 directory) reached only through `podman exec`. The existing pod's own ports are untouched.
-- No `--privileged`, no `--security-opt`, no `:z` or `:Z` relabelling, no capability additions.
-- No credentials in images, argv or unit files.
-
-## One command for a stdio client
+## How it fits together
 
 ```
-nanna daemon connect
+MCP client --stdio--> any launcher --podman exec -i--> nanna mcp-attach --unix socket--> nanna mcp-serve --listen
+                                                       (in the daemon container, socket /run/nanna/mcp.sock)
 ```
 
-This is the only command a client is configured with. It is a thin proxy:
+- `nanna mcp-serve --listen <socket>` owns the task manager, the queue, the leases and the results. There is no network listener: the socket is a file inside the container (mode 0600, in a 0700 directory) and is reachable only through `podman exec`.
+- A named volume mounted at `/state` holds `queue.jsonl`, leases, escalations, telemetry and `results/<task_id>.json`.
+- `nanna mcp-attach --client <label>` copies stdin to the socket and the socket to stdout (newline-delimited JSON-RPC, nothing else on stdout). A launcher runs it with `podman exec -i` and wires it to the client's stdio.
+- A client disconnect ends only its own connection. Running tasks continue, and their results are written to disk when they finish, so a later session (or a restart of the daemon) can read them with `get_task_status`, `get_task_result` and `list_tasks`.
 
-1. Ensure the daemon is running (above) and its socket answers, within the readiness timeout.
-2. Verify the version (below).
-3. Start `podman exec -i <daemon> /bin/nanna mcp-attach --client <name>` and copy the client's stdin to it and its stdout back. `mcp-attach` and `mcp-serve --listen` are unchanged and remain internal to the container. `--client` is a label for the daemon log only and defaults to `unnamed`; it is not authenticated.
-4. Keep the client's session alive across daemon loss (next section). It exits only when the client closes stdin (draining pending replies first) or when the container runtime cannot be run at all.
+`--client` is a label written to the daemon's log, nothing more. It is not authentication: anyone who can run `podman exec` into the container can claim any name. The security boundary is the container and the identity cards, not that tag.
 
-`nanna mcp-serve` keeps its present meaning: the in-container server, in stdio or `--listen` mode. It does not change behaviour depending on where it runs, because a command whose meaning depends on the host/container boundary is a trap. `scripts/install.sh` registers `nanna daemon connect` (through the host `nanna`) instead of the ephemeral `podman run --rm -i ... mcp-serve`.
+## Identity cards and repositories
 
-### Framing
+Every `assign_task` names one identity card from the catalog mounted into the daemon (`/etc/nanna/agents`, read-only). The card is the capability envelope: its repositories, paths, effect ceiling, tools and limits. An interface has no identity of its own.
 
-Newline-delimited JSON-RPC, UTF-8, one message per line, nothing else on stdout (logs go to stderr). The proxy reads lines of any length (messages of tens of megabytes are legal; the cap is the daemon's request limit, not a buffer size), reassembles partial reads, and never splits or merges messages. A blank line is ignored. A line that is not valid JSON is forwarded unchanged so the daemon returns its own parse error; the proxy only parses to track request ids.
+The daemon mounts only named volumes, so no host path resolves inside it. Repositories live in named volumes mounted under `/repos/<name>`, and `repo_path` must be given as that in-container path. `assign_task` runs `git worktree add` against `repo_path`, which writes `.git/worktrees/<id>` into the base checkout, so repository volumes are mounted read-write; the worktrees themselves go to the container's temporary directory and the base checkout's files are never edited. The card's `scope.repos` is matched against the checkout's `git remote get-url origin`.
 
-### Reconnect semantics
+## Calling tools
 
-The proxy remembers the client's `initialize` request and `notifications/initialized`. When the link to the daemon is lost (child exits, `podman exec` session dies, container restarts, ping times out, host resumes from suspend):
+Clients that send the MCP Tasks `task` field use the Tasks flow and read `tasks/result`. Other clients use plain calls:
 
-1. Every request still awaiting a response gets a JSON-RPC error, code `-32000`, message `nanna daemon connection was lost; the daemon is being reconnected, retry the call`, with `data: {"retryable": true}`. Notifications in flight are dropped.
-2. The proxy re-ensures the daemon with back-off (0.5 s doubling to 5 s) and replays the `initialize` handshake under a private id (`nanna-proxy/...`, reserved: a client request using it gets `-32600`). The handshake response is consumed by the proxy, so the client's session is unaffected. If the replayed `initialize` negotiates a different MCP protocol version than the client's session did, the proxy cannot paper over it: it answers everything outstanding with `-32001` describing the change and exits non-zero so the client reconnects from scratch. A different daemon package version with the same protocol only logs a warning.
-3. Requests that arrive while reconnecting are queued for up to the queue window (20 s) and then answered with the same `-32000`.
-4. While the link is silent the proxy sends `ping` (private id) and treats a missing reply as a lost link; a wall-clock jump larger than 15 s between ticks (suspend/resume) probes immediately.
+1. `assign_task` with `description`, `repo_path` (absolute) and `identity` (required) returns `{"task_id", "status": "working", "next"}` immediately.
+2. `get_task_status` with that `task_id` reports `working`, `completed`, `failed` or `cancelled`.
+3. `get_task_result` with that `task_id` returns the outcome once terminal. It never blocks; while the task is working it returns the status, so call it again later, from this session or a later one.
 
-Retry safety: read calls are safe to retry. `assign_task` is safe to retry when the client passes a `client_ref`: the same identity and `client_ref` return the existing task, and, with the persistence fix above, this holds across a daemon restart. Without a `client_ref`, a client should call `list_tasks` before retrying.
+`assign_task` acknowledges as soon as the task is registered and persisted; the spawn audit runs afterwards and can take as long as the auditor model needs, so the first status is `working`. A request the audit refuses later reads as `failed` with the refusal reason, and nothing has run. Pass a `client_ref` (1 to 128 printable characters) so a retry is safe: a second call with the same `identity` and `client_ref` returns the existing task instead of starting another, including after a daemon restart (the key is stored in the task's result record).
 
-### Readiness and startup timeouts
+## Results and restarts
 
-| Phase | Default | Override |
-| --- | --- | --- |
-| Create or start the container, including image presence check | 60 s | `NANNA_DAEMON_START_SECS` |
-| Socket answers a `ping` after the container is running | 30 s | `NANNA_DAEMON_WAIT_SECS` |
-| Reply to a proxy `ping` | 10 s | `NANNA_PROXY_PING_TIMEOUT_SECS` |
-| Queue window while reconnecting | 20 s | `NANNA_PROXY_QUEUE_SECS` |
+When a task reaches a terminal state (completed, failed, cancelled) its `Task` record is written to `/state/results/<task_id>.json` (the state directory is `NANNA_STATE_DIR`, defaulting to the queue file's directory). Files are created mode 0600 in a 0700 directory by writing a temporary file and renaming it; only regular files are read, and symlinks are never followed. At start the daemon reloads them, so `list_tasks`, `get_task_status` and `get_task_result` answer for old tasks. Records older than 14 days (`NANNA_RESULT_RETENTION_DAYS`) are pruned at start and daily. A record is the full task, including its patch, tool-call history and, for a failed task, the conversation snapshot, so treat the state volume as sensitive.
 
-Readiness is "the socket accepts a connection and answers `ping`", not "the container is running". On timeout or early exit the proxy prints the last 20 container log lines to stderr and the request fails with `-32000`; a second concurrent launcher that loses the create race attaches to the winner.
+If the daemon dies while a task is running, the task is reported as `failed` with `error_type: "DaemonRestarted"` after the next start. It is safe to resubmit. Tasks that were still queued or being audited are re-audited and run by the existing restore path.
 
-### Versioning
+A launcher that keeps the connection alive should treat a lost attach session as retryable: a call in flight when the daemon restarted may not have reached it, so read-only calls are safe to retry, and for `assign_task` check `list_tasks` first if you need to be sure it was not already accepted.
 
-The client binary (`nanna daemon connect`) and the daemon image can differ after an upgrade. The check is explicit, not implied by luck:
+## Cargo tools and the sandbox
 
-- The daemon container is labelled `io.nanna.version=<CARGO_PKG_VERSION>` and `io.nanna.wire=<n>` at creation (`--label`, not a security option). `wire` is an integer bumped only when the proxy-to-daemon protocol (the preamble, private ping, error codes) changes.
-- `connect` compares both against its own build. A different wire number is a hard error. A different version with the same wire is a warning on stderr and proceeds. A daemon without labels (created by something else) is a hard error naming the container.
-- A hard error is reported as a `-32001` JSON-RPC response to the client's `initialize` (so the client's UI can show it) and a non-zero exit, with the message: which side is older, what each version is, and the command that fixes it (`nanna daemon restart`, which pulls nothing and replaces only the container). It never replaces a running daemon by itself.
+Plain-path tasks never execute repository code. The cargo tools (`cargo_check`, `cargo_test`, `cargo_build`) do: `build.rs`, proc macros and test binaries from the repository under test run inside the daemon container. They are therefore offered only when real containment is available, and only to a card that lists the tool by exact name (`*` and `cargo_*` never grant them).
 
-## Subcommands: what each is
+Dependencies must be vendored into a named volume that is mounted read-only at `/cargo`, with `CARGO_HOME=/cargo`, `CARGO_NET_OFFLINE=true` and `NANNA_SANDBOX_HIDE=/repos:/etc/nanna:/state`. Without that volume the daemon starts and the cargo tools are absent; the reason is reported through `ToolRegistry::tools_unavailable()`.
 
-Everything lives under the one binary. There are no new scripts.
+A repository that commits a `Cargo.lock` is built with `--frozen`. One without a lockfile is built with `--offline`, and nanna gives the run an empty `Cargo.lock` owned by the task's uid that is removed afterwards, so it never reaches the patch.
 
-| Command | What it is | Who runs it |
-| --- | --- | --- |
-| `nanna daemon connect` | The stdio MCP proxy described above. | An MCP client, via its config. |
-| `nanna daemon start` | Ensure the container exists, runs and is ready; exit 0 or a clear error. | A user, or `connect` internally. |
-| `nanna daemon stop` | Stop and remove the container. State volumes are kept. | A user. |
-| `nanna daemon restart` | Stop, remove, start: picks up a new image, new mounts or new volumes. Refuses while tasks run unless `--force`. | A user. |
-| `nanna daemon status` | Running state, image freshness, version and wire match, socket, task counts by status, which volumes are mounted, whether a unit is installed. Exit 1 when not running. | A user. |
-| `nanna daemon install` / `uninstall` | Create or remove the Quadlet unit. Explicit only. | A user. |
-| `nanna daemon repos list\|sync` | List the catalog's repositories and their volumes; clone missing volumes and refresh existing ones (below). | A user. |
-| `nanna daemon catalog install` | Copy a directory of identity cards into the config volume (below). | A user. |
-| `nanna daemon cargo vendor` | Fill the offline cargo-home volume (below). | A user. |
+Each cargo run goes through the `nanna-sandbox` helper, which, in order: refuses unless root, sets CPU, file-size and core rlimits, drops all groups and switches to a per-task unprivileged uid, unshares user, net, ipc, uts and mount namespaces, mounts an empty tmpfs over each hidden path, sets `PR_SET_NO_NEW_PRIVS`, changes directory and execs. The parent runs it with a cleared environment, a per-task scratch directory (mode 0700, never inside `/repos`) and a wall-clock timeout (default 900 s) that kills the process group and then every process of the uid.
 
-That is two user entry points beyond the existing `nanna` subcommands: `connect` (clients) and the `daemon` management namespace. `mcp-serve` and `mcp-attach` stay as the in-container pair. The installer, `scripts/install.sh`, is the one installer path: it installs `nanna` on the host, pulls images and registers `nanna daemon connect` where a client is detected; it does not create the daemon (the first `connect` or `daemon start` does, so a failed install leaves nothing running).
+Residual risks:
 
-### Configuration
+- A hostile build script runs as an unprivileged uid. It cannot write the repository volumes, read root-only files, reach the network, or see `/repos`, `/etc/nanna` or `/state`.
+- It can still read world-readable files in the daemon container and `/proc/<pid>/cmdline` of daemon processes. It can write its own scratch directory and the ephemeral `Cargo.lock`.
+- There is no PID namespace: stray processes are reaped by killing the uid, and uids come from a 40000-wide range, so concurrent tasks could in theory collide.
+- Build and test output is untrusted text returned to the model (a prompt-injection surface), and files that `build.rs` or tests generate in the worktree are untrusted.
+- Hiding `/repos` breaks build scripts that run `git` on the worktree.
+- The host kernel's user-namespace attack surface is exposed to repository code.
+- Heavy tiers (kani, aeneas with Lean) are not in the default image; they need a separate per-capability sandbox image.
 
-Flags with environment fallbacks, one source of truth in `DaemonConfig`: `--name` (`NANNA_DAEMON_NAME`, default `nanna-daemon`), `--image` (`NANNA_HARNESS_IMAGE`, default from `NANNA_REGISTRY`/`NANNA_TAG`), `--pod` (`NANNA_POD`, default `nanna-coder-pod`), `--model` (`NANNA_MODEL`), `--state-volume`, `--config-volume`, `--cargo-volume`, `--repo-volume-prefix` (defaults `nanna-state`, `nanna-config`, `nanna-cargo-home`, `nanna-repo-`). Tests pass a unique prefix for all names.
+## Configuration
 
-## What is generic and what dies
+| Variable | Meaning |
+| --- | --- |
+| `NANNA_STATE_DIR` | State directory (queue, leases, results); defaults to the queue file's directory |
+| `NANNA_RESULT_RETENTION_DAYS` | Result retention, default 14 |
+| `NANNA_AUDIT_TIMEOUT_SECS` | Spawn-audit timeout |
+| `NANNA_MODEL_TIMEOUT_SECS` | Seconds one model request may take (10 to 7200) |
+| `NANNA_NUM_CTX` | Context window requested from Ollama (2048 to 131072), default 16384 |
+| `NANNA_MAX_INACTIVITY_SECS` | Inactivity window for the no-progress limit, default 2700; 0 removes it |
+| `NANNA_SANDBOX_HIDE` | Colon-separated paths hidden inside the cargo sandbox |
 
-| Capability of the old wrapper | Verdict | Where it goes |
-| --- | --- | --- |
-| Long-lived daemon container, start/stop/restart/status | generic | `nanna daemon start\|stop\|restart\|status` |
-| stdio proxy with reconnect, queueing, re-handshake, ping, suspend detection | generic | `nanna daemon connect` (Rust, in the binary) |
-| Stale image detection, no silent replacement | generic | `status`, `restart` |
-| Prune stale `git worktree` records after a fresh start | generic | `ensure` runs `git worktree prune` in each mounted repository after it created or started the container (best effort) |
-| Identity catalog into a named volume | generic | `nanna daemon catalog install` (source: `--from`, `NANNA_CATALOG_SRC`, `$XDG_CONFIG_HOME/nanna/agents`, `~/.config/nanna/agents`; must contain `auditor.toml`) |
-| Repository volumes: one named volume per repo in the catalog's `scope.repos`, anonymous clone, fetch on re-run, no credentials | generic | `nanna daemon repos list\|sync`; the clone runs in a short-lived container with only named volumes and the network, never in the daemon |
-| Offline cargo-home volume filled by a throwaway networked `cargo vendor` container, mounted read-only | generic | `nanna daemon cargo vendor`; mounted by `start` when the volume exists |
-| Fail closed when the config or a repo volume is missing | generic | `start` |
-| A client name baked in as the connection label and doc | dies | `--client` is a free label, default `unnamed` |
-| The client-specific "what X may do" and "calling tools from X" sections, the register-in-X instructions | die | replaced by one generic "register a stdio MCP server" section whose command is `nanna daemon connect` |
-| Python and bash wrappers, their shell and Python tests | die | replaced by Rust tests below |
+## Troubleshooting
 
-The old wrapper's environment variables map one-to-one onto the table above; nothing generic is lost.
+- **A task answers as if it never saw the request ("the provided code", "no specific task is mentioned") and never edits anything**: the model's context window was too small. Ollama gives a CPU-only host 4096 tokens by default (check `context_length` in `curl localhost:11434/api/ps`), and one `read_file` of a source file overflows that, so the oldest messages, including the task, are dropped silently. Nanna asks Ollama for a window on every chat request (`options.num_ctx`): 16384 tokens by default, set with `NANNA_NUM_CTX` on the daemon. `gemma4:e4b` never gets less than 65536 tokens: a lower setting is raised for requests to that model, and the daemon logs it. Other clients of the same Ollama that use the default window make Ollama reload the model when requests alternate; setting `OLLAMA_CONTEXT_LENGTH` in the Ollama service environment to the same value avoids that.
+- **A task fails with `model_unavailable` (request timeout)**: the local model took longer than the model timeout to answer one request. On a CPU-only host that is also running builds, reading a few thousand tokens of prompt can take minutes, and reading a full 65536-token prompt can take about 32 minutes. Set `NANNA_MODEL_TIMEOUT_SECS` when starting the daemon to change the limit, and retry the task with a new `client_ref`.
+- **`edit_file` reports several matches or none**: when `old_string` matches more than once the error lists the lines where the matches start, and the model passes one of them as `line` (the 1-based line on which the occurrence to replace starts). `line` is refused together with `replace_all`, when no occurrence starts on that line, and when two start on it. When nothing matches because `old_string` carries copied line numbers or literal `\"` or `\n`, the error says so and shows the corrected first line. Arguments are never corrected automatically.
+- **A task fails with `no_progress`**: the agent made no successful `edit_file` or `write_file` in 32 model turns, or before the inactivity window ended, whichever came first. A failed edit does not count; only one that succeeded restarts both the turn count and the window. The window is checked between model requests, so a slow request finishes first. Until the cutoff, each stop without an edit gets a reminder to call a tool; a one-sentence `CANNOT:` reply ends the task at once. If the same cutoff is reached after the agent has edited files, the task does not fail: it goes on to the completion check. The failure message names the limit that ended the task, the model turns used, the number of failed edits and the last tool error. Partial changes stay available through `get_task_changes`.
+- **A tool result ends in `characters cut` or in a bracketed hint, or reads `removed to save context`**: tool results reach the model as plain text and are bounded so they fit its window. `read_file` shows a header and then the file's text without line numbers, at most 200 lines or 12000 characters, followed by a hint naming the next `start_line`. `search` shows `path:line: text`. `list_directory` shows one path per line and stops at 200 entries. When the conversation still exceeds the window, the oldest results are replaced by a placeholder naming the call, keeping the last four; after that whole old turns are dropped and large results are cut.
+- **`mcp-attach` says it cannot reach the daemon**: the daemon container is not running or has not opened its socket yet.
+- **Tasks vanished after a restart**: they are in `/state/results` for 14 days; check that the state volume still exists. A task that was running when the daemon died shows as `failed` with `DaemonRestarted`.
+- **A card lists `cargo_check` but the tool is absent**: the daemon was started without the cargo-home volume, the volume lacks `config.toml`, or containment is unavailable. The reason is in `tools_unavailable`.
+- **`assign_task` fails scope or repository checks**: `repo_path` must be the in-container `/repos/<name>` path and the identity's `scope.repos` must name the repository.
 
-## Test plan
+## Persistent daemon and stdio proxy
 
-All of it in Rust inside the `nanna` crate, test first.
+The proxy, daemon lifecycle and volume management that make this daemon persistent are described in [persistent-mcp-daemon.md](persistent-mcp-daemon.md).
 
-1. `DaemonSpec`: argument generation, and property tests that no generated argument list contains `-p`, `--publish`, `--privileged`, `--security-opt`, `--cap-add`, a host-path `-v` source or a `:z`/`:Z`/`:U` suffix.
-2. A fake `podman` executable on `PATH` (a test helper that implements `run`, `start`, `stop`, `rm`, `inspect`, `container exists`, `volume exists`, `exec`, `logs`, `image inspect` over a state directory) drives integration tests: start, already running, stopped then started, crash and restart mid-session, label/version mismatch, create race, readiness timeout, runtime missing.
-3. Proxy framing: large messages (tens of MB), partial lines, interleaved responses, blank lines, a client that closes stdin with replies pending, a client that vanishes, an unparsable line.
-4. Reconnect: in-flight request gets `-32000`, queued request is delivered after reconnect, queued request expires, re-handshake is invisible to the client, private ids rejected, suspend detection with an injectable clock.
-5. Client disconnect leaves tasks running and results readable from a second session (an in-process daemon over a real unix socket).
-6. MCP conformance: a minimal stdio client does `initialize`, `tools/list`, `assign_task` (with `client_ref`) and `get_task_result` across a daemon restart, and the retry with the same `client_ref` returns the original task.
-7. Real podman, gated by `NANNA_REAL_PODMAN_TESTS=1` (not in CI, like the model-lifecycle tests): tiny image, unique name and volume prefix, removed afterwards, no user-namespace wrappers.
-8. Doctests on every public type and function.
+## Tests
 
-## Decisions
-
-All four were settled by the owner.
-
-1. Host binary. The host-side `nanna` is a normally built release artifact (cargo-built, as the release process publishes it; also `cargo install`). It is not extracted from the harness image: the image's `/bin/nanna` is a dynamically linked PIE whose interpreter is a Nix store path (`/nix/store/...-glibc-2.40-.../ld-linux-x86-64.so.2`), so it does not run on a host without that store path. The image's `nanna` stays the in-container side only. The installer (`scripts/install.sh`, the one installer path) is to fetch the release artifact that matches the image tag and register `nanna daemon connect` in place of the ephemeral `podman run --rm -i ... mcp-serve` entry. That change belongs with the release pipeline that publishes the artifact and is a follow-up to this PR, which contains the binary side only; the version-label check above is what catches a client and an image that drifted apart. Nothing here is a bash or Python launcher: every behaviour is in the binary and works whichever way the host binary was obtained.
-2. Entry point. `nanna daemon connect` is the client command. `mcp-serve` and `mcp-attach` remain the in-container pair and do not change meaning.
-3. Lifecycle. A Quadlet unit, created only by the explicit `nanna daemon install`.
-4. Interrupted tasks. A task running when the daemon dies stays `failed` with `DaemonRestarted`; the persisted `client_ref` makes a retry idempotent across the restart.
+`harness/tests/mcp_listen_attach.rs` runs the real binary: `mcp-serve --listen`, `mcp-attach` against it, two simultaneous clients, a client leaving, the daemon dying under a client, SIGTERM removing the socket, and results written before a restart being served afterwards. The unit tests in `harness/src/result_store.rs`, `harness/src/mcp/listen.rs` and `harness/src/mcp/attach.rs` cover the atomic, private result files, retention, socket permissions and stale-socket handling.

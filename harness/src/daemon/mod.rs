@@ -2,7 +2,7 @@
 //!
 //! One long-lived container owns the task manager, queue, leases and results.
 //! [`proxy::run_proxy`] gives any stdio MCP client a stable process to talk to
-//! and repairs the connection underneath it. See `docs/mcp-daemon.md`.
+//! and repairs the connection underneath it. See `docs/persistent-mcp-daemon.md`.
 
 pub mod cli;
 pub mod config;

@@ -79,7 +79,7 @@ impl Drop for SandboxLease {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::exec_sandbox::tests::{fake_config, fake_helper, fake_log};

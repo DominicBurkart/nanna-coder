@@ -1156,7 +1156,7 @@ mod tests {
     #[tokio::test]
     async fn test_assign_task_with_a_repeated_client_ref_returns_the_same_task_id() {
         let server = queued_server();
-        let extra = serde_json::json!({ "client_ref": "lumo-retry" });
+        let extra = serde_json::json!({ "client_ref": "client-retry" });
         let first = text_json(
             &server
                 .handle_request(assign_with(90, "d", extra.clone()))

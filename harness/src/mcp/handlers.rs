@@ -2257,7 +2257,7 @@ max_concurrent = 4
         let gate = fixture_gate();
         let request = with_ref(
             params(repo.path(), "rust-implementer", "Add a test."),
-            "lumo-1",
+            "client-1",
         );
         let first = assign(&manager, &provider, &gate, request.clone())
             .await

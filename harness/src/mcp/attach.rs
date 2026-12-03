@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn client_tags_are_reduced_to_plain_characters() {
-        assert_eq!(client_tag("lumo"), "lumo");
+        assert_eq!(client_tag("mcp-client"), "mcp-client");
         assert_eq!(client_tag("a b\"c\n{}"), "abc");
         assert_eq!(client_tag(""), "unnamed");
         assert_eq!(client_tag(&"x".repeat(500)).len(), MAX_CLIENT_TAG);
@@ -128,7 +128,10 @@ mod tests {
 
     #[test]
     fn the_preamble_round_trips_and_nothing_else_parses_as_one() {
-        assert_eq!(parse_preamble(&preamble("lumo")).as_deref(), Some("lumo"));
+        assert_eq!(
+            parse_preamble(&preamble("mcp-client")).as_deref(),
+            Some("mcp-client")
+        );
         assert_eq!(parse_preamble(PING), None);
         assert_eq!(parse_preamble("not json"), None);
         assert_eq!(parse_preamble("{\"nanna_client\":\"a\",\"id\":1}"), None);
@@ -186,7 +189,7 @@ mod tests {
             let (output, mut collected) = tokio::io::duplex(4096);
             feed.write_all(PING.as_bytes()).await.unwrap();
             drop(feed);
-            attach(&path, "lumo", input, output).await.unwrap();
+            attach(&path, "mcp-client", input, output).await.unwrap();
             let mut text = String::new();
             collected.read_to_string(&mut text).await.unwrap();
             let reply: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
@@ -201,7 +204,9 @@ mod tests {
             let path = dir.path().join("absent.sock");
             let (_feed, input) = tokio::io::duplex(64);
             let (output, _collected) = tokio::io::duplex(64);
-            let error = attach(&path, "lumo", input, output).await.unwrap_err();
+            let error = attach(&path, "mcp-client", input, output)
+                .await
+                .unwrap_err();
             assert!(matches!(error, AttachError::Unreachable { .. }));
             assert!(error.to_string().contains("absent.sock"));
         }
@@ -217,7 +222,7 @@ mod tests {
             });
             let (_feed, input) = tokio::io::duplex(64);
             let (output, _collected) = tokio::io::duplex(64);
-            let result = attach(&path, "lumo", input, output).await;
+            let result = attach(&path, "mcp-client", input, output).await;
             hangup.await.unwrap();
             assert!(matches!(result, Err(AttachError::DaemonClosed)));
         }
@@ -230,7 +235,7 @@ mod tests {
             feed.write_all(PING.as_bytes()).await.unwrap();
             let mut full = [0u8; 0];
             let output = std::io::Cursor::new(&mut full[..]);
-            let result = attach(&path, "lumo", input, output).await;
+            let result = attach(&path, "mcp-client", input, output).await;
             assert!(
                 matches!(&result, Err(AttachError::Io(e)) if e.kind() == std::io::ErrorKind::WriteZero),
                 "{result:?}"
@@ -245,7 +250,7 @@ mod tests {
             feed.write_all(PING.as_bytes()).await.unwrap();
             let (output, reader) = tokio::io::duplex(4096);
             drop(reader);
-            let result = attach(&path, "lumo", input, output).await;
+            let result = attach(&path, "mcp-client", input, output).await;
             assert!(
                 matches!(&result, Err(AttachError::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe),
                 "{result:?}"
@@ -267,8 +272,8 @@ mod tests {
             });
             let (_feed, input) = tokio::io::duplex(64);
             let (output, _collected) = tokio::io::duplex(64);
-            let result = attach(&path, "lumo", input, output).await;
-            assert_eq!(hangup.await.unwrap(), preamble("lumo"));
+            let result = attach(&path, "mcp-client", input, output).await;
+            assert_eq!(hangup.await.unwrap(), preamble("mcp-client"));
             assert!(matches!(result, Err(AttachError::DaemonClosed)));
         }
 
@@ -279,7 +284,7 @@ mod tests {
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let (_feed, input) = tokio::io::duplex(64);
             let (output, _collected) = tokio::io::duplex(64);
-            let client = attach(&path, "lumo", input, output);
+            let client = attach(&path, "mcp-client", input, output);
             tokio::pin!(client);
             assert!(futures::poll!(client.as_mut()).is_pending());
             drop(listener.accept().unwrap());
@@ -295,7 +300,7 @@ mod tests {
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let (mut feed, input) = tokio::io::duplex(64);
             let (output, _collected) = tokio::io::duplex(64);
-            let client = attach(&path, "lumo", input, output);
+            let client = attach(&path, "mcp-client", input, output);
             tokio::pin!(client);
             assert!(futures::poll!(client.as_mut()).is_pending());
             let (peer, _) = listener.accept().unwrap();

@@ -337,8 +337,15 @@ mod tests {
     #[tokio::test]
     async fn a_path_escaping_the_workspace_is_out_of_scope() {
         let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let file = outside.path().join("outside.txt");
+        std::fs::write(&file, "x").unwrap();
 
-        let result = run(&tool(&dir, None), json!({"path": "/etc/hostname"})).await;
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": file.display().to_string()}),
+        )
+        .await;
 
         assert_eq!(result["ok"], false);
         assert_eq!(result["error_code"], "out_of_scope");

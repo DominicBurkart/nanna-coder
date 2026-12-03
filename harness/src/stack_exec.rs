@@ -908,404 +908,410 @@ mod tests {
         );
     }
 
-    use crate::exec_sandbox::tests::{fake_config, fake_helper, fake_log};
-    use crate::exec_sandbox::{ExecProfile, SandboxedExec};
-    use crate::sandbox_lease::SandboxLease;
-    use crate::tool_contract::{BuildState, EditObserver};
-    use crate::tools::Tool;
+    #[cfg(target_os = "linux")]
+    mod sandboxed {
+        use super::*;
+        use crate::exec_sandbox::tests::{fake_config, fake_helper, fake_log};
+        use crate::exec_sandbox::{ExecProfile, SandboxedExec};
+        use crate::sandbox_lease::SandboxLease;
+        use crate::tool_contract::{BuildState, EditObserver};
+        use crate::tools::Tool;
 
-    struct Rig {
-        helper_dir: tempfile::TempDir,
-        scratch: tempfile::TempDir,
-        work: tempfile::TempDir,
-    }
-
-    fn rig() -> Rig {
-        Rig {
-            helper_dir: tempfile::tempdir().unwrap(),
-            scratch: tempfile::tempdir().unwrap(),
-            work: tempfile::tempdir().unwrap(),
+        struct Rig {
+            helper_dir: tempfile::TempDir,
+            scratch: tempfile::TempDir,
+            work: tempfile::TempDir,
         }
-    }
 
-    fn exec(rig: &Rig) -> SandboxedExec {
-        SandboxedExec::new(
-            fake_config(fake_helper(rig.helper_dir.path())),
-            rig.work.path().to_path_buf(),
-            ExecProfile::Generic,
-        )
-    }
+        fn rig() -> Rig {
+            Rig {
+                helper_dir: tempfile::tempdir().unwrap(),
+                scratch: tempfile::tempdir().unwrap(),
+                work: tempfile::tempdir().unwrap(),
+            }
+        }
 
-    fn lease(rig: &Rig) -> Arc<SandboxLease> {
-        Arc::new(SandboxLease::allocate_in(exec(rig), rig.scratch.path()).unwrap())
-    }
+        fn exec(rig: &Rig) -> SandboxedExec {
+            SandboxedExec::new(
+                fake_config(fake_helper(rig.helper_dir.path())),
+                rig.work.path().to_path_buf(),
+                ExecProfile::Generic,
+            )
+        }
 
-    const PATTERN: &str = r"(?m)^(?P<file>[^:\n]+):(?P<line>\d+): (?P<message>.+)$";
+        fn lease(rig: &Rig) -> Arc<SandboxLease> {
+            Arc::new(SandboxLease::allocate_in(exec(rig), rig.scratch.path()).unwrap())
+        }
 
-    fn check_verb(script: &str) -> VerbSpec {
-        let mut v = verb(&["/bin/sh", "-c", script], vec![]);
-        v.diagnostics = DiagnosticsParser::Regex;
-        v.diagnostics_pattern = Some(PATTERN.to_string());
-        v
-    }
+        const PATTERN: &str = r"(?m)^(?P<file>[^:\n]+):(?P<line>\d+): (?P<message>.+)$";
 
-    const READ_ERRORS: &str =
+        fn check_verb(script: &str) -> VerbSpec {
+            let mut v = verb(&["/bin/sh", "-c", script], vec![]);
+            v.diagnostics = DiagnosticsParser::Regex;
+            v.diagnostics_pattern = Some(PATTERN.to_string());
+            v
+        }
+
+        const READ_ERRORS: &str =
         "out=$(cat errors.txt 2>/dev/null); touch read.marker; if [ -n \"$out\" ]; then echo \"$out\"; exit 1; fi";
 
-    fn stack_with(source_globs: &[&str], detect: &[&str]) -> Stack {
-        Stack {
-            language: "x".to_string(),
-            package_manager: "x".to_string(),
-            build_system: "x".to_string(),
-            detect: detect.iter().map(|s| s.to_string()).collect(),
-            source_globs: source_globs.iter().map(|s| s.to_string()).collect(),
-            test_globs: Vec::new(),
-            protected: Vec::new(),
-            env: BTreeMap::new(),
-            verbs: BTreeMap::new(),
-            tool_prefix: None,
+        fn stack_with(source_globs: &[&str], detect: &[&str]) -> Stack {
+            Stack {
+                language: "x".to_string(),
+                package_manager: "x".to_string(),
+                build_system: "x".to_string(),
+                detect: detect.iter().map(|s| s.to_string()).collect(),
+                source_globs: source_globs.iter().map(|s| s.to_string()).collect(),
+                test_globs: Vec::new(),
+                protected: Vec::new(),
+                env: BTreeMap::new(),
+                verbs: BTreeMap::new(),
+                tool_prefix: None,
+            }
         }
-    }
 
-    fn checker(rig: &Rig, script: &str) -> AutoChecker {
-        AutoChecker::new(
-            lease(rig),
-            &stack_with(&["**/*.rs"], &["Cargo.toml"]),
-            &check_verb(script),
-        )
-        .unwrap()
-    }
-
-    fn set_errors(rig: &Rig, count: usize) {
-        let body: String = (1..=count)
-            .map(|i| format!("src/a.rs:{i}: problem {i}\n"))
-            .collect();
-        std::fs::write(rig.work.path().join("errors.txt"), body).unwrap();
-    }
-
-    fn touched(paths: &[&str]) -> Vec<String> {
-        paths.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn runs(rig: &Rig) -> usize {
-        fake_log(rig.helper_dir.path())
-            .iter()
-            .filter(|l| l.starts_with("run "))
-            .count()
-    }
-
-    #[tokio::test]
-    async fn edits_to_unrelated_files_trigger_no_check() {
-        let rig = rig();
-        let checker = checker(&rig, READ_ERRORS);
-        assert!(checker
-            .after_edits(&touched(&["README.md", "docs/a.txt"]))
-            .await
-            .is_none());
-        assert!(checker.after_edits(&[]).await.is_none());
-        assert_eq!(runs(&rig), 0);
-    }
-
-    #[tokio::test]
-    async fn source_files_and_build_manifests_trigger_a_check() {
-        let rig = rig();
-        let checker = checker(&rig, READ_ERRORS);
-        assert!(checker.is_relevant("src/deep/mod.rs"));
-        assert!(checker.is_relevant("lib.rs"));
-        assert!(checker.is_relevant("Cargo.toml"));
-        assert!(checker.is_relevant("crates/x/Cargo.toml"));
-        assert!(!checker.is_relevant("README.md"));
-        assert!(checker
-            .after_edits(&touched(&["Cargo.toml"]))
-            .await
-            .is_some());
-        assert_eq!(runs(&rig), 1);
-    }
-
-    #[tokio::test]
-    async fn a_clean_tree_reports_build_pass() {
-        let rig = rig();
-        let checker = checker(&rig, READ_ERRORS);
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(feedback.text, "build: pass");
-        assert_eq!(feedback.build, BuildState::Pass);
-        assert!(!feedback.improved);
-    }
-
-    #[tokio::test]
-    async fn pass_to_fail_lists_new_errors_capped_at_eight_lines() {
-        let rig = rig();
-        let checker = checker(&rig, READ_ERRORS);
-        checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        set_errors(&rig, 3);
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        let lines: Vec<&str> = feedback.text.lines().collect();
-        assert_eq!(lines[0], "build: pass->fail (3 errors, 3 new)");
-        assert_eq!(
-            &lines[1..],
-            [
-                "src/a.rs:1 problem 1",
-                "src/a.rs:2 problem 2",
-                "src/a.rs:3 problem 3"
-            ]
-        );
-        assert_eq!(feedback.build.error_count(), 3);
-        assert!(!feedback.improved);
-
-        set_errors(&rig, 12);
-        let busy = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(busy.text.lines().count(), 9);
-    }
-
-    #[tokio::test]
-    async fn fail_to_pass_is_an_improvement() {
-        let rig = rig();
-        set_errors(&rig, 2);
-        let checker = checker(&rig, READ_ERRORS);
-        checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        std::fs::remove_file(rig.work.path().join("errors.txt")).unwrap();
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(feedback.text, "build: fail->pass");
-        assert!(feedback.improved);
-        assert_eq!(feedback.build, BuildState::Pass);
-    }
-
-    #[tokio::test]
-    async fn still_failing_improves_only_when_the_error_count_drops() {
-        let rig = rig();
-        set_errors(&rig, 3);
-        let checker = checker(&rig, READ_ERRORS);
-        checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        set_errors(&rig, 2);
-        let fewer = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(
-            fewer.text.lines().next().unwrap(),
-            "build: still failing (2 errors)"
-        );
-        assert!(fewer.improved);
-        let same = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert!(!same.improved);
-        set_errors(&rig, 4);
-        let worse = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(
-            worse.text.lines().next().unwrap(),
-            "build: still failing (4 errors, 2 new)"
-        );
-        assert!(!worse.improved);
-    }
-
-    #[tokio::test]
-    async fn the_baseline_runs_in_the_background_and_the_first_check_awaits_it() {
-        let rig = rig();
-        set_errors(&rig, 2);
-        let checker = checker(&rig, READ_ERRORS);
-        checker.start_baseline();
-        let marker = rig.work.path().join("read.marker");
-        let started = std::time::Instant::now();
-        while !marker.exists() {
-            assert!(started.elapsed() < std::time::Duration::from_secs(20));
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        fn checker(rig: &Rig, script: &str) -> AutoChecker {
+            AutoChecker::new(
+                lease(rig),
+                &stack_with(&["**/*.rs"], &["Cargo.toml"]),
+                &check_verb(script),
+            )
+            .unwrap()
         }
-        std::fs::remove_file(rig.work.path().join("errors.txt")).unwrap();
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(feedback.text, "build: fail->pass");
-        assert!(feedback.improved);
-    }
 
-    #[tokio::test]
-    async fn a_check_over_the_cap_is_killed_and_reported_as_timed_out() {
-        let rig = rig();
-        let checker = checker(&rig, "sleep 30").with_auto_check_secs(1);
-        let started = std::time::Instant::now();
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(feedback.text, "build: check timed out (1s)");
-        assert_eq!(feedback.build, BuildState::TimedOut);
-        assert!(!feedback.improved);
-        assert!(started.elapsed() < std::time::Duration::from_secs(15));
-        assert!(fake_log(rig.helper_dir.path())
-            .iter()
-            .any(|l| l.starts_with("kill ")));
-    }
-
-    #[tokio::test]
-    async fn a_failing_check_with_no_parsed_diagnostics_still_reports_an_error() {
-        let rig = rig();
-        let checker = checker(&rig, "echo boom >&2; exit 1");
-        let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
-        assert_eq!(feedback.text, "build: fail (1 error)\nboom");
-        assert_eq!(feedback.build.error_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_unrunnable_check_is_reported_without_a_verdict() {
-        let rig = rig();
-        let mut config = fake_config(rig.helper_dir.path().join("missing-helper"));
-        config.timeout = std::time::Duration::from_secs(5);
-        let exec = SandboxedExec::new(config, rig.work.path().to_path_buf(), ExecProfile::Generic);
-        let lease = Arc::new(SandboxLease::allocate_in(exec, rig.scratch.path()).unwrap());
-        let checker =
-            AutoChecker::new(lease, &stack_with(&["**/*.rs"], &[]), &check_verb("true")).unwrap();
-        let feedback = checker.after_edits(&touched(&["a.rs"])).await.unwrap();
-        assert!(feedback.text.starts_with("build: check could not run"));
-        assert_eq!(feedback.build, BuildState::NotRun);
-    }
-
-    #[test]
-    fn a_check_verb_with_a_required_param_cannot_drive_the_checker() {
-        let rig = rig();
-        let mut v = check_verb("true");
-        v.argv.push("{{needed}}".to_string());
-        v.params
-            .insert("needed".to_string(), param(ParamKind::String, true));
-        let result = AutoChecker::new(lease(&rig), &stack_with(&[], &[]), &v);
-        assert!(matches!(result, Err(RenderError::MissingParam(_))));
-    }
-
-    fn echo_tool(rig: &Rig, v: VerbSpec) -> crate::tool_contract::Typed<VerbTool> {
-        crate::tool_contract::Typed(VerbTool::new(
-            "say",
-            v,
-            ExecTarget::Ephemeral(Arc::new(exec(rig))),
-            Vec::new(),
-        ))
-    }
-
-    #[test]
-    fn a_verb_tool_advertises_its_own_parameters_to_the_model() {
-        let rig = rig();
-        let v = verb(
-            &["echo", "{{msg}}"],
-            vec![("msg", param(ParamKind::String, true))],
-        );
-        let tool = echo_tool(&rig, v);
-
-        let schema = tool
-            .definition()
-            .function
-            .raw_parameters
-            .expect("raw schema");
-
-        assert_eq!(schema["properties"]["msg"]["type"], "string");
-        assert_eq!(schema["required"], serde_json::json!(["msg"]));
-    }
-
-    #[tokio::test]
-    async fn a_verb_tool_runs_the_rendered_argv_and_reports_the_result() {
-        let rig = rig();
-        let v = verb(
-            &["echo", "{{msg}}"],
-            vec![("msg", param(ParamKind::String, true))],
-        );
-        let tool = echo_tool(&rig, v);
-        let wire = tool
-            .execute(serde_json::json!({"msg": "hello; $(x)"}))
-            .await
-            .unwrap();
-        assert_eq!(wire["ok"], true);
-        assert_eq!(wire["data"]["success"], true);
-        assert_eq!(wire["data"]["timed_out"], false);
-        assert_eq!(wire["data"]["stdout_tail"], "hello; $(x)\n");
-        assert_eq!(wire["data"]["diagnostics"], serde_json::json!([]));
-        assert_eq!(tool.name(), "say");
-        assert_eq!(tool.effect_class(), EffectClass::Workspace);
-    }
-
-    #[tokio::test]
-    async fn a_verb_tool_rejects_bad_arguments_without_running_anything() {
-        let rig = rig();
-        let v = verb(
-            &["echo", "{{msg}}"],
-            vec![("msg", param(ParamKind::String, true))],
-        );
-        let tool = echo_tool(&rig, v);
-        for args in [
-            serde_json::json!({}),
-            serde_json::json!({"msg": "--flag"}),
-            serde_json::json!({"msg": "ok", "other": "x"}),
-            serde_json::json!({"msg": {"nested": 1}}),
-            serde_json::json!("not an object"),
-        ] {
-            let wire = tool.execute(args.clone()).await.unwrap();
-            assert_eq!(wire["ok"], false, "{args}");
-            assert_eq!(wire["error_code"], "invalid_args", "{args}");
+        fn set_errors(rig: &Rig, count: usize) {
+            let body: String = (1..=count)
+                .map(|i| format!("src/a.rs:{i}: problem {i}\n"))
+                .collect();
+            std::fs::write(rig.work.path().join("errors.txt"), body).unwrap();
         }
-        assert_eq!(runs(&rig), 0);
-    }
 
-    #[tokio::test]
-    async fn a_verb_tool_attaches_parsed_diagnostics_and_failure_status() {
-        let rig = rig();
-        let v = check_verb("echo 'src/a.rs:4: broken' >&2; exit 2");
-        let tool = echo_tool(&rig, v);
-        let wire = tool.execute(serde_json::json!({})).await.unwrap();
-        assert_eq!(wire["ok"], true);
-        assert_eq!(wire["data"]["success"], false);
-        assert_eq!(wire["data"]["diagnostics"][0]["file"], "src/a.rs");
-        assert_eq!(wire["data"]["diagnostics"][0]["line"], 4);
-        assert_eq!(wire["data"]["diagnostics"][0]["message"], "broken");
-    }
+        fn touched(paths: &[&str]) -> Vec<String> {
+            paths.iter().map(|s| s.to_string()).collect()
+        }
 
-    #[tokio::test]
-    async fn a_verb_tool_that_times_out_is_a_timeout_failure_with_data() {
-        let rig = rig();
-        let mut v = verb(&["sleep", "30"], vec![]);
-        v.timeout_secs = 1;
-        let tool = echo_tool(&rig, v);
-        let wire = tool.execute(serde_json::json!({})).await.unwrap();
-        assert_eq!(wire["ok"], false);
-        assert_eq!(wire["error_code"], "timeout");
-        assert_eq!(wire["data"]["timed_out"], true);
-    }
+        fn runs(rig: &Rig) -> usize {
+            fake_log(rig.helper_dir.path())
+                .iter()
+                .filter(|l| l.starts_with("run "))
+                .count()
+        }
 
-    #[test]
-    fn a_verb_tool_exposes_the_verb_schema_for_the_integrator() {
-        let rig = rig();
-        let v = verb(
-            &["x", "{{msg}}"],
-            vec![("msg", param(ParamKind::String, true))],
-        );
-        let tool = VerbTool::new(
-            "say",
-            v.clone(),
-            ExecTarget::Ephemeral(Arc::new(exec(&rig))),
-            Vec::new(),
-        );
-        assert_eq!(tool.args_schema(), verb_schema(&v));
-        assert_eq!(tool.verb(), &v);
-    }
+        #[tokio::test]
+        async fn edits_to_unrelated_files_trigger_no_check() {
+            let rig = rig();
+            let checker = checker(&rig, READ_ERRORS);
+            assert!(checker
+                .after_edits(&touched(&["README.md", "docs/a.txt"]))
+                .await
+                .is_none());
+            assert!(checker.after_edits(&[]).await.is_none());
+            assert_eq!(runs(&rig), 0);
+        }
 
-    #[test]
-    fn feedback_text_covers_each_transition() {
-        let err = |n: u32| Diagnostic {
-            file: format!("f{n}.rs"),
-            line: n,
-            col: 1,
-            severity: crate::tool_contract::Severity::Error,
-            code: None,
-            message: format!("m{n}"),
-        };
-        let fail = |ns: &[u32]| BuildState::Fail {
-            errors: ns.iter().map(|n| err(*n)).collect(),
-        };
-        let cap = std::time::Duration::from_secs(300);
-        let pass_fail = feedback_for(&BuildState::Pass, &fail(&[1]), None, cap);
-        assert_eq!(
-            pass_fail.text,
-            "build: pass->fail (1 error, 1 new)\nf1.rs:1 m1"
-        );
-        let fixed = feedback_for(&fail(&[1]), &BuildState::Pass, None, cap);
-        assert_eq!(
-            (fixed.text.as_str(), fixed.improved),
-            ("build: fail->pass", true)
-        );
-        let same = feedback_for(&fail(&[1, 2]), &fail(&[1, 2]), None, cap);
-        assert_eq!(
-            same.text,
-            "build: still failing (2 errors)\nf1.rs:1 m1\nf2.rs:2 m2"
-        );
-        let timeout = feedback_for(&BuildState::Pass, &BuildState::TimedOut, None, cap);
-        assert_eq!(timeout.text, "build: check timed out (300s)");
-        let fresh = feedback_for(&BuildState::NotRun, &fail(&[1]), None, cap);
-        assert_eq!(fresh.text, "build: fail (1 error)\nf1.rs:1 m1");
+        #[tokio::test]
+        async fn source_files_and_build_manifests_trigger_a_check() {
+            let rig = rig();
+            let checker = checker(&rig, READ_ERRORS);
+            assert!(checker.is_relevant("src/deep/mod.rs"));
+            assert!(checker.is_relevant("lib.rs"));
+            assert!(checker.is_relevant("Cargo.toml"));
+            assert!(checker.is_relevant("crates/x/Cargo.toml"));
+            assert!(!checker.is_relevant("README.md"));
+            assert!(checker
+                .after_edits(&touched(&["Cargo.toml"]))
+                .await
+                .is_some());
+            assert_eq!(runs(&rig), 1);
+        }
+
+        #[tokio::test]
+        async fn a_clean_tree_reports_build_pass() {
+            let rig = rig();
+            let checker = checker(&rig, READ_ERRORS);
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(feedback.text, "build: pass");
+            assert_eq!(feedback.build, BuildState::Pass);
+            assert!(!feedback.improved);
+        }
+
+        #[tokio::test]
+        async fn pass_to_fail_lists_new_errors_capped_at_eight_lines() {
+            let rig = rig();
+            let checker = checker(&rig, READ_ERRORS);
+            checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            set_errors(&rig, 3);
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            let lines: Vec<&str> = feedback.text.lines().collect();
+            assert_eq!(lines[0], "build: pass->fail (3 errors, 3 new)");
+            assert_eq!(
+                &lines[1..],
+                [
+                    "src/a.rs:1 problem 1",
+                    "src/a.rs:2 problem 2",
+                    "src/a.rs:3 problem 3"
+                ]
+            );
+            assert_eq!(feedback.build.error_count(), 3);
+            assert!(!feedback.improved);
+
+            set_errors(&rig, 12);
+            let busy = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(busy.text.lines().count(), 9);
+        }
+
+        #[tokio::test]
+        async fn fail_to_pass_is_an_improvement() {
+            let rig = rig();
+            set_errors(&rig, 2);
+            let checker = checker(&rig, READ_ERRORS);
+            checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            std::fs::remove_file(rig.work.path().join("errors.txt")).unwrap();
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(feedback.text, "build: fail->pass");
+            assert!(feedback.improved);
+            assert_eq!(feedback.build, BuildState::Pass);
+        }
+
+        #[tokio::test]
+        async fn still_failing_improves_only_when_the_error_count_drops() {
+            let rig = rig();
+            set_errors(&rig, 3);
+            let checker = checker(&rig, READ_ERRORS);
+            checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            set_errors(&rig, 2);
+            let fewer = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(
+                fewer.text.lines().next().unwrap(),
+                "build: still failing (2 errors)"
+            );
+            assert!(fewer.improved);
+            let same = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert!(!same.improved);
+            set_errors(&rig, 4);
+            let worse = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(
+                worse.text.lines().next().unwrap(),
+                "build: still failing (4 errors, 2 new)"
+            );
+            assert!(!worse.improved);
+        }
+
+        #[tokio::test]
+        async fn the_baseline_runs_in_the_background_and_the_first_check_awaits_it() {
+            let rig = rig();
+            set_errors(&rig, 2);
+            let checker = checker(&rig, READ_ERRORS);
+            checker.start_baseline();
+            let marker = rig.work.path().join("read.marker");
+            let started = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            std::fs::remove_file(rig.work.path().join("errors.txt")).unwrap();
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(feedback.text, "build: fail->pass");
+            assert!(feedback.improved);
+        }
+
+        #[tokio::test]
+        async fn a_check_over_the_cap_is_killed_and_reported_as_timed_out() {
+            let rig = rig();
+            let checker = checker(&rig, "sleep 30").with_auto_check_secs(1);
+            let started = std::time::Instant::now();
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(feedback.text, "build: check timed out (1s)");
+            assert_eq!(feedback.build, BuildState::TimedOut);
+            assert!(!feedback.improved);
+            assert!(started.elapsed() < std::time::Duration::from_secs(15));
+            assert!(fake_log(rig.helper_dir.path())
+                .iter()
+                .any(|l| l.starts_with("kill ")));
+        }
+
+        #[tokio::test]
+        async fn a_failing_check_with_no_parsed_diagnostics_still_reports_an_error() {
+            let rig = rig();
+            let checker = checker(&rig, "echo boom >&2; exit 1");
+            let feedback = checker.after_edits(&touched(&["src/a.rs"])).await.unwrap();
+            assert_eq!(feedback.text, "build: fail (1 error)\nboom");
+            assert_eq!(feedback.build.error_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_unrunnable_check_is_reported_without_a_verdict() {
+            let rig = rig();
+            let mut config = fake_config(rig.helper_dir.path().join("missing-helper"));
+            config.timeout = std::time::Duration::from_secs(5);
+            let exec =
+                SandboxedExec::new(config, rig.work.path().to_path_buf(), ExecProfile::Generic);
+            let lease = Arc::new(SandboxLease::allocate_in(exec, rig.scratch.path()).unwrap());
+            let checker =
+                AutoChecker::new(lease, &stack_with(&["**/*.rs"], &[]), &check_verb("true"))
+                    .unwrap();
+            let feedback = checker.after_edits(&touched(&["a.rs"])).await.unwrap();
+            assert!(feedback.text.starts_with("build: check could not run"));
+            assert_eq!(feedback.build, BuildState::NotRun);
+        }
+
+        #[test]
+        fn a_check_verb_with_a_required_param_cannot_drive_the_checker() {
+            let rig = rig();
+            let mut v = check_verb("true");
+            v.argv.push("{{needed}}".to_string());
+            v.params
+                .insert("needed".to_string(), param(ParamKind::String, true));
+            let result = AutoChecker::new(lease(&rig), &stack_with(&[], &[]), &v);
+            assert!(matches!(result, Err(RenderError::MissingParam(_))));
+        }
+
+        fn echo_tool(rig: &Rig, v: VerbSpec) -> crate::tool_contract::Typed<VerbTool> {
+            crate::tool_contract::Typed(VerbTool::new(
+                "say",
+                v,
+                ExecTarget::Ephemeral(Arc::new(exec(rig))),
+                Vec::new(),
+            ))
+        }
+
+        #[test]
+        fn a_verb_tool_advertises_its_own_parameters_to_the_model() {
+            let rig = rig();
+            let v = verb(
+                &["echo", "{{msg}}"],
+                vec![("msg", param(ParamKind::String, true))],
+            );
+            let tool = echo_tool(&rig, v);
+
+            let schema = tool
+                .definition()
+                .function
+                .raw_parameters
+                .expect("raw schema");
+
+            assert_eq!(schema["properties"]["msg"]["type"], "string");
+            assert_eq!(schema["required"], serde_json::json!(["msg"]));
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_runs_the_rendered_argv_and_reports_the_result() {
+            let rig = rig();
+            let v = verb(
+                &["echo", "{{msg}}"],
+                vec![("msg", param(ParamKind::String, true))],
+            );
+            let tool = echo_tool(&rig, v);
+            let wire = tool
+                .execute(serde_json::json!({"msg": "hello; $(x)"}))
+                .await
+                .unwrap();
+            assert_eq!(wire["ok"], true);
+            assert_eq!(wire["data"]["success"], true);
+            assert_eq!(wire["data"]["timed_out"], false);
+            assert_eq!(wire["data"]["stdout_tail"], "hello; $(x)\n");
+            assert_eq!(wire["data"]["diagnostics"], serde_json::json!([]));
+            assert_eq!(tool.name(), "say");
+            assert_eq!(tool.effect_class(), EffectClass::Workspace);
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_rejects_bad_arguments_without_running_anything() {
+            let rig = rig();
+            let v = verb(
+                &["echo", "{{msg}}"],
+                vec![("msg", param(ParamKind::String, true))],
+            );
+            let tool = echo_tool(&rig, v);
+            for args in [
+                serde_json::json!({}),
+                serde_json::json!({"msg": "--flag"}),
+                serde_json::json!({"msg": "ok", "other": "x"}),
+                serde_json::json!({"msg": {"nested": 1}}),
+                serde_json::json!("not an object"),
+            ] {
+                let wire = tool.execute(args.clone()).await.unwrap();
+                assert_eq!(wire["ok"], false, "{args}");
+                assert_eq!(wire["error_code"], "invalid_args", "{args}");
+            }
+            assert_eq!(runs(&rig), 0);
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_attaches_parsed_diagnostics_and_failure_status() {
+            let rig = rig();
+            let v = check_verb("echo 'src/a.rs:4: broken' >&2; exit 2");
+            let tool = echo_tool(&rig, v);
+            let wire = tool.execute(serde_json::json!({})).await.unwrap();
+            assert_eq!(wire["ok"], true);
+            assert_eq!(wire["data"]["success"], false);
+            assert_eq!(wire["data"]["diagnostics"][0]["file"], "src/a.rs");
+            assert_eq!(wire["data"]["diagnostics"][0]["line"], 4);
+            assert_eq!(wire["data"]["diagnostics"][0]["message"], "broken");
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_that_times_out_is_a_timeout_failure_with_data() {
+            let rig = rig();
+            let mut v = verb(&["sleep", "30"], vec![]);
+            v.timeout_secs = 1;
+            let tool = echo_tool(&rig, v);
+            let wire = tool.execute(serde_json::json!({})).await.unwrap();
+            assert_eq!(wire["ok"], false);
+            assert_eq!(wire["error_code"], "timeout");
+            assert_eq!(wire["data"]["timed_out"], true);
+        }
+
+        #[test]
+        fn a_verb_tool_exposes_the_verb_schema_for_the_integrator() {
+            let rig = rig();
+            let v = verb(
+                &["x", "{{msg}}"],
+                vec![("msg", param(ParamKind::String, true))],
+            );
+            let tool = VerbTool::new(
+                "say",
+                v.clone(),
+                ExecTarget::Ephemeral(Arc::new(exec(&rig))),
+                Vec::new(),
+            );
+            assert_eq!(tool.args_schema(), verb_schema(&v));
+            assert_eq!(tool.verb(), &v);
+        }
+
+        #[test]
+        fn feedback_text_covers_each_transition() {
+            let err = |n: u32| Diagnostic {
+                file: format!("f{n}.rs"),
+                line: n,
+                col: 1,
+                severity: crate::tool_contract::Severity::Error,
+                code: None,
+                message: format!("m{n}"),
+            };
+            let fail = |ns: &[u32]| BuildState::Fail {
+                errors: ns.iter().map(|n| err(*n)).collect(),
+            };
+            let cap = std::time::Duration::from_secs(300);
+            let pass_fail = feedback_for(&BuildState::Pass, &fail(&[1]), None, cap);
+            assert_eq!(
+                pass_fail.text,
+                "build: pass->fail (1 error, 1 new)\nf1.rs:1 m1"
+            );
+            let fixed = feedback_for(&fail(&[1]), &BuildState::Pass, None, cap);
+            assert_eq!(
+                (fixed.text.as_str(), fixed.improved),
+                ("build: fail->pass", true)
+            );
+            let same = feedback_for(&fail(&[1, 2]), &fail(&[1, 2]), None, cap);
+            assert_eq!(
+                same.text,
+                "build: still failing (2 errors)\nf1.rs:1 m1\nf2.rs:2 m2"
+            );
+            let timeout = feedback_for(&BuildState::Pass, &BuildState::TimedOut, None, cap);
+            assert_eq!(timeout.text, "build: check timed out (300s)");
+            let fresh = feedback_for(&BuildState::NotRun, &fail(&[1]), None, cap);
+            assert_eq!(fresh.text, "build: fail (1 error)\nf1.rs:1 m1");
+        }
     }
 }
