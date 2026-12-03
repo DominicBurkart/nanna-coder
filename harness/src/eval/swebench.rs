@@ -174,8 +174,17 @@ pub fn materialize(task: &SWEBenchTask, workspace: &Path) -> Result<(), SWEBench
     // repo (file://… or absolute path) instead of forcing an actual clone
     // of github.com/<owner>/<name>.git. Production never sets this env
     // var, so the default branch is the only one users hit.
-    let url = match std::env::var("NANNA_SWEBENCH_TEST_REPO_URL") {
-        Ok(u) if !u.is_empty() => u,
+    let override_url = std::env::var("NANNA_SWEBENCH_TEST_REPO_URL").ok();
+    materialize_with_override(task, override_url, workspace)
+}
+
+fn materialize_with_override(
+    task: &SWEBenchTask,
+    override_url: Option<String>,
+    workspace: &Path,
+) -> Result<(), SWEBenchError> {
+    let url = match override_url {
+        Some(u) if !u.is_empty() => u,
         _ => format!("https://github.com/{}.git", task.repo),
     };
     materialize_from_url(&url, &task.base_commit, workspace)
@@ -250,8 +259,12 @@ fn with_retries<T, E>(
 }
 
 pub(crate) fn isolated_git() -> Command {
+    isolated_git_from(std::env::vars_os().map(|(key, _)| key))
+}
+
+fn isolated_git_from(inherited: impl Iterator<Item = std::ffi::OsString>) -> Command {
     let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
+    for key in inherited {
         if key.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(key);
         }
@@ -312,6 +325,35 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn isolated_git_removes_inherited_git_variables_only() {
+        let inherited = ["GIT_DIR", "GIT_INDEX_FILE", "HOME"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let cmd = isolated_git_from(inherited);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&"GIT_DIR".to_string()));
+        assert!(removed.contains(&"GIT_INDEX_FILE".to_string()));
+        assert!(!removed.contains(&"HOME".to_string()));
+    }
+
+    #[test]
+    fn run_git_reports_a_git_that_cannot_be_spawned() {
+        let mut cmd = Command::new("/nonexistent/definitely-not-git");
+        let err = run_git("fetch", &mut cmd).unwrap_err();
+        match err {
+            SWEBenchError::Git { command, detail } => {
+                assert_eq!(command, "fetch");
+                assert!(!detail.is_empty());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 
     fn sample_task() -> SWEBenchTask {
         SWEBenchTask {
@@ -687,7 +729,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(nanna_swebench_dataset_env)]
     fn materialize_leaves_the_checkout_at_base_commit_without_the_test_patch() {
         let seed = tempdir().unwrap();
         let bare = tempdir().unwrap();
@@ -707,15 +748,8 @@ mod tests {
         )
         .to_string();
 
-        let key = "NANNA_SWEBENCH_TEST_REPO_URL";
-        let prior = std::env::var_os(key);
-        std::env::set_var(key, path_to_file_url(bare.path()));
-        let outcome = materialize(&task, &target);
-        match prior {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
-        }
-        outcome.unwrap();
+        let override_url = Some(path_to_file_url(bare.path()));
+        materialize_with_override(&task, override_url, &target).unwrap();
 
         assert!(!target.join("test_new.py").exists());
         let mut status = Command::new("git");

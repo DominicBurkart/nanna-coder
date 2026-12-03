@@ -38,6 +38,7 @@ use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
 mod librarian;
+pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
 const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 8;
@@ -4953,7 +4954,7 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn test_every_shipped_card_but_the_auditor_is_offered_the_six_hub_tools_on_a_live_audited_hub(
+    async fn test_every_shipped_card_but_the_auditor_is_offered_the_seven_hub_tools_on_a_live_audited_hub(
     ) {
         let _path = crate::test_support::hold_path_async().await;
         let repo = repo_with_origin("git@github.com:example/repo.git");
@@ -11450,10 +11451,7 @@ mod session_registry_tests {
             let (rq, cx) = (review("sessions_query"), context_at());
             let q = gate.run_gate(&rq, &cx).await;
             let B { reasons } = q else { unreachable!() };
-            assert_eq!(
-                reasons[0].detail,
-                "message router does not handle this message tool"
-            );
+            assert_eq!(reasons[0].detail, "no session is bound to this call");
         }
 
         fn reaching_card() -> AgentIdentity {
@@ -11608,3 +11606,6 @@ mod session_registry_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod librarian_e2e_tests;

@@ -1597,6 +1597,14 @@ mod tests {
         serde_json::to_string(&response).unwrap()
     }
 
+    fn at_the_same_age(text: String) -> String {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        if let Some(age) = value.pointer_mut("/result/_meta/queue/oldest_age_seconds") {
+            *age = json!(0.0);
+        }
+        serde_json::to_string(&value).unwrap()
+    }
+
     #[tokio::test]
     async fn the_task_surface_matches_golden_baselines_captured_from_the_unmodified_server() {
         let version = env!("CARGO_PKG_VERSION");
@@ -1647,9 +1655,8 @@ mod tests {
             wire(&bare, "tasks/get", params.clone()).await,
             wire(&with, "tasks/get", params).await
         );
-        assert_eq!(
-            wire(&bare, "tasks/list", json!({})).await,
-            wire(&with, "tasks/list", json!({})).await
-        );
+        let bare_list = wire(&bare, "tasks/list", json!({})).await;
+        let with_list = wire(&with, "tasks/list", json!({})).await;
+        assert_eq!(at_the_same_age(bare_list), at_the_same_age(with_list));
     }
 }
