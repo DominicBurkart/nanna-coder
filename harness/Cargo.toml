@@ -34,9 +34,9 @@ serverless-adapter = []
 async-trait = "0.1"
 clap = { version = "4.0", features = ["derive"] }
 fs4 = "1.1"
-image-builder = { path = "../image-builder" }
-model = { path = "../model" }
-nanna-effects = { path = "../nanna-effects" }
+image-builder = { path = "../image-builder", version = "0.1.0" }
+model = { path = "../model", version = "0.1.0" }
+nanna-effects = { path = "../nanna-effects", version = "0.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
@@ -47,12 +47,12 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 rand = "0.9"
 uuid = { version = "1.0", features = ["v4", "serde"] }
-git2 = "0.20"
+git2 = "0.21"
 glob = "0.3"
 regex = "1.0"
 tempfile = { version = "3.0", optional = true }
 toml = "0.8"
-reqwest = { version = "0.11", features = ["json", "blocking"] }
+reqwest = { version = "0.12", features = ["json", "blocking"] }
 which = "6"
 unicode-normalization = "0.1"
 
