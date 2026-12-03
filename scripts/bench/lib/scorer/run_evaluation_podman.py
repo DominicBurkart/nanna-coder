@@ -21,6 +21,9 @@ def floor():
 
 def create(self, image, command=None, **kwargs):
     kwargs.setdefault("oom_score_adj", floor())
+    parent = os.environ.get("BENCH_CGROUP_PARENT")
+    if parent:
+        kwargs.setdefault("cgroup_parent", parent)
     return original(self, image, command, **kwargs)
 
 

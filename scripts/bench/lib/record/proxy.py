@@ -53,6 +53,18 @@ def streamed(body):
         return True
 
 
+def merge_options(body, forced):
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(request, dict):
+        return body
+    options = request.get("options")
+    request["options"] = {**(options if isinstance(options, dict) else {}), **forced}
+    return json.dumps(request).encode()
+
+
 def warn(message):
     print(f"swebench-record: {message}", file=sys.stderr, flush=True)
 
@@ -179,6 +191,8 @@ class Handler(BaseHTTPRequestHandler):
             warn(f"refused {self.command} {path!r}")
             self.refuse(403, "the recording proxy does not forward this request")
             return
+        if owner.chat_options and self.path == "/api/chat":
+            body = merge_options(body, owner.chat_options)
         try:
             with owner.lock:
                 seq = owner.sequence
@@ -428,7 +442,9 @@ class RecordingProxy:
         retry_pauses=(),
         retry_window=CHAT_RETRY_WINDOW_SECONDS,
         request_limit=DEFAULT_REQUEST_LIMIT_SECONDS,
+        chat_options=None,
     ):
+        self.chat_options = dict(chat_options or {})
         self.connect_wait = connect_wait
         self.retry_pauses = tuple(retry_pauses)
         self.retry_window = retry_window

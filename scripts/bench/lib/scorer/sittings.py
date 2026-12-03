@@ -32,8 +32,9 @@ class Stopped(Exception):
 
 
 class Runner:
-    def __init__(self, pilot):
+    def __init__(self, pilot, lib):
         self.pilot = pilot
+        self.lib = lib
         self.logs = pilot / "logs"
         self.logs.mkdir(exist_ok=True)
         self.max_failures = setting("MAX_FAILURES", 5)
@@ -146,7 +147,7 @@ class Runner:
             time.sleep(min(0.2, max(deadline - time.monotonic(), 0)))
 
     def ingest(self):
-        code, lines = self.run(["./ingest.sh"], [("ingest.log", "ab")])
+        code, lines = self.run([str(self.lib / "ingest.sh")], [("ingest.log", "ab")])
         self.check_signal()
         if code == 0:
             self.ingest_failures = 0
@@ -155,14 +156,14 @@ class Runner:
         self.output.extend(lines[-LAST_LINES:])
         if self.ingest_failures >= self.max_ingest:
             raise Stopped(
-                f"ingest.sh failed {self.ingest_failures} times in a row; "
+                f"ingest failed {self.ingest_failures} times in a row; "
                 "see logs/ingest.log"
             )
 
     def sitting(self):
         self.sittings += 1
         self.report("running", f"sitting {self.sittings}")
-        command = ["./sample.sh", "agent", str(self.pilot / "score.sh")]
+        command = [str(self.lib / "sample.sh"), "agent", str(self.lib / "score.sh")]
         code, lines = self.run(
             [*command, "--max-instances", "1"],
             [("sitting.log", "wb"), ("score.log", "ab")],
@@ -211,22 +212,24 @@ class Runner:
         if unfinished:
             reason += f"; still without a result: {', '.join(unfinished)}"
         if self.ingest_failures:
-            reason += "; the last ingest failed, run ./ingest.sh"
+            reason += "; the last ingest failed, see logs/ingest.log"
         self.report("complete", reason)
         return 0
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="sittings.py")
-    parser.add_argument("--pilot", required=True, type=Path)
-    pilot = parser.parse_args(argv).pilot.resolve()
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--lib", type=Path, default=Path(__file__).resolve().parent.parent)
+    args = parser.parse_args(argv)
+    pilot = args.run_dir.resolve()
     lock = open(pilot / "sittings.lock", "ab")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("sittings: another run holds sittings.lock", file=sys.stderr)
         return LOCKED_EXIT
-    runner = Runner(pilot)
+    runner = Runner(pilot, args.lib.resolve())
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, runner.interrupt)
     try:

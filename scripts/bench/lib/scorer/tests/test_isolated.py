@@ -83,7 +83,7 @@ class Isolated(unittest.TestCase):
         self.cache = self.root / "cache" / "oci"
         self.scorer = self.root / "scorer"
         self.scorer.mkdir()
-        for name in ("env.sh", "isolated.sh", "oci_size.py"):
+        for name in ("env.sh", "isolated.sh", "oci_size.py", "lockref.py"):
             shutil.copy(SCRIPTS / name, self.scorer / name)
         self.python_stub(self.root / "bin" / "podman", PODMAN, "import shutil")
         self.python_stub(self.root / "bin" / "skopeo", SKOPEO)
@@ -258,6 +258,15 @@ class Isolated(unittest.TestCase):
         result = self.score()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.recorded(), [])
+
+    def test_a_locked_image_is_downloaded_by_digest(self):
+        locks = self.root / "locks.json"
+        locks.write_text(json.dumps({"scoring_images": {IMAGE: "sha256:" + "ab" * 32}}))
+        result = self.isolated("fetch", IMAGE, BENCH_IMAGE_LOCKS=str(locks))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        copies = [c for c in self.recorded() if c["tool"] == "skopeo"]
+        name = IMAGE.rsplit(":", 1)[0]
+        self.assertIn(f"docker://docker.io/{name}@sha256:" + "ab" * 32, copies[0]["args"])
 
     def test_fetch_downloads_once_and_records_the_pull_time(self):
         for _ in range(2):

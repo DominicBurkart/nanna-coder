@@ -14,7 +14,7 @@ import store
 import turns
 
 HERE = Path(__file__).resolve().parent
-MANIFESTS = HERE.parent / "swebench_record" / "manifests"
+MANIFESTS = HERE.parent / "record" / "manifests"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 WINDOW_SLACK_S = 5
 TERMINAL = ("completed_diff", "verified")
@@ -107,6 +107,7 @@ class Inputs:
     accept_ambiguous: bool = False
     features: Path | None = None
     host: object = None
+    limits: Path | None = None
 
 
 class Rows(list):
@@ -362,6 +363,18 @@ def tree_size(paths, only=None):
     return sampler.disk_usage(paths, only)
 
 
+def add_limits(rows, path):
+    found = json.loads(Path(path).read_bytes())
+    for key, value in sorted(found.get("params", {}).items()):
+        rows.add(f"limits_param_{key}", value, "cgroup")
+    for key, value in sorted(found.get("limits", {}).items()):
+        if isinstance(value, dict):
+            for inner, number in sorted(value.items()):
+                rows.add(f"limits_{key}_{inner}", number, "cgroup")
+        else:
+            rows.add(f"limits_{key}", value, "cgroup")
+
+
 def collect(inputs):
     for value in (inputs.run_id, inputs.device_label):
         if value is not None and not NAME.fullmatch(value):
@@ -424,6 +437,8 @@ def collect(inputs):
         value = " ".join(value) if isinstance(value, list) else value
         rows.add(name, value, hardware_source)
     rows.add("kernel", start.get("kernel"), hardware_source)
+    if inputs.limits:
+        add_limits(rows, inputs.limits)
     rows.add("ollama_version", run.get("ollama_version"), "recorder")
     rows.add("source_dirty", run.get("source_dirty"), "recorder")
     rows.add("binary_sha256", run.get("binary_sha256"), "recorder")

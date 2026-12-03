@@ -2,8 +2,6 @@
 
 Scores a predictions file against SWE-bench Verified (500 instances, the default) or Lite (300, `BENCH=lite`) with the official `swebench` harness on rootless podman. nanna is not involved: the input is a JSONL file of `instance_id`, `model_name_or_path`, `model_patch`.
 
-The exact commands of the 50-instance pilot are in [PILOT.md](PILOT.md).
-
 ## Read this before publishing a score
 
 **swebench 5.0.2 does not reject spoofed results.** A patch that fixes nothing can be graded `resolved`. Measured on 2026-11-28 on `django__django-15127` (`make_spoof.py`, `run_spoofs.sh`):
@@ -26,7 +24,7 @@ The 5.0.2 guard against printed pass lines (`get_logs_eval` in `harness/grading.
 
 Official grading is left untouched. `audit.py` is a post-hoc tripwire over the resolved instances:
 
-    "$VENV/bin/python" -I scripts/swebench/audit.py "$DATASET" "$RUNS"/full-*
+    "$VENV/bin/python" -I scripts/bench/lib/scorer/audit.py "$DATASET" "$RUNS"/full-*
 
 | reason | meaning |
 |---|---|
@@ -49,7 +47,7 @@ The patch rule flags 6 of the 500 gold patches (astropy-14182, pylint-4661, pyte
 Needs podman, `uv`, `curl` and `bc`. `ROOT` is a working directory outside the repository for the venv, dataset, runs and socket. Keep its path short: it holds a Unix socket.
 
     export ROOT=/path/to/swebench-work
-    cd scripts/swebench
+    cd scripts/bench/lib/scorer
     ./setup.sh
     ./service.sh start
     ./pull_images.sh
@@ -61,7 +59,7 @@ Needs podman, `uv`, `curl` and `bc`. `ROOT` is a working directory outside the r
 
 `BENCH` is `verified` (default) or `lite`; export it before `setup.sh` and every other script. Each has its own pinned dataset file under `$DATA`. `MANIFEST=/abs/manifest.json` makes `setup.sh` list only the images of the ids in its `instance_ids`.
 
-    export BENCH=lite MANIFEST=/abs/scripts/swebench_record/manifests/lite-pilot-50.json
+    export BENCH=lite MANIFEST=/abs/scripts/bench/lib/record/manifests/lite-pilot-50.json
     ./setup.sh
     "$VENV/bin/python" -I merge_reports.py --bench lite --manifest "$MANIFEST" "$DATASET" "$RUNS"/pilot-*
 

@@ -249,6 +249,7 @@ def record_run(config, argv):
         retry_pauses=retries.get("pauses_s", ()),
         retry_window=retries.get("window_s", proxy.CHAT_RETRY_WINDOW_SECONDS),
         request_limit=int(model_timeout or CLIENT_TIMEOUT_SECONDS),
+        chat_options=config.get("chat_options"),
     )
     requested = option(argv, "--transcript-jsonl")
     contract = model_timeout is not None or requested is not None

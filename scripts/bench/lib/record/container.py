@@ -294,6 +294,11 @@ class Sandbox:
         self.engine = Engine(settings["podman"])
         self.image_id = settings["image_id"]
         self.label = settings["run_label"]
+        self.parent = (
+            [f"--cgroup-parent={settings['cgroup_parent']}"]
+            if settings.get("cgroup_parent")
+            else []
+        )
         self.record = Path(record)
         self.work = Path(os.path.abspath(work)) if work else None
         self.name = f"{NAME_PREFIX}{self.label}-{secrets.token_hex(6)}"
@@ -340,6 +345,7 @@ class Sandbox:
             "--label",
             f"{LABEL}={self.label}",
             *HARDENING,
+            *self.parent,
             *(x for k, v in sorted(passed.items()) for x in ("--env", f"{k}={v}")),
             "--workdir=/tmp",
             *mounts,

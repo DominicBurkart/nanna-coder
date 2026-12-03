@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
-NAMES = ("score.sh", "ingest.sh", "kpi-export.sh", "sittings.sh")
+SITTINGS = SCRIPTS / "sittings.py"
 
 SAMPLE = r"""#!/usr/bin/env python3
 import json, os, sys, time
@@ -51,26 +51,16 @@ class Case(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.pilot = Path(tmp.name) / "pilot"
         (self.pilot / "logs").mkdir(parents=True)
-        (self.pilot / "pilot.env").write_text(
-            f"export PILOT={self.pilot}\nexport SC={SCRIPTS}\n"
-        )
-
-    def install(self):
-        return subprocess.run(
-            ["bash", "-c", f'. "{self.pilot}/pilot.env" && "$SC/pilot_scripts.sh"'],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
 
     def stubs(self, *plan):
-        result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
         for name, body in (("sample.sh", SAMPLE), ("ingest.sh", INGEST)):
             path = self.pilot / name
             path.write_text(body)
             path.chmod(0o755)
         (self.pilot / "plan.json").write_text(json.dumps(plan))
+
+    def command(self):
+        return [sys.executable, "-I", str(SITTINGS), "--run-dir", str(self.pilot), "--lib", str(self.pilot)]
 
     def environment(self, **extra):
         return {
@@ -83,7 +73,7 @@ class Case(unittest.TestCase):
         if plan:
             self.stubs(*plan)
         return subprocess.run(
-            [str(self.pilot / "sittings.sh")],
+            self.command(),
             capture_output=True,
             text=True,
             env=self.environment(**extra),
@@ -96,30 +86,6 @@ class Case(unittest.TestCase):
     def count(self, name):
         path = self.pilot / name
         return len(path.read_text().splitlines()) if path.is_file() else 0
-
-
-class Install(Case):
-    def test_one_command_writes_the_four_scripts(self):
-        result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for name in NAMES:
-            path = self.pilot / name
-            self.assertTrue(os.access(path, os.X_OK), name)
-            self.assertEqual(path.read_text(), (SCRIPTS / "pilot" / name).read_text())
-            subprocess.run(["bash", "-n", str(path)], check=True)
-        score = (self.pilot / "score.sh").read_text()
-        self.assertIn("--timeout-secs 604800 --max-iterations 200", score)
-        self.assertIn("recover", score)
-
-    def test_it_needs_the_pilot_settings(self):
-        result = subprocess.run(
-            [str(SCRIPTS / "pilot_scripts.sh")],
-            capture_output=True,
-            text=True,
-            env={"PATH": os.environ["PATH"]},
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("pilot.env", result.stderr)
 
 
 class Sittings(Case):
@@ -183,7 +149,7 @@ class Sittings(Case):
     def test_the_pause_grows_and_is_cut_short_by_a_signal(self):
         self.stubs(INFRA)
         child = subprocess.Popen(
-            [str(self.pilot / "sittings.sh")],
+            self.command(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -204,7 +170,7 @@ class Sittings(Case):
     def hanging(self):
         self.stubs({"hang": True})
         child = subprocess.Popen(
-            [str(self.pilot / "sittings.sh")],
+            self.command(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

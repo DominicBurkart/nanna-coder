@@ -59,6 +59,11 @@ def prepare(args):
         "image_id": image["image_id"],
         "run_label": container.run_label(out),
     }
+    chat_options = {}
+    for item in args.chat_option:
+        chat_options.update(json.loads(f"{{{item}}}"))
+    if args.cgroup_parent:
+        settings["cgroup_parent"] = args.cgroup_parent
     chat_retry = {
         "pauses_s": args.chat_retry_pauses,
         "window_s": args.chat_retry_window_secs,
@@ -80,9 +85,12 @@ def prepare(args):
         "runner_timeout_secs": args.runner_timeout_secs,
         "container": settings,
         "chat_retry": chat_retry,
+        "chat_options": chat_options,
     }
     manifest = {
         "chat_retry": chat_retry,
+        "chat_options": chat_options,
+        "cgroup_parent": args.cgroup_parent,
         "container": {
             **image,
             "options": list(container.HARDENING),
@@ -154,6 +162,14 @@ def main(argv=None):
         "--preflight-timeout-secs", type=int, default=preflight.TIMEOUT_SECONDS
     )
     make.add_argument("--setting", action="append", default=[], metavar="KEY=VALUE")
+    make.add_argument(
+        "--chat-option",
+        action="append",
+        default=[],
+        metavar='"KEY": VALUE',
+        help="a model option forced into every chat request, as a JSON member",
+    )
+    make.add_argument("--cgroup-parent", help="the systemd slice every container runs under")
     make.add_argument("--image", help="the image the agent runs in")
     make.add_argument("--podman", default="podman", help="the container engine")
     make.add_argument(

@@ -41,7 +41,7 @@ A `POST /api/chat` that fails with 500, 502, 503 or 504, or whose connection is 
 
 ## Use
 
-    cd scripts/swebench_record
+    cd scripts/bench/lib/record
     DATA=/path/outside/the/repo
     python3 -I manifests.py subset --manifest manifests/lite-pilot-50.json \
         --dataset "$DATA/lite.jsonl" --out "$DATA/pilot.jsonl"

@@ -40,7 +40,10 @@ fetch() {
   [ "$(df -B1 --output=avail "$CACHE" | tail -1)" -gt "${MIN_FREE_BYTES:-40000000000}" ] || fail "free disk below floor"
   printf '{"auths":{}}\n' >"$CACHE.auth.json"
   start=$(date +%s.%N)
-  skopeo copy --retry-times 5 --authfile "$CACHE.auth.json" "docker://docker.io/$image" "oci:$CACHE:$tag" </dev/null
+  digest=$(python3 -I "$SCORER/lockref.py" "$image")
+  source_ref=docker.io/$image
+  [ -z "$digest" ] || source_ref=docker.io/${image%:*}@$digest
+  skopeo copy --retry-times 5 --authfile "$CACHE.auth.json" "docker://$source_ref" "oci:$CACHE:$tag" </dev/null
   end=$(date +%s.%N)
   mkdir -p "$(dirname "$out")"
   [ -f "$out" ] || printf 'image\twall_s\tuser_images_bytes_after\n' >"$out"

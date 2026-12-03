@@ -7,7 +7,7 @@ from pathlib import Path
 import agent_report
 import store
 
-sys.path.append(str(Path(__file__).resolve().parent.parent / "swebench_record"))
+sys.path.append(str(Path(__file__).resolve().parent.parent / "record"))
 
 import turns
 
