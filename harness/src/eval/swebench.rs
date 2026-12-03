@@ -227,8 +227,12 @@ pub(crate) fn materialize_from_url(
 }
 
 pub(crate) fn isolated_git() -> Command {
+    isolated_git_from(std::env::vars_os().map(|(key, _)| key))
+}
+
+fn isolated_git_from(inherited: impl Iterator<Item = std::ffi::OsString>) -> Command {
     let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
+    for key in inherited {
         if key.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(key);
         }
@@ -289,6 +293,35 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn isolated_git_removes_inherited_git_variables_only() {
+        let inherited = ["GIT_DIR", "GIT_INDEX_FILE", "HOME"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let cmd = isolated_git_from(inherited);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&"GIT_DIR".to_string()));
+        assert!(removed.contains(&"GIT_INDEX_FILE".to_string()));
+        assert!(!removed.contains(&"HOME".to_string()));
+    }
+
+    #[test]
+    fn run_git_reports_a_git_that_cannot_be_spawned() {
+        let mut cmd = Command::new("/nonexistent/definitely-not-git");
+        let err = run_git("fetch", &mut cmd).unwrap_err();
+        match err {
+            SWEBenchError::Git { command, detail } => {
+                assert_eq!(command, "fetch");
+                assert!(!detail.is_empty());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 
     fn sample_task() -> SWEBenchTask {
         SWEBenchTask {
