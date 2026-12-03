@@ -722,3 +722,55 @@ fn an_oversized_result_with_markers_does_not_pass_the_marker_check() {
     assert_ne!(status(&verdict, Level::Unresolved), Status::Pass);
     assert!(verdict.blocked);
 }
+
+#[test]
+fn literal_default_size_markers_are_caught_when_the_conflict_uses_a_longer_marker() {
+    let repo = Repo::new();
+    let base = "title\n=======\nx\n";
+    repo.diverge(
+        &[("notes.txt", base)],
+        &[("notes.txt", Some("title\n=======\ny\n"))],
+        &[("notes.txt", Some("title\n=======\nz\n"))],
+    );
+    repo.merge_conflicting();
+    let state = MergeState::detect(repo.path()).unwrap();
+    let merge = Merge::load(repo.path(), &state).unwrap();
+    assert!(merge.files[0].marker_size > 7);
+    repo.write(
+        "notes.txt",
+        "title\n=======\n<<<<<<< HEAD\ny\n=======\nz\n>>>>>>> other\n",
+    );
+    repo.git(&["add", "notes.txt"]);
+    let verdict = run(&repo, ResultSource::WorkTree);
+    assert_eq!(status(&verdict, Level::Unresolved), Fail, "{verdict:#?}");
+    assert!(verdict.blocked);
+}
+
+#[test]
+fn an_unreadable_result_for_a_non_text_conflict_leaves_level_one_not_run() {
+    let repo = Repo::new();
+    repo.diverge(
+        &[("blob.bin", "a\0b")],
+        &[("blob.bin", Some("a\0ours"))],
+        &[("blob.bin", Some("a\0theirs"))],
+    );
+    repo.merge_conflicting();
+    repo.git(&["rm", "-q", "--cached", "blob.bin"]);
+    std::fs::remove_file(repo.path().join("blob.bin")).unwrap();
+    std::os::unix::fs::symlink("target", repo.path().join("blob.bin")).unwrap();
+    repo.git(&["add", "blob.bin"]);
+    let verdict = run(&repo, ResultSource::WorkTree);
+    assert_eq!(status(&verdict, Level::Unresolved), NotRun, "{verdict:#?}");
+}
+
+#[test]
+fn parse_and_marker_failures_are_blocking_levels() {
+    let repo = conflicted();
+    repo.write("lib.rs", &GOOD.replace("fn theirs() {}", "fn theirs() {"));
+    repo.git(&["add", "lib.rs"]);
+    let verdict = run(&repo, ResultSource::WorkTree);
+    assert_eq!(status(&verdict, Level::Parse), Fail);
+    assert!(verdict.level(Level::Parse).blocking);
+    assert!(verdict.level(Level::Unresolved).blocking);
+    assert!(verdict.blocked);
+}
