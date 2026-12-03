@@ -411,27 +411,43 @@ fn go_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
     }
 }
 
+fn toml_key(node: Node<'_>, source: &str) -> String {
+    named_children(node)
+        .first()
+        .map(|key| {
+            text_of(*key, source)
+                .split('.')
+                .map(unquote)
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .unwrap_or_default()
+}
+
 fn toml_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
-    let key = || {
-        named_children(node)
-            .first()
-            .map(|key| {
-                text_of(*key, source)
-                    .split('.')
-                    .map(unquote)
-                    .collect::<Vec<_>>()
-                    .join(".")
-            })
-            .unwrap_or_default()
-    };
+    let key = || toml_key(node, source);
     match node.kind() {
         "document" => {
-            let mut arrays = 0;
+            let mut arrays: Vec<(String, usize)> = Vec::new();
             let mut step = Step::through(node);
             for (child, segment) in &mut step.children {
-                if child.kind() == "table_array_element" {
-                    *segment = Some(format!("[{arrays}]"));
-                    arrays += 1;
+                match child.kind() {
+                    "table_array_element" => {
+                        let index = arrays.len();
+                        *segment = Some(format!("[{index}]"));
+                        arrays.push((toml_key(*child, source), index));
+                    }
+                    "table" => {
+                        let name = toml_key(*child, source);
+                        let owner = arrays
+                            .iter()
+                            .rev()
+                            .find(|(array, _)| name.starts_with(&format!("{array}.")));
+                        if let Some((_, index)) = owner {
+                            *segment = Some(format!("[{index}]"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             step
