@@ -494,15 +494,18 @@ fn keyed_hex(key: &[u8], bytes: &[u8]) -> String {
         .collect()
 }
 
-fn repo_key(key: &[u8], path: &Path) -> String {
-    let name = match crate::scope::origin_slug(path) {
+fn repo_name(slug: Option<String>, path: &Path) -> Vec<u8> {
+    match slug {
         Some(slug) => slug.to_ascii_lowercase().into_bytes(),
         None => std::fs::canonicalize(path)
             .unwrap_or_else(|_| path.to_path_buf())
             .into_os_string()
             .into_encoded_bytes(),
-    };
-    keyed_hex(key, &name)
+    }
+}
+
+fn repo_key(key: &[u8], path: &Path) -> String {
+    keyed_hex(key, &repo_name(crate::scope::origin_slug(path), path))
 }
 
 impl TaskManager {
@@ -1326,12 +1329,15 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_that_cannot_be_resolved_is_keyed_by_its_given_path() {
-        let key = [7u8; KEY_BYTES];
+    fn a_repository_is_named_by_its_lowercased_slug_or_else_by_its_path() {
         let path = Path::new("/nonexistent/delegation-test/repo");
         assert_eq!(
-            repo_key(&key, path),
-            keyed_hex(&key, path.as_os_str().as_encoded_bytes())
+            repo_name(Some("Owner/Name".to_string()), path),
+            b"owner/name".to_vec()
+        );
+        assert_eq!(
+            repo_name(None, path),
+            path.as_os_str().as_encoded_bytes().to_vec()
         );
     }
 
