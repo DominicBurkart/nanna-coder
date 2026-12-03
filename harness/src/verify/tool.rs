@@ -55,6 +55,7 @@ impl Tool for CheckTool {
             function: FunctionDefinition {
                 name: VERIFIER_TOOL.to_string(),
                 description: "Run one check declared in the repository's .nanna/verify.toml inside the dev container".to_string(),
+                raw_parameters: None,
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
                     properties: Some(

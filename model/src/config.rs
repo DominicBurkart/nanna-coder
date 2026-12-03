@@ -6,7 +6,7 @@ pub const MIN_NUM_CTX: u32 = 2_048;
 pub const MAX_NUM_CTX: u32 = 131_072;
 pub const GEMMA4_E4B_MIN_NUM_CTX: u32 = 65_536;
 pub const MIN_MODEL_TIMEOUT_SECS: u64 = 10;
-pub const MAX_MODEL_TIMEOUT_SECS: u64 = 7_200;
+pub const MAX_MODEL_TIMEOUT_SECS: u64 = 86_400;
 
 fn default_num_ctx() -> u32 {
     DEFAULT_NUM_CTX
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(set.num_ctx, 8_192);
         assert_eq!(set.timeout, Duration::from_secs(1_200));
 
-        for bad in ["abc", "", "5", "0", "7201", "-1"] {
+        for bad in ["abc", "", "5", "0", "86401", "-1"] {
             let error = OllamaConfig::from_lookup(|key| {
                 (key == "NANNA_MODEL_TIMEOUT_SECS").then(|| bad.to_string())
             })

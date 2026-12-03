@@ -522,6 +522,8 @@ mod tests {
 
     fn sample_result() -> TaskResult {
         TaskResult {
+            effects_audit: None,
+            post_run: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "did the thing".to_string(),
@@ -1536,6 +1538,8 @@ max_concurrent = 1
                 call_id: format!("c{index}"),
                 result: "y".repeat(10_000),
                 effect: None,
+                seq: index as u64,
+                outcome: None,
             })
             .collect();
         let big = task_result_to_call_tool_result("wire-test", &failed(heavy));

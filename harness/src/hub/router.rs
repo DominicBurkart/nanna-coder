@@ -515,6 +515,7 @@ pub(crate) mod tests {
             function: model::types::FunctionDefinition {
                 name: name.to_string(),
                 description: String::new(),
+                raw_parameters: None,
                 parameters: model::types::JsonSchema {
                     schema_type: model::types::SchemaType::Object,
                     properties: None,

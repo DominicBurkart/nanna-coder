@@ -118,6 +118,8 @@ impl CheckOutcome {
             call_id: format!("check-{index}"),
             result: serde_json::to_string(self).expect("CheckOutcome serialises"),
             effect: None,
+            seq: index as u64,
+            outcome: None,
         }
     }
 }

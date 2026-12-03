@@ -197,6 +197,8 @@ impl OllamaProvider {
                 })
                 .collect();
             (FinishReason::ToolCalls, Some(calls))
+        } else if raw.done_reason.as_deref() == Some("length") {
+            (FinishReason::Length, None)
         } else {
             (FinishReason::Stop, None)
         };
@@ -278,6 +280,8 @@ struct OllamaChatRawResponse {
     message: OllamaRawMessage,
     #[allow(dead_code)]
     done: bool,
+    #[serde(default)]
+    done_reason: Option<String>,
     prompt_eval_count: Option<i64>,
     eval_count: Option<i64>,
 }
@@ -1212,6 +1216,7 @@ mod tests {
             function: FunctionDefinition {
                 name: "get_weather".to_string(),
                 description: "Get the weather for a location".to_string(),
+                raw_parameters: None,
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
                     properties: Some(props),
@@ -1276,6 +1281,7 @@ mod tests {
                 }]),
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: Some(10),
             eval_count: Some(20),
         };
@@ -1309,6 +1315,7 @@ mod tests {
                 tool_calls: None,
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: Some(5),
             eval_count: Some(15),
         };
@@ -1333,6 +1340,7 @@ mod tests {
                 tool_calls: Some(vec![]),
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: None,
             eval_count: None,
         };
@@ -1447,5 +1455,22 @@ mod tests {
                 assert!(matches!(error, ModelError::InvalidConfig { .. }), "{bad}");
             }
         }
+    }
+
+    #[test]
+    fn a_reply_stopped_by_the_length_limit_is_reported_as_such() {
+        let raw: OllamaChatRawResponse = serde_json::from_value(serde_json::json!({
+            "message": {"role": "assistant", "content": "I will"},
+            "done": true,
+            "done_reason": "length"
+        }))
+        .unwrap();
+
+        let response = OllamaProvider::parse_raw_response(raw).unwrap();
+
+        assert!(matches!(
+            response.choices[0].finish_reason,
+            Some(FinishReason::Length)
+        ));
     }
 }

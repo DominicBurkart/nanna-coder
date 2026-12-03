@@ -101,6 +101,19 @@ enum Commands {
         /// Skip the on-startup pod-ensure check
         #[arg(long)]
         no_ensure_pod: bool,
+        /// Stop the run after this many seconds. Unlimited when absent.
+        #[arg(long)]
+        max_wall_clock_secs: Option<u64>,
+        /// Append one JSON line per run event to this file, flushed as it happens
+        #[arg(long)]
+        transcript_jsonl: Option<std::path::PathBuf>,
+        /// Seconds one model request may take (overrides NANNA_MODEL_TIMEOUT_SECS)
+        #[arg(long)]
+        model_timeout_secs: Option<u64>,
+        /// Retries while the model server cannot be reached, with waits of up
+        /// to two minutes between them
+        #[arg(long, default_value_t = harness::agent::cli::DEFAULT_CONNECTION_RETRIES)]
+        model_connection_retries: u32,
     },
     /// Run as an MCP server over stdio
     McpServe {
@@ -413,6 +426,29 @@ enum AgentsAction {
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
     },
+    /// Render a curated or repo-local agent: capabilities and system prompt
+    Render {
+        /// Agent name
+        name: String,
+        /// Repository whose .nanna/plugins/ are layered on the curated plugins.
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
+        /// Repository identifier the rendered scope is limited to.
+        #[arg(long = "scope-repo")]
+        scope_repo: Vec<String>,
+    },
+    /// Validate curated, host and repo plugins together under the host policy
+    Check {
+        /// Catalog directory. Defaults to the host catalog directory.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Repository whose .nanna/plugins/ and .nanna/agents/ are layered on top.
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
+        /// Repository identifier curated agents are scoped to.
+        #[arg(long = "scope-repo")]
+        scope_repo: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -604,6 +640,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             print!("{}", catalog.map_err(|e| e.to_string())?.render_table());
         }
+        Commands::Agents {
+            action:
+                AgentsAction::Render {
+                    name,
+                    repo,
+                    scope_repo,
+                },
+        } => {
+            let text =
+                harness::plugins::load::describe_rendered(repo.as_deref(), &name, &scope_repo)
+                    .map_err(|e| e.to_string())?;
+            print!("{text}");
+        }
+        Commands::Agents {
+            action:
+                AgentsAction::Check {
+                    dir,
+                    repo,
+                    scope_repo,
+                },
+        } => {
+            let host = match dir.or_else(IdentityCatalog::default_global_dir) {
+                Some(dir) if dir.is_dir() => {
+                    Some(IdentityCatalog::load(dir).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let policy =
+                harness::plugins::policy::load_default_policy().map_err(|e| e.to_string())?;
+            let layered = harness::plugins::load::build_catalog(
+                host,
+                repo.as_deref(),
+                &scope_repo,
+                None,
+                &policy,
+            )
+            .map_err(|e| e.to_string())?;
+            print!("{}", layered.render_table());
+            println!("ok: {} agents", layered.len());
+        }
         Commands::DefaultModel { model, catalog } => {
             run_default_model(model, catalog).await?;
         }
@@ -622,22 +698,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             output_json,
             ollama_url,
             no_ensure_pod,
+            max_wall_clock_secs,
+            transcript_jsonl,
+            model_timeout_secs,
+            model_connection_retries,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
             let workspace_root = match work_dir {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
-            run_agent(
-                &prompt,
-                &model,
+            run_agent(AgentCommand {
+                prompt,
+                model,
                 max_iterations,
                 verbose,
                 tools,
-                &workspace_root,
-                output_json.as_deref(),
-                ollama_url.as_deref(),
-            )
+                workspace_root,
+                output_json,
+                ollama_url,
+                max_wall_clock_secs,
+                transcript_jsonl,
+                model_timeout_secs,
+                model_connection_retries,
+            })
             .await?;
         }
         Commands::McpServe {
@@ -1636,44 +1720,6 @@ async fn run_backlog_sync(
     Ok(())
 }
 
-/// Default system prompt used when an onboarded repo does not supply any
-/// repo-level guidance. Kept in a `const` so the `AGENTS.md` loader and the
-/// task-dispatch path (`harness/src/task.rs`) share a single source of truth.
-const DEFAULT_SESSION_SYSTEM_PROMPT: &str = "You are a helpful coding assistant. Use the available tools to accomplish tasks. When you have completed the task, respond with a summary.";
-
-/// Build the system prompt for a session, appending any repo-level guidance
-/// discovered under `workspace_root` (closes #231).
-///
-/// Precedence is enforced by [`harness::agent::agents_md::load`]: `AGENTS.md`
-/// wins over `CLAUDE.md`. Missing files produce no injection and no error.
-/// Read errors are logged and swallowed so a broken guidance file never blocks
-/// a session from starting.
-fn build_session_system_prompt(workspace_root: &std::path::Path) -> String {
-    match harness::agent::agents_md::load(workspace_root) {
-        Ok(Some(doc)) => {
-            info!(
-                path = %doc.path.display(),
-                source = doc.source.filename(),
-                truncated = doc.truncated,
-                "Loaded repo-level agent guidance into session system prompt"
-            );
-            format!(
-                "{}\n\n{}",
-                DEFAULT_SESSION_SYSTEM_PROMPT,
-                harness::agent::agents_md::format_system_prompt_fragment(&doc)
-            )
-        }
-        Ok(None) => DEFAULT_SESSION_SYSTEM_PROMPT.to_string(),
-        Err(e) => {
-            error!(
-                error = %e,
-                "Failed to read AGENTS.md / CLAUDE.md; continuing without repo guidance"
-            );
-            DEFAULT_SESSION_SYSTEM_PROMPT.to_string()
-        }
-    }
-}
-
 /// Run `pod::ensure_running`; on failure, print to stderr and exit with
 /// code 3 so the eval-side caller (or a CI step) can distinguish pod
 /// bring-up failures from agent-loop failures.
@@ -1693,96 +1739,192 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_agent(
-    prompt: &str,
-    model: &str,
+struct AgentCommand {
+    prompt: String,
+    model: String,
     max_iterations: usize,
     verbose: bool,
     tools: bool,
-    workspace_root: &std::path::Path,
-    output_json: Option<&std::path::Path>,
-    ollama_url: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use harness::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
+    workspace_root: std::path::PathBuf,
+    output_json: Option<std::path::PathBuf>,
+    ollama_url: Option<String>,
+    max_wall_clock_secs: Option<u64>,
+    transcript_jsonl: Option<std::path::PathBuf>,
+    model_timeout_secs: Option<u64>,
+    model_connection_retries: u32,
+}
+
+fn agent_model_config(command: &AgentCommand) -> Result<OllamaConfig, String> {
+    let mut config = OllamaConfig::from_lookup(|key| match command.model_timeout_secs {
+        Some(secs) if key == "NANNA_MODEL_TIMEOUT_SECS" => Some(secs.to_string()),
+        _ => std::env::var(key).ok(),
+    })?;
+    if let Some(url) = &command.ollama_url {
+        config = config.with_base_url(url.clone());
+    }
+    Ok(config)
+}
+
+async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport {
+    use harness::agent::cli::{limits_json, run_cli_agent, CliReport, CliSpec};
+    use harness::agent::swe_loop::{resolve_inactivity, TranscriptSink, MAX_INACTIVITY_ENV};
+    use harness::agent::transcript::JsonlTranscript;
     use std::sync::Arc;
 
-    let mut config = OllamaConfig::default();
-    if let Some(url) = ollama_url {
-        config = config.with_base_url(url.to_string());
+    let inactivity = resolve_inactivity(
+        None,
+        std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
+        None,
+    );
+    let wall_clock = command
+        .max_wall_clock_secs
+        .map(std::time::Duration::from_secs);
+    let transcript: Option<Arc<dyn TranscriptSink>> = match &command.transcript_jsonl {
+        None => None,
+        Some(path) => match JsonlTranscript::append_to(path) {
+            Ok(transcript) => Some(Arc::new(transcript)),
+            Err(error) => {
+                return CliReport::setup_error(
+                    &command.model,
+                    format!("transcript {}: {error}", path.display()),
+                    limits_json(
+                        command.max_iterations,
+                        wall_clock,
+                        inactivity,
+                        None,
+                        None,
+                        command.model_connection_retries,
+                    ),
+                )
+            }
+        },
+    };
+    let setup = |detail: String| {
+        let report = CliReport::setup_error(
+            &command.model,
+            detail,
+            limits_json(
+                command.max_iterations,
+                wall_clock,
+                inactivity,
+                None,
+                None,
+                command.model_connection_retries,
+            ),
+        );
+        if let Some(sink) = &transcript {
+            sink.record(
+                "run_end",
+                serde_json::json!({
+                    "terminal_reason": report.reason.as_str(),
+                    "error_detail": report.error_detail,
+                    "iterations": 0,
+                }),
+            );
+        }
+        report
+    };
+    let config = match agent_model_config(command) {
+        Ok(config) => config,
+        Err(detail) => return setup(detail),
+    };
+    let num_ctx = config.num_ctx;
+    let model_timeout_secs = config.timeout.as_secs();
+    let provider = match OllamaProvider::new(config) {
+        Ok(provider) => Arc::new(provider),
+        Err(error) => return setup(error.to_string()),
+    };
+    let interrupt = match watch_signals() {
+        Ok(interrupt) => interrupt,
+        Err(error) => return setup(format!("signal handlers: {error}")),
+    };
+    initialize_workspace(&command.workspace_root).await;
+    let spec = CliSpec {
+        prompt: command.prompt.clone(),
+        model: command.model.clone(),
+        work_dir: command.workspace_root.clone(),
+        tools: command.tools,
+        max_iterations: command.max_iterations,
+        num_ctx,
+        max_wall_clock: wall_clock,
+        max_inactivity: inactivity,
+        model_timeout_secs,
+        connection_retries: command.model_connection_retries,
+        guidance: repo_guidance(&command.workspace_root),
+        transcript,
+        interrupt: Some(interrupt),
+    };
+    run_cli_agent(spec, provider).await
+}
+
+fn repo_guidance(workspace_root: &std::path::Path) -> String {
+    match harness::agent::agents_md::load(workspace_root) {
+        Ok(Some(doc)) => harness::agent::agents_md::format_system_prompt_fragment(&doc),
+        Ok(None) => String::new(),
+        Err(error) => {
+            error!(%error, "Failed to read AGENTS.md / CLAUDE.md; continuing without it");
+            String::new()
+        }
     }
-    let provider = Arc::new(OllamaProvider::new(config)?);
-    let entity_store = initialize_workspace(workspace_root).await;
+}
 
-    let agent_config = AgentConfig {
-        max_iterations,
-        verbose,
-        system_prompt: build_session_system_prompt(workspace_root),
-        model_name: model.to_string(),
-        ..Default::default()
-    };
+fn watch_signals() -> std::io::Result<harness::agent::swe_loop::Interrupt> {
+    use tokio::signal::unix::{signal, SignalKind};
 
-    // Match the eval-runner shape: prompt enters via `user_prompt`, not via
-    // pre-seeded `conversation_history`. `run_tool_loop` builds the user
-    // message from `user_prompt` itself.
-    let context = AgentContext {
-        user_prompt: prompt.to_string(),
-        conversation_history: vec![],
-        app_state_id: "cli".to_string(),
-    };
+    let (send, receive) = tokio::sync::watch::channel(None);
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+            _ = hangup.recv() => "SIGHUP",
+        };
+        let _ = send.send(Some(name.to_string()));
+        std::future::pending::<()>().await;
+    });
+    Ok(receive)
+}
 
-    if verbose {
-        eprintln!("Starting agent with model: {}", model);
-        eprintln!("Prompt: {}", prompt);
-        eprintln!("Max iterations: {}", max_iterations);
-        eprintln!("Tools enabled: {}", tools);
+async fn run_agent(command: AgentCommand) -> Result<(), Box<dyn std::error::Error>> {
+    if command.verbose {
+        eprintln!("Starting agent with model: {}", command.model);
+        eprintln!("Prompt: {}", command.prompt);
+        eprintln!("Max iterations: {}", command.max_iterations);
+        eprintln!("Tools enabled: {}", command.tools);
     }
 
-    let mut agent = if tools {
-        let tool_registry = registry_for_checkout(workspace_root)?;
-        AgentLoop::with_tools(agent_config, entity_store, provider, tool_registry)
-    } else {
-        AgentLoop::with_llm(agent_config, entity_store, provider)
-    };
+    let report = execute_agent(&command).await;
+    if let Some(detail) = &report.error_detail {
+        eprintln!("nanna: {}: {detail}", report.reason.as_str());
+    }
 
-    let result = match agent.run_tool_loop(context).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("nanna: agent error: {e}");
+    if let Some(path) = &command.output_json {
+        if let Err(error) = report.write_to_path(path) {
+            eprintln!("nanna: could not write {}: {error}", path.display());
             std::process::exit(2);
         }
-    };
-
-    if let Some(path) = output_json {
-        let report = AgentRunReport::from(&result);
-        report.write_to_path(path)?;
         return Ok(());
     }
 
     println!("\n--- Agent Result ---");
-    println!("Completed: {}", result.task_completed);
-    println!("Iterations: {}", result.iterations);
-    println!("Final state: {:?}", result.final_state);
+    println!("Completed: {}", report.base.task_completed);
+    println!("Iterations: {}", report.base.iterations);
+    println!("Final state: {}", report.base.final_state);
+    println!("Terminal reason: {}", report.reason.as_str());
 
-    if verbose {
-        println!("\n--- Conversation History ---");
-        for msg in agent.conversation_history() {
-            println!("[{:?}] {}", msg.role, msg.content.as_deref().unwrap_or(""));
-            if let Some(tool_calls) = &msg.tool_calls {
-                for tc in tool_calls {
-                    println!(
-                        "  Tool call: {} ({:?})",
-                        tc.function.name, tc.function.arguments
-                    );
-                }
-            }
-        }
-    } else if let Some(last) = agent.conversation_history().last() {
-        if let Some(content) = &last.content {
-            println!("\nAgent: {}", content);
+    if command.verbose {
+        println!("\n--- Tool Calls ---");
+        for call in &report.base.tool_calls {
+            println!("{} {}", call.tool_name, call.arguments);
         }
     }
+    println!("\nAgent: {}", report.base.result_summary);
 
+    if !report.base.task_completed {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -4556,7 +4698,10 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(production.matches("registry_for_checkout(").count(), 4);
+        assert_eq!(production.matches("registry_for_checkout(").count(), 3);
+        let agent = include_str!("agent/cli.rs");
+        assert_eq!(agent.matches("checkout_protection(root)").count(), 1);
+        assert!(!agent.contains("ProtectedPaths::"));
     }
 
     #[test]

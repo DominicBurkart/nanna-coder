@@ -32,6 +32,7 @@ pub struct RunSpec {
     pub fsize_bytes: u64,
     pub hidden: Vec<PathBuf>,
     pub chdir: PathBuf,
+    pub network: bool,
     pub program: Vec<String>,
 }
 
@@ -42,6 +43,7 @@ pub fn parse_run(args: &[String]) -> Result<RunSpec, String> {
         fsize_bytes: DEFAULT_FSIZE_BYTES,
         hidden: Vec::new(),
         chdir: PathBuf::from("/"),
+        network: false,
         program: Vec::new(),
     };
     let mut iter = args.iter();
@@ -57,6 +59,13 @@ pub fn parse_run(args: &[String]) -> Result<RunSpec, String> {
             "--fsize-bytes" => spec.fsize_bytes = value.parse().map_err(|_| "bad --fsize-bytes")?,
             "--hide" => spec.hidden.push(PathBuf::from(value)),
             "--chdir" => spec.chdir = PathBuf::from(value),
+            "--network" => {
+                spec.network = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    other => return Err(format!("bad --network {other}")),
+                }
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -135,11 +144,11 @@ pub fn enter(spec: &RunSpec) -> Result<(), String> {
     limit(libc::RLIMIT_FSIZE, spec.fsize_bytes)?;
     limit(libc::RLIMIT_CORE, 0)?;
     drop_to(spec.uid)?;
-    let flags = libc::CLONE_NEWUSER
-        | libc::CLONE_NEWNET
-        | libc::CLONE_NEWIPC
-        | libc::CLONE_NEWUTS
-        | libc::CLONE_NEWNS;
+    let mut flags =
+        libc::CLONE_NEWUSER | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWNS;
+    if !spec.network {
+        flags |= libc::CLONE_NEWNET;
+    }
     if unsafe { libc::unshare(flags) } != 0 {
         return Err(os_error("unshare"));
     }
@@ -189,6 +198,7 @@ pub fn selftest() -> Result<(), String> {
         fsize_bytes: DEFAULT_FSIZE_BYTES,
         hidden: Vec::new(),
         chdir: PathBuf::from("/"),
+        network: false,
         program: Vec::new(),
     };
     enter(&spec)?;
@@ -229,7 +239,7 @@ fn replace_process(_command: &mut Command) -> std::io::Error {
 }
 
 pub fn helper_main(args: &[String]) -> i32 {
-    let usage = "usage: nanna-sandbox selftest | kill-uid UID | run [--uid U --hide DIR --chdir DIR --cpu-secs N --fsize-bytes N] -- PROGRAM ARGS";
+    let usage = "usage: nanna-sandbox selftest | kill-uid UID | run [--uid U --hide DIR --chdir DIR --network true|false --cpu-secs N --fsize-bytes N] -- PROGRAM ARGS";
     let Some((verb, rest)) = args.split_first() else {
         eprintln!("{usage}");
         return 2;
@@ -320,9 +330,17 @@ pub struct SandboxConfig {
 
 impl SandboxConfig {
     pub fn from_environment(env: &crate::exec_capabilities::Environment) -> Option<Self> {
+        Self::build(env, env.cargo_home.clone()?)
+    }
+
+    pub fn for_stack(env: &crate::exec_capabilities::Environment) -> Option<Self> {
+        Self::build(env, env.cargo_home.clone().unwrap_or_default())
+    }
+
+    fn build(env: &crate::exec_capabilities::Environment, cargo_home: PathBuf) -> Option<Self> {
         Some(Self {
             helper: env.helper.clone()?,
-            cargo_home: env.cargo_home.clone()?,
+            cargo_home,
             path: std::env::join_paths(&env.path_dirs)
                 .ok()?
                 .to_string_lossy()
@@ -341,12 +359,6 @@ pub struct Outcome {
     pub timed_out: bool,
     pub stdout: String,
     pub stderr: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct SandboxedCargo {
-    config: SandboxConfig,
-    workspace: PathBuf,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -382,10 +394,32 @@ pub fn lock_flags(argv: &[String], had_lock: bool) -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match attempt() {
+            Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) && retries < 40 => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn own_dir(path: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    chown_to(path, uid)
+}
+
+#[cfg(target_os = "linux")]
+fn chown_to(path: &Path, uid: u32) -> std::io::Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
     let c = CString::new(path.as_os_str().as_encoded_bytes())?;
     if unsafe { libc::chown(c.as_ptr(), uid, uid) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -393,12 +427,63 @@ fn own_dir(path: &Path, uid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-impl SandboxedCargo {
-    pub fn new(config: SandboxConfig, workspace: PathBuf) -> Self {
-        Self { config, workspace }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecProfile {
+    Generic,
+    Cargo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    pub argv: Vec<String>,
+    pub network: bool,
+    pub timeout: Option<Duration>,
+    pub env: Vec<(String, String)>,
+}
+
+impl ExecRequest {
+    pub fn new(argv: Vec<String>) -> Self {
+        Self {
+            argv,
+            network: false,
+            timeout: None,
+            env: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxedExec {
+    config: SandboxConfig,
+    workspace: PathBuf,
+    profile: ExecProfile,
+    allow_network: bool,
+}
+
+impl SandboxedExec {
+    pub fn new(config: SandboxConfig, workspace: PathBuf, profile: ExecProfile) -> Self {
+        Self {
+            config,
+            workspace,
+            profile,
+            allow_network: false,
+        }
     }
 
-    pub fn command_line(&self, uid: u32, argv: &[String]) -> Vec<String> {
+    pub fn with_network_allowed(mut self, allowed: bool) -> Self {
+        self.allow_network = allowed;
+        self
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    fn network_for(&self, request: &ExecRequest) -> bool {
+        request.network && self.allow_network
+    }
+
+    pub fn command_line(&self, uid: u32, request: &ExecRequest) -> Vec<String> {
         let mut line = vec![
             "run".to_string(),
             "--uid".to_string(),
@@ -410,41 +495,63 @@ impl SandboxedCargo {
             "--chdir".to_string(),
             self.workspace.display().to_string(),
         ];
+        if self.network_for(request) {
+            line.push("--network".to_string());
+            line.push("true".to_string());
+        }
         for hidden in &self.config.hidden {
             line.push("--hide".to_string());
             line.push(hidden.display().to_string());
         }
         line.push("--".to_string());
-        line.extend(argv.iter().cloned());
+        line.extend(request.argv.iter().cloned());
         line
     }
 
-    pub fn environment(&self, target: &Path) -> Vec<(String, String)> {
-        let home = target.join("home");
-        vec![
+    pub fn environment(&self, scratch: &Path, extra: &[(String, String)]) -> Vec<(String, String)> {
+        let mut env = vec![
             ("PATH".to_string(), self.config.path.clone()),
             (
-                "CARGO_HOME".to_string(),
-                self.config.cargo_home.display().to_string(),
+                "HOME".to_string(),
+                scratch.join("home").display().to_string(),
             ),
-            ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
-            (
-                "CARGO_TARGET_DIR".to_string(),
-                target.join("target").display().to_string(),
-            ),
-            ("HOME".to_string(), home.display().to_string()),
             (
                 "TMPDIR".to_string(),
-                target.join("tmp").display().to_string(),
+                scratch.join("tmp").display().to_string(),
             ),
-            ("CARGO_INCREMENTAL".to_string(), "0".to_string()),
-            ("CARGO_TERM_COLOR".to_string(), "never".to_string()),
             ("LANG".to_string(), "C.UTF-8".to_string()),
-        ]
+        ];
+        if self.profile == ExecProfile::Cargo {
+            env.extend([
+                (
+                    "CARGO_HOME".to_string(),
+                    self.config.cargo_home.display().to_string(),
+                ),
+                ("CARGO_NET_OFFLINE".to_string(), "true".to_string()),
+                (
+                    "CARGO_TARGET_DIR".to_string(),
+                    scratch.join("target").display().to_string(),
+                ),
+                ("CARGO_INCREMENTAL".to_string(), "0".to_string()),
+                ("CARGO_TERM_COLOR".to_string(), "never".to_string()),
+            ]);
+        }
+        env.extend(extra.iter().cloned());
+        env
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn kill_uid(&self, uid: u32) {
+        let _ = retry_busy(|| {
+            Command::new(&self.config.helper)
+                .args(["kill-uid", &uid.to_string()])
+                .env_clear()
+                .status()
+        });
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub fn run(&self, _argv: &[String]) -> std::io::Result<Outcome> {
+    pub fn run(&self, _request: &ExecRequest) -> std::io::Result<Outcome> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             UNSUPPORTED,
@@ -452,39 +559,46 @@ impl SandboxedCargo {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn run(&self, argv: &[String]) -> std::io::Result<Outcome> {
-        self.run_as(next_uid(), argv)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn run_as(&self, uid: u32, argv: &[String]) -> std::io::Result<Outcome> {
-        let scratch =
-            std::env::temp_dir().join(format!("nanna-cargo-{uid}-{}", std::process::id()));
-        let lock = self.workspace.join("Cargo.lock");
-        let had_lock = lock.exists();
-        let argv = lock_flags(argv, had_lock);
-        if !had_lock {
-            std::fs::write(&lock, b"")?;
-            let c = CString::new(lock.as_os_str().as_encoded_bytes())?;
-            if unsafe { libc::chown(c.as_ptr(), uid, uid) } != 0 {
-                let _ = std::fs::remove_file(&lock);
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        let result = self.run_in(uid, &scratch, &argv);
-        if !had_lock {
-            let _ = std::fs::remove_file(&lock);
-        }
-        let _ = Command::new(&self.config.helper)
-            .args(["kill-uid", &uid.to_string()])
-            .env_clear()
-            .status();
+    pub fn run(&self, request: &ExecRequest) -> std::io::Result<Outcome> {
+        let uid = next_uid();
+        let scratch = std::env::temp_dir().join(format!("nanna-exec-{uid}-{}", std::process::id()));
+        let result = self.run_leased(uid, &scratch, request);
         let _ = std::fs::remove_dir_all(&scratch);
         result
     }
 
     #[cfg(target_os = "linux")]
-    fn run_in(&self, uid: u32, scratch: &Path, argv: &[String]) -> std::io::Result<Outcome> {
+    pub fn run_leased(
+        &self,
+        uid: u32,
+        scratch: &Path,
+        request: &ExecRequest,
+    ) -> std::io::Result<Outcome> {
+        let mut request = request.clone();
+        let mut placeholder = None;
+        if self.profile == ExecProfile::Cargo {
+            let lock = self.workspace.join("Cargo.lock");
+            let had_lock = lock.exists();
+            request.argv = lock_flags(&request.argv, had_lock);
+            if !had_lock {
+                std::fs::write(&lock, b"")?;
+                if let Err(error) = chown_to(&lock, uid) {
+                    let _ = std::fs::remove_file(&lock);
+                    return Err(error);
+                }
+                placeholder = Some(lock);
+            }
+        }
+        let result = self.run_in(uid, scratch, &request);
+        if let Some(lock) = placeholder {
+            let _ = std::fs::remove_file(lock);
+        }
+        self.kill_uid(uid);
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_in(&self, uid: u32, scratch: &Path, request: &ExecRequest) -> std::io::Result<Outcome> {
         for dir in [
             scratch.to_path_buf(),
             scratch.join("home"),
@@ -495,17 +609,17 @@ impl SandboxedCargo {
         }
         let mut command = Command::new(&self.config.helper);
         command
-            .args(self.command_line(uid, argv))
+            .args(self.command_line(uid, request))
             .env_clear()
-            .envs(self.environment(scratch))
+            .envs(self.environment(scratch, &request.env))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = command.spawn()?;
+        let mut child = retry_busy(|| command.spawn())?;
         let out = drain(child.stdout.take().expect("piped stdout"));
         let err = drain(child.stderr.take().expect("piped stderr"));
-        let deadline = Instant::now() + self.config.timeout;
+        let deadline = Instant::now() + request.timeout.unwrap_or(self.config.timeout);
         let mut timed_out = false;
         let status = loop {
             if let Some(status) = child.try_wait()? {
@@ -514,10 +628,7 @@ impl SandboxedCargo {
             if Instant::now() >= deadline {
                 timed_out = true;
                 unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-                let _ = Command::new(&self.config.helper)
-                    .args(["kill-uid", &uid.to_string()])
-                    .env_clear()
-                    .status();
+                self.kill_uid(uid);
                 break child.wait()?;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -528,6 +639,32 @@ impl SandboxedCargo {
             stdout: out.join().unwrap_or_default(),
             stderr: err.join().unwrap_or_default(),
         })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SandboxedCargo {
+    exec: SandboxedExec,
+}
+
+impl SandboxedCargo {
+    pub fn new(config: SandboxConfig, workspace: PathBuf) -> Self {
+        Self {
+            exec: SandboxedExec::new(config, workspace, ExecProfile::Cargo),
+        }
+    }
+
+    pub fn command_line(&self, uid: u32, argv: &[String]) -> Vec<String> {
+        self.exec
+            .command_line(uid, &ExecRequest::new(argv.to_vec()))
+    }
+
+    pub fn environment(&self, target: &Path) -> Vec<(String, String)> {
+        self.exec.environment(target, &[])
+    }
+
+    pub fn run(&self, argv: &[String]) -> std::io::Result<Outcome> {
+        self.exec.run(&ExecRequest::new(argv.to_vec()))
     }
 
     pub fn run_json(&self, argv: &[String]) -> std::io::Result<Value> {
@@ -547,7 +684,7 @@ fn report(argv: &[String], outcome: Outcome) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn strings(parts: &[&str]) -> Vec<String> {
@@ -776,18 +913,17 @@ mod tests {
             SandboxedCargo::new(cfg, workspace.to_path_buf())
         }
 
-        fn assert_ownership_refused(err: &std::io::Error) {
-            assert!(
-                matches!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
-                ),
-                "{err:?}"
-            );
+        fn scratch_of(uid: u32) -> PathBuf {
+            std::env::temp_dir().join(format!("nanna-exec-{uid}-{}", std::process::id()))
         }
 
-        fn scratch_of(uid: u32) -> PathBuf {
-            std::env::temp_dir().join(format!("nanna-cargo-{uid}-{}", std::process::id()))
+        fn run_as(cargo: &SandboxedCargo, uid: u32, argv: &[String]) -> std::io::Result<Outcome> {
+            let scratch = scratch_of(uid);
+            let result = cargo
+                .exec
+                .run_leased(uid, &scratch, &ExecRequest::new(argv.to_vec()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            result
         }
 
         fn limits_of(resource: libc::__rlimit_resource_t) -> libc::rlimit {
@@ -857,14 +993,16 @@ mod tests {
         }
 
         #[test]
-        fn a_scratch_directory_is_private_and_a_refused_owner_is_an_error() {
+        fn a_scratch_directory_is_private_and_ownership_is_only_changed_by_root() {
             let dir = tempfile::tempdir().unwrap();
             let own = dir.path().join("a/b");
             own_dir(&own, u32::MAX).unwrap();
             let mode = std::fs::metadata(&own).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             without_root(|| {
-                assert_ownership_refused(&own_dir(&own, UID_BASE).unwrap_err());
+                own_dir(&own, UID_BASE).unwrap();
+                let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&own).unwrap());
+                assert_ne!(owner, UID_BASE);
             });
         }
 
@@ -875,7 +1013,10 @@ mod tests {
             let cargo = sandbox(helper, dir.path(), Duration::from_secs(60));
             let scratch = dir.path().join("scratch");
             let argv = strings(&["cargo", "check"]);
-            let outcome = cargo.run_in(u32::MAX, &scratch, &argv).unwrap();
+            let outcome = cargo
+                .exec
+                .run_in(u32::MAX, &scratch, &ExecRequest::new(argv.clone()))
+                .unwrap();
             assert!(outcome.success, "{outcome:?}");
             assert!(!outcome.timed_out);
             let line = cargo.command_line(u32::MAX, &argv).join(" ");
@@ -902,7 +1043,10 @@ mod tests {
             let cargo = sandbox(helper, dir.path(), Duration::from_millis(200));
             let scratch = dir.path().join("scratch");
             let started = Instant::now();
-            let outcome = cargo.run_in(u32::MAX, &scratch, &strings(&["x"])).unwrap();
+            let outcome = cargo
+                .exec
+                .run_in(u32::MAX, &scratch, &ExecRequest::new(strings(&["x"])))
+                .unwrap();
             assert!(started.elapsed() < Duration::from_secs(300));
             assert!(outcome.timed_out);
             assert!(!outcome.success);
@@ -921,12 +1065,12 @@ mod tests {
             let argv = strings(&["cargo", "check", "--offline"]);
             let lock = workspace.path().join("Cargo.lock");
 
-            assert!(cargo.run_as(u32::MAX, &argv).unwrap().success);
+            assert!(run_as(&cargo, u32::MAX, &argv).unwrap().success);
             assert!(!lock.exists());
             assert!(!scratch_of(u32::MAX).exists());
 
             std::fs::write(&lock, "committed").unwrap();
-            assert!(cargo.run_as(u32::MAX, &argv).unwrap().success);
+            assert!(run_as(&cargo, u32::MAX, &argv).unwrap().success);
             assert_eq!(std::fs::read_to_string(&lock).unwrap(), "committed");
             assert!(!scratch_of(u32::MAX).exists());
 
@@ -939,7 +1083,7 @@ mod tests {
         }
 
         #[test]
-        fn a_run_that_cannot_own_its_scratch_keeps_the_lockfile_and_removes_the_scratch() {
+        fn a_run_that_cannot_start_the_helper_keeps_the_lockfile_and_removes_the_scratch() {
             without_root(|| {
                 let workspace = tempfile::tempdir().unwrap();
                 let lock = workspace.path().join("Cargo.lock");
@@ -947,8 +1091,8 @@ mod tests {
                 let helper = PathBuf::from("/nonexistent/helper");
                 let cargo = sandbox(helper, workspace.path(), Duration::from_secs(60));
                 let uid = UID_BASE + 7;
-                let err = cargo.run_as(uid, &strings(&["x"])).unwrap_err();
-                assert_ownership_refused(&err);
+                let err = run_as(&cargo, uid, &strings(&["x"])).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err:?}");
                 assert_eq!(std::fs::read_to_string(&lock).unwrap(), "committed");
                 assert!(!scratch_of(uid).exists());
                 assert!(cargo.run_json(&strings(&["x"])).is_err());
@@ -961,5 +1105,284 @@ mod tests {
         let big = vec![b'a'; OUTPUT_CAP * 2];
         let kept = drain(std::io::Cursor::new(big)).join().unwrap();
         assert_eq!(kept.len(), OUTPUT_CAP);
+    }
+
+    pub(crate) fn fake_helper(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("nanna-sandbox");
+        let script = r#"#!/bin/sh
+dir=${0%/*}
+case "$1" in
+kill-uid) echo "kill $2" >> "$dir/log"; exit 0;;
+run)
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --uid) echo "run $2" >> "$dir/log"; shift 2;;
+      --network) echo "network $2" >> "$dir/log"; shift 2;;
+      --chdir) cd "$2" || exit 126; shift 2;;
+      --) shift; break;;
+      *) shift 2;;
+    esac
+  done
+  exec "$@";;
+esac
+exit 2
+"#;
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    pub(crate) fn fake_log(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub(crate) fn fake_config(helper: PathBuf) -> SandboxConfig {
+        SandboxConfig {
+            helper,
+            cargo_home: PathBuf::from("/cargo"),
+            path: std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+            hidden: Vec::new(),
+            timeout: Duration::from_secs(20),
+            cpu_secs: 60,
+            fsize_bytes: 1 << 30,
+        }
+    }
+
+    fn request(parts: &[&str]) -> ExecRequest {
+        ExecRequest::new(strings(parts))
+    }
+
+    #[test]
+    fn a_busy_executable_is_retried_and_other_errors_are_not() {
+        let mut calls = 0;
+        let result = retry_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::ETXTBSY))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+        let mut other_calls = 0;
+        let result: std::io::Result<()> = retry_busy(|| {
+            other_calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        });
+        assert!(result.is_err());
+        assert_eq!(other_calls, 1);
+    }
+
+    #[test]
+    fn network_defaults_off_in_run_arguments() {
+        let spec = parse_run(&strings(&["--uid", "20001", "--", "x"])).unwrap();
+        assert!(!spec.network);
+        let spec = parse_run(&strings(&[
+            "--uid",
+            "20001",
+            "--network",
+            "true",
+            "--",
+            "x",
+        ]))
+        .unwrap();
+        assert!(spec.network);
+        assert!(parse_run(&strings(&[
+            "--uid",
+            "20001",
+            "--network",
+            "maybe",
+            "--",
+            "x"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn the_generic_environment_carries_no_cargo_variables() {
+        let exec = SandboxedExec::new(config(), PathBuf::from("/w"), ExecProfile::Generic);
+        let env = exec.environment(
+            Path::new("/tmp/scratch"),
+            &[("GOFLAGS".to_string(), "-mod=vendor".to_string())],
+        );
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        for needed in ["PATH", "HOME", "TMPDIR", "LANG", "GOFLAGS"] {
+            assert!(names.contains(&needed), "{needed}");
+        }
+        assert!(names.iter().all(|n| !n.starts_with("CARGO")), "{names:?}");
+    }
+
+    #[test]
+    fn the_cargo_profile_environment_adds_the_cargo_variables() {
+        let exec = SandboxedExec::new(config(), PathBuf::from("/w"), ExecProfile::Cargo);
+        let env = exec.environment(Path::new("/tmp/scratch"), &[]);
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        for needed in [
+            "CARGO_HOME",
+            "CARGO_NET_OFFLINE",
+            "CARGO_TARGET_DIR",
+            "CARGO_INCREMENTAL",
+        ] {
+            assert!(names.contains(&needed), "{needed}");
+        }
+    }
+
+    #[test]
+    fn the_network_flag_needs_both_the_verb_and_the_caller() {
+        let mut req = request(&["x"]);
+        let denied = SandboxedExec::new(config(), PathBuf::from("/w"), ExecProfile::Generic);
+        let allowed = denied.clone().with_network_allowed(true);
+        let flag = |exec: &SandboxedExec, req: &ExecRequest| {
+            parse_run(&exec.command_line(20001, req)[1..])
+                .unwrap()
+                .network
+        };
+        assert!(!flag(&denied, &req));
+        assert!(!flag(&allowed, &req));
+        req.network = true;
+        assert!(!flag(&denied, &req));
+        assert!(flag(&allowed, &req));
+    }
+
+    #[test]
+    fn a_generic_run_executes_the_argv_without_a_shell_and_captures_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let exec = SandboxedExec::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+            ExecProfile::Generic,
+        );
+        let outcome = exec
+            .run(&request(&[
+                "/bin/sh",
+                "-c",
+                "echo out; echo err >&2; pwd; exit 3",
+            ]))
+            .unwrap();
+        assert!(!outcome.success);
+        assert!(!outcome.timed_out);
+        assert!(outcome.stdout.starts_with("out\n"));
+        assert!(outcome
+            .stdout
+            .trim_end()
+            .ends_with(work.path().file_name().unwrap().to_str().unwrap()));
+        assert_eq!(outcome.stderr, "err\n");
+        let literal = exec.run(&request(&["echo", "$HOME;", "`x`"])).unwrap();
+        assert_eq!(literal.stdout, "$HOME; `x`\n");
+        assert!(literal.success);
+    }
+
+    #[test]
+    fn a_generic_run_sees_only_the_scrubbed_environment_and_never_touches_the_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let exec = SandboxedExec::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+            ExecProfile::Generic,
+        );
+        let mut req = request(&["env"]);
+        req.env.push(("STACK_VAR".to_string(), "1".to_string()));
+        let outcome = exec.run(&req).unwrap();
+        assert!(outcome.stdout.contains("STACK_VAR=1"));
+        assert!(!outcome.stdout.contains("CARGO"));
+        assert!(!work.path().join("Cargo.lock").exists());
+    }
+
+    #[test]
+    fn a_cargo_run_freezes_with_a_lockfile_and_removes_a_placeholder_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cargo = SandboxedCargo::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+        );
+        let outcome = cargo
+            .run(&strings(&["echo", "cargo", "--offline"]))
+            .unwrap();
+        assert_eq!(outcome.stdout, "cargo --offline\n");
+        assert!(!work.path().join("Cargo.lock").exists());
+        std::fs::write(work.path().join("Cargo.lock"), "x").unwrap();
+        let outcome = cargo
+            .run(&strings(&["echo", "cargo", "--offline"]))
+            .unwrap();
+        assert_eq!(outcome.stdout, "cargo --frozen\n");
+        let env = cargo.run(&strings(&["env"])).unwrap().stdout;
+        assert!(env.contains("CARGO_NET_OFFLINE=true"));
+    }
+
+    #[test]
+    fn the_helper_is_asked_for_network_only_when_both_sides_allow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let exec = SandboxedExec::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+            ExecProfile::Generic,
+        )
+        .with_network_allowed(true);
+        let mut req = request(&["true"]);
+        exec.run(&req).unwrap();
+        assert!(!fake_log(dir.path())
+            .iter()
+            .any(|l| l.starts_with("network")));
+        req.network = true;
+        exec.run(&req).unwrap();
+        assert!(fake_log(dir.path()).contains(&"network true".to_string()));
+    }
+
+    #[test]
+    fn a_timeout_kills_the_run_and_the_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let exec = SandboxedExec::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+            ExecProfile::Generic,
+        );
+        let mut req = request(&["sleep", "30"]);
+        req.timeout = Some(Duration::from_millis(300));
+        let started = Instant::now();
+        let outcome = exec.run(&req).unwrap();
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(fake_log(dir.path()).iter().any(|l| l.starts_with("kill ")));
+    }
+
+    #[test]
+    fn a_leased_run_keeps_the_scratch_and_reuses_the_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let exec = SandboxedExec::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+            ExecProfile::Generic,
+        );
+        exec.run_leased(
+            20007,
+            scratch.path(),
+            &request(&["/bin/sh", "-c", "echo kept > $TMPDIR/f"]),
+        )
+        .unwrap();
+        let second = exec
+            .run_leased(
+                20007,
+                scratch.path(),
+                &request(&["/bin/sh", "-c", "cat $TMPDIR/f"]),
+            )
+            .unwrap();
+        assert_eq!(second.stdout, "kept\n");
+        let log = fake_log(dir.path());
+        assert_eq!(log.iter().filter(|l| *l == "run 20007").count(), 2);
+        assert_eq!(log.iter().filter(|l| *l == "kill 20007").count(), 2);
     }
 }
