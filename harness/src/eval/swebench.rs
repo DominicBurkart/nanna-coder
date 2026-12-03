@@ -265,6 +265,13 @@ const ISOLATED_GIT_CONFIG: [&str; 4] = [
     "core.attributesFile=/dev/null",
 ];
 
+const ISOLATED_GIT_ENV: [(&str, &str); 4] = [
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_ATTR_NOSYSTEM", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
 pub(crate) fn isolated_git() -> Command {
     isolated_git_from(std::env::vars_os().map(|(key, _)| key))
 }
@@ -276,13 +283,10 @@ fn isolated_git_from(inherited: impl Iterator<Item = std::ffi::OsString>) -> Com
             cmd.env_remove(key);
         }
     }
-    cmd.env_remove("SSH_ASKPASS")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(ISOLATED_GIT_CONFIG)
-        .stdin(Stdio::null());
+    cmd.env_remove("SSH_ASKPASS");
+    cmd.envs(ISOLATED_GIT_ENV);
+    cmd.args(ISOLATED_GIT_CONFIG);
+    cmd.stdin(Stdio::null());
     cmd
 }
 
