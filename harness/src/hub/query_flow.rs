@@ -149,9 +149,15 @@ fn only_the_caller(view: &IndexView, caller: &SessionBinding) -> bool {
 
 impl MessageHub {
     /// Install the librarian: its dedicated spawn gate and the seam that runs it.
-    pub fn with_librarian(mut self, gate: QueryGate, librarian: Arc<dyn Librarian>) -> Self {
-        self.librarian = Some((gate, librarian));
+    pub fn with_librarian(self, gate: QueryGate, librarian: Arc<dyn Librarian>) -> Self {
+        self.install_librarian(gate, librarian);
         self
+    }
+
+    /// Install the librarian on a hub that is already shared. The first installation wins and
+    /// later ones are ignored; the result says whether this one took.
+    pub fn install_librarian(&self, gate: QueryGate, librarian: Arc<dyn Librarian>) -> bool {
+        self.librarian.set((gate, librarian)).is_ok()
     }
 
     /// Replace the query limits.
@@ -161,9 +167,15 @@ impl MessageHub {
     }
 
     /// Let the librarian's index carry a tool-name histogram from `activity`.
-    pub fn with_activity(mut self, activity: Arc<dyn ActivityStore>) -> Self {
-        self.activity = Some(activity);
+    pub fn with_activity(self, activity: Arc<dyn ActivityStore>) -> Self {
+        self.install_activity(activity);
         self
+    }
+
+    /// Let the librarian's index carry a tool-name histogram from `activity` on a hub that is
+    /// already shared. The first store wins; the result says whether this one took.
+    pub fn install_activity(&self, activity: Arc<dyn ActivityStore>) -> bool {
+        self.activity.set(activity).is_ok()
     }
 
     fn query_caller(&self, caller: &SessionBinding) -> Result<SessionRecord, HubError> {
@@ -323,6 +335,10 @@ impl MessageHub {
         limit: u8,
     ) -> Result<MessageVerdict, HubError> {
         self.query_precheck(caller, query, limit)?;
+        let down = self.librarian.get().is_some_and(|(_, seam)| !seam.ready());
+        if down {
+            return Err(HubError::LibrarianFailed);
+        }
         let at = self.clock.now();
         let (session, root) = (caller.session(), caller.lineage().root());
         self.query_windows()
@@ -380,9 +396,12 @@ impl MessageHub {
         req: &QueryRequest,
     ) -> Result<QueryAnswer, HubError> {
         let record = self.query_precheck(caller, &req.query, req.limit)?;
-        let (gate, librarian) = self.librarian.as_ref().ok_or(HubError::LibrarianFailed)?;
+        let (gate, librarian) = self.librarian.get().ok_or(HubError::LibrarianFailed)?;
+        if !librarian.ready() {
+            return Err(HubError::LibrarianFailed);
+        }
         let _slot = self.admit_query(caller)?;
-        let activity = self.activity.as_deref();
+        let activity = self.activity.get().map(|store| &**store);
         let view = IndexView::freeze(&*self.sessions, activity, caller)?;
         if only_the_caller(&view, caller) {
             return Ok(answer_of(Vec::new(), &view, 0));
@@ -548,6 +567,10 @@ mod tests {
 
     #[async_trait]
     impl Librarian for Script {
+        fn ready(&self) -> bool {
+            true
+        }
+
         async fn answer(&self, run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let _mark = Mark(&self.dropped);
@@ -942,6 +965,91 @@ mod tests {
         );
         let refused = hub.query(&me, &ask("q")).await.unwrap_err();
         assert!(matches!(refused, HubError::LibrarianFailed));
+        assert_eq!(hub.query_windows().counted(me.session()), 0);
+    }
+
+    struct NotReady;
+
+    #[async_trait]
+    impl Librarian for NotReady {
+        fn ready(&self) -> bool {
+            false
+        }
+
+        async fn answer(&self, _run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
+            Err(LibrarianFailure::Failed)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_librarian_that_is_not_ready_fails_the_query_before_admission_audit_or_model_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let log = AuditLog::in_memory();
+        let auditors: Arc<dyn MessageAuditor> = Review::deliver();
+        let provider: Arc<dyn AuditorProvider> = Arc::new(auditors);
+        let hub = MessageHub::new(
+            rig.store.clone(),
+            Arc::new(InMemoryMessageStore::new()),
+            provider,
+            Arc::new(rig.clock.clone()),
+            HubLimits::default(),
+            rig.registry.clone(),
+        );
+        let hub = hub.with_librarian(good_gate(log.clone()), Arc::new(NotReady));
+        let refused = hub.query(&me, &ask("which session edits the parser")).await;
+        assert!(matches!(refused.unwrap_err(), HubError::LibrarianFailed));
+        assert!(log.entries().unwrap().is_empty());
+        assert_eq!(hub.query_windows().counted(me.session()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_ready_librarian_is_installed_once_and_a_second_install_is_ignored() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let script = Script::new(Ok("{\"matches\":[]}"));
+        let hub = rig.standard(&script);
+        let other: Arc<dyn Librarian> = Arc::new(NotReady);
+        assert!(!hub.install_librarian(good_gate(AuditLog::in_memory()), other));
+        hub.query(&me, &ask("which session edits the parser"))
+            .await
+            .unwrap();
+        assert_eq!(script.runs(), 1);
+    }
+
+    #[test]
+    fn an_activity_store_is_installed_once_on_a_shared_hub() {
+        let rig = Rig::new();
+        let script = Script::new(Ok("{}"));
+        let hub = rig.standard(&script);
+        let first = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        let second = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        assert!(hub.install_activity(first));
+        assert!(!hub.install_activity(second));
+    }
+
+    #[tokio::test]
+    async fn a_gate_review_with_a_librarian_that_is_not_ready_spends_no_auditor_call() {
+        let rig = Rig::new();
+        let (me, _) = two_agents(&rig);
+        let review = Review::deliver();
+        let auditors: Arc<dyn MessageAuditor> = review.clone();
+        let provider: Arc<dyn AuditorProvider> = Arc::new(auditors);
+        let hub = MessageHub::new(
+            rig.store.clone(),
+            Arc::new(InMemoryMessageStore::new()),
+            provider,
+            Arc::new(rig.clock.clone()),
+            HubLimits::default(),
+            rig.registry.clone(),
+        );
+        let gate = good_gate(AuditLog::in_memory());
+        let hub = hub.with_librarian(gate, Arc::new(NotReady));
+        let refused = hub
+            .review_query(&me, "which session edits the parser", 5)
+            .await;
+        assert!(matches!(refused, Err(HubError::LibrarianFailed)));
+        assert_eq!(review.count(), 0);
         assert_eq!(hub.query_windows().counted(me.session()), 0);
     }
 
