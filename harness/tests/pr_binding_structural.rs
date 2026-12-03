@@ -358,6 +358,12 @@ fn assign_task_and_plan_task_take_no_pull_request_or_window_argument() {
             "identity",
             "requested_effect",
             "dev_loop",
+            "episode_id",
+            "orchestrator_session_id",
+            "merge_base_sha",
+            "merge_ours_sha",
+            "merge_theirs_sha",
+            "shadow",
         ])
     );
     for forbidden in [

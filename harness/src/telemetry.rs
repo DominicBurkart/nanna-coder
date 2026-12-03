@@ -374,6 +374,19 @@ pub struct JsonlExporter {
     max_bytes: u64,
 }
 
+static APPEND_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 #[cfg(unix)]
 const OPEN_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY;
 
@@ -425,9 +438,12 @@ impl JsonlExporter {
         std::fs::rename(&self.path, &rotated)
     }
 
-    fn append(&self, lines: Vec<String>) -> Result<(), TelemetryError> {
+    pub(crate) fn append(&self, lines: Vec<String>) -> Result<(), TelemetryError> {
+        let _guard = APPEND_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+            create_private_dir(parent)?;
         }
         let mut file = self.open()?;
         let mut size = file.metadata()?.len();
@@ -1469,5 +1485,41 @@ mod tests {
             trace.attributes.get("error"),
             Some(&"Something went wrong".to_string())
         );
+    }
+
+    #[test]
+    fn concurrent_appends_that_rotate_never_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let exporter = JsonlExporter::new(path, 64);
+                    (0..200).try_for_each(|_| exporter.append(vec!["x".repeat(40)]))
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exporter_creates_its_directory_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x/y/t.jsonl");
+        JsonlExporter::new(path, 1024)
+            .append(vec!["a".into()])
+            .unwrap();
+        for sub in ["x", "x/y"] {
+            let mode = std::fs::metadata(dir.path().join(sub))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{sub}");
+        }
     }
 }
