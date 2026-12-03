@@ -17,6 +17,7 @@ use crate::scope::{
     UNSCOPED_IDENTITY,
 };
 use crate::task::TaskId;
+use crate::tool_grants::identity_grants_tool;
 use async_trait::async_trait;
 use chrono::Utc;
 use model::types::{FunctionDefinition, JsonSchema, PropertySchema, SchemaType, ToolDefinition};
@@ -123,6 +124,7 @@ pub struct ToolRegistry {
     action_log: Mutex<Vec<ActionAuditLogEntry>>,
     action_escalator: Option<Arc<Escalator>>,
     pr_binding: crate::pr_binding::PrBindingCell,
+    tools_unavailable: Vec<crate::exec_capabilities::ToolsUnavailable>,
     activity: Option<Arc<ActivitySink>>,
 }
 
@@ -170,6 +172,7 @@ impl ToolRegistry {
             action_log: Mutex::new(Vec::new()),
             action_escalator: None,
             pr_binding: crate::pr_binding::PrBindingCell::new(),
+            tools_unavailable: Vec::new(),
             activity: None,
         }
     }
@@ -270,7 +273,7 @@ impl ToolRegistry {
     ///
     /// let mut names = scoped.list_tools();
     /// names.sort_unstable();
-    /// assert_eq!(names, vec!["read_file", "write_file"]);
+    /// assert_eq!(names, vec!["edit_file", "read_file", "write_file"]);
     /// assert_eq!(scoped.identity(), Some("reader"));
     /// assert!(scoped.get_tool("github_pr_status").is_none(), "repository class exceeds the ceiling");
     /// assert!(scoped.get_tool("search").is_none(), "not named in scope.tools");
@@ -279,7 +282,7 @@ impl ToolRegistry {
     pub fn scoped_for(mut self, identity: &AgentIdentity) -> Self {
         let restricted = identity.restricts_paths();
         let keep = |name: &String, tool: &mut Box<dyn Tool>| {
-            identity.allows_tool(name)
+            identity_grants_tool(identity, name)
                 && identity.allows_effect(tool.effect_class())
                 && !(restricted && PATH_UNSCOPABLE_TOOLS.contains(&name.as_str()))
         };
@@ -336,7 +339,42 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
         let name = tool.name().to_string();
+        for entry in &mut self.tools_unavailable {
+            entry.tools.retain(|t| *t != name);
+        }
+        self.tools_unavailable
+            .retain(|entry| !entry.tools.is_empty());
         self.tools.insert(name, tool);
+    }
+
+    pub fn tools_unavailable(&self) -> &[crate::exec_capabilities::ToolsUnavailable] {
+        &self.tools_unavailable
+    }
+
+    pub fn register_exec_capabilities(
+        &mut self,
+        workspace_root: &std::path::Path,
+        identity: &AgentIdentity,
+        env: &crate::exec_capabilities::Environment,
+    ) {
+        let plan = crate::exec_capabilities::plan(identity, workspace_root, env);
+        if !plan.granted.is_empty() {
+            if let Some(config) = crate::exec_sandbox::SandboxConfig::from_environment(env) {
+                let sandbox = std::sync::Arc::new(crate::exec_sandbox::SandboxedCargo::new(
+                    config,
+                    workspace_root.to_path_buf(),
+                ));
+                for name in plan.granted {
+                    if let Some(verb) = CargoVerb::from_tool(name) {
+                        self.register(Box::new(SandboxedCargoTool::new(
+                            verb,
+                            std::sync::Arc::clone(&sandbox),
+                        )));
+                    }
+                }
+            }
+        }
+        self.tools_unavailable.extend(plan.unavailable);
     }
 
     pub fn get_tool(&self, name: &str) -> Option<&dyn Tool> {
@@ -680,7 +718,7 @@ impl ToolRegistry {
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let grouped = registry.by_class();
     /// assert_eq!(grouped.len(), EffectClass::ALL.len());
-    /// assert_eq!(grouped[&EffectClass::Workspace], vec!["write_file"]);
+    /// assert_eq!(grouped[&EffectClass::Workspace], vec!["edit_file", "write_file"]);
     /// assert!(grouped[&EffectClass::Ci].is_empty());
     /// ```
     pub fn by_class(&self) -> BTreeMap<EffectClass, Vec<&str>> {
@@ -932,7 +970,7 @@ impl Tool for ReadFileTool {
             function: FunctionDefinition {
                 name: "read_file".to_string(),
                 description:
-                    "Read the contents of a file. Returns the file content with line numbers."
+                    "Read a file. The result is a header naming the lines shown, then the file's own text without line numbers."
                         .to_string(),
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
@@ -1113,9 +1151,8 @@ impl Tool for WriteFileTool {
         let path = Path::new(path_str);
         let scope = self.scope.as_ref();
         let root = &self.workspace_root;
-        let access = PathAccess::Write;
         let protected = &self.protected;
-        let safe_path = resolve_path_guarded(scope, protected, "write_file", access, path, root)?;
+        let safe_path = resolve_write_target(scope, protected, "write_file", path, root)?;
 
         if let Some(parent) = safe_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -1126,11 +1163,7 @@ impl Tool for WriteFileTool {
             .create(true)
             .truncate(false)
             .open(&safe_path)?;
-        if crate::protected::is_hardlinked(&file.metadata()?) {
-            return Err(ToolError::ProtectedPath(
-                crate::protected::hardlink_violation(path),
-            ));
-        }
+        reject_hardlinked(&file, path)?;
         file.set_len(0)?;
         std::io::Write::write_all(&mut file, content.as_bytes())?;
 
@@ -1143,6 +1176,498 @@ impl Tool for WriteFileTool {
 
     fn name(&self) -> &str {
         "write_file"
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::Workspace
+    }
+}
+
+const MAX_EDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const EDIT_HINT_LINE_CHARS: usize = 80;
+const EDIT_HINT_MAX_LINES: usize = 5;
+const EDIT_LISTED_STARTS: usize = 20;
+
+fn resolve_write_target(
+    scope: Option<&PathScope>,
+    protected: &ProtectedPaths,
+    tool: &str,
+    path: &Path,
+    workspace_root: &Path,
+) -> ToolResult<PathBuf> {
+    resolve_path_guarded(
+        scope,
+        protected,
+        tool,
+        PathAccess::Write,
+        path,
+        workspace_root,
+    )
+}
+
+fn reject_hardlinked(file: &std::fs::File, path: &Path) -> ToolResult<()> {
+    if crate::protected::is_hardlinked(&file.metadata()?) {
+        return Err(ToolError::ProtectedPath(
+            crate::protected::hardlink_violation(path),
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> ToolError {
+    ToolError::InvalidArguments {
+        message: message.to_string(),
+    }
+}
+
+fn too_large(path: &str) -> ToolError {
+    invalid(&format!(
+        "{path} is too large for edit_file (limit {} MiB).",
+        MAX_EDIT_FILE_BYTES / (1024 * 1024)
+    ))
+}
+
+fn uses_crlf(content: &str) -> bool {
+    content.contains("\r\n") && !content.replace("\r\n", "").contains('\n')
+}
+
+fn to_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+fn line_list(lines: &[usize]) -> String {
+    lines
+        .iter()
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn without_line_number(line: &str) -> Option<&str> {
+    let numbered = line.trim_start_matches(' ');
+    let rest = numbered.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == numbered.len() {
+        return None;
+    }
+    rest.strip_prefix("  ")
+}
+
+fn first_filled_line(text: &str) -> Option<&str> {
+    text.lines().find(|line| !line.trim().is_empty())
+}
+
+fn lines_containing(content: &str, needle: &str) -> Vec<usize> {
+    content
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(needle))
+        .map(|(i, _)| i + 1)
+        .take(EDIT_HINT_MAX_LINES)
+        .collect()
+}
+
+fn copy_mistake_message(path: &str, content: &str, old_string: &str) -> Option<String> {
+    let raw = first_filled_line(old_string)?.trim();
+    if content.contains(raw) {
+        return None;
+    }
+    let unescaped = old_string.replace("\\\"", "\"").replace("\\n", "\n");
+    [(true, false), (false, true), (true, true)]
+        .into_iter()
+        .find_map(|(numbers, escapes)| {
+            if escapes && unescaped == old_string {
+                return None;
+            }
+            let text = if escapes { &unescaped } else { old_string };
+            let mut line = first_filled_line(text)?;
+            if numbers {
+                line = without_line_number(line)?;
+            }
+            let wanted = line.trim();
+            if wanted.is_empty() {
+                return None;
+            }
+            let hits = lines_containing(content, wanted);
+            if hits.is_empty() {
+                return None;
+            }
+            let mut found = Vec::new();
+            if numbers {
+                found.push("read_file line numbers");
+            }
+            if escapes {
+                found.push(r#"literal \" or \n escapes"#);
+            }
+            let shown: String = content
+                .lines()
+                .nth(hits[0] - 1)?
+                .chars()
+                .take(EDIT_HINT_LINE_CHARS)
+                .collect();
+            let choose = if hits.len() > 1 {
+                " If the corrected old_string matches more than once, pass `line`."
+            } else {
+                ""
+            };
+            Some(format!(
+                "old_string matched 0 times in {path}. It contains {} that are not in the file. \
+                 Send the file's own characters in old_string, and correct new_string the same way. \
+                 Corrected first line:\n{shown}\nIt appears at {}.{choose}",
+                found.join(" and "),
+                line_list(&hits)
+            ))
+        })
+}
+
+fn no_match_message(path: &str, content: &str, old_string: &str) -> String {
+    if let Some(message) = copy_mistake_message(path, content, old_string) {
+        return message;
+    }
+    let mut message = format!(
+        "old_string matched 0 times in {path}. Call read_file on this path and copy the text \
+         exactly, including indentation and blank lines."
+    );
+    let first = old_string
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first.is_empty() {
+        return message;
+    }
+    let shown: String = first.chars().take(EDIT_HINT_LINE_CHARS).collect();
+    let hits = lines_containing(content, first);
+    if hits.is_empty() {
+        message.push_str(&format!(
+            " The first line of old_string `{shown}` does not appear in the file."
+        ));
+    } else {
+        message.push_str(&format!(
+            " The first line of old_string `{shown}` appears at {}; only the rest or the indentation differs.",
+            line_list(&hits)
+        ));
+    }
+    message
+}
+
+fn start_lines(content: &str, positions: &[usize]) -> String {
+    let mut lines: Vec<usize> = Vec::new();
+    let mut line = 1;
+    let mut counted = 0;
+    for &position in positions {
+        line += content[counted..position].matches('\n').count();
+        counted = position;
+        if lines.last() != Some(&line) {
+            lines.push(line);
+        }
+    }
+    let noun = if lines.len() == 1 { "line" } else { "lines" };
+    let listed: Vec<String> = lines
+        .iter()
+        .take(EDIT_LISTED_STARTS)
+        .map(ToString::to_string)
+        .collect();
+    let mut text = format!("starting at {noun} {}", listed.join(", "));
+    if lines.len() > listed.len() {
+        text.push_str(&format!(" and {} more", lines.len() - listed.len()));
+    }
+    text
+}
+
+fn multiple_match_message(path: &str, content: &str, positions: &[usize]) -> String {
+    format!(
+        "old_string matched {} times in {path}, {}. Pass `line` with the start line of the one to \
+         change, add more surrounding lines to old_string, or set replace_all to true to change \
+         every match. Call read_file to see which one you mean.",
+        positions.len(),
+        start_lines(content, positions)
+    )
+}
+
+fn starts_on_line(content: &str, old: &str, line: usize) -> Vec<usize> {
+    let mut ends = content.match_indices('\n').map(|(i, _)| i);
+    let start = match line {
+        1 => 0,
+        _ => match ends.nth(line - 2) {
+            Some(end) => end + 1,
+            None => return Vec::new(),
+        },
+    };
+    let end = ends.next().unwrap_or(content.len());
+    let mut found = Vec::new();
+    let mut from = start;
+    while let Some(offset) = content[from..].find(old) {
+        let position = from + offset;
+        if position > end {
+            break;
+        }
+        found.push(position);
+        let step = content[position..].chars().next().map_or(0, char::len_utf8);
+        if step == 0 {
+            break;
+        }
+        from = position + step;
+    }
+    found
+}
+
+fn position_on_line(
+    path: &str,
+    content: &str,
+    old: &str,
+    positions: &[usize],
+    line: usize,
+) -> ToolResult<usize> {
+    match starts_on_line(content, old, line)[..] {
+        [position] => Ok(position),
+        [] => Err(invalid(&format!(
+            "no occurrence of old_string starts on line {line} in {path}. It occurs {}. \
+             Pass one of those as `line`.",
+            start_lines(content, positions)
+        ))),
+        ref several => Err(invalid(&format!(
+            "{} occurrences start on line {line} in {path}, so `line` cannot choose between them. \
+             Use a longer old_string that includes the text around the one to change.",
+            several.len()
+        ))),
+    }
+}
+
+fn snippet(content: &str, byte: usize) -> String {
+    let line = content[..byte].matches('\n').count();
+    content
+        .lines()
+        .enumerate()
+        .skip(line.saturating_sub(1))
+        .take(3)
+        .map(|(i, text)| format!("{:>6}  {}", i + 1, text.trim_end_matches('\r')))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub struct EditFileTool {
+    workspace_root: PathBuf,
+    scope: Option<PathScope>,
+    protected: ProtectedPaths,
+}
+
+impl EditFileTool {
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self::scoped(workspace_root, None)
+    }
+
+    pub fn scoped(workspace_root: PathBuf, scope: Option<PathScope>) -> Self {
+        let protected = ProtectedPaths::for_repo(&workspace_root);
+        Self::guarded(workspace_root, scope, protected)
+    }
+
+    pub fn guarded(
+        workspace_root: PathBuf,
+        scope: Option<PathScope>,
+        protected: ProtectedPaths,
+    ) -> Self {
+        Self {
+            workspace_root,
+            scope,
+            protected,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for EditFileTool {
+    fn definition(&self) -> ToolDefinition {
+        let string = |d: &str| PropertySchema {
+            schema_type: SchemaType::String,
+            description: Some(d.to_string()),
+            items: None,
+        };
+        let mut props = HashMap::new();
+        props.insert(
+            "path".to_string(),
+            string("Path to an existing file (relative to workspace root)"),
+        );
+        props.insert(
+            "old_string".to_string(),
+            string("Exact text to replace, copied from read_file including indentation"),
+        );
+        props.insert("new_string".to_string(), string("Text to put in its place"));
+        props.insert(
+            "line".to_string(),
+            PropertySchema {
+                schema_type: SchemaType::Integer,
+                description: Some(
+                    "Line on which the occurrence to replace starts, when old_string matches more than once"
+                        .to_string(),
+                ),
+                items: None,
+            },
+        );
+        props.insert(
+            "replace_all".to_string(),
+            PropertySchema {
+                schema_type: SchemaType::Boolean,
+                description: Some(
+                    "Replace every match instead of requiring exactly one (default false)"
+                        .to_string(),
+                ),
+                items: None,
+            },
+        );
+        ToolDefinition {
+            function: FunctionDefinition {
+                name: "edit_file".to_string(),
+                description: "Replace an exact piece of text in an existing file. Call read_file first and copy old_string exactly, including indentation. If it matches more than once, pass line. Use write_file only to create a new file.".to_string(),
+                parameters: JsonSchema {
+                    schema_type: SchemaType::Object,
+                    properties: Some(props),
+                    required: Some(vec!["path".to_string(), "old_string".to_string(), "new_string".to_string()]),
+                },
+            },
+        }
+    }
+
+    async fn execute(&self, args: Value) -> ToolResult<Value> {
+        let required = |key: &str| {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ToolError::InvalidArguments {
+                    message: format!("Missing or invalid '{key}' parameter"),
+                })
+        };
+        let path_str = required("path")?;
+        let old_string = required("old_string")?;
+        let new_string = required("new_string")?;
+        let replace_all = match args.get("replace_all") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return Err(ToolError::InvalidArguments {
+                    message: "'replace_all' must be true or false".to_string(),
+                })
+            }
+        };
+        let line = match args.get("line") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64().filter(|number| *number >= 1) {
+                Some(number) => Some(number as usize),
+                None => return Err(invalid("'line' must be a whole number of 1 or more")),
+            },
+        };
+        if line.is_some() && replace_all {
+            return Err(invalid(
+                "Pass either line, to change one occurrence, or replace_all, to change \
+                 every one, not both.",
+            ));
+        }
+        if old_string.is_empty() {
+            return Err(invalid(
+                "old_string is empty. Copy the exact text to replace from read_file. \
+                 To create or fully rewrite a file use write_file.",
+            ));
+        }
+        if old_string == new_string {
+            return Err(invalid(
+                "old_string and new_string are identical, so nothing would change. \
+                 Put the corrected text in new_string.",
+            ));
+        }
+
+        let path = Path::new(path_str);
+        let safe_path = resolve_write_target(
+            self.scope.as_ref(),
+            &self.protected,
+            "edit_file",
+            path,
+            &self.workspace_root,
+        )?;
+        match std::fs::metadata(&safe_path) {
+            Ok(meta) if meta.is_file() => {
+                if meta.len() > MAX_EDIT_FILE_BYTES {
+                    return Err(too_large(path_str));
+                }
+            }
+            Ok(_) => {
+                return Err(invalid(&format!(
+                    "{path_str} is not a file. edit_file only edits existing files."
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(invalid(&format!(
+                    "{path_str} does not exist. edit_file only edits existing files; \
+                     use write_file to create a new file."
+                )))
+            }
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&safe_path)?;
+        reject_hardlinked(&file, path)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)?;
+        let content = match String::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => text,
+            _ => {
+                return Err(invalid(&format!(
+                    "{path_str} is a binary file or not valid UTF-8 text; edit_file cannot edit it."
+                )))
+            }
+        };
+
+        let crlf = uses_crlf(&content);
+        let (old, new) = if crlf {
+            (to_crlf(old_string), to_crlf(new_string))
+        } else {
+            (old_string.to_string(), new_string.to_string())
+        };
+        let positions: Vec<usize> = content
+            .match_indices(old.as_str())
+            .map(|(i, _)| i)
+            .collect();
+        if positions.is_empty() {
+            return Err(invalid(&no_match_message(path_str, &content, old_string)));
+        }
+        let first = match line {
+            Some(line) => position_on_line(path_str, &content, &old, &positions, line)?,
+            None if positions.len() > 1 && !replace_all => {
+                return Err(invalid(&multiple_match_message(
+                    path_str, &content, &positions,
+                )))
+            }
+            None => positions[0],
+        };
+
+        let updated = if replace_all {
+            content.replace(old.as_str(), &new)
+        } else {
+            let (head, tail) = (&content[..first], &content[first + old.len()..]);
+            format!("{head}{new}{tail}")
+        };
+        if updated.len() as u64 > MAX_EDIT_FILE_BYTES {
+            return Err(too_large(path_str));
+        }
+
+        let before = snippet(&content, first);
+        let after = snippet(&updated, first);
+
+        std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        std::io::Write::write_all(&mut file, updated.as_bytes())?;
+
+        Ok(json!({
+            "path": path_str,
+            "replacements": if replace_all { positions.len() } else { 1 },
+            "before": before,
+            "after": after,
+            "success": true
+        }))
+    }
+
+    fn name(&self) -> &str {
+        "edit_file"
     }
 
     fn effect_class(&self) -> EffectClass {
@@ -1910,6 +2435,101 @@ fn run_cargo_argv(
     }))
 }
 
+fn cargo_build_definition() -> ToolDefinition {
+    ToolDefinition {
+        function: FunctionDefinition {
+            name: "cargo_build".to_string(),
+            description: "Build the cargo project inside the dev container.".to_string(),
+            parameters: JsonSchema {
+                schema_type: SchemaType::Object,
+                properties: Some({
+                    let mut props = HashMap::new();
+                    props.insert(
+                        "package".to_string(),
+                        PropertySchema {
+                            schema_type: SchemaType::String,
+                            description: Some(
+                                "Package to build (omit for entire workspace)".to_string(),
+                            ),
+                            items: None,
+                        },
+                    );
+                    props.insert(
+                        "release".to_string(),
+                        PropertySchema {
+                            schema_type: SchemaType::String,
+                            description: Some("Set to 'true' to build in release mode".to_string()),
+                            items: None,
+                        },
+                    );
+                    props
+                }),
+                required: None,
+            },
+        },
+    }
+}
+
+fn cargo_test_definition() -> ToolDefinition {
+    ToolDefinition {
+        function: FunctionDefinition {
+            name: "cargo_test".to_string(),
+            description: "Run cargo tests inside the dev container.".to_string(),
+            parameters: JsonSchema {
+                schema_type: SchemaType::Object,
+                properties: Some({
+                    let mut props = HashMap::new();
+                    props.insert(
+                        "package".to_string(),
+                        PropertySchema {
+                            schema_type: SchemaType::String,
+                            description: Some(
+                                "Package to test (omit for entire workspace)".to_string(),
+                            ),
+                            items: None,
+                        },
+                    );
+                    props.insert(
+                        "test_filter".to_string(),
+                        PropertySchema {
+                            schema_type: SchemaType::String,
+                            description: Some("Test name filter (substring match)".to_string()),
+                            items: None,
+                        },
+                    );
+                    props
+                }),
+                required: None,
+            },
+        },
+    }
+}
+
+fn cargo_check_definition() -> ToolDefinition {
+    ToolDefinition {
+        function: FunctionDefinition {
+            name: "cargo_check".to_string(),
+            description: "Run cargo check (type and borrow checking without compilation) inside the dev container.".to_string(),
+            parameters: JsonSchema {
+                schema_type: SchemaType::Object,
+                properties: Some({
+                    let mut props = HashMap::new();
+                    props.insert(
+                        "package".to_string(),
+                        PropertySchema {
+                            schema_type: SchemaType::String,
+                            description: Some("Package to check (omit for entire workspace)".to_string()),
+                            items: None,
+                        },
+                    );
+                    props
+                }),
+                required: None,
+            },
+        },
+    }
+}
+
 pub struct CargoBuildTool {
     container_handle: std::sync::Arc<crate::container::ContainerHandle>,
     working_dir: Option<String>,
@@ -1934,40 +2554,7 @@ impl Tool for CargoBuildTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            function: FunctionDefinition {
-                name: "cargo_build".to_string(),
-                description: "Build the cargo project inside the dev container.".to_string(),
-                parameters: JsonSchema {
-                    schema_type: SchemaType::Object,
-                    properties: Some({
-                        let mut props = HashMap::new();
-                        props.insert(
-                            "package".to_string(),
-                            PropertySchema {
-                                schema_type: SchemaType::String,
-                                description: Some(
-                                    "Package to build (omit for entire workspace)".to_string(),
-                                ),
-                                items: None,
-                            },
-                        );
-                        props.insert(
-                            "release".to_string(),
-                            PropertySchema {
-                                schema_type: SchemaType::String,
-                                description: Some(
-                                    "Set to 'true' to build in release mode".to_string(),
-                                ),
-                                items: None,
-                            },
-                        );
-                        props
-                    }),
-                    required: None,
-                },
-            },
-        }
+        cargo_build_definition()
     }
 
     async fn execute(&self, args: Value) -> ToolResult<Value> {
@@ -2007,38 +2594,7 @@ impl Tool for CargoTestTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            function: FunctionDefinition {
-                name: "cargo_test".to_string(),
-                description: "Run cargo tests inside the dev container.".to_string(),
-                parameters: JsonSchema {
-                    schema_type: SchemaType::Object,
-                    properties: Some({
-                        let mut props = HashMap::new();
-                        props.insert(
-                            "package".to_string(),
-                            PropertySchema {
-                                schema_type: SchemaType::String,
-                                description: Some(
-                                    "Package to test (omit for entire workspace)".to_string(),
-                                ),
-                                items: None,
-                            },
-                        );
-                        props.insert(
-                            "test_filter".to_string(),
-                            PropertySchema {
-                                schema_type: SchemaType::String,
-                                description: Some("Test name filter (substring match)".to_string()),
-                                items: None,
-                            },
-                        );
-                        props
-                    }),
-                    required: None,
-                },
-            },
-        }
+        cargo_test_definition()
     }
 
     async fn execute(&self, args: Value) -> ToolResult<Value> {
@@ -2079,28 +2635,7 @@ impl Tool for CargoCheckTool {
     }
 
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            function: FunctionDefinition {
-                name: "cargo_check".to_string(),
-                description: "Run cargo check (type and borrow checking without compilation) inside the dev container.".to_string(),
-                parameters: JsonSchema {
-                    schema_type: SchemaType::Object,
-                    properties: Some({
-                        let mut props = HashMap::new();
-                        props.insert(
-                            "package".to_string(),
-                            PropertySchema {
-                                schema_type: SchemaType::String,
-                                description: Some("Package to check (omit for entire workspace)".to_string()),
-                                items: None,
-                            },
-                        );
-                        props
-                    }),
-                    required: None,
-                },
-            },
-        }
+        cargo_check_definition()
     }
 
     async fn execute(&self, args: Value) -> ToolResult<Value> {
@@ -2112,6 +2647,97 @@ impl Tool for CargoCheckTool {
 
     fn name(&self) -> &str {
         "cargo_check"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CargoVerb {
+    Check,
+    Test,
+    Build,
+}
+
+impl CargoVerb {
+    pub fn from_tool(name: &str) -> Option<Self> {
+        match name {
+            "cargo_check" => Some(Self::Check),
+            "cargo_test" => Some(Self::Test),
+            "cargo_build" => Some(Self::Build),
+            _ => None,
+        }
+    }
+
+    fn tool_name(self) -> &'static str {
+        match self {
+            Self::Check => "cargo_check",
+            Self::Test => "cargo_test",
+            Self::Build => "cargo_build",
+        }
+    }
+
+    pub fn argv(self, args: &Value) -> ToolResult<Vec<String>> {
+        let package = args.get("package").and_then(|v| v.as_str());
+        reject_option_like("package", package)?;
+        let mut argv = match self {
+            Self::Check => cargo_check_args(package),
+            Self::Test => {
+                let filter = args.get("test_filter").and_then(|v| v.as_str());
+                reject_option_like("test_filter", filter)?;
+                cargo_test_args(package, filter)
+            }
+            Self::Build => {
+                let release = args.get("release").and_then(|v| v.as_str()) == Some("true");
+                cargo_build_args(package, release)
+            }
+        };
+        argv.insert(2, "--offline".to_string());
+        Ok(argv)
+    }
+}
+
+pub struct SandboxedCargoTool {
+    verb: CargoVerb,
+    sandbox: std::sync::Arc<crate::exec_sandbox::SandboxedCargo>,
+}
+
+impl SandboxedCargoTool {
+    pub fn new(
+        verb: CargoVerb,
+        sandbox: std::sync::Arc<crate::exec_sandbox::SandboxedCargo>,
+    ) -> Self {
+        Self { verb, sandbox }
+    }
+}
+
+#[async_trait]
+impl Tool for SandboxedCargoTool {
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::Workspace
+    }
+
+    fn definition(&self) -> ToolDefinition {
+        match self.verb {
+            CargoVerb::Check => cargo_check_definition(),
+            CargoVerb::Test => cargo_test_definition(),
+            CargoVerb::Build => cargo_build_definition(),
+        }
+    }
+
+    async fn execute(&self, args: Value) -> ToolResult<Value> {
+        let argv = self.verb.argv(&args)?;
+        let sandbox = std::sync::Arc::clone(&self.sandbox);
+        tokio::task::spawn_blocking(move || sandbox.run_json(&argv))
+            .await
+            .map_err(|e| ToolError::ExecutionFailed {
+                message: e.to_string(),
+            })?
+            .map_err(|e| ToolError::ExecutionFailed {
+                message: e.to_string(),
+            })
+    }
+
+    fn name(&self) -> &str {
+        self.verb.tool_name()
     }
 }
 
@@ -3410,6 +4036,11 @@ fn create_tool_registry_with_scope(
         scope.clone(),
         protected.clone(),
     )));
+    registry.register(Box::new(EditFileTool::guarded(
+        root.clone(),
+        scope.clone(),
+        protected.clone(),
+    )));
     registry.register(Box::new(ListDirTool::scoped(root.clone(), scope.clone())));
     registry.register(Box::new(SearchTool::scoped(root, scope)));
     registry.register(Box::new(GitStatusTool::new(workspace_root.to_path_buf())));
@@ -3419,6 +4050,10 @@ fn create_tool_registry_with_scope(
     )));
     if let Some(identity) = pr_identity {
         crate::pr_tools::register_guarded(&mut registry, workspace_root, identity, &protected);
+        if crate::exec_capabilities::wants_exec_tools(identity) {
+            let env = crate::exec_capabilities::Environment::detect();
+            registry.register_exec_capabilities(workspace_root, identity, &env);
+        }
     }
     registry
 }
@@ -3543,6 +4178,78 @@ pub fn create_container_tool_registry_for_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandboxed_cargo_tools_describe_their_verb_and_report_a_run_that_cannot_start() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = crate::exec_sandbox::SandboxConfig {
+            helper: workspace.path().join("absent-helper"),
+            cargo_home: workspace.path().to_path_buf(),
+            path: "/bin".to_string(),
+            hidden: Vec::new(),
+            timeout: std::time::Duration::from_secs(5),
+            cpu_secs: 5,
+            fsize_bytes: 1024,
+        };
+        let sandbox = std::sync::Arc::new(crate::exec_sandbox::SandboxedCargo::new(
+            config,
+            workspace.path().to_path_buf(),
+        ));
+        for (verb, name) in [
+            (CargoVerb::Check, "cargo_check"),
+            (CargoVerb::Test, "cargo_test"),
+            (CargoVerb::Build, "cargo_build"),
+        ] {
+            let tool = SandboxedCargoTool::new(verb, std::sync::Arc::clone(&sandbox));
+            assert_eq!(tool.definition().function.name, name);
+            assert_eq!(tool.name(), name);
+            assert_eq!(tool.effect_class(), EffectClass::Workspace);
+            let err = tool.execute(serde_json::json!({})).await.unwrap_err();
+            assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn a_numbered_line_with_nothing_after_the_number_gets_no_copy_hint() {
+        assert_eq!(copy_mistake_message("a.rs", "alpha\n", "7  \nbeta"), None);
+    }
+
+    #[test]
+    fn a_blank_old_string_gets_the_plain_no_match_message() {
+        let message = no_match_message("a.rs", "alpha", "\t\t");
+        assert!(
+            message.starts_with("old_string matched 0 times in a.rs."),
+            "{message}"
+        );
+        assert!(message.ends_with("blank lines."), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_file_reports_a_target_it_cannot_inspect_or_open_and_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("locked.txt");
+        std::fs::write(&file, "alpha\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let registry = create_tool_registry(workspace.path());
+        let mut cases = vec![("n".repeat(300), "File name too long")];
+        if unsafe { libc::geteuid() } != 0 {
+            cases.push(("locked.txt".to_string(), "Permission denied"));
+        }
+        for (path, expected) in cases {
+            let args = serde_json::json!({
+                "path": path,
+                "old_string": "alpha",
+                "new_string": "beta",
+            });
+            let error = registry.execute("edit_file", args).await.unwrap_err();
+            let shown = error.to_string();
+            assert!(shown.contains(expected), "{path}: {shown}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+    }
     use crate::scope::DenialReason;
     use proptest::prelude::*;
 
@@ -3674,9 +4381,10 @@ mod tests {
         tools.iter().map(|tool| tool.name().to_string()).collect()
     }
 
-    const EXPECTED_CLASSES: [(&str, EffectClass); 9] = [
+    const EXPECTED_CLASSES: [(&str, EffectClass); 10] = [
         ("calculate", EffectClass::None),
         ("echo", EffectClass::None),
+        ("edit_file", EffectClass::Workspace),
         ("git_diff", EffectClass::None),
         ("git_status", EffectClass::None),
         ("github_pr_status", EffectClass::Repository),
@@ -3747,6 +4455,7 @@ mod tests {
             vec![
                 "calculate",
                 "echo",
+                "edit_file",
                 "git_diff",
                 "git_status",
                 "list_directory",
@@ -4025,6 +4734,7 @@ mod tests {
             vec![
                 "calculate",
                 "echo",
+                "edit_file",
                 "git_diff",
                 "git_status",
                 "list_directory",
@@ -4165,7 +4875,10 @@ mod tests {
         let ws = scoped_workspace();
         let identity = identity_with(EffectClass::Workspace, &["write_file", "read_file"]);
         let registry = create_tool_registry_for(ws.path(), &identity).unwrap();
-        assert_eq!(sorted_names(&registry), vec!["read_file", "write_file"]);
+        assert_eq!(
+            sorted_names(&registry),
+            vec!["edit_file", "read_file", "write_file"]
+        );
 
         let ok = registry
             .execute(
@@ -4950,7 +5663,10 @@ mod tests {
 
     async fn assert_all_protected_writes_refused(registry: &ToolRegistry, root: &Path) {
         let tools = write_capable_tools(registry);
-        assert_eq!(tools, vec!["write_file".to_string()]);
+        assert_eq!(
+            tools,
+            vec!["edit_file".to_string(), "write_file".to_string()]
+        );
         for pattern in crate::protected::PROTECTED_PATTERNS {
             assert!(
                 PROTECTED_EXAMPLES.iter().any(|(rule, _)| rule == pattern),
@@ -4959,7 +5675,11 @@ mod tests {
         }
         for tool in &tools {
             for (rule, path) in PROTECTED_EXAMPLES {
-                let args = json!({ "path": path, "content": "tampered" });
+                let args = if tool == "edit_file" {
+                    json!({ "path": path, "old_string": "a", "new_string": "tampered" })
+                } else {
+                    json!({ "path": path, "content": "tampered" })
+                };
                 let err = registry.execute(tool, args).await.unwrap_err();
                 match err {
                     ToolError::ProtectedPath(violation) => {
@@ -4979,9 +5699,10 @@ mod tests {
         let registry = create_tool_registry(dir.path());
         assert_all_protected_writes_refused(&registry, dir.path()).await;
         let denials = registry.denials();
-        assert_eq!(denials.len(), PROTECTED_EXAMPLES.len());
+        assert_eq!(denials.len(), 2 * PROTECTED_EXAMPLES.len());
         assert_eq!(denials[0].identity, crate::scope::UNSCOPED_IDENTITY);
-        assert_eq!(denials[0].tool, "write_file");
+        assert_eq!(denials[0].tool, "edit_file");
+        assert!(denials.iter().any(|d| d.tool == "write_file"));
         assert!(matches!(
             denials[0].reason,
             DenialReason::ProtectedPath { .. }
@@ -4996,7 +5717,7 @@ mod tests {
         let registry = create_tool_registry_for(dir.path(), &identity).unwrap();
         assert_all_protected_writes_refused(&registry, dir.path()).await;
         let denials = registry.denials();
-        assert_eq!(denials.len(), PROTECTED_EXAMPLES.len());
+        assert_eq!(denials.len(), 2 * PROTECTED_EXAMPLES.len());
         assert!(denials.iter().all(|d| d.identity == identity.name()));
         let ok = registry
             .execute(
@@ -6588,6 +7309,112 @@ mod tests {
         let seen = auditor.seen_prior.lock().unwrap();
         assert_eq!(seen[0], Vec::<EffectClass>::new());
         assert_eq!(seen[1], vec![EffectClass::Repository]);
+    }
+
+    mod exec_capability_gating {
+        use super::*;
+        use crate::exec_capabilities::tests::{fixture, identity_with, ready_environment};
+
+        fn registry_for(
+            tools: &str,
+            env: &crate::exec_capabilities::Environment,
+            root: &std::path::Path,
+        ) -> ToolRegistry {
+            let identity = identity_with(tools);
+            let mut registry =
+                create_tool_registry_with_scope(root, None, None, ProtectedPaths::for_repo(root));
+            registry.register_exec_capabilities(root, &identity, env);
+            registry.scoped_for(&identity)
+        }
+
+        #[test]
+        fn a_card_naming_the_cargo_tools_receives_them() {
+            let f = fixture();
+            let env = ready_environment(f.bin.path(), f.home.path());
+            let registry = registry_for(
+                "\"read_file\", \"cargo_check\", \"cargo_test\", \"cargo_build\"",
+                &env,
+                f.repo.path(),
+            );
+            for name in ["cargo_check", "cargo_test", "cargo_build"] {
+                let tool = registry.get_tool(name).unwrap_or_else(|| panic!("{name}"));
+                assert_eq!(tool.effect_class(), EffectClass::Workspace);
+            }
+            assert!(registry.tools_unavailable().is_empty());
+        }
+
+        #[test]
+        fn read_only_cards_receive_no_exec_tool_even_when_everything_is_in_place() {
+            let f = fixture();
+            let env = ready_environment(f.bin.path(), f.home.path());
+            for tools in [
+                "\"read_file\", \"search\", \"list_directory\", \"git_diff\", \"git_status\"",
+                "\"*\"",
+                "\"cargo_*\"",
+                "\"read_file\"",
+            ] {
+                let registry = registry_for(tools, &env, f.repo.path());
+                for name in ["cargo_check", "cargo_test", "cargo_build", "run_command"] {
+                    assert!(registry.get_tool(name).is_none(), "{tools}: {name}");
+                }
+                assert!(registry.tools_unavailable().is_empty(), "{tools}");
+            }
+        }
+
+        #[test]
+        fn a_missing_prerequisite_leaves_the_tools_absent_and_says_why() {
+            let f = fixture();
+            let mut env = ready_environment(f.bin.path(), f.home.path());
+            env.offline = false;
+            let registry = registry_for("\"cargo_check\", \"read_file\"", &env, f.repo.path());
+            assert!(registry.get_tool("cargo_check").is_none());
+            assert!(registry.get_tool("read_file").is_some());
+            let unavailable = registry.tools_unavailable();
+            assert_eq!(unavailable.len(), 1);
+            assert_eq!(unavailable[0].tools, vec!["cargo_check"]);
+            assert!(unavailable[0].reason.contains("CARGO_NET_OFFLINE"));
+        }
+
+        #[test]
+        fn registering_a_tool_by_other_means_clears_its_unavailable_entry() {
+            let f = fixture();
+            let mut env = ready_environment(f.bin.path(), f.home.path());
+            env.is_root = false;
+            let identity = identity_with("\"cargo_check\"");
+            let mut registry = ToolRegistry::new();
+            registry.register_exec_capabilities(f.repo.path(), &identity, &env);
+            assert_eq!(registry.tools_unavailable().len(), 1);
+            registry.register(StubTool::boxed("cargo_check", EffectClass::Workspace));
+            assert!(registry.tools_unavailable().is_empty());
+        }
+
+        #[test]
+        fn sandboxed_argv_is_offline_and_rejects_option_like_arguments() {
+            let argv = CargoVerb::Check
+                .argv(&serde_json::json!({"package": "marigold-core"}))
+                .unwrap();
+            assert_eq!(
+                argv,
+                ["cargo", "check", "--offline", "--package", "marigold-core"]
+            );
+            let argv = CargoVerb::Test
+                .argv(&serde_json::json!({"test_filter": "parses"}))
+                .unwrap();
+            assert_eq!(argv, ["cargo", "test", "--offline", "parses"]);
+            let argv = CargoVerb::Build
+                .argv(&serde_json::json!({"release": "true"}))
+                .unwrap();
+            assert_eq!(argv, ["cargo", "build", "--offline", "--release"]);
+            for verb in [CargoVerb::Check, CargoVerb::Test, CargoVerb::Build] {
+                assert!(verb
+                    .argv(&serde_json::json!({"package": "--manifest-path=/x"}))
+                    .is_err());
+            }
+            assert!(CargoVerb::Test
+                .argv(&serde_json::json!({"test_filter": "--nocapture"}))
+                .is_err());
+            assert!(CargoVerb::from_tool("cargo_bench").is_none());
+        }
     }
 }
 

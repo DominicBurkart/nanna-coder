@@ -18,7 +18,7 @@ use crate::escalation::EscalationPlane;
 use crate::identity::AgentIdentity;
 use crate::leases::{Clock, SystemClock};
 use crate::scheduler::QueueStoreError;
-use crate::task::{RestoreParts, TaskManager, RESTORE_AUDIT_DEADLINE};
+use crate::task::{restore_deadline_from, RestoreParts, TaskManager};
 use chrono::{DateTime, Utc};
 use model::ModelProvider;
 use std::path::{Path, PathBuf};
@@ -563,16 +563,16 @@ impl HubRuntime {
 
     /// Restore a manager over `parts`, sharing this runtime's registry with the hub.
     pub async fn restore(&self, parts: RestoreParts<'_>) -> Result<TaskManager, QueueStoreError> {
+        let deadline = restore_deadline_from(&|key| std::env::var_os(key));
         match &self.parts {
             Some(hub_parts) => {
                 let registry = Arc::clone(&hub_parts.registry);
                 let manager =
-                    TaskManager::restore_within_sessions(parts, RESTORE_AUDIT_DEADLINE, registry)
-                        .await?;
+                    TaskManager::restore_within_sessions(parts, deadline, registry).await?;
                 hub_parts.close_orphans();
                 Ok(manager.with_hub(Arc::clone(&hub_parts.router)))
             }
-            None => TaskManager::restore_without_sessions(parts, RESTORE_AUDIT_DEADLINE).await,
+            None => TaskManager::restore_without_sessions(parts, deadline).await,
         }
     }
 }

@@ -290,7 +290,7 @@ async fn binding_refuses_everything_that_is_not_this_identity_repository_and_tas
     let _path = crate::test_support::hold_path_async().await;
     let (mut workspace, _repo) = real_workspace(task_bind_refusals.as_str());
     let (identity, agent) = bound_agent(&workspace, &local_card());
-    assert_eq!(agent.capability_names(), vec!["write_file"]);
+    assert_eq!(agent.capability_names(), vec!["edit_file", "write_file"]);
     let layers = || layers_allowing(&identity, task_bind_refusals.as_str()).layers;
 
     let global = Card {
@@ -326,7 +326,7 @@ async fn binding_refuses_everything_that_is_not_this_identity_repository_and_tas
         .bind_workspace(AuditedRef::for_test(&identity), REPO, &workspace, layers())
         .err()
         .unwrap();
-    assert!(matches!(err, BindError::CapabilityMismatch { ref tool } if tool == "write_file"));
+    assert!(matches!(err, BindError::CapabilityMismatch { ref tool } if tool == "edit_file"));
 
     let (other_workspace, _other_repo) = {
         let other = super::testing::repo_with_origin("https://github.com/example/other.git");
@@ -513,7 +513,7 @@ async fn a_hub_bound_task_is_refused_by_the_bind_so_the_pi_route_fails_closed() 
     let agent =
         ResolvedAgent::resolve(&allowed, &grant, gateway(), "nanna-agent:pi", SOCKET.into())
             .unwrap();
-    assert_eq!(agent.capability_names(), vec!["write_file"]);
+    assert_eq!(agent.capability_names(), vec!["edit_file", "write_file"]);
     let rig = crate::hub::router::tests::rig(vec![], true);
     let mut layers = layers_allowing(allowed.identity(), task.as_str()).layers;
     layers.hub = Some(crate::hub::tools::HubBinding::new(

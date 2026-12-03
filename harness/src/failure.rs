@@ -47,6 +47,9 @@ assert!(FailureKind::ALL.contains(&FailureKind::SpawnRefused));
     RestoreRefused => "restore_refused",
     SpawnRefused => "spawn_refused",
     InvalidRequest => "invalid_request",
+    WallClockExceeded => "wall_clock_exceeded",
+    NoProgress => "no_progress",
+    DaemonRestarted => "daemon_restarted",
     Cancelled => "cancelled",
     Unclassified => "unclassified",
 }
@@ -59,7 +62,12 @@ impl FailureKind {
             "TaskCheckFailed" | "VerificationFailed" => FailureKind::TaskCheckFailed,
             "ProtectedPathViolation" => FailureKind::ProtectedPathViolation,
             "ScopeError" => FailureKind::ScopeError,
-            "LineageInconsistent" => FailureKind::SpawnRefused,
+            "LineageInconsistent" | "SpawnRefused" | "SpawnAuditFailed" => {
+                FailureKind::SpawnRefused
+            }
+            "WallClockExceeded" => FailureKind::WallClockExceeded,
+            "NoProgress" => FailureKind::NoProgress,
+            "DaemonRestarted" => FailureKind::DaemonRestarted,
             "IdentityUnavailable" => FailureKind::IdentityUnavailable,
             "NoProvider" => FailureKind::ModelUnavailable,
             "ContainerSetupFailed"
@@ -99,6 +107,11 @@ mod tests {
         ),
         ("ScopeError", FailureKind::ScopeError),
         ("LineageInconsistent", FailureKind::SpawnRefused),
+        ("SpawnRefused", FailureKind::SpawnRefused),
+        ("SpawnAuditFailed", FailureKind::SpawnRefused),
+        ("WallClockExceeded", FailureKind::WallClockExceeded),
+        ("NoProgress", FailureKind::NoProgress),
+        ("DaemonRestarted", FailureKind::DaemonRestarted),
         ("IdentityUnavailable", FailureKind::IdentityUnavailable),
         ("NoProvider", FailureKind::ModelUnavailable),
         ("ContainerSetupFailed", FailureKind::ContainerSetupFailed),

@@ -548,7 +548,9 @@ fn settle(status: Option<TaskStatus>, task: TaskId) -> ChildState {
             diagnostics: Box::new(diagnostics),
         },
         Some(TaskStatus::Cancelled { .. }) => ChildState::Cancelled(task),
-        Some(TaskStatus::Pending | TaskStatus::Running { .. }) => ChildState::Running(task),
+        Some(TaskStatus::Auditing | TaskStatus::Pending | TaskStatus::Running { .. }) => {
+            ChildState::Running(task)
+        }
         None => ChildState::Lost(task),
     }
 }
@@ -755,6 +757,8 @@ mod tests {
 
     fn result(files: &[&str], effect: Option<EffectClass>) -> TaskResult {
         TaskResult {
+            changes: None,
+            tools_unavailable: vec![],
             result_summary: "done".to_string(),
             changes_patch: None,
             format_patch: None,
@@ -791,6 +795,8 @@ mod tests {
             finished_at: Utc::now(),
             error: "boom".to_string(),
             diagnostics: FailureDiagnostics {
+                changes: None,
+                tools_unavailable: vec![],
                 error_type: "E".to_string(),
                 iterations_completed: 0,
                 last_tool_call: None,
