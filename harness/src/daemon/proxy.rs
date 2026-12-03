@@ -619,17 +619,17 @@ impl<O: AsyncWrite + Unpin, C: Connector> Proxy<O, C> {
 ///     }
 /// }
 ///
-/// # tokio_test_block();
-/// # fn tokio_test_block() {
 /// let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-/// let result = runtime.block_on(run_proxy(
-///     Arc::new(Never),
-///     ProxyOptions::default(),
-///     &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"[..],
-///     tokio::io::sink(),
-/// ));
+/// let result = runtime.block_on(async {
+///     use tokio::io::AsyncWriteExt;
+///     let (mut client, input) = tokio::io::duplex(4096);
+///     client
+///         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+///         .await
+///         .unwrap();
+///     run_proxy(Arc::new(Never), ProxyOptions::default(), input, tokio::io::sink()).await
+/// });
 /// assert!(result.is_err());
-/// # }
 /// ```
 pub async fn run_proxy<I, O, C>(
     connector: Arc<C>,

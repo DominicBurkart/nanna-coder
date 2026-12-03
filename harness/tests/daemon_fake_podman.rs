@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const FAKE_BODY: &str = include_str!("support/fake_podman.sh");
+const FAKE_BODY: &str = include_str!("fixtures/fake_podman.sh");
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
