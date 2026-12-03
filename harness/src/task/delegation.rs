@@ -280,6 +280,14 @@ impl Ledger {
     }
 
     pub(super) fn observe(&self, task_id: &TaskId, status: &TaskStatus) {
+        self.settle(task_id, Some(status));
+    }
+
+    fn abandon(&self, task_id: &TaskId) {
+        self.settle(task_id, None);
+    }
+
+    fn settle(&self, task_id: &TaskId, status: Option<&TaskStatus>) {
         let Some(record) = self.close(task_id, status) else {
             return;
         };
@@ -291,17 +299,18 @@ impl Ledger {
         }
     }
 
-    fn close(&self, task_id: &TaskId, status: &TaskStatus) -> Option<(Record, PathBuf)> {
+    fn close(&self, task_id: &TaskId, status: Option<&TaskStatus>) -> Option<(Record, PathBuf)> {
         let mut runs = locked(&self.runs);
         let run = runs.get_mut(task_id)?;
         let mut sizes = Sizes::default();
         let (outcome, reason) = match status {
-            TaskStatus::Pending => return None,
-            TaskStatus::Running { .. } => {
+            None => ("failed", "RunAbandoned"),
+            Some(TaskStatus::Pending) => return None,
+            Some(TaskStatus::Running { .. }) => {
                 run.started.get_or_insert_with(Instant::now);
                 return None;
             }
-            TaskStatus::Completed { result, .. } => {
+            Some(TaskStatus::Completed { result, .. }) => {
                 sizes.iterations = result.iterations;
                 sizes.tool_calls = Some(result.tool_calls_made.len());
                 sizes.files_modified = Some(result.files_modified.len());
@@ -309,7 +318,7 @@ impl Ledger {
                 sizes.result_summary_chars = Some(result.result_summary.chars().count());
                 ("completed", "completed")
             }
-            TaskStatus::Failed { diagnostics, .. } => {
+            Some(TaskStatus::Failed { diagnostics, .. }) => {
                 if PARKED.contains(&diagnostics.error_type.as_str()) {
                     return None;
                 }
@@ -318,10 +327,10 @@ impl Ledger {
                 sizes.patch_bytes = diagnostics.partial_changes.as_ref().map(String::len);
                 ("failed", diagnostics.error_type.as_str())
             }
-            TaskStatus::Cancelled {
+            Some(TaskStatus::Cancelled {
                 iterations_completed,
                 ..
-            } => {
+            }) => {
                 sizes.iterations = *iterations_completed;
                 ("cancelled", "cancelled")
             }
@@ -363,6 +372,34 @@ impl Ledger {
             }
         }
         Some((record, queued.repo_path))
+    }
+}
+
+pub(super) struct RunGuard {
+    runner: Arc<super::TaskRunner>,
+    id: TaskId,
+    armed: bool,
+}
+
+impl RunGuard {
+    pub(super) fn new(runner: Arc<super::TaskRunner>, id: TaskId) -> Self {
+        Self {
+            runner,
+            id,
+            armed: true,
+        }
+    }
+
+    pub(super) fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.runner.delegations.abandon(&self.id);
+        }
     }
 }
 
@@ -1132,6 +1169,44 @@ mod tests {
             ledger.observe(&queued.id, &failed("StateError"));
         }
         assert!(locked(&ledger.runs)[&open.id].queued.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_run_whose_future_panics_is_closed_and_forgets_its_task_text() {
+        let logged = Logged::new(1);
+        let provider = MockProvider::with_hook(
+            vec![stop_response("x")],
+            Box::new(|| panic!("provider failure")),
+        );
+        let id = logged
+            .manager
+            .submit(
+                "PROMPT-TEXT".to_string(),
+                shared_repo().to_path_buf(),
+                "HEAD".to_string(),
+                "mock-model".to_string(),
+                3,
+                provider,
+            )
+            .await;
+        let metrics = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(metrics) = logged.manager.run_metrics(&id) {
+                    break metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the panicked run was never closed");
+        assert_eq!(metrics.terminal_reason, "RunAbandoned");
+        let runs = locked(&logged.manager.runner.delegations.runs);
+        assert!(runs[&id].queued.is_none());
+        drop(runs);
+        let records = logged.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["outcome"], "failed");
+        assert!(!logged.text().contains("PROMPT-TEXT"));
     }
 
     #[cfg(unix)]

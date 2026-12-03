@@ -1841,7 +1841,11 @@ impl Launcher for Arc<TaskRunner> {
     fn launch(&self, task: &QueuedTask, side: Side) -> BoxFuture {
         let runner = Arc::clone(self);
         let task = task.clone();
-        Box::pin(async move { runner.run(task, side).await })
+        Box::pin(async move {
+            let guard = delegation::RunGuard::new(Arc::clone(&runner), task.id.clone());
+            runner.run(task, side).await;
+            guard.disarm();
+        })
     }
 }
 
