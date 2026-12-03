@@ -1,0 +1,677 @@
+use super::merge::{
+    path_of, ConflictError, ConflictFile, ConflictKind, Merge, MergeState, Tree, MEMORY_PRIORITY,
+};
+use super::oracle::{normalise, parse_check, preservation_outside, Contributor, LostChange};
+use super::parse::{marker_of, HunkId};
+use super::syntax::Language;
+use super::take::{locate, taken_definitions, taken_text, Resolved};
+use super::verdict::{
+    blocked, flags, summarise, Collector, ConflictSummary, HunkChange, Level, LevelReport, Origin,
+    ResultKind, Status, Take, Verdict, VERDICT_VERSION,
+};
+use crate::core_tools::MAX_FILE_BYTES;
+use git2::{ObjectType, Oid, Repository, Status as GitStatus, StatusOptions, TreeWalkResult};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultSource {
+    WorkTree,
+    Commit(String),
+}
+
+enum Content {
+    Absent,
+    Bytes(Vec<u8>),
+    Unreadable,
+}
+
+struct Snapshot {
+    entries: Tree,
+    unmerged: BTreeSet<String>,
+    drift: BTreeMap<String, &'static str>,
+    worktree: Option<PathBuf>,
+}
+
+fn commit_snapshot(repo: &Repository, revision: &str) -> Result<(Snapshot, Oid), ConflictError> {
+    let commit = repo.revparse_single(revision)?.peel_to_commit()?;
+    let mut entries = Tree::new();
+    let mut invalid = None;
+    commit
+        .tree()?
+        .walk(git2::TreeWalkMode::PreOrder, |directory, entry| {
+            if entry.kind() == Some(ObjectType::Tree) {
+                return TreeWalkResult::Ok;
+            }
+            match path_of(&[directory.as_bytes(), entry.name_bytes()].concat()) {
+                Ok(path) => {
+                    entries.insert(path, (entry.id(), entry.filemode() as u32));
+                    TreeWalkResult::Ok
+                }
+                Err(error) => {
+                    invalid = Some(error);
+                    TreeWalkResult::Abort
+                }
+            }
+        })
+        .map_err(|error| invalid.take().unwrap_or_else(|| error.into()))?;
+    let snapshot = Snapshot {
+        entries,
+        unmerged: BTreeSet::new(),
+        drift: BTreeMap::new(),
+        worktree: None,
+    };
+    Ok((snapshot, commit.id()))
+}
+
+fn worktree_snapshot(repo: &Repository) -> Result<Snapshot, ConflictError> {
+    let root = repo
+        .workdir()
+        .ok_or_else(|| ConflictError::Unsupported("a repository without a worktree".to_string()))?
+        .to_path_buf();
+    let index = repo.index()?;
+    let mut entries = Tree::new();
+    let mut unmerged = BTreeSet::new();
+    for entry in index.iter() {
+        let path = path_of(&entry.path)?;
+        if (entry.flags >> 12) & 0x3 == 0 {
+            entries.insert(path, (entry.id, entry.mode));
+        } else {
+            unmerged.insert(path);
+        }
+    }
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .exclude_submodules(true);
+    let mut drift = BTreeMap::new();
+    for status in repo.statuses(Some(&mut options))?.iter() {
+        let flags = status.status();
+        let reason = if flags.contains(GitStatus::WT_NEW) {
+            "untracked file"
+        } else if flags.contains(GitStatus::WT_DELETED) {
+            "deleted in the worktree but not staged"
+        } else if flags
+            .intersects(GitStatus::WT_MODIFIED | GitStatus::WT_TYPECHANGE | GitStatus::WT_RENAMED)
+        {
+            "worktree differs from the index"
+        } else {
+            continue;
+        };
+        drift.insert(path_of(status.path_bytes())?, reason);
+    }
+    Ok(Snapshot {
+        entries,
+        unmerged,
+        drift,
+        worktree: Some(root),
+    })
+}
+
+fn read_worktree(root: &Path, path: &str) -> Content {
+    let relative = Path::new(path);
+    if !relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Content::Unreadable;
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Content::Absent,
+            Err(_) => return Content::Unreadable,
+        };
+        if parts.peek().is_some() {
+            if !metadata.is_dir() {
+                return Content::Unreadable;
+            }
+        } else if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+            return Content::Unreadable;
+        }
+    }
+    let mut bytes = Vec::new();
+    match std::fs::File::open(&current)
+        .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
+    {
+        Ok(_) => Content::Bytes(bytes),
+        Err(_) => Content::Unreadable,
+    }
+}
+
+impl Snapshot {
+    fn content(&self, repo: &Repository, path: &str) -> Result<Content, ConflictError> {
+        if let Some(root) = &self.worktree {
+            return Ok(read_worktree(root, path));
+        }
+        let Some((id, _)) = self.entries.get(path) else {
+            return Ok(Content::Absent);
+        };
+        let Ok((size, ObjectType::Blob)) = repo.odb()?.read_header(*id) else {
+            return Ok(Content::Unreadable);
+        };
+        if size as u64 > MAX_FILE_BYTES {
+            return Ok(Content::Unreadable);
+        }
+        Ok(Content::Bytes(repo.find_blob(*id)?.content().to_vec()))
+    }
+}
+
+fn texts(file: &ConflictFile) -> impl Iterator<Item = &str> {
+    [&file.base, &file.ours, &file.theirs]
+        .into_iter()
+        .flatten()
+        .filter_map(|blob| blob.text.as_deref())
+}
+
+struct Attribution {
+    lines: HashMap<String, Vec<HunkId>>,
+    open: Vec<HunkId>,
+}
+
+impl Attribution {
+    fn of(file: &ConflictFile, resolved: &[Resolved<'_>]) -> Self {
+        let taken: BTreeSet<&HunkId> = resolved
+            .iter()
+            .filter(|entry| entry.taken.is_some())
+            .map(|entry| &entry.hunk.id)
+            .collect();
+        let mut lines: HashMap<String, Vec<HunkId>> = HashMap::new();
+        for hunk in file
+            .marked
+            .iter()
+            .flat_map(|marked| marked.hunks())
+            .filter(|hunk| !taken.contains(&hunk.id))
+        {
+            let sides = [Some(&hunk.ours), hunk.base.as_ref(), Some(&hunk.theirs)];
+            for line in sides
+                .into_iter()
+                .flatten()
+                .flat_map(|side| side.lines())
+                .filter_map(normalise)
+            {
+                let holders = lines.entry(line.to_string()).or_default();
+                if holders.last() != Some(&hunk.id) {
+                    holders.push(hunk.id.clone());
+                }
+            }
+        }
+        let mut open = file.hunk_ids();
+        if open.iter().any(|id| !taken.contains(id)) {
+            open.retain(|id| !taken.contains(id));
+        }
+        Self { lines, open }
+    }
+
+    fn open(&self) -> &[HunkId] {
+        &self.open
+    }
+
+    fn of_line(&self, line: &str) -> &[HunkId] {
+        self.lines.get(line).unwrap_or(&self.open)
+    }
+
+    fn at(&self, text: &str, number: usize) -> &[HunkId] {
+        text.lines()
+            .nth(number.saturating_sub(1))
+            .and_then(normalise)
+            .map_or(&self.open, |line| self.of_line(line))
+    }
+}
+
+fn leftover_markers<'a>(
+    result: &str,
+    sides: impl Iterator<Item = &'a str>,
+    size: usize,
+) -> Vec<usize> {
+    let known: BTreeSet<&str> = sides.flat_map(str::lines).collect();
+    result
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            (marker_of(line, size).is_some() || marker_of(line, 7).is_some())
+                && !known.contains(line)
+        })
+        .map(|(index, _)| index + 1)
+        .collect()
+}
+
+fn unresolved(
+    repo: &Repository,
+    merge: &Merge,
+    result: &Snapshot,
+) -> Result<LevelReport, ConflictError> {
+    let mut report = Collector::default();
+    let ids = |path: &str| -> Vec<HunkId> {
+        merge
+            .files
+            .iter()
+            .filter(|file| file.path == path || file.other_paths.iter().any(|other| other == path))
+            .flat_map(ConflictFile::hunk_ids)
+            .collect()
+    };
+    for path in &result.unmerged {
+        report.find(path, &ids(path), None, "still unmerged in the index");
+    }
+    for file in &merge.files {
+        for path in std::iter::once(&file.path).chain(&file.other_paths) {
+            if let Some(reason) = result.drift.get(path) {
+                if !result.unmerged.contains(path) {
+                    report.find(path, &file.hunk_ids(), None, reason);
+                }
+            }
+        }
+        match result.content(repo, &file.path)? {
+            Content::Bytes(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                for line in leftover_markers(&text, texts(file), file.marker_size) {
+                    report.find(
+                        &file.path,
+                        &file.hunk_ids(),
+                        Some(line),
+                        "conflict marker left in the result",
+                    );
+                }
+            }
+            Content::Unreadable if is_text_conflict(file) || is_modify_delete_text(file) => {
+                report.find(
+                    &file.path,
+                    &file.hunk_ids(),
+                    None,
+                    "result could not be read for conflict markers",
+                );
+            }
+            Content::Unreadable => report.unchecked(&file.path, &file.hunk_ids()),
+            Content::Absent => {}
+        }
+    }
+    let conflicted = conflicted_paths(merge);
+    let changed: BTreeSet<&String> = result
+        .entries
+        .iter()
+        .filter(|(path, entry)| merge.automatic.get(*path) != Some(*entry))
+        .map(|(path, _)| path)
+        .chain(result.drift.keys())
+        .filter(|path| !conflicted.contains(path.as_str()))
+        .collect();
+    for path in changed {
+        if let Content::Bytes(bytes) = result.content(repo, path)? {
+            let expected = merge
+                .automatic
+                .get(path)
+                .and_then(|(id, _)| repo.find_blob(*id).ok())
+                .map(|blob| String::from_utf8_lossy(blob.content()).into_owned());
+            let text = String::from_utf8_lossy(&bytes);
+            let opened = |line: &str| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ");
+            for line in leftover_markers(&text, expected.as_deref().into_iter(), 7) {
+                if text.lines().nth(line - 1).is_some_and(opened) {
+                    report.find(path, &[], Some(line), "conflict marker left in the result");
+                }
+            }
+        }
+    }
+    Ok(report.finish(Level::Unresolved, false))
+}
+
+fn is_text_conflict(file: &ConflictFile) -> bool {
+    matches!(file.kind, ConflictKind::Content | ConflictKind::AddAdd)
+}
+
+fn parse(
+    repo: &Repository,
+    merge: &Merge,
+    result: &Snapshot,
+) -> Result<LevelReport, ConflictError> {
+    let mut report = Collector::default();
+    for file in &merge.files {
+        let ids = file.hunk_ids();
+        let bytes = match result.content(repo, &file.path)? {
+            Content::Absent if file.kind != ConflictKind::Structural => {
+                report.unchecked(&file.path, &ids);
+                continue;
+            }
+            Content::Bytes(bytes) if is_text_conflict(file) || is_modify_delete_text(file) => bytes,
+            _ => {
+                report.unchecked(&file.path, &ids);
+                continue;
+            }
+        };
+        let side = |blob: &Option<super::merge::Blob>| blob.as_ref().and_then(|b| b.text.clone());
+        let (ours, theirs) = (side(&file.ours), side(&file.theirs));
+        let Ok(text) = String::from_utf8(bytes) else {
+            report.find(&file.path, &ids, None, "result is not UTF-8 text");
+            continue;
+        };
+        let check = parse_check(
+            Language::from_path(&file.path),
+            ours.as_deref(),
+            theirs.as_deref(),
+            &text,
+        );
+        if !check.checked {
+            report.unchecked(&file.path, &ids);
+        }
+        let attribution = Attribution::of(file, &[]);
+        for error in check.new_errors {
+            let reason = format!("new syntax error: {}", error.detail);
+            let hunks = attribution.at(&text, error.line);
+            report.find(&file.path, hunks, Some(error.line), &reason);
+        }
+        for definition in check.duplicates {
+            let reason = format!(
+                "duplicate definition: {} {}",
+                definition.kind, definition.path
+            );
+            let hunks = attribution.at(&text, definition.line);
+            report.find(&file.path, hunks, Some(definition.line), &reason);
+        }
+    }
+    Ok(report.finish(Level::Parse, merge.files.is_empty()))
+}
+
+fn is_modify_delete_text(file: &ConflictFile) -> bool {
+    file.kind == ConflictKind::ModifyDelete
+        && [&file.ours, &file.theirs]
+            .into_iter()
+            .flatten()
+            .all(|blob| blob.text.is_some())
+}
+
+enum Chosen {
+    Side(Take),
+    Neither,
+    Unreadable,
+}
+
+fn chosen_side(
+    repo: &Repository,
+    file: &ConflictFile,
+    result: &Snapshot,
+) -> Result<Chosen, ConflictError> {
+    let actual = if result.unmerged.contains(&file.path) {
+        match result.content(repo, &file.path)? {
+            Content::Bytes(bytes) => Some(Oid::hash_object(ObjectType::Blob, &bytes)?.to_string()),
+            Content::Absent => None,
+            Content::Unreadable => return Ok(Chosen::Unreadable),
+        }
+    } else {
+        result.entries.get(&file.path).map(|(id, _)| id.to_string())
+    };
+    let ours = file.ours.as_ref().map(|blob| blob.oid.clone());
+    let theirs = file.theirs.as_ref().map(|blob| blob.oid.clone());
+    Ok(if actual == ours {
+        Chosen::Side(Take::Ours)
+    } else if actual == theirs {
+        Chosen::Side(Take::Theirs)
+    } else {
+        Chosen::Neither
+    })
+}
+
+fn describe(side: Contributor, change: LostChange, text: &str) -> String {
+    let side = match side {
+        Contributor::Ours => "ours",
+        Contributor::Theirs => "theirs",
+        Contributor::Both => "both sides",
+    };
+    let change = match change {
+        LostChange::AddedDefinition => "added definition is missing",
+        LostChange::RemovedDefinition => "removed definition is back",
+        LostChange::KeptDefinition => "kept definition is missing",
+        LostChange::AddedLine => "added line is missing",
+        LostChange::RemovedLine => "removed line is back",
+        LostChange::KeptLine => "kept line is missing",
+    };
+    format!("{side}: {change}: {text}")
+}
+
+fn preservation(
+    repo: &Repository,
+    merge: &Merge,
+    result: &Snapshot,
+) -> Result<LevelReport, ConflictError> {
+    let mut report = Collector::default();
+    for file in &merge.files {
+        let ids = file.hunk_ids();
+        if matches!(file.kind, ConflictKind::Structural | ConflictKind::TooLarge) {
+            report.unchecked(&file.path, &ids);
+            continue;
+        }
+        if !is_text_conflict(file) {
+            match chosen_side(repo, file, result)? {
+                Chosen::Side(take) => {
+                    for id in ids {
+                        report.change(HunkChange::new(
+                            &file.path,
+                            id,
+                            Some(take),
+                            Vec::new(),
+                            Vec::new(),
+                        ));
+                    }
+                }
+                Chosen::Neither => {
+                    report.find(
+                        &file.path,
+                        &ids,
+                        None,
+                        "result is neither side's version; both changes need review",
+                    );
+                }
+                Chosen::Unreadable => {
+                    report.find(&file.path, &ids, None, "result could not be read");
+                }
+            }
+            continue;
+        }
+        let text = match result.content(repo, &file.path)? {
+            Content::Bytes(bytes) => String::from_utf8(bytes).ok(),
+            Content::Absent => {
+                report.find(&file.path, &ids, None, "result removes the file");
+                continue;
+            }
+            Content::Unreadable => None,
+        };
+        let Some(text) = text else {
+            report.find(&file.path, &ids, None, "result is not readable text");
+            continue;
+        };
+        if let Some((_, mode)) = result.entries.get(&file.path) {
+            if ![&file.ours, &file.theirs]
+                .into_iter()
+                .flatten()
+                .any(|blob| blob.mode == *mode)
+            {
+                report.find(&file.path, &ids, None, "file mode differs from both sides");
+            }
+        }
+        text_preservation(&mut report, file, &text);
+    }
+    Ok(report.finish(Level::Preservation, merge.files.is_empty()))
+}
+
+fn text_preservation(report: &mut Collector, file: &ConflictFile, text: &str) {
+    let Some(marked) = &file.marked else {
+        return;
+    };
+    let language = Language::from_path(&file.path);
+    let resolved = locate(marked, text);
+    let side = |blob: &Option<super::merge::Blob>| {
+        blob.as_ref()
+            .and_then(|b| b.text.as_deref())
+            .map(str::to_string)
+    };
+    let dropped = preservation_outside(
+        language,
+        side(&file.base).as_deref(),
+        &side(&file.ours).unwrap_or_default(),
+        &side(&file.theirs).unwrap_or_default(),
+        text,
+        taken_text(&resolved),
+    );
+    let explained = taken_definitions(language, marked, &resolved);
+    let attribution = Attribution::of(file, &resolved);
+    let mut missing: HashMap<HunkId, Vec<String>> = HashMap::new();
+    for lost in dropped {
+        let definition = matches!(
+            lost.change,
+            LostChange::AddedDefinition
+                | LostChange::RemovedDefinition
+                | LostChange::KeptDefinition
+        );
+        if definition && explained.contains(&lost.text) {
+            continue;
+        }
+        let hunks = if definition {
+            attribution.open()
+        } else {
+            attribution.of_line(&lost.text)
+        };
+        if matches!(lost.change, LostChange::AddedLine | LostChange::KeptLine) {
+            for id in hunks {
+                missing
+                    .entry(id.clone())
+                    .or_default()
+                    .push(lost.text.clone());
+            }
+        }
+        report.find(
+            &file.path,
+            hunks,
+            None,
+            &describe(lost.side, lost.change, &lost.text),
+        );
+    }
+    for entry in resolved {
+        let id = entry.hunk.id.clone();
+        let dropped = match entry.taken {
+            Some(_) => Vec::new(),
+            None => missing.remove(&id).unwrap_or_default(),
+        };
+        let added = entry.novel_lines();
+        if entry.taken.is_some() || !dropped.is_empty() || !added.is_empty() {
+            report.change(HunkChange::new(&file.path, id, entry.taken, dropped, added));
+        }
+    }
+}
+
+fn conflicted_paths(merge: &Merge) -> BTreeSet<&str> {
+    merge
+        .files
+        .iter()
+        .flat_map(|file| std::iter::once(&file.path).chain(&file.other_paths))
+        .map(String::as_str)
+        .collect()
+}
+
+fn scope(merge: &Merge, result: &Snapshot) -> LevelReport {
+    let mut report = Collector::default();
+    let conflicted = conflicted_paths(merge);
+    let paths: BTreeSet<&String> = merge
+        .automatic
+        .keys()
+        .chain(result.entries.keys())
+        .chain(result.drift.keys())
+        .chain(&result.unmerged)
+        .filter(|path| !conflicted.contains(path.as_str()))
+        .collect();
+    for path in paths {
+        let expected = merge.automatic.get(path);
+        let actual = result.entries.get(path);
+        let reason = if result.unmerged.contains(path) {
+            "unmerged although the pinned commits merge it cleanly"
+        } else if expected != actual {
+            match (expected, actual) {
+                (None, _) => "added outside the conflict",
+                (_, None) => "removed outside the conflict",
+                _ => "changed outside the conflict",
+            }
+        } else if let Some(reason) = result.drift.get(path) {
+            reason
+        } else {
+            continue;
+        };
+        report.find(path, &[], None, reason);
+    }
+    report.finish(Level::Scope, false)
+}
+
+fn oracles() -> LevelReport {
+    LevelReport {
+        level: Level::Oracles,
+        status: Status::NotRun,
+        blocking: false,
+        hunks: Vec::new(),
+        findings: Vec::new(),
+        omitted_findings: 0,
+        changes: Vec::new(),
+        omitted_changes: 0,
+        reason: Some("repository oracles are not implemented".to_string()),
+    }
+}
+
+pub fn verify(
+    repo: &Path,
+    state: &MergeState,
+    source: &ResultSource,
+    origin: Origin,
+) -> Result<Verdict, ConflictError> {
+    let repo = Repository::open(repo)?;
+    let odb = repo.odb()?;
+    let _discarded_writes = odb.add_new_mempack_backend(MEMORY_PRIORITY)?;
+    let merge = Merge::compute(&repo, state)?;
+    let (snapshot, kind) = match source {
+        ResultSource::WorkTree => (worktree_snapshot(&repo)?, ResultKind::WorkTree),
+        ResultSource::Commit(revision) => {
+            let (snapshot, id) = commit_snapshot(&repo, revision)?;
+            (snapshot, ResultKind::Commit(id.to_string()))
+        }
+    };
+    let mut levels = vec![
+        unresolved(&repo, &merge, &snapshot)?,
+        parse(&repo, &merge, &snapshot)?,
+        preservation(&repo, &merge, &snapshot)?,
+        scope(&merge, &snapshot),
+        oracles(),
+    ];
+    for report in &mut levels {
+        report.blocking = match report.level {
+            Level::Unresolved | Level::Parse => true,
+            Level::Scope => origin == Origin::Resolver,
+            Level::Preservation | Level::Oracles => false,
+        };
+    }
+    let highest_level_run = levels
+        .iter()
+        .filter(|report| report.status != Status::NotRun)
+        .map(|report| report.level.number())
+        .max();
+    Ok(Verdict {
+        version: VERDICT_VERSION,
+        operation: state.operation,
+        ours: state.ours.clone(),
+        theirs: state.theirs.clone(),
+        base: state.base.clone(),
+        result: kind,
+        conflicts: merge
+            .files
+            .iter()
+            .map(|file| ConflictSummary {
+                path: file.path.clone(),
+                kind: file.kind,
+                hunks: file.hunk_ids(),
+            })
+            .collect(),
+        origin,
+        highest_level_run,
+        blocked: blocked(&levels),
+        flags: flags(&levels),
+        summary: summarise(&levels, highest_level_run),
+        levels,
+    })
+}
