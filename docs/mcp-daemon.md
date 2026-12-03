@@ -27,10 +27,10 @@ Everything the daemon owns already lives under one state directory (`NANNA_STATE
 | Escalations | escalation log next to the queue | restart |
 | Terminal task records, patches, changes | `results/<task_id>.json` (0600, atomic rename) | restart, upgrade; pruned after `NANNA_RESULT_RETENTION_DAYS` (14) |
 | Telemetry, action audit, budget | `telemetry.jsonl`, `action_audit.jsonl`, budget file | restart |
-| `client_ref` idempotency index | in memory only | does not survive restart. **Gap, fixed here.** |
+| `client_ref` idempotency index | queue entry while queued; result record once terminal | restart (gap for finished and interrupted tasks fixed here) |
 | Per-connection session state | none; the daemon keeps nothing per connection beyond the MCP handshake | n/a |
 
-Gap and fix: `assign_task` documents `client_ref` as the retry key, but the index is rebuilt empty on start, so a retry after a daemon restart creates a duplicate task. The implementation persists `client_ref` and identity in the queue entry and the result record and rebuilds the index on restore. A retry after a restart returns the existing task, finished or not.
+Gap and fix: `assign_task` documents `client_ref` as the retry key. Tasks still queued at a restart already rebuilt the index from their queue entry, but a task that had finished, or that was running when the daemon died, lost its key, so a retry after a restart created a duplicate. The implementation writes `client_ref` into the result record's envelope (like `closes`) and rebuilds the index from it on load. A retry after a restart returns the existing task, finished or not.
 
 Decision: interrupted running tasks are not resumed automatically. A half-finished agent loop has partial worktree state and a model conversation that is not checkpointed; reporting it as `DaemonRestarted` with a `retryable` flag is the defined, honest outcome. Resumption is a separate feature.
 
@@ -87,8 +87,8 @@ Newline-delimited JSON-RPC, UTF-8, one message per line, nothing else on stdout 
 
 The proxy remembers the client's `initialize` request and `notifications/initialized`. When the link to the daemon is lost (child exits, `podman exec` session dies, container restarts, ping times out, host resumes from suspend):
 
-1. Every request still awaiting a response gets a JSON-RPC error, code `-32000`, message `nanna daemon connection was lost; the daemon is being reconnected, retry the call`, with `data: {"retryable": true, "daemon_restarted": <bool>}`. Notifications in flight are dropped.
-2. The proxy re-ensures the daemon with back-off (0.5 s doubling to 5 s) and replays the `initialize` handshake under a private id (`nanna-proxy/...`, reserved: a client request using it gets `-32600`). The handshake response is consumed by the proxy, so the client's session is unaffected. If the replayed `initialize` reports a different server version or protocol version than the one the client saw, the proxy does not paper over it: it emits `-32001` for further requests with the mismatch described.
+1. Every request still awaiting a response gets a JSON-RPC error, code `-32000`, message `nanna daemon connection was lost; the daemon is being reconnected, retry the call`, with `data: {"retryable": true}`. Notifications in flight are dropped.
+2. The proxy re-ensures the daemon with back-off (0.5 s doubling to 5 s) and replays the `initialize` handshake under a private id (`nanna-proxy/...`, reserved: a client request using it gets `-32600`). The handshake response is consumed by the proxy, so the client's session is unaffected. If the replayed `initialize` negotiates a different MCP protocol version than the client's session did, the proxy cannot paper over it: it answers everything outstanding with `-32001` describing the change and exits non-zero so the client reconnects from scratch. A different daemon package version with the same protocol only logs a warning.
 3. Requests that arrive while reconnecting are queued for up to the queue window (20 s) and then answered with the same `-32000`.
 4. While the link is silent the proxy sends `ping` (private id) and treats a missing reply as a lost link; a wall-clock jump larger than 15 s between ticks (suspend/resume) probes immediately.
 
@@ -125,7 +125,7 @@ Everything lives under the one binary. There are no new scripts.
 | `nanna daemon restart` | Stop, remove, start: picks up a new image, new mounts or new volumes. Refuses while tasks run unless `--force`. | A user. |
 | `nanna daemon status` | Running state, image freshness, version and wire match, socket, task counts by status, which volumes are mounted, whether a unit is installed. Exit 1 when not running. | A user. |
 | `nanna daemon install` / `uninstall` | Create or remove the Quadlet unit. Explicit only. | A user. |
-| `nanna daemon repos add\|list\|sync` | Manage repository volumes (below). | A user. |
+| `nanna daemon repos list\|sync` | List the catalog's repositories and their volumes; clone missing volumes and refresh existing ones (below). | A user. |
 | `nanna daemon catalog install` | Copy a directory of identity cards into the config volume (below). | A user. |
 | `nanna daemon cargo vendor` | Fill the offline cargo-home volume (below). | A user. |
 
@@ -142,9 +142,9 @@ Flags with environment fallbacks, one source of truth in `DaemonConfig`: `--name
 | Long-lived daemon container, start/stop/restart/status | generic | `nanna daemon start\|stop\|restart\|status` |
 | stdio proxy with reconnect, queueing, re-handshake, ping, suspend detection | generic | `nanna daemon connect` (Rust, in the binary) |
 | Stale image detection, no silent replacement | generic | `status`, `restart` |
-| Prune stale `git worktree` records after a fresh start | generic | done by the daemon at start, not by the launcher |
+| Prune stale `git worktree` records after a fresh start | generic | `ensure` runs `git worktree prune` in each mounted repository after it created or started the container (best effort) |
 | Identity catalog into a named volume | generic | `nanna daemon catalog install` (source: `--from`, `NANNA_CATALOG_SRC`, `$XDG_CONFIG_HOME/nanna/agents`, `~/.config/nanna/agents`; must contain `auditor.toml`) |
-| Repository volumes: one named volume per repo in the catalog's `scope.repos`, anonymous clone, fetch on re-run, no credentials | generic | `nanna daemon repos add\|list\|sync`; the clone runs in a short-lived container with only named volumes and the network, never in the daemon |
+| Repository volumes: one named volume per repo in the catalog's `scope.repos`, anonymous clone, fetch on re-run, no credentials | generic | `nanna daemon repos list\|sync`; the clone runs in a short-lived container with only named volumes and the network, never in the daemon |
 | Offline cargo-home volume filled by a throwaway networked `cargo vendor` container, mounted read-only | generic | `nanna daemon cargo vendor`; mounted by `start` when the volume exists |
 | Fail closed when the config or a repo volume is missing | generic | `start` |
 | A client name baked in as the connection label and doc | dies | `--client` is a free label, default `unnamed` |
@@ -166,9 +166,11 @@ All of it in Rust inside the `nanna` crate, test first.
 7. Real podman, gated by `NANNA_REAL_PODMAN_TESTS=1` (not in CI, like the model-lifecycle tests): tiny image, unique name and volume prefix, removed afterwards, no user-namespace wrappers.
 8. Doctests on every public type and function.
 
-## Open decisions for the owner
+## Decisions
 
-1. Host binary. `nanna daemon ...` runs on the host, which today has no nanna binary: the installer only pulls images. Recommended: the installer extracts the version-matched binary from the harness image to the user's bin directory (`podman create` + `podman cp`), which makes client and daemon match by construction. This works only if the image's binary runs on the host (static, or the same libc); if it is a Nix-store-linked binary it will not, and a separate release artifact is needed.
-2. Name of the entry point. Recommended: `nanna daemon connect`, leaving `mcp-serve` unchanged. The alternative, making host-side `nanna mcp-serve` the proxy, saves one word and costs a command whose behaviour depends on where it runs.
-3. Quadlet versus a generated unit. Recommended: Quadlet (podman 4.4 or newer); older podman gets a clear error from `install`, and `connect` and the restart policy still work without it.
-4. Resuming interrupted tasks. Recommended: no, keep `DaemonRestarted`.
+All four were settled by the owner.
+
+1. Host binary. The host-side `nanna` is a normally built release artifact (cargo-built, as the release process publishes it; also `cargo install`). It is not extracted from the harness image: the image's `/bin/nanna` is a dynamically linked PIE whose interpreter is a Nix store path (`/nix/store/...-glibc-2.40-.../ld-linux-x86-64.so.2`), so it does not run on a host without that store path. The image's `nanna` stays the in-container side only. The installer (`scripts/install.sh`, the one installer path) is to fetch the release artifact that matches the image tag and register `nanna daemon connect` in place of the ephemeral `podman run --rm -i ... mcp-serve` entry. That change belongs with the release pipeline that publishes the artifact and is a follow-up to this PR, which contains the binary side only; the version-label check above is what catches a client and an image that drifted apart. Nothing here is a bash or Python launcher: every behaviour is in the binary and works whichever way the host binary was obtained.
+2. Entry point. `nanna daemon connect` is the client command. `mcp-serve` and `mcp-attach` remain the in-container pair and do not change meaning.
+3. Lifecycle. A Quadlet unit, created only by the explicit `nanna daemon install`.
+4. Interrupted tasks. A task running when the daemon dies stays `failed` with `DaemonRestarted`; the persisted `client_ref` makes a retry idempotent across the restart.

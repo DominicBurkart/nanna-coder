@@ -1734,15 +1734,19 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         )
         .with_identity_hint(Some(identity))
         .with_lineage(lineage)
-        .with_client_ref(client_ref)
+        .with_client_ref(client_ref.clone())
         .with_audited_request(Some(request.requested_effect), Some(request.dev_loop));
         let task_id = queued.id.clone();
+        let remembered_ref = client_ref;
         self.runner
             .pending_audits
             .write()
             .await
             .insert(task_id.clone(), PendingAudit { gate, request });
         let task_id = self.submit_task(queued, provider).await;
+        if let Some(client_ref) = remembered_ref {
+            self.remember_client_ref(&task_id, client_ref);
+        }
         Ok(Submission {
             task_id,
             created: true,
@@ -1909,6 +1913,18 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         self.runner.set_status(task_id, status).await;
     }
 
+    fn remember_client_ref(&self, task_id: &TaskId, client_ref: String) {
+        if let Some(store) = self
+            .runner
+            .results
+            .read()
+            .expect("result store lock poisoned")
+            .clone()
+        {
+            store.set_client_ref(task_id, client_ref);
+        }
+    }
+
     pub fn set_closes(&self, task_id: &TaskId, closes: String) {
         if let Some(store) = self
             .runner
@@ -1981,6 +1997,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
             let crate::result_store::LoadedRecord {
                 mut task,
                 closes,
+                client_ref,
                 changes_lost,
             } = record;
             if self.runner.tasks.read().await.contains_key(&task.id) {
@@ -1995,6 +2012,14 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
                 if let Ok(mut lost) = self.changes_lost.write() {
                     lost.insert(task.id.clone());
                 }
+            }
+            if let (Some(identity), Some(client_ref)) = (&task.identity_hint, &client_ref) {
+                self.runner
+                    .client_refs
+                    .write()
+                    .await
+                    .entry((identity.clone(), client_ref.clone()))
+                    .or_insert_with(|| task.id.clone());
             }
             let interrupted = matches!(task.status, TaskStatus::Running { .. });
             if interrupted {

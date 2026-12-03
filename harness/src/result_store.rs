@@ -113,6 +113,8 @@ struct Envelope {
     #[serde(default)]
     closes: Option<String>,
     #[serde(default)]
+    client_ref: Option<String>,
+    #[serde(default)]
     changes_sidecar: Option<usize>,
 }
 
@@ -217,6 +219,7 @@ impl Sidecar {
 pub struct LoadedRecord {
     pub task: Task,
     pub closes: Option<String>,
+    pub client_ref: Option<String>,
     pub changes_lost: bool,
 }
 
@@ -242,6 +245,7 @@ pub struct ResultStore {
     retention: Duration,
     gate: std::sync::Arc<std::sync::Mutex<()>>,
     closes: std::sync::Arc<std::sync::Mutex<HashMap<TaskId, String>>>,
+    client_refs: std::sync::Arc<std::sync::Mutex<HashMap<TaskId, String>>>,
 }
 
 impl ResultStore {
@@ -264,6 +268,7 @@ impl ResultStore {
             retention,
             gate: std::sync::Arc::default(),
             closes: std::sync::Arc::default(),
+            client_refs: std::sync::Arc::default(),
         })
     }
 
@@ -295,7 +300,33 @@ impl ResultStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn client_refs_map(&self) -> std::sync::MutexGuard<'_, HashMap<TaskId, String>> {
+        self.client_refs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn set_closes(&self, id: &TaskId, closes: String) {
+        self.set_envelope_field(id, "closes", closes);
+    }
+
+    /// Remember the idempotency key a task was submitted with, so a rebuilt
+    /// manager can answer a retry with the same key after a restart.
+    ///
+    /// ```
+    /// use harness::result_store::ResultStore;
+    /// use harness::task::TaskId;
+    /// use std::time::Duration;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let store = ResultStore::open(dir.path(), Duration::from_secs(60)).unwrap();
+    /// store.set_client_ref(&TaskId("t1".into()), "retry-key".into());
+    /// ```
+    pub fn set_client_ref(&self, id: &TaskId, client_ref: String) {
+        self.set_envelope_field(id, "client_ref", client_ref);
+    }
+
+    fn set_envelope_field(&self, id: &TaskId, key: &str, field: String) {
         let Ok(path) = self.path_for(id) else {
             return;
         };
@@ -303,7 +334,11 @@ impl ResultStore {
             .gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.closes_map().insert(id.clone(), closes.clone());
+        if key == "closes" {
+            self.closes_map().insert(id.clone(), field.clone());
+        } else {
+            self.client_refs_map().insert(id.clone(), field.clone());
+        }
         let Ok(body) = Self::read_bounded(&path, MAX_RESULT_BYTES) else {
             return;
         };
@@ -313,12 +348,12 @@ impl ResultStore {
         let Some(object) = value.as_object_mut() else {
             return;
         };
-        object.insert("closes".to_string(), closes.into());
+        object.insert(key.to_string(), field.into());
         let Ok(updated) = serde_json::to_vec(&value) else {
             return;
         };
         if let Err(error) = self.write_atomic(&id.0, &path, &updated) {
-            tracing::error!(task_id = %id, %error, "Failed to record closes on the task result");
+            tracing::error!(task_id = %id, %error, field = key, "Failed to record a field on the task result");
         }
     }
 
@@ -326,6 +361,7 @@ impl ResultStore {
         &self,
         task: &Task,
         closes: Option<String>,
+        client_ref: Option<String>,
         changes_sidecar: Option<usize>,
         target: &Path,
     ) -> Result<Vec<u8>, ResultStoreError> {
@@ -333,13 +369,16 @@ impl ResultStore {
             path: target.to_path_buf(),
             source,
         };
-        if closes.is_none() && changes_sidecar.is_none() {
+        if closes.is_none() && client_ref.is_none() && changes_sidecar.is_none() {
             return serde_json::to_vec(task).map_err(parse);
         }
         let mut value = serde_json::to_value(task).map_err(parse)?;
         if let Some(object) = value.as_object_mut() {
             if let Some(closes) = closes {
                 object.insert("closes".to_string(), closes.into());
+            }
+            if let Some(client_ref) = client_ref {
+                object.insert("client_ref".to_string(), client_ref.into());
             }
             if let Some(files) = changes_sidecar {
                 object.insert("changes_sidecar".to_string(), files.into());
@@ -377,7 +416,8 @@ impl ResultStore {
             None => None,
         };
         let closes = self.closes_map().get(&task.id).cloned();
-        let body = self.record_bytes(task, closes, changes_sidecar, &target)?;
+        let client_ref = self.client_refs_map().get(&task.id).cloned();
+        let body = self.record_bytes(task, closes, client_ref, changes_sidecar, &target)?;
         self.write_atomic(&task.id.0, &target, &body)
     }
 
@@ -519,9 +559,14 @@ impl ResultStore {
         if let Some(closes) = &envelope.closes {
             self.closes_map().insert(id.clone(), closes.clone());
         }
+        if let Some(client_ref) = &envelope.client_ref {
+            self.client_refs_map()
+                .insert(id.clone(), client_ref.clone());
+        }
         Ok(LoadedRecord {
             task,
             closes: envelope.closes,
+            client_ref: envelope.client_ref,
             changes_lost,
         })
     }
@@ -605,6 +650,7 @@ impl ResultStore {
                     let _ = std::fs::remove_file(sidecar);
                 }
                 self.closes_map().remove(&id);
+                self.client_refs_map().remove(&id);
             }
         }
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
@@ -1279,6 +1325,20 @@ mod tests {
             .unwrap();
         assert!(!sidecar_path(&store, "t1").exists());
         assert_degraded(&store);
+    }
+
+    #[test]
+    fn client_ref_is_kept_in_the_record_envelope_and_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.set_client_ref(&TaskId("t1".into()), "retry-1".into());
+        store.persist(&task("t1", completed_with(None))).unwrap();
+        let reopened = ResultStore::open(dir.path(), Duration::from_secs(86400)).unwrap();
+        let record = reopened.load_record(&TaskId("t1".into())).unwrap();
+        assert_eq!(record.client_ref.as_deref(), Some("retry-1"));
+        store.set_client_ref(&TaskId("t1".into()), "retry-2".into());
+        let record = reopened.load_record(&TaskId("t1".into())).unwrap();
+        assert_eq!(record.client_ref.as_deref(), Some("retry-2"));
     }
 
     #[test]
