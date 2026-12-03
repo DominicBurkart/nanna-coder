@@ -68,3 +68,6 @@ result-*
 # produced on demand by `harness::eval::swebench::materialize`. Only the
 # `task.toml` files under swebench-*/ are checked in.
 evals/cases/swebench-*/repo/cobertura.xml
+
+__pycache__/
+*.pyc

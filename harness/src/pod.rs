@@ -269,6 +269,7 @@ async fn ensure_running_inner(
     );
     let output = Command::new(&cmd)
         .args(&args)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| PodError::Spawn {

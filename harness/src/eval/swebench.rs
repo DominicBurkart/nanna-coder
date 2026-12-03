@@ -21,13 +21,16 @@
 //! # Ok::<(), harness::eval::swebench::SWEBenchError>(())
 //! ```
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
 use crate::agent::eval_case::{CaseInfo, CaseMetadata, EvalCase, ExpectedResult, TaskSpec};
+
+const FETCH_ATTEMPTS: u32 = 3;
+const FETCH_BACKOFF: Duration = Duration::from_secs(2);
 
 /// A single SWE-bench task as parsed from the upstream JSONL format.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -67,18 +70,13 @@ pub enum SWEBenchError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("git operation failed: {0}")]
-    Git(#[from] git2::Error),
+    #[error("git {command} failed: {detail}")]
+    Git {
+        command: &'static str,
+        detail: String,
+    },
     #[error("invalid base_commit oid: {0}")]
     InvalidOid(String),
-    #[error("git apply failed to apply test_patch: {0}")]
-    PatchApply(String),
-}
-
-impl From<std::io::Error> for SWEBenchError {
-    fn from(e: std::io::Error) -> Self {
-        SWEBenchError::PatchApply(format!("io error during git apply: {e}"))
-    }
 }
 
 /// Load a SWE-bench dataset from a JSONL file.
@@ -120,18 +118,6 @@ pub fn adapt_to_eval_case(task: &SWEBenchTask) -> EvalCase {
         .to_string();
     let files_changed = extract_changed_files(&task.patch);
 
-    let prompt = if task.hints_text.is_empty() {
-        task.problem_statement.clone()
-    } else {
-        format!(
-            "{}
-
-Hints:
-{}",
-            task.problem_statement, task.hints_text
-        )
-    };
-
     EvalCase {
         case: CaseInfo {
             id: task.instance_id.clone(),
@@ -139,7 +125,7 @@ Hints:
             description: task.problem_statement.clone(),
         },
         task: TaskSpec {
-            prompt,
+            prompt: task.problem_statement.clone(),
             language: "python".to_string(),
         },
         expected: ExpectedResult {
@@ -177,10 +163,9 @@ pub(crate) fn extract_changed_files(patch: &str) -> Vec<String> {
 
 /// Materialize a fixture repository for a SWE-bench task at `workspace`.
 ///
-/// 1. Clones the upstream GitHub repo (`https://github.com/{repo}.git`).
+/// 1. Fetches `base_commit` and its ancestors from `https://github.com/{repo}.git`,
+///    making at most three attempts.
 /// 2. Checks out `base_commit` as a detached HEAD.
-/// 3. Applies `test_patch` against the working directory so failing tests
-///    are present when the agent starts.
 ///
 /// Network required. For tests, call `materialize_from_url` with a local
 /// file:// URL instead.
@@ -189,11 +174,20 @@ pub fn materialize(task: &SWEBenchTask, workspace: &Path) -> Result<(), SWEBench
     // repo (file://… or absolute path) instead of forcing an actual clone
     // of github.com/<owner>/<name>.git. Production never sets this env
     // var, so the default branch is the only one users hit.
-    let url = match std::env::var("NANNA_SWEBENCH_TEST_REPO_URL") {
-        Ok(u) if !u.is_empty() => u,
+    let override_url = std::env::var("NANNA_SWEBENCH_TEST_REPO_URL").ok();
+    materialize_with_override(task, override_url, workspace)
+}
+
+fn materialize_with_override(
+    task: &SWEBenchTask,
+    override_url: Option<String>,
+    workspace: &Path,
+) -> Result<(), SWEBenchError> {
+    let url = match override_url {
+        Some(u) if !u.is_empty() => u,
         _ => format!("https://github.com/{}.git", task.repo),
     };
-    materialize_from_url(&url, &task.base_commit, &task.test_patch, workspace)
+    materialize_from_url(&url, &task.base_commit, workspace)
 }
 
 /// Internal core of [`materialize`] — accepts an arbitrary git URL so unit
@@ -201,55 +195,107 @@ pub fn materialize(task: &SWEBenchTask, workspace: &Path) -> Result<(), SWEBench
 pub(crate) fn materialize_from_url(
     url: &str,
     base_commit: &str,
-    test_patch: &str,
     workspace: &Path,
 ) -> Result<(), SWEBenchError> {
-    let repo = git2::Repository::clone(url, workspace)?;
-
-    let oid = git2::Oid::from_str(base_commit)
+    git2::Oid::from_str(base_commit)
         .map_err(|_| SWEBenchError::InvalidOid(base_commit.to_string()))?;
-    let obj = repo.find_object(oid, Some(git2::ObjectType::Commit))?;
-    let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.force();
-    repo.checkout_tree(&obj, Some(&mut checkout))?;
-    repo.set_head_detached(oid)?;
-
-    if !test_patch.trim().is_empty() {
-        apply_patch(workspace, test_patch)?;
-    }
-
-    Ok(())
+    run_git(
+        "init",
+        isolated_git()
+            .args(["init", "--quiet", "--template=", "--"])
+            .arg(workspace),
+    )?;
+    with_retries(FETCH_ATTEMPTS, FETCH_BACKOFF, || {
+        run_git(
+            "fetch",
+            isolated_git()
+                .arg("-C")
+                .arg(workspace)
+                .args([
+                    "-c",
+                    "http.lowSpeedLimit=1",
+                    "-c",
+                    "http.lowSpeedTime=600",
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                ])
+                .arg(url)
+                .arg(base_commit),
+        )
+    })
+    .map_err(|e| match e {
+        SWEBenchError::Git { command, detail } => SWEBenchError::Git {
+            command,
+            detail: format!("{detail} (after {FETCH_ATTEMPTS} attempts)"),
+        },
+        other => other,
+    })?;
+    run_git(
+        "checkout",
+        isolated_git().arg("-C").arg(workspace).args([
+            "checkout",
+            "--quiet",
+            "--detach",
+            base_commit,
+        ]),
+    )
 }
 
-/// Apply a unified diff to `workspace` by piping it into `git apply`.
-///
-/// Shells out to `git apply --whitespace=nowarn` rather than going through
-/// `git2::Repository::apply`. The libgit2 implementation is stricter than
-/// upstream `git apply` and rejects hunks that the porcelain accepts (e.g.
-/// when the patch's context lines have shifted by a few rows or when binary
-/// patch sections are present). The SWE-bench dataset's `test_patch` fields
-/// are produced by upstream `git`, so they round-trip cleanly through the
-/// porcelain but trip libgit2's hunk matcher.
-fn apply_patch(workspace: &Path, patch: &str) -> Result<(), SWEBenchError> {
-    let mut child = Command::new("git")
-        .args(["apply", "--whitespace=nowarn"])
-        .current_dir(workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin was set to Stdio::piped")
-        .write_all(patch.as_bytes())?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(SWEBenchError::PatchApply(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
+fn with_retries<T, E>(
+    attempts: u32,
+    backoff: Duration,
+    mut operation: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    for attempt in 1..attempts {
+        if let Ok(value) = operation() {
+            return Ok(value);
+        }
+        std::thread::sleep(backoff * attempt);
     }
-    Ok(())
+    operation()
+}
+
+pub(crate) fn isolated_git() -> Command {
+    isolated_git_from(std::env::vars_os().map(|(key, _)| key))
+}
+
+fn isolated_git_from(inherited: impl Iterator<Item = std::ffi::OsString>) -> Command {
+    let mut cmd = Command::new("git");
+    for key in inherited {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env_remove("SSH_ASKPASS")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.excludesFile=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+        ])
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn run_git(command: &'static str, cmd: &mut Command) -> Result<(), SWEBenchError> {
+    let output = cmd.output().map_err(|e| SWEBenchError::Git {
+        command,
+        detail: e.to_string(),
+    })?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(SWEBenchError::Git {
+        command,
+        detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
 }
 
 fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -279,6 +325,35 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn isolated_git_removes_inherited_git_variables_only() {
+        let inherited = ["GIT_DIR", "GIT_INDEX_FILE", "HOME"]
+            .into_iter()
+            .map(std::ffi::OsString::from);
+        let cmd = isolated_git_from(inherited);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(removed.contains(&"GIT_DIR".to_string()));
+        assert!(removed.contains(&"GIT_INDEX_FILE".to_string()));
+        assert!(!removed.contains(&"HOME".to_string()));
+    }
+
+    #[test]
+    fn run_git_reports_a_git_that_cannot_be_spawned() {
+        let mut cmd = Command::new("/nonexistent/definitely-not-git");
+        let err = run_git("fetch", &mut cmd).unwrap_err();
+        match err {
+            SWEBenchError::Git { command, detail } => {
+                assert_eq!(command, "fetch");
+                assert!(!detail.is_empty());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
 
     fn sample_task() -> SWEBenchTask {
         SWEBenchTask {
@@ -450,19 +525,21 @@ mod tests {
     }
 
     #[test]
-    fn adapt_to_eval_case_appends_hints_to_prompt() {
+    fn adapt_to_eval_case_excludes_hints_from_prompt() {
         let mut task = sample_task();
         task.hints_text = "Check the regex anchors.".to_string();
         let case = adapt_to_eval_case(&task);
-        assert!(case.task.prompt.contains("Hints:"));
-        assert!(case.task.prompt.contains("regex anchors"));
+        assert_eq!(case.task.prompt, task.problem_statement);
     }
 
-    #[test]
-    fn adapt_to_eval_case_omits_hints_section_when_empty() {
-        let task = sample_task();
-        let case = adapt_to_eval_case(&task);
-        assert!(!case.task.prompt.contains("Hints:"));
+    proptest::proptest! {
+        #[test]
+        fn prompt_is_exactly_the_problem_statement(statement in ".*", hints in ".*") {
+            let mut task = sample_task();
+            task.problem_statement = statement.clone();
+            task.hints_text = hints;
+            proptest::prop_assert_eq!(adapt_to_eval_case(&task).task.prompt, statement);
+        }
     }
 
     #[test]
@@ -539,6 +616,14 @@ mod tests {
         }
     }
 
+    fn scrub_git_env(cmd: &mut Command) {
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+    }
+
     /// Build a tiny local bare git repo at `bare_path` with one file and a
     /// single commit. Returns the commit OID as hex.
     fn init_local_fixture(work_path: &Path, bare_path: &Path) -> String {
@@ -551,6 +636,7 @@ mod tests {
         {
             let mut cmd = Command::new("git");
             cmd.args(args).current_dir(cwd);
+            scrub_git_env(&mut cmd);
             // Isolate from any system/global git config (e.g. commit signing)
             // so the fixture works in both developer sandboxes and Nix CI.
             cmd.env("GIT_CONFIG_NOSYSTEM", "1");
@@ -587,6 +673,7 @@ mod tests {
         );
 
         let mut cmd = Command::new("git");
+        scrub_git_env(&mut cmd);
         cmd.args(["rev-parse", "HEAD"])
             .current_dir(work_path)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -627,10 +714,12 @@ mod tests {
         let workspace = tempdir().unwrap();
         let target = workspace.path().join("repo");
         let url = path_to_file_url(bare.path());
-        materialize_from_url(&url, &oid, "", &target).unwrap();
+        materialize_from_url(&url, &oid, &target).unwrap();
 
         assert!(target.join("hello.py").is_file());
-        let head = Command::new("git")
+        let mut head_cmd = Command::new("git");
+        scrub_git_env(&mut head_cmd);
+        let head = head_cmd
             .args(["-C"])
             .arg(&target)
             .args(["rev-parse", "HEAD"])
@@ -640,16 +729,15 @@ mod tests {
     }
 
     #[test]
-    fn materialize_from_url_applies_test_patch() {
+    fn materialize_leaves_the_checkout_at_base_commit_without_the_test_patch() {
         let seed = tempdir().unwrap();
         let bare = tempdir().unwrap();
         let oid = init_local_fixture(seed.path(), bare.path());
-
         let workspace = tempdir().unwrap();
         let target = workspace.path().join("repo");
-        let url = path_to_file_url(bare.path());
-
-        let test_patch = concat!(
+        let mut task = sample_task();
+        task.base_commit = oid;
+        task.test_patch = concat!(
             "diff --git a/test_new.py b/test_new.py\n",
             "new file mode 100644\n",
             "--- /dev/null\n",
@@ -657,52 +745,22 @@ mod tests {
             "@@ -0,0 +1,2 @@\n",
             "+def test_stub():\n",
             "+    assert False\n",
-        );
-        materialize_from_url(&url, &oid, test_patch, &target).unwrap();
+        )
+        .to_string();
 
-        let added = target.join("test_new.py");
-        assert!(
-            added.is_file(),
-            "test_patch should have created test_new.py"
-        );
-        let content = std::fs::read_to_string(&added).unwrap();
-        assert!(content.contains("test_stub"));
-    }
+        let override_url = Some(path_to_file_url(bare.path()));
+        materialize_with_override(&task, override_url, &target).unwrap();
 
-    #[test]
-    fn materialize_from_url_rejects_unappliable_patch_with_patch_apply_error() {
-        let seed = tempdir().unwrap();
-        let bare = tempdir().unwrap();
-        let oid = init_local_fixture(seed.path(), bare.path());
-
-        let workspace = tempdir().unwrap();
-        let target = workspace.path().join("repo");
-        let url = path_to_file_url(bare.path());
-
-        // Patch references a file that does not exist in the fixture, so
-        // `git apply` must reject it. The fix path returns PatchApply rather
-        // than the old git2-flavoured Git error.
-        let bogus_patch = concat!(
-            "diff --git a/does_not_exist.py b/does_not_exist.py\n",
-            "--- a/does_not_exist.py\n",
-            "+++ b/does_not_exist.py\n",
-            "@@ -1,1 +1,1 @@\n",
-            "-foo\n",
-            "+bar\n",
-        );
-        let err = materialize_from_url(&url, &oid, bogus_patch, &target).unwrap_err();
-        assert!(
-            matches!(err, SWEBenchError::PatchApply(_)),
-            "expected PatchApply, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn from_io_error_maps_to_patch_apply() {
-        let io_err = std::io::Error::other("boom");
-        let err: SWEBenchError = io_err.into();
-        assert!(matches!(err, SWEBenchError::PatchApply(_)));
-        assert!(err.to_string().contains("boom"));
+        assert!(!target.join("test_new.py").exists());
+        let mut status = Command::new("git");
+        scrub_git_env(&mut status);
+        let out = status
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(&target)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     }
 
     #[test]
@@ -735,6 +793,47 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_base_fetch_is_attempted_a_bounded_number_of_times() {
+        let missing = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let err = materialize_from_url(
+            &path_to_file_url(&missing.path().join("absent.git")),
+            "d26b2424437dabeeca94d7900b37d2df4410da0c",
+            workspace.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("after 3 attempts"), "{err}");
+    }
+
+    #[test]
+    fn with_retries_stops_at_the_first_success() {
+        let mut calls = 0;
+        let result: Result<u32, &str> = with_retries(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 2 {
+                Err("transient")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result, Ok(2));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn with_retries_never_exceeds_its_bound(attempts in 0u32..8) {
+            let mut calls = 0;
+            let result: Result<(), u32> = with_retries(attempts, Duration::ZERO, || {
+                calls += 1;
+                Err(calls)
+            });
+            proptest::prop_assert_eq!(calls, attempts.max(1));
+            proptest::prop_assert_eq!(result, Err(attempts.max(1)));
+        }
+    }
+
+    #[test]
     fn materialize_from_url_rejects_invalid_oid() {
         let seed = tempdir().unwrap();
         let bare = tempdir().unwrap();
@@ -743,7 +842,7 @@ mod tests {
         let workspace = tempdir().unwrap();
         let target = workspace.path().join("repo");
         let url = path_to_file_url(bare.path());
-        let err = materialize_from_url(&url, "not-a-real-oid", "", &target).unwrap_err();
+        let err = materialize_from_url(&url, "not-a-real-oid", &target).unwrap_err();
         assert!(matches!(err, SWEBenchError::InvalidOid(_)));
     }
 }
