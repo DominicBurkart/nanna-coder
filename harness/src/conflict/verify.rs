@@ -266,16 +266,28 @@ fn unresolved(
                 }
             }
         }
-        if let Content::Bytes(bytes) = result.content(repo, &file.path)? {
-            let text = String::from_utf8_lossy(&bytes);
-            for line in leftover_markers(&text, texts(file), file.marker_size) {
+        match result.content(repo, &file.path)? {
+            Content::Bytes(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                for line in leftover_markers(&text, texts(file), file.marker_size) {
+                    report.find(
+                        &file.path,
+                        &file.hunk_ids(),
+                        Some(line),
+                        "conflict marker left in the result",
+                    );
+                }
+            }
+            Content::Unreadable if is_text_conflict(file) || is_modify_delete_text(file) => {
                 report.find(
                     &file.path,
                     &file.hunk_ids(),
-                    Some(line),
-                    "conflict marker left in the result",
+                    None,
+                    "result could not be read for conflict markers",
                 );
             }
+            Content::Unreadable => report.unchecked(&file.path, &file.hunk_ids()),
+            Content::Absent => {}
         }
     }
     let conflicted = conflicted_paths(merge);
@@ -319,7 +331,10 @@ fn parse(
     for file in &merge.files {
         let ids = file.hunk_ids();
         let bytes = match result.content(repo, &file.path)? {
-            Content::Absent if file.kind != ConflictKind::Structural => continue,
+            Content::Absent if file.kind != ConflictKind::Structural => {
+                report.unchecked(&file.path, &ids);
+                continue;
+            }
             Content::Bytes(bytes) if is_text_conflict(file) || is_modify_delete_text(file) => bytes,
             _ => {
                 report.unchecked(&file.path, &ids);

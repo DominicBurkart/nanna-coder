@@ -684,3 +684,41 @@ fn content_that_looks_like_markers_is_not_confused_with_them() {
     .unwrap();
     assert_eq!(status(&verdict, Level::Unresolved), Pass, "{verdict:#?}");
 }
+
+#[test]
+fn a_result_removed_from_a_modify_delete_conflict_is_not_reported_as_parsed() {
+    let repo = Repo::new();
+    repo.diverge(
+        &[("gone.rs", BASE)],
+        &[("gone.rs", None)],
+        &[("gone.rs", Some(THEIRS))],
+    );
+    repo.merge_conflicting();
+    repo.git(&["rm", "-q", "gone.rs"]);
+    let verdict = run(&repo, ResultSource::WorkTree);
+    assert_eq!(status(&verdict, Level::Parse), Status::NotRun);
+    assert!(!verdict.summary.contains("no problem found at levels 1-4"));
+}
+
+#[test]
+fn a_symlink_result_does_not_pass_the_marker_check() {
+    let repo = conflicted();
+    repo.git(&["rm", "-q", "--cached", "lib.rs"]);
+    std::fs::remove_file(repo.path().join("lib.rs")).unwrap();
+    std::os::unix::fs::symlink("<<<<<<< x", repo.path().join("lib.rs")).unwrap();
+    repo.git(&["add", "lib.rs"]);
+    let verdict = run(&repo, ResultSource::WorkTree);
+    assert_ne!(status(&verdict, Level::Unresolved), Status::Pass);
+    assert!(verdict.blocked);
+}
+
+#[test]
+fn an_oversized_result_with_markers_does_not_pass_the_marker_check() {
+    let mut big = String::from(
+        "fn keep() {}\n<<<<<<< HEAD\nfn ours() {}\n=======\nfn theirs() {}\n>>>>>>> other\n",
+    );
+    big.push_str(&"// pad pad pad pad pad pad pad pad\n".repeat(400_000));
+    let verdict = resolved(&big);
+    assert_ne!(status(&verdict, Level::Unresolved), Status::Pass);
+    assert!(verdict.blocked);
+}
