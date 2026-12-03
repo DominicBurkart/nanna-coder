@@ -987,7 +987,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_spawned_task_in_an_unserialised_test_is_rejected_on_a_worker_thread() {
         let err = tokio::spawn(async {
-            assert!(std::thread::current().name() == Some("tokio-runtime-worker"));
+            assert!(matches!(
+                std::thread::current().name(),
+                Some("tokio-runtime-worker" | "tokio-rt-worker")
+            ));
             require_serial_env_locks(|key| serial_test::is_locked_serially(Some(key)));
         })
         .await
@@ -1015,7 +1018,10 @@ mod tests {
     async fn a_spawned_task_inheriting_the_locks_of_a_serialised_test_is_accepted_on_a_worker_thread(
     ) {
         tokio::spawn(inherit_serial_env_locks(async {
-            assert!(std::thread::current().name() == Some("tokio-runtime-worker"));
+            assert!(matches!(
+                std::thread::current().name(),
+                Some("tokio-runtime-worker" | "tokio-rt-worker")
+            ));
             require_serial_env_locks(|key| serial_test::is_locked_serially(Some(key)));
         }))
         .await
