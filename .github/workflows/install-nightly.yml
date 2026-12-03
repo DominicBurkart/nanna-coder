@@ -14,19 +14,24 @@ on:
         required: false
         default: "gemma4:e4b"
 
+permissions:
+  contents: read
+
 jobs:
   linux-full-e2e:
     name: Linux full install + Gemma 4 pull + smoke chat
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Configure Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         with:
           name: nanna-coder
           authToken: ${{ secrets.CACHIX_AUTH }}

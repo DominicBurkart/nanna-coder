@@ -21,6 +21,9 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+permissions:
+  contents: read
+
 jobs:
   warm-dependencies:
     name: Warm Dependency Cache
@@ -30,13 +33,15 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: '${{ secrets.CACHIX_AUTH }}'
@@ -73,6 +78,8 @@ jobs:
         echo "cache_duration=${DURATION}" >> $GITHUB_OUTPUT
 
     - name: Cache warming report
+      env:
+        FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
       run: |
         echo "## 🔥 Cache Warming Report" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
@@ -82,7 +89,7 @@ jobs:
         echo "**Cache Backend:** Cachix (nanna-coder.cachix.org)" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
 
-        if [ "${{ github.event.inputs.force_rebuild }}" = "true" ]; then
+        if [ "$FORCE_REBUILD" = "true" ]; then
           echo "🔨 **Status:** Force rebuild - Cache warmed successfully" >> $GITHUB_STEP_SUMMARY
         else
           echo "🔨 **Status:** Dependencies built and pushed to Cachix" >> $GITHUB_STEP_SUMMARY
@@ -105,13 +112,15 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: '${{ secrets.CACHIX_AUTH }}'
@@ -152,15 +161,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix (Linux)
       if: runner.os == 'Linux'
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix (Linux)
       if: runner.os == 'Linux'
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: '${{ secrets.CACHIX_AUTH }}'

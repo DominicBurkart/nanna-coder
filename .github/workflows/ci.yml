@@ -12,6 +12,9 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+permissions:
+  contents: read
+
 jobs:
   test-matrix:
     name: ${{ matrix.test-type }} (${{ matrix.os }})
@@ -38,15 +41,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
       if: runner.os != 'Windows'
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
       if: runner.os != 'Windows'
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ secrets.CACHIX_AUTH }}
@@ -55,39 +60,39 @@ jobs:
 
     - name: Setup Rust toolchain (Windows)
       if: runner.os == 'Windows'
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: stable
         components: rustfmt, clippy
 
     - name: Setup Rust toolchain (macOS)
       if: runner.os == 'macOS'
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: stable
         components: rustfmt, clippy
 
     - name: Install cargo-nextest (non-Nix)
       if: runner.os != 'Linux'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: cargo-nextest
 
     - name: Install cargo-audit (non-Nix)
       if: runner.os != 'Linux'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: cargo-audit
 
     - name: Install cargo-deny (non-Nix)
       if: runner.os != 'Linux'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: cargo-deny
 
     - name: Install cargo-tarpaulin (non-Nix)
       if: runner.os != 'Linux' && matrix.test-type == 'security'
-      uses: taiki-e/install-action@v2
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: cargo-tarpaulin
 
@@ -197,7 +202,7 @@ jobs:
 
     - name: Upload coverage reports
       if: matrix.test-type == 'security'
-      uses: codecov/codecov-action@v5
+      uses: codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac # v5
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         files: lcov.info
@@ -226,15 +231,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix (Linux)
       if: runner.os == 'Linux'
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix (Linux)
       if: runner.os == 'Linux'
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ secrets.CACHIX_AUTH }}
@@ -242,7 +249,7 @@ jobs:
 
     - name: Setup Rust toolchain (macOS)
       if: runner.os == 'macOS'
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: stable
 
@@ -360,7 +367,7 @@ jobs:
         ls -lah artifacts/
 
     - name: Upload binary artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
       with:
         name: nanna-coder-${{ matrix.target }}
         path: artifacts/*
@@ -381,13 +388,15 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ secrets.CACHIX_AUTH }}
@@ -396,7 +405,7 @@ jobs:
 
     - name: Log in to Container Registry
       if: github.event_name != 'pull_request'
-      uses: docker/login-action@v3
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
       with:
         registry: ${{ env.REGISTRY }}
         username: ${{ github.actor }}
@@ -502,23 +511,49 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Set lowercase repository name
       id: repo
       run: echo "lowercase=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
 
     - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: ${{ env.REGISTRY }}/${{ steps.repo.outputs.lowercase }}/harness:latest
         format: 'sarif'
         output: 'trivy-results.sarif'
 
     - name: Upload Trivy scan results
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
       with:
         sarif_file: 'trivy-results.sarif'
+
+  supply-chain-actions:
+    name: supply-chain/actions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+
+    - name: Lint workflows (actionlint)
+      uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+      env:
+        SHELLCHECK_OPTS: -S warning
+
+    - name: Audit workflows (zizmor)
+      uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+      with:
+        advanced-security: false
+        min-severity: low
+        version: 1.33.1
 
   cache-maintenance:
     name: Cache Maintenance
@@ -528,13 +563,15 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ secrets.CACHIX_AUTH }}
@@ -552,6 +589,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     needs: [test-matrix, build-matrix, build-containers]
     if: github.event_name == 'release'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -567,15 +606,17 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
 
     - name: Install Nix
       if: runner.os == 'Linux'
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
       if: runner.os == 'Linux'
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ secrets.CACHIX_AUTH }}
@@ -583,7 +624,7 @@ jobs:
 
     - name: Setup Rust toolchain (macOS)
       if: runner.os == 'macOS'
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: stable
 
@@ -609,14 +650,11 @@ jobs:
         fi
 
     - name: Upload release artifact
-      uses: actions/upload-release-asset@v1
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ github.event.release.upload_url }}
-        asset_path: ./harness-${{ matrix.target }}
-        asset_name: harness-${{ matrix.target }}
-        asset_content_type: application/octet-stream
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_TAG: ${{ github.event.release.tag_name }}
+        TARGET: ${{ matrix.target }}
+      run: gh release upload "$RELEASE_TAG" "./harness-${TARGET}" --repo "$GITHUB_REPOSITORY" --clobber
 
   all-checks:
     name: All Checks Passed
@@ -630,10 +668,13 @@ jobs:
       - build-matrix
       - build-containers
       - security-scan
+      - supply-chain-actions
       - cache-maintenance
       - release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Verify gate covers every job
         run: |

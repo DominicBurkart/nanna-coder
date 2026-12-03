@@ -1,0 +1,7 @@
+paths:
+  .github/workflows/cache-warming.yml:
+    ignore:
+      - 'constant expression "false" in condition.+'
+  .github/workflows/protected-paths-guard.yml:
+    ignore:
+      - 'shellcheck reported issue in this script: SC2254:.+'
