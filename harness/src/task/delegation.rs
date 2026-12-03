@@ -413,12 +413,18 @@ fn append(log: PathBuf, (mut record, repo): (Record, PathBuf)) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
-fn harness_revision() -> String {
-    let version = env!("CARGO_PKG_VERSION");
-    match option_env!("NANNA_HARNESS_REVISION").filter(|revision| !revision.is_empty()) {
+fn revision_label(version: &str, revision: Option<&str>) -> String {
+    match revision.filter(|revision| !revision.is_empty()) {
         Some(revision) => format!("{version}+{revision}"),
         None => version.to_string(),
     }
+}
+
+fn harness_revision() -> String {
+    revision_label(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("NANNA_HARNESS_REVISION"),
+    )
 }
 
 fn remove_stale_key_temporaries(dir: &Path) {
@@ -1310,6 +1316,23 @@ mod tests {
         assert!(provider.list_models().await.unwrap().is_empty());
         provider.health_check().await.unwrap();
         assert_eq!(provider.provider_name(), "stalls");
+    }
+
+    #[test]
+    fn the_revision_label_appends_a_nonempty_build_revision() {
+        assert_eq!(revision_label("1.2.3", Some("abc")), "1.2.3+abc");
+        assert_eq!(revision_label("1.2.3", Some("")), "1.2.3");
+        assert_eq!(revision_label("1.2.3", None), "1.2.3");
+    }
+
+    #[test]
+    fn a_repository_that_cannot_be_resolved_is_keyed_by_its_given_path() {
+        let key = [7u8; KEY_BYTES];
+        let path = Path::new("/nonexistent/delegation-test/repo");
+        assert_eq!(
+            repo_key(&key, path),
+            keyed_hex(&key, path.as_os_str().as_encoded_bytes())
+        );
     }
 
     #[test]

@@ -63,11 +63,9 @@ fn answer(content: &str, prompt: u32, completion: u32) -> ChatResponse {
 
 fn git(repo: &Path, args: &[&str]) {
     let mut command = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(key);
-        }
-    }
+    command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| !key.to_string_lossy().starts_with("GIT_")));
     let out = command
         .current_dir(repo)
         .env("GIT_CONFIG_NOSYSTEM", "1")
