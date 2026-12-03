@@ -51,13 +51,14 @@ fn run_gate(needs: &str, event: &str, git_ref: &str, jobs: Option<Value>) -> Ver
     }
 }
 
-const JOBS: [&str; 6] = [
+const JOBS: [&str; 7] = [
     "test-matrix",
     "build-matrix",
     "build-containers",
     "security-scan",
     "cache-maintenance",
     "release",
+    "supply-chain-dependency-review",
 ];
 
 fn pr_needs() -> Value {
@@ -483,4 +484,24 @@ fn comment_style_line_in_allow_list_grants_nothing() {
         .output()
         .unwrap();
     assert!(!out.status.success());
+}
+
+#[test]
+fn dependency_review_may_skip_off_pull_request_but_not_on_it() {
+    let mut n = pr_needs();
+    n["security-scan"]["result"] = json!("success");
+    n["cache-maintenance"]["result"] = json!("success");
+    n["supply-chain-dependency-review"] = json!({"result": "skipped", "outputs": {}});
+    let push = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(push.ok, "{}", push.output);
+    let pull = pr(n.clone());
+    assert!(!pull.ok, "{}", pull.output);
+    assert!(
+        pull.output.contains("supply-chain-dependency-review"),
+        "{}",
+        pull.output
+    );
+    n["supply-chain-dependency-review"]["result"] = json!("failure");
+    let failed = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(!failed.ok, "{}", failed.output);
 }
