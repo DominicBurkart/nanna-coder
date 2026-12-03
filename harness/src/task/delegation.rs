@@ -523,7 +523,7 @@ mod tests {
     use crate::task::FailureDiagnostics;
     use async_trait::async_trait;
     use chrono::Utc;
-    use model::provider::{ModelError, ModelResult};
+    use model::provider::ModelResult;
     use model::types::{ChatMessage, ChatRequest, ChatResponse, ModelInfo, Usage};
     use serde_json::json;
     use std::collections::{BTreeSet, HashMap};
@@ -989,10 +989,7 @@ mod tests {
             let first = self.0.lock().unwrap().take();
             match first {
                 Some(response) => Ok(response),
-                None => {
-                    std::future::pending::<()>().await;
-                    Err(ModelError::RateLimit)
-                }
+                None => std::future::pending().await,
             }
         }
 
@@ -1305,6 +1302,14 @@ mod tests {
         ledger.open(&queued);
         ledger.observe(&queued.id, &failed("StateError"));
         assert!(ledger.metrics(&queued.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_stalling_provider_answers_the_non_chat_calls() {
+        let provider = StallsAfterOne(Mutex::new(None));
+        assert!(provider.list_models().await.unwrap().is_empty());
+        provider.health_check().await.unwrap();
+        assert_eq!(provider.provider_name(), "stalls");
     }
 
     #[test]

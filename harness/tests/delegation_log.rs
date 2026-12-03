@@ -4,7 +4,7 @@ use harness::identity::IdentityCatalog;
 use harness::mcp::client::NannaMcpClient;
 use harness::mcp::NannaMcpServer;
 use harness::task::TaskManager;
-use model::provider::{ModelError, ModelResult};
+use model::provider::ModelResult;
 use model::types::{
     ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, MessageRole, ModelInfo, Usage,
 };
@@ -26,11 +26,6 @@ struct Script(Mutex<Vec<ChatResponse>>);
 impl ModelProvider for Script {
     async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
         let mut responses = self.0.lock().unwrap();
-        if responses.is_empty() {
-            return Err(ModelError::Unknown {
-                message: "script exhausted".to_string(),
-            });
-        }
         Ok(responses.remove(0))
     }
 
@@ -173,4 +168,12 @@ async fn a_task_delegated_over_mcp_reports_its_cost_and_is_logged_locally() {
         assert!(!written.contains(private), "{private}: {written}");
     }
     assert!(!written.contains(repo.path().to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn the_scripted_provider_answers_the_non_chat_calls() {
+    let script = Script(Mutex::new(vec![]));
+    assert!(script.list_models().await.unwrap().is_empty());
+    script.health_check().await.unwrap();
+    assert_eq!(script.provider_name(), "script");
 }
