@@ -382,6 +382,7 @@ mod tests {
         assert_eq!(report.build, BuildState::TimedOut);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_command_runner_reports_a_missing_binary_and_real_exit_codes() {
         let runner = CommandFormatRunner {
