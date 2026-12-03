@@ -21,6 +21,8 @@ const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 const KEY_FILE: &str = "delegations.key";
 const KEY_BYTES: usize = 32;
+const KEY_TEMP_PREFIX: &str = "delegations.tmp";
+const KEY_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_FINISHED_RUNS: usize = 1024;
 const MAX_ID_CHARS: usize = 128;
 const PARKED: [&str; 2] = ["RestoreAuditFailed", "RestoreAuditDeferred"];
@@ -419,8 +421,32 @@ fn harness_revision() -> String {
     }
 }
 
+fn remove_stale_key_temporaries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(KEY_TEMP_PREFIX)
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= KEY_TEMP_MAX_AGE);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn publish_key(path: &Path) -> Option<()> {
-    let tmp = path.with_extension(format!("tmp{}", rand::random::<u64>()));
+    if let Some(dir) = path.parent() {
+        remove_stale_key_temporaries(dir);
+    }
+    let tmp = path.with_file_name(format!("{KEY_TEMP_PREFIX}{}", rand::random::<u64>()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -519,34 +545,44 @@ mod tests {
         log_path_from(&|key| vars.get(key).map(OsString::from))
     }
 
+    fn absolute(name: &str) -> PathBuf {
+        std::env::temp_dir().join(name)
+    }
+
+    fn text_of(path: &Path) -> &str {
+        path.to_str().unwrap()
+    }
+
     #[test]
     fn the_log_location_prefers_the_override_then_the_data_directory() {
+        let (log, xdg, home) = (absolute("log.jsonl"), absolute("xdg"), absolute("home"));
         let all = [
-            (PATH_ENV, "/override/log.jsonl"),
-            ("XDG_DATA_HOME", "/xdg"),
-            ("HOME", "/home/u"),
+            (PATH_ENV, text_of(&log)),
+            ("XDG_DATA_HOME", text_of(&xdg)),
+            ("HOME", text_of(&home)),
         ];
-        assert_eq!(resolve(&all), Some("/override/log.jsonl".into()));
+        assert_eq!(resolve(&all), Some(log.clone()));
         assert_eq!(
             resolve(&all[1..]),
-            Some("/xdg/nanna/delegations.jsonl".into())
+            Some(xdg.join("nanna/delegations.jsonl"))
         );
         assert_eq!(
             resolve(&all[2..]),
-            Some("/home/u/.local/share/nanna/delegations.jsonl".into())
+            Some(home.join(".local/share").join("nanna/delegations.jsonl"))
         );
         assert_eq!(resolve(&[]), None);
     }
 
     #[test]
     fn empty_variables_and_a_relative_data_directory_are_ignored() {
+        let home = absolute("home");
         assert_eq!(
             resolve(&[
                 (PATH_ENV, ""),
                 ("XDG_DATA_HOME", "relative"),
-                ("HOME", "/home/u")
+                ("HOME", text_of(&home))
             ]),
-            Some("/home/u/.local/share/nanna/delegations.jsonl".into())
+            Some(home.join(".local/share").join("nanna/delegations.jsonl"))
         );
         assert_eq!(resolve(&[("HOME", "")]), None);
     }
@@ -1207,6 +1243,68 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["outcome"], "failed");
         assert!(!logged.text().contains("PROMPT-TEXT"));
+    }
+
+    #[test]
+    fn stale_key_temporaries_are_removed_and_fresh_ones_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("delegations.tmp1");
+        let fresh = dir.path().join("delegations.tmp2");
+        let other = dir.path().join("unrelated.tmp3");
+        for path in [&stale, &fresh, &other] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(local_key(&dir.path().join("log.jsonl")).is_some());
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn two_racing_publishers_leave_one_complete_key() {
+        for _ in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(KEY_FILE);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        publish_key(&path)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), Some(()));
+            }
+            assert_eq!(std::fs::read(&path).unwrap().len(), KEY_BYTES);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_poisoned_ledger_lock_does_not_stop_later_runs_from_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(Ledger::default());
+        let poisoner = Arc::clone(&ledger);
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.runs.lock().unwrap();
+            panic!("poison the ledger");
+        })
+        .join();
+        assert!(ledger.runs.is_poisoned());
+        let queued = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
+        ledger.open(&queued);
+        ledger.observe(&queued.id, &failed("StateError"));
+        assert!(ledger.metrics(&queued.id).is_some());
     }
 
     #[cfg(unix)]
