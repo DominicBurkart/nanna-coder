@@ -1307,6 +1307,31 @@ mod tests {
         assert!(ledger.metrics(&queued.id).is_some());
     }
 
+    #[test]
+    fn an_unknown_run_is_not_metered_and_a_pending_status_closes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::default();
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
+        let same = ledger.meter(&TaskId("unknown".into()), Arc::clone(&provider));
+        assert!(std::ptr::eq(
+            Arc::as_ptr(&same).cast::<()>(),
+            Arc::as_ptr(&provider).cast::<()>()
+        ));
+        let queued = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
+        ledger.open(&queued);
+        ledger.observe(&queued.id, &TaskStatus::Pending);
+        assert_eq!(ledger.metrics(&queued.id), None);
+        assert!(locked(&ledger.runs)[&queued.id].queued.is_some());
+    }
+
+    #[test]
+    fn a_key_path_that_is_not_a_file_and_a_missing_directory_are_tolerated() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(KEY_FILE)).unwrap();
+        assert_eq!(local_key(&dir.path().join("log.jsonl")), None);
+        remove_stale_key_temporaries(&dir.path().join("absent"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_data_directory_is_private_to_the_user() {
