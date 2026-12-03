@@ -1,5 +1,7 @@
 use harness::conflict::{parse_check, Language};
 
+const BOUND: u64 = 15;
+
 fn duplicates(language: Language, source: &str) -> Vec<String> {
     parse_check(language, Some(""), Some(""), source)
         .duplicates
@@ -82,4 +84,38 @@ fn same_method_twice_in_one_scope_is_a_duplicate() {
     assert!(!duplicates(Language::Rust, rust).is_empty());
     let python = "class A:\n    def run(self):\n        pass\n\n    def run(self):\n        pass\n";
     assert!(!duplicates(Language::Python, python).is_empty());
+}
+
+#[test]
+fn a_table_whose_name_only_starts_like_an_array_name_is_not_scoped_to_it() {
+    let source = "[[a]]\nx = 1\n\n[ab.c]\ny = 1\n\n[[a]]\nx = 2\n\n[ab.c]\ny = 2\n";
+    assert!(!duplicates(Language::Toml, source).is_empty());
+}
+
+#[test]
+fn a_duplicate_that_a_side_already_had_does_not_excuse_one_more() {
+    let ours = "fn a() {}\nfn a() {}\n";
+    let one_more = "fn a() {}\nfn a() {}\nfn a() {}\n";
+    assert!(!parse_check(Language::Rust, Some(ours), Some(""), one_more)
+        .duplicates
+        .is_empty());
+    assert!(parse_check(Language::Rust, Some(ours), Some(""), ours)
+        .duplicates
+        .is_empty());
+}
+
+#[test]
+fn a_large_array_of_tables_is_checked_in_bounded_time() {
+    let mut source: String = (0..20_000)
+        .map(|index| format!("[[flow]]\nname = \"n{index}\"\n\n"))
+        .collect();
+    source.extend((0..20_000).map(|index| format!("[other.n{index}]\nmode = \"x\"\n\n")));
+    let started = std::time::Instant::now();
+    let found = duplicates(Language::Toml, &source);
+    let elapsed = started.elapsed();
+    assert!(found.is_empty());
+    assert!(
+        elapsed < std::time::Duration::from_secs(BOUND),
+        "elapsed {elapsed:?}"
+    );
 }

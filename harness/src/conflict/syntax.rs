@@ -428,22 +428,23 @@ fn toml_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
     let key = || toml_key(node, source);
     match node.kind() {
         "document" => {
-            let mut arrays: Vec<(String, usize)> = Vec::new();
+            let mut arrays: HashMap<String, usize> = HashMap::new();
+            let mut count = 0;
             let mut step = Step::through(node);
             for (child, segment) in &mut step.children {
                 match child.kind() {
                     "table_array_element" => {
-                        let index = arrays.len();
-                        *segment = Some(format!("[{index}]"));
-                        arrays.push((toml_key(*child, source), index));
+                        *segment = Some(format!("[{count}]"));
+                        arrays.insert(toml_key(*child, source), count);
+                        count += 1;
                     }
                     "table" => {
                         let name = toml_key(*child, source);
-                        let owner = arrays
-                            .iter()
-                            .rev()
-                            .find(|(array, _)| name.starts_with(&format!("{array}.")));
-                        if let Some((_, index)) = owner {
+                        let owner = name
+                            .match_indices('.')
+                            .filter_map(|(at, _)| arrays.get(&name[..at]))
+                            .max();
+                        if let Some(index) = owner {
                             *segment = Some(format!("[{index}]"));
                         }
                     }
