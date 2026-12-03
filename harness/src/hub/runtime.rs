@@ -1,6 +1,7 @@
 //! The production assembly of the message hub: the stores, the one session registry and the hub.
 
 use super::doorbell::{Doorbell, NoopDoorbell};
+use super::librarian::{librarian_gate_with_hook, Librarian, LibrarianSetupError, QueryGate};
 use super::oracle::SystemGit;
 use super::quarantine_sink::EscalationQuarantineSink;
 use super::registry::SessionRegistry;
@@ -12,7 +13,9 @@ use super::store::{
     StoreError,
 };
 use crate::action_auditor::{MessageAuditor, RuleMessageAuditor};
+use crate::auditor::{AuditLog, Auditor, FailClosedModelAuditor};
 use crate::escalation::EscalationPlane;
+use crate::identity::AgentIdentity;
 use crate::leases::{Clock, SystemClock};
 use crate::scheduler::QueueStoreError;
 use crate::task::{RestoreParts, TaskManager, RESTORE_AUDIT_DEADLINE};
@@ -94,6 +97,100 @@ pub struct HubOpen {
     pub model: String,
     pub plane: EscalationPlane,
     pub doorbell: Arc<dyn Doorbell>,
+    pub librarian: Option<LibrarianConfig>,
+}
+
+fn named(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
+/// The first of `configured` (the `--model` flag or `NANNA_MODEL`) and `resolved` (the resolved
+/// default model) that is not blank, else `auditor`, the name of the message auditor's model.
+/// This is the model the session librarian runs on; the built-in card's own model is only a
+/// placeholder and is never sent to a provider.
+///
+/// ```
+/// use harness::hub::runtime::librarian_model;
+///
+/// assert_eq!(librarian_model(Some("flag"), Some("default"), "auditor"), "flag");
+/// assert_eq!(librarian_model(None, Some("default"), "auditor"), "default");
+/// assert_eq!(librarian_model(Some(" "), None, "auditor"), "auditor");
+/// ```
+pub fn librarian_model(configured: Option<&str>, resolved: Option<&str>, auditor: &str) -> String {
+    let first = named(configured);
+    let second = named(resolved);
+    let chosen = first.or(second).unwrap_or(auditor);
+    chosen.to_string()
+}
+
+/// What the host gives the hub to run a session librarian: the model it runs on, the auditor
+/// card its spawn gate is built over, the file of the gate's own `0600` audit log, and the seam
+/// that runs it. The hub builds the dedicated spawn gate from this; the host never holds a gate
+/// that could audit another identity.
+///
+/// ```
+/// use harness::hub::runtime::LibrarianConfig;
+/// use harness::identity::AgentIdentity;
+/// use harness::task::UnavailableLibrarian;
+/// use std::sync::Arc;
+///
+/// let card = AgentIdentity::from_toml_str(
+///     "[identity]\nname = \"auditor\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = []\npaths = []\nmax_effect = \"none\"\ntools = []\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
+///     "doc",
+/// ).unwrap();
+/// let config = LibrarianConfig::new("m", card, "/tmp/librarian_audit.jsonl", Arc::new(UnavailableLibrarian));
+/// assert_eq!(config.model(), "m");
+/// ```
+pub struct LibrarianConfig {
+    model: String,
+    auditor_card: AgentIdentity,
+    audit_log: PathBuf,
+    seam: Arc<dyn Librarian>,
+}
+
+impl std::fmt::Debug for LibrarianConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibrarianConfig")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LibrarianConfig {
+    /// A configuration for one host process.
+    pub fn new(
+        model: &str,
+        auditor_card: AgentIdentity,
+        audit_log: impl Into<PathBuf>,
+        seam: Arc<dyn Librarian>,
+    ) -> Self {
+        Self {
+            model: model.to_string(),
+            auditor_card,
+            audit_log: audit_log.into(),
+            seam,
+        }
+    }
+
+    /// The model the librarian is audited and run with.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn build(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        auditor_model: &str,
+        plane: &EscalationPlane,
+    ) -> Result<(QueryGate, Arc<dyn Librarian>), LibrarianSetupError> {
+        let log = AuditLog::private_file(&self.audit_log);
+        let auditor: Box<dyn Auditor> =
+            Box::new(FailClosedModelAuditor::new(provider, auditor_model));
+        let hook = Box::new(plane.spawn_hook());
+        let card = self.auditor_card.clone();
+        let gate = librarian_gate_with_hook(auditor, log, card, &self.model, hook)?;
+        Ok((gate, Arc::clone(&self.seam)))
+    }
 }
 
 impl HubOpen {
@@ -104,7 +201,15 @@ impl HubOpen {
             model: model.to_string(),
             plane,
             doorbell: Arc::new(NoopDoorbell),
+            librarian: None,
         }
+    }
+
+    /// Run `MessageHub::query` through the librarian `config` describes. Without this the hub has
+    /// no librarian and a query fails closed.
+    pub fn with_session_librarian(mut self, config: LibrarianConfig) -> Self {
+        self.librarian = Some(config);
+        self
     }
 
     /// Ring `doorbell` after every delivered message; without this the hub rings a
@@ -131,6 +236,9 @@ struct Parts {
     activity: Option<Arc<dyn ActivityStore>>,
     _locks: Vec<Arc<HubLock>>,
 }
+
+const LIBRARIAN_UNAVAILABLE: &str =
+    "session librarian unavailable: its spawn gate could not be built; queries fail closed";
 
 const SWEEP_DONE: &str = "message hub closed orphaned sessions";
 const SWEEP_FAILED: &str =
@@ -269,8 +377,11 @@ impl HubRuntime {
             model,
             plane,
             doorbell,
+            librarian,
         } = open;
         let sink: Arc<dyn QuarantineSink> = Arc::new(EscalationQuarantineSink::from_plane(&plane));
+        let gate_provider = Arc::clone(&provider);
+        let auditor_model = model.clone();
         let factory: AuditorFactory = Box::new(move |sessions, messages, table| {
             let (sessions, messages) = (Arc::clone(sessions), Arc::clone(messages));
             let table = Arc::clone(table);
@@ -284,7 +395,26 @@ impl HubRuntime {
             );
             Arc::new(auditors)
         });
-        HubRuntime::open_with(paths, factory, Arc::new(SystemClock), sink, doorbell)
+        let runtime = HubRuntime::open_with(paths, factory, Arc::new(SystemClock), sink, doorbell);
+        runtime.install_librarian(librarian, gate_provider, &auditor_model, &plane);
+        runtime
+    }
+
+    fn install_librarian(
+        &self,
+        config: Option<LibrarianConfig>,
+        provider: Arc<dyn ModelProvider>,
+        auditor_model: &str,
+        plane: &EscalationPlane,
+    ) {
+        if let (Some(hub), Some(config)) = (self.hub(), config) {
+            match config.build(provider, auditor_model, plane) {
+                Ok((gate, seam)) => {
+                    hub.install_librarian(gate, seam);
+                }
+                Err(error) => tracing::error!(%error, "{LIBRARIAN_UNAVAILABLE}"),
+            }
+        }
     }
 
     pub(crate) fn open_with(
@@ -392,6 +522,7 @@ impl HubRuntime {
     pub(crate) fn log_activity_to(&mut self, store: Option<Arc<dyn ActivityStore>>) {
         if let (Some(parts), Some(store)) = (self.parts.as_mut(), store) {
             parts.router.set_activity(Arc::clone(&store));
+            parts.router.hub().install_activity(Arc::clone(&store));
             parts.activity = Some(store);
         }
     }
@@ -472,7 +603,19 @@ pub(crate) mod tests {
         Box::new(move |_, _, _| Arc::new(auditor))
     }
 
-    fn paths(dir: &Path) -> HubPaths {
+    pub(crate) fn bound(
+        card: &crate::identity::AgentIdentity,
+        task: crate::task::TaskId,
+        lineage: Lineage,
+    ) -> SessionBinding {
+        SessionBinding::from_audited(card, task, lineage)
+    }
+
+    pub(crate) fn open_runtime(paths: &HubPaths, open: HubOpen) -> HubRuntime {
+        HubRuntime::open(paths, open)
+    }
+
+    pub(crate) fn paths(dir: &Path) -> HubPaths {
         HubPaths {
             sessions: dir.join("sessions.jsonl"),
             messages: dir.join("messages.jsonl"),

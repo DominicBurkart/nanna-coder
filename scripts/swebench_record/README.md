@@ -2,13 +2,39 @@
 
 Records every model exchange of a nanna SWE-bench run, archives each attempt, and clusters the failures. Python standard library only; Linux only (`PR_SET_PDEATHSIG`).
 
-It changes nothing in nanna: it sits between `harness-score` and the `nanna` binary through `NANNA_HARNESS_BIN`, and between `nanna` and ollama through `--ollama-url`. It adds no timeout to model requests and does not limit turns.
+It changes nothing in nanna: it runs it in a container and sits between `harness-score` and the `nanna` binary through `NANNA_HARNESS_BIN`, and between `nanna` and ollama through `--ollama-url`. It adds no timeout to model requests and does not limit turns.
+
+## The agent runs in a container
+
+The shim never runs `nanna` on the host; without an image `prepare` refuses and a shim without one exits 70. Linux with rootless podman; the commands below need `podman` 6 or later.
+
+    ID=$(podman build -q image)
+    python3 -I record.py prepare --image "$ID" --podman "podman --remote --url unix://SOCKET" ...
+
+Build the image from `image/Containerfile`: a base pinned by digest whose libraries match the host that built `nanna`, with git and Python. `run.json` records the image ID, its digest and the base; the shim runs that ID only and each `attempt.json` names it. Every invocation, `agent --help` and the preflight included, runs in its own container with:
+
+- `--network=none`, `--cap-drop=all`, `--security-opt=no-new-privileges`, `--read-only`, `--log-driver=none`, `--pids-limit=-1`, no memory or CPU limit;
+- two named volumes and no host path: one holds a copy of the binary, the relay, the report and the agent transcript; one holds a copy of the instance checkout, mounted at the checkout's own path. No SELinux label option is given and no host policy changes;
+- only `HOME=/tmp` and `NANNA_NUM_CTX`, `NANNA_MAX_INACTIVITY_SECS`, `NANNA_MODEL_TIMEOUT_SECS`, `NANNA_NO_ENSURE_POD`, `RUST_LOG` from the environment;
+- a relay (`image/relay.py`) that gives the agent a loopback URL and passes its connections over a Unix socket in the first volume, which the shim connects to from the host and joins to the recording proxy. Nothing else is reachable.
+
+`nanna` gets the same flags; only the values of `--output-json`, `--transcript-jsonl` and `--ollama-url` point inside the container, and the results are copied to where the caller asked.
+
+While an attempt runs, the checkout path is a symlink to its volume, so a patch can be captured whatever stops the attempt. When the attempt ends the volume is copied back to a real directory and the container and volumes are removed. If the shim is killed, the relay loses the host and stops the agent; `record.py recover --shim SHIM_DIR`, which the next attempt also runs, salvages the transcript, restores the checkout and removes what is left. Only containers and volumes labelled `nanna.swebench.run` with this shim's value are removed. A container that cannot be started is an infrastructure failure (`container_failed`).
+
+If the volume of a stopped attempt was removed before it was recovered, for example by pruning, its partial diff is lost: `recover` says so, writes `recovery.json` in the attempt directory and leaves an empty directory at the checkout path, so that `harness-score` records the attempt as interrupted with a diff it could not capture.
+
+## What the proxy forwards
+
+Only `POST /api/chat`, `POST /api/show` and `GET /api/tags`, matched exactly. Anything else, including another spelling or a query string, is answered 403, recorded as `refused` and never reaches the model server.
+
+A `POST /api/chat` that fails with 500, 502, 503 or 504, or whose connection is reset or cut, is sent again after 5, 15, 30, 60, 120 and 240 s (`--chat-retry-pauses`). It happens only while nothing has reached the agent, so a non-streaming reply is held back until it is complete. No retry starts after `--chat-retry-window-secs` (3600) from the first send, or when the pause and another attempt as long as the last one would not fit in 95 % of the agent's own request timeout (`--model-timeout-secs`, else 300 s), or once the agent has left. After the last retry the failure is passed on, and nanna's own retries of that turn each get the same budget. Every retry is recorded as `upstream_retry` with its pause and reason; `run.json` holds the settings.
 
 ## Before a run
 
 - `prepare` refuses a binary whose `agent --help` does not list `--model-timeout-secs` and `--transcript-jsonl` (the report schema 2 agent contract).
 - `prepare --no-model-parameters` sends the model server only `GET` requests; each attempt still records the parameters.
-- `prepare` then runs the real binary once, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
+- `prepare` then runs the real binary once in a container, in an empty temporary repository, against a loopback stand-in for ollama, with `NANNA_NO_ENSURE_POD=1`. No model is used. It refuses to write the shim unless a user message in the first chat request contains the task prompt. It checks the binary as it is at that moment.
 - `nanna` from `main` at `d04ead83` does not put the prompt in any request, so `prepare` refuses it. Fixing that is outside this directory and blocks the pilot.
 - `nanna`'s model client gives each request 300 s by default and the agent does not retry. The shim passes through whatever `--model-timeout-secs` the caller sends and records it per attempt.
 - Pass `--timeout-secs` to `harness-score` explicitly: without it each instance gets 1800 s. Give `prepare` the same value as `--runner-timeout-secs`.
@@ -24,7 +50,8 @@ It changes nothing in nanna: it sits between `harness-score` and the `nanna` bin
         --bench swe-bench-lite-pilot --scenario nanna__x86_laptop --model gemma4:e4b \
         --dataset "$DATA/pilot.jsonl" --dataset-id SWE-bench/SWE-bench_Lite \
         --dataset-revision b0dde1093fe417d83b7184254edf8199c1f0dff5 \
-        --runner-timeout-secs SECONDS_YOU_PASS_TO_HARNESS_SCORE
+        --runner-timeout-secs SECONDS_YOU_PASS_TO_HARNESS_SCORE \
+        --image "$(podman build -q image)"
 
 `prepare` prints the `export NANNA_HARNESS_BIN=...` line and the run directory. Then run `harness-score` as usual with `--dataset "$DATA/pilot.jsonl" --dataset-name SWE-bench/SWE-bench_Lite` (its default dataset name is Verified).
 
@@ -53,6 +80,7 @@ The root is `--root`, else `$XDG_DATA_HOME/nanna-swebench-runs`, else `~/.local/
         transcript.jsonl            every request, response, error, disconnect, timing, token count
         stdout.log  stderr.log
         agent_report.json           only when nanna wrote one
+        container.json              names of the attempt's container and volumes
       unsubmitted.diff            partial patch of an attempt the harness did not submit (ingest)
         finish.json                 exit code, terminal reason, wall time, loaded context length
         patch.diff                  from the harness predictions (ingest)
@@ -74,7 +102,7 @@ A chat request stores only the messages after the prefix it shares with an earli
 
 ## An unreachable model server
 
-The agent talks to the proxy, so it never sees a refused connection and its own connection retries do not apply. The proxy therefore keeps trying to connect for up to 600 s, with pauses doubling from 1 s to 120 s, records each as `upstream_retry`, and then answers 502. A request is sent upstream only once. `--model-connection-retries 0` turns the wait off.
+The agent talks to the proxy, so it never sees a refused connection and its own connection retries do not apply. The proxy therefore keeps trying to connect for up to 600 s, with pauses doubling from 1 s to 120 s, records each as `upstream_retry`, and then answers 502. Apart from the chat retries described above, a request is sent upstream once. `--model-connection-retries 0` turns the wait off.
 
 ## Terminal reasons
 
@@ -122,4 +150,4 @@ To regenerate, run `manifests.py build` with the two JSONL files, ids, revisions
 
     for t in tests/test_*.py; do python3 -I "$t"; done
 
-They use a fake ollama and a fake nanna on loopback. They are not wired into CI.
+They use a fake ollama, a fake nanna and a stand-in for podman on loopback. They are not wired into CI.

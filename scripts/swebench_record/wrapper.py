@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 import archive
+import container
 import proxy
 import transcript
 
@@ -184,6 +185,41 @@ def tail(path):
         return handle.read().decode("utf-8", "replace")
 
 
+def keep_mirroring(mirror, done):
+    while not done.wait(0.5):
+        copy_transcript(mirror)
+
+
+def copy_transcript(mirror):
+    try:
+        mirror.update()
+    except OSError as error:
+        proxy.warn(f"could not record the agent transcript: {error}")
+
+
+def container_failed(attempt, error, began):
+    proxy.warn(f"the container could not run the agent: {error}")
+    finish = {
+        "exit_code": None,
+        "terminal_reason": "container_failed",
+        "infrastructure_failure": True,
+        "signals_received": [],
+        "wall_s": round(time.monotonic() - began, 3),
+        "finished_at": time.time(),
+        "context_length": None,
+        "error": str(error),
+    }
+    archive.write_new(attempt, "finish.json", archive.json_bytes(finish))
+    return NO_RECORD_EXIT
+
+
+def close(sandbox):
+    try:
+        sandbox.close()
+    except OSError as error:
+        proxy.warn(f"could not remove the container; run `record.py recover`: {error}")
+
+
 def record_run(config, argv):
     real = config["real_bin"]
     prompt = option(argv, "--prompt") or option(argv, "-p") or ""
@@ -194,18 +230,37 @@ def record_run(config, argv):
     binary = archive.file_sha256(real)
     if binary != config.get("binary_sha256", binary):
         raise ValueError(f"{real} changed since prepare; prepare a new shim")
+    settings = config["container"]
+    try:
+        for name in container.recover(settings, config["scenario_dir"]):
+            proxy.warn(f"removed a leftover of an earlier attempt: {name}")
+    except OSError as error:
+        proxy.warn(f"could not look for leftovers of earlier attempts: {error}")
     instance, head = identify(config["dataset"], prompt, work_dir)
     attempt = archive.new_attempt(Path(config["scenario_dir"]) / instance)
     log = transcript.EventLog(attempt / "transcript.jsonl")
-    server = proxy.RecordingProxy(upstream, log, connect_wait=connect_wait(argv))
     max_iterations = option(argv, "--max-iterations")
     model_timeout = option(argv, "--model-timeout-secs")
+    retries = config.get("chat_retry") or {}
+    server = proxy.RecordingProxy(
+        upstream,
+        log,
+        connect_wait=connect_wait(argv),
+        retry_pauses=retries.get("pauses_s", ()),
+        retry_window=retries.get("window_s", proxy.CHAT_RETRY_WINDOW_SECONDS),
+        request_limit=int(model_timeout or CLIENT_TIMEOUT_SECONDS),
+    )
     requested = option(argv, "--transcript-jsonl")
     contract = model_timeout is not None or requested is not None
     passed = argv
+    if output is not None:
+        report_path = f"{container.IO}/{container.REPORT_NAME}"
+        passed = with_option(passed, "--output-json", report_path)
     if requested is not None:
         agent_log = attempt / "agent_transcript.jsonl"
-        passed = with_option(argv, "--transcript-jsonl", str(agent_log))
+        inside = f"{container.IO}/{container.TRANSCRIPT_NAME}"
+        passed = with_option(passed, "--transcript-jsonl", inside)
+    sandbox = container.Sandbox(settings, attempt, work_dir)
     started = time.time()
     start = {
         "instance_id": instance,
@@ -217,6 +272,7 @@ def record_run(config, argv):
         "work_dir_head": head,
         "real_bin": real,
         "binary_sha256": binary,
+        "container": {"image_id": sandbox.image_id, "name": sandbox.name},
         "limits": {
             "max_iterations": int(max_iterations) if max_iterations else None,
             "runner_timeout_secs": config.get("runner_timeout_secs"),
@@ -228,11 +284,20 @@ def record_run(config, argv):
     }
     archive.write_new(attempt, "attempt.json", archive.json_bytes(start))
     began = time.monotonic()
+    try:
+        sandbox.open(real, binary)
+    except OSError as error:
+        close(sandbox)
+        return container_failed(attempt, error, began)
+    command = sandbox.command(
+        with_ollama_url(passed, container.PLACEHOLDER), os.environ
+    )
     with open(attempt / "stdout.log", "xb") as out, open(
         attempt / "stderr.log", "xb"
     ) as err:
         child = subprocess.Popen(
-            [real, *with_ollama_url(passed, server.url)],
+            command,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             preexec_fn=die_with_parent(os.getpid()),
@@ -246,6 +311,14 @@ def record_run(config, argv):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(number, relay)
         server.start()
+        bridge = sandbox.bridge(server.address)
+        mirror, done = sandbox.mirror(), threading.Event()
+        follower = None
+        if requested is not None:
+            follower = threading.Thread(
+                target=keep_mirroring, args=(mirror, done), daemon=True
+            )
+            follower.start()
         pumps = [
             threading.Thread(target=tee, args=(child.stdout, out, sys.stdout.buffer)),
             threading.Thread(target=tee, args=(child.stderr, err, sys.stderr.buffer)),
@@ -253,10 +326,27 @@ def record_run(config, argv):
         for pump in pumps:
             pump.daemon = True
             pump.start()
-        code = child.wait()
+        engine_code = child.wait()
         for pump in pumps:
             pump.join(10)
+        bridge.stop()
+        done.set()
+        if follower:
+            follower.join()
+            copy_transcript(mirror)
+        code = sandbox.exit_code()
+        report = sandbox.report()
         server.stop()
+    close(sandbox)
+    if code is None:
+        return container_failed(
+            attempt, f"engine exit {engine_code}, no exit status", began
+        )
+    if report is not None and output:
+        try:
+            Path(output).write_bytes(report)
+        except OSError as error:
+            proxy.warn(f"could not deliver the agent report: {error}")
     if requested is not None and agent_log.is_file():
         try:
             Path(requested).write_bytes(agent_log.read_bytes())
@@ -299,12 +389,21 @@ def record_finish(
 
 def run(config_path, argv):
     config = json.loads(Path(config_path).read_bytes())
-    if argv[:1] != ["agent"] or (
-        option(argv, "--prompt") is None and option(argv, "-p") is None
-    ):
-        os.execv(config["real_bin"], [config["real_bin"], *argv])
+    if not (config.get("container") or {}).get("image_id"):
+        proxy.warn("containerisation is off; the agent is not run on the host")
+        return NO_RECORD_EXIT
     try:
-        code = record_run(config, argv)
+        if argv[:1] != ["agent"] or (
+            option(argv, "--prompt") is None and option(argv, "-p") is None
+        ):
+            code = container.invoke(
+                config["container"],
+                config["real_bin"],
+                argv,
+                os.environ,
+            )[0]
+        else:
+            code = record_run(config, argv)
     except (OSError, ValueError, KeyError) as error:
         print(f"swebench-record: cannot record this run: {error}", file=sys.stderr)
         return NO_RECORD_EXIT

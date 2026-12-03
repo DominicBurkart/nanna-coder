@@ -100,6 +100,10 @@ impl Lib {
 
 #[async_trait]
 impl Librarian for Lib {
+    fn ready(&self) -> bool {
+        true
+    }
+
     async fn answer(&self, _run: LibrarianRun) -> Result<LibrarianReply, LibrarianFailure> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let text = self.reply.clone()?;
@@ -200,6 +204,12 @@ impl Rig {
 
 fn idle() -> Arc<Lib> {
     Lib::new(Ok("{\"matches\":[]}"))
+}
+
+#[test]
+fn the_lib_librarian_is_ready() {
+    let lib = Lib::new(Ok("{}"));
+    assert!(lib.ready());
 }
 
 #[tokio::test]

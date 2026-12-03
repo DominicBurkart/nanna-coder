@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from support import PACKAGE, FakeOllama, TempCase, clean_env
+from support import PACKAGE, FakeOllama, FakePodman, TempCase, clean_env
 
 FAKE = r"""
 import json, os, sys, time, urllib.request
@@ -51,7 +51,7 @@ class Preflight(TempCase):
             [sys.executable, "-I", "-B", str(PACKAGE / "record.py"), "prepare",
              "--out", str(self.root / "shim"), "--real-bin", str(binary), "--root", str(self.root / "runs"),
              "--commit", "c0ffee", "--bench", "b", "--scenario", "s", "--dataset", str(dataset),
-             "--dataset-id", "d", "--dataset-revision", "r", "--model", "m:1",
+             "--dataset-id", "d", "--dataset-revision", "r", "--model", "m:1", *FakePodman(self.root).prepare_args(),
              "--upstream", self.fake.url, *extra],
             capture_output=True, text=True, timeout=60,
             env=clean_env(GIT_DIR=str(self.root / "leaked"), GIT_INDEX_FILE=str(self.root / "index")),
