@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tomllib
 
-LICENSE_FILE_RE = re.compile(r"^(LICENSE|LICENCE|COPYING)", re.IGNORECASE)
+LICENSE_FILE_RE = re.compile(r"^(LICENSE|LICENCE|COPYING)(-[A-Za-z0-9.+_-]+|\.(md|txt|rst))?$")
 JUSTIFICATION_GLOB = "releases/*/license-change.md"
 
 

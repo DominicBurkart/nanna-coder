@@ -86,6 +86,18 @@ class LicenseGuardTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("LICENSE-MIT" in line for line in lines))
 
+    def test_files_that_merely_start_with_license_are_not_license_files(self):
+        self.repo.write("scripts/license_guard.py", "x = 1\n")
+        self.repo.write("docs/licenses-overview.md", "notes\n")
+        self.repo.commit("unrelated files")
+        ok, _ = self.verdict()
+        self.assertTrue(ok)
+
+    def test_license_variants_are_license_files(self):
+        for name in ("LICENSE", "LICENSE.md", "COPYING", "LICENSE-THIRD-PARTY"):
+            snap = license_guard.LICENSE_FILE_RE.match(name)
+            self.assertIsNotNone(snap, name)
+
     def test_license_file_added_and_removed_fail(self):
         self.repo.write("LICENSE-APACHE", "apache\n")
         self.repo.commit("add")
