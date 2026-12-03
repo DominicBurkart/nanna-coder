@@ -551,6 +551,22 @@ impl SandboxedExec {
     }
 
     #[cfg(not(target_os = "linux"))]
+    pub fn kill_uid(&self, _uid: u32) {}
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn run_leased(
+        &self,
+        _uid: u32,
+        _scratch: &Path,
+        _request: &ExecRequest,
+    ) -> std::io::Result<Outcome> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            UNSUPPORTED,
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn run(&self, _request: &ExecRequest) -> std::io::Result<Outcome> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -1107,6 +1123,7 @@ pub(crate) mod tests {
         assert_eq!(kept.len(), OUTPUT_CAP);
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn fake_helper(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("nanna-sandbox");
@@ -1134,6 +1151,7 @@ exit 2
         path
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn fake_log(dir: &Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("log"))
             .unwrap_or_default()
@@ -1142,6 +1160,7 @@ exit 2
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn fake_config(helper: PathBuf) -> SandboxConfig {
         SandboxConfig {
             helper,
@@ -1158,6 +1177,7 @@ exit 2
         ExecRequest::new(strings(parts))
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_busy_executable_is_retried_and_other_errors_are_not() {
         let mut calls = 0;
@@ -1250,6 +1270,7 @@ exit 2
         assert!(flag(&allowed, &req));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_generic_run_executes_the_argv_without_a_shell_and_captures_output() {
         let dir = tempfile::tempdir().unwrap();
@@ -1279,6 +1300,7 @@ exit 2
         assert!(literal.success);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_generic_run_sees_only_the_scrubbed_environment_and_never_touches_the_lockfile() {
         let dir = tempfile::tempdir().unwrap();
@@ -1296,6 +1318,7 @@ exit 2
         assert!(!work.path().join("Cargo.lock").exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_cargo_run_freezes_with_a_lockfile_and_removes_a_placeholder_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1318,6 +1341,7 @@ exit 2
         assert!(env.contains("CARGO_NET_OFFLINE=true"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_helper_is_asked_for_network_only_when_both_sides_allow_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1338,6 +1362,7 @@ exit 2
         assert!(fake_log(dir.path()).contains(&"network true".to_string()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_timeout_kills_the_run_and_the_uid() {
         let dir = tempfile::tempdir().unwrap();
@@ -1357,6 +1382,7 @@ exit 2
         assert!(fake_log(dir.path()).iter().any(|l| l.starts_with("kill ")));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_leased_run_keeps_the_scratch_and_reuses_the_uid() {
         let dir = tempfile::tempdir().unwrap();
