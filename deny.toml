@@ -4,13 +4,11 @@
 all-features = true
 
 [advisories]
-db-path = "/var/tmp/cargo-advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Temporarily ignored advisories - tracked in GitHub issues
+yanked = "deny"
 ignore = [
-  # RUSTSEC-2025-0134: rustls-pemfile unmaintained
-  # TODO: https://github.com/DominicBurkart/nanna-coder/issues/40
-  "RUSTSEC-2025-0134",
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no patched version; it is used across the harness crate (about 90 files) and the replacement (jiff or time) is a separate migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained with no patched version; it is used only for business-hours timezone handling in harness/src/windows.rs and moves with the chrono migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
 ]
 
 [licenses]
@@ -39,9 +37,10 @@ license-files = [{ path = "LICENSE.md", hash = 0x5a019257 }]
 [bans]
 # Lint level for when multiple versions of the same crate are detected
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -39,7 +39,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
     let head = repo.head()?;
     let default_branch = if head.is_branch() {
         head.shorthand()
-            .ok_or_else(|| GitOperationError::InvalidUtf8("branch name".to_string()))?
+            .map_err(|_| GitOperationError::InvalidUtf8("branch name".to_string()))?
             .to_string()
     } else {
         "main".to_string() // Fallback
@@ -49,7 +49,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
     let origin = repo.find_remote("origin").ok();
     let remote_url = origin
         .as_ref()
-        .and_then(|r| r.url())
+        .and_then(|r| r.url().ok())
         .unwrap_or("unknown")
         .to_string();
 
@@ -57,9 +57,9 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     // Get all remotes
     let remotes = repo.remotes()?;
-    for name in remotes.iter().flatten() {
+    for name in remotes.iter().flatten().flatten() {
         if let Ok(remote) = repo.find_remote(name) {
-            if let Some(url) = remote.url() {
+            if let Ok(url) = remote.url() {
                 git_repo.add_remote(name.to_string(), url.to_string());
             }
         }
@@ -67,7 +67,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     for submodule in repo.submodules()?.iter() {
         if let Some(path) = submodule.path().to_str() {
-            if let Some(url) = submodule.url() {
+            if let Ok(Some(url)) = submodule.url() {
                 git_repo.add_submodule(path.to_string(), url.to_string());
             }
         }
@@ -89,7 +89,7 @@ pub fn read_current_branch(path: impl AsRef<Path>) -> GitOperationResult<GitBran
 
     let branch_name = head
         .shorthand()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("branch name".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("branch name".to_string()))?
         .to_string();
 
     let target = head.target().ok_or(GitOperationError::NoHeadCommit)?;
@@ -137,11 +137,11 @@ fn read_commit(repo: &Repository, oid: git2::Oid) -> GitOperationResult<GitCommi
     let author = commit_obj.author();
     let author_name = author
         .name()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("author name".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("author name".to_string()))?
         .to_string();
     let author_email = author
         .email()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("author email".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("author email".to_string()))?
         .to_string();
 
     let timestamp_seconds = commit_obj.time().seconds();
@@ -173,7 +173,7 @@ pub fn read_working_directory(path: impl AsRef<Path>) -> GitOperationResult<GitW
     for entry in statuses.iter() {
         let path = entry
             .path()
-            .ok_or_else(|| GitOperationError::InvalidUtf8("file path".to_string()))?;
+            .map_err(|_| GitOperationError::InvalidUtf8("file path".to_string()))?;
 
         let status = match entry.status() {
             s if s.contains(Status::INDEX_NEW) => GitFileStatus::Added,
