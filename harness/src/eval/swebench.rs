@@ -23,10 +23,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer};
 
 use crate::agent::eval_case::{CaseInfo, CaseMetadata, EvalCase, ExpectedResult, TaskSpec};
+
+const FETCH_ATTEMPTS: u32 = 3;
+const FETCH_BACKOFF: Duration = Duration::from_secs(2);
 
 /// A single SWE-bench task as parsed from the upstream JSONL format.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -159,7 +163,8 @@ pub(crate) fn extract_changed_files(patch: &str) -> Vec<String> {
 
 /// Materialize a fixture repository for a SWE-bench task at `workspace`.
 ///
-/// 1. Fetches `base_commit` and its ancestors from `https://github.com/{repo}.git`.
+/// 1. Fetches `base_commit` and its ancestors from `https://github.com/{repo}.git`,
+///    making at most three attempts.
 /// 2. Checks out `base_commit` as a detached HEAD.
 ///
 /// Network required. For tests, call `materialize_from_url` with a local
@@ -200,21 +205,34 @@ pub(crate) fn materialize_from_url(
             .args(["init", "--quiet", "--template=", "--"])
             .arg(workspace),
     )?;
-    run_git(
-        "fetch",
-        isolated_git()
-            .arg("-C")
-            .arg(workspace)
-            .args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--",
-            ])
-            .arg(url)
-            .arg(base_commit),
-    )?;
+    with_retries(FETCH_ATTEMPTS, FETCH_BACKOFF, || {
+        run_git(
+            "fetch",
+            isolated_git()
+                .arg("-C")
+                .arg(workspace)
+                .args([
+                    "-c",
+                    "http.lowSpeedLimit=1",
+                    "-c",
+                    "http.lowSpeedTime=600",
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--",
+                ])
+                .arg(url)
+                .arg(base_commit),
+        )
+    })
+    .map_err(|e| match e {
+        SWEBenchError::Git { command, detail } => SWEBenchError::Git {
+            command,
+            detail: format!("{detail} (after {FETCH_ATTEMPTS} attempts)"),
+        },
+        other => other,
+    })?;
     run_git(
         "checkout",
         isolated_git().arg("-C").arg(workspace).args([
@@ -224,6 +242,20 @@ pub(crate) fn materialize_from_url(
             base_commit,
         ]),
     )
+}
+
+fn with_retries<T, E>(
+    attempts: u32,
+    backoff: Duration,
+    mut operation: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    for attempt in 1..attempts {
+        if let Ok(value) = operation() {
+            return Ok(value);
+        }
+        std::thread::sleep(backoff * attempt);
+    }
+    operation()
 }
 
 pub(crate) fn isolated_git() -> Command {
@@ -758,6 +790,47 @@ mod tests {
         // we accept the network dependency. Either branch returns Err.
         let err = materialize(&task, &target);
         assert!(err.is_err(), "materialize against a bogus repo must fail");
+    }
+
+    #[test]
+    fn a_failing_base_fetch_is_attempted_a_bounded_number_of_times() {
+        let missing = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let err = materialize_from_url(
+            &path_to_file_url(&missing.path().join("absent.git")),
+            "d26b2424437dabeeca94d7900b37d2df4410da0c",
+            workspace.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("after 3 attempts"), "{err}");
+    }
+
+    #[test]
+    fn with_retries_stops_at_the_first_success() {
+        let mut calls = 0;
+        let result: Result<u32, &str> = with_retries(3, Duration::ZERO, || {
+            calls += 1;
+            if calls < 2 {
+                Err("transient")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(result, Ok(2));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn with_retries_never_exceeds_its_bound(attempts in 0u32..8) {
+            let mut calls = 0;
+            let result: Result<(), u32> = with_retries(attempts, Duration::ZERO, || {
+                calls += 1;
+                Err(calls)
+            });
+            proptest::prop_assert_eq!(calls, attempts.max(1));
+            proptest::prop_assert_eq!(result, Err(attempts.max(1)));
+        }
     }
 
     #[test]

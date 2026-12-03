@@ -12,9 +12,15 @@
 pub mod claude_cli;
 pub mod report;
 #[cfg(feature = "eval-runner")]
+mod report_contract;
+#[cfg(feature = "eval-runner")]
+pub mod run_setup;
+#[cfg(feature = "eval-runner")]
 pub mod runner;
 #[cfg(feature = "eval-runner")]
 pub mod scoring;
+#[cfg(all(unix, feature = "eval-runner"))]
+pub mod supervisor;
 pub mod swebench;
 pub mod swebench_report;
 pub mod swebench_results;
@@ -35,11 +41,12 @@ pub use swebench_results::{
 #[cfg(feature = "eval-runner")]
 pub use claude_cli::{ClaudeCodeError, ClaudeCodeRun, ClaudeCodeRunner};
 #[cfg(feature = "eval-runner")]
-pub use runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+pub use runner::{run_eval, AgentStop, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 #[cfg(feature = "eval-runner")]
 pub use scoring::{
-    aggregate_scorecard, AgentMetrics, InstanceState, InstanceStatus, Scorecard, ScorecardCategory,
-    ScorecardMetadata, StoredVerdict,
+    accept_exhausted, account_for_dataset, aggregate_scorecard, attempts_exhausted, AgentMetrics,
+    AttemptBudget, InstanceAccount, InstanceState, InstanceStatus, Scorecard, ScorecardCategory,
+    ScorecardMetadata, StateError, StoredVerdict, TerminalReason,
     INSTANCE_STATE_SCHEMA_VERSION as SCORING_INSTANCE_STATE_SCHEMA_VERSION,
     SCORECARD_SCHEMA_VERSION as SCORING_SCORECARD_SCHEMA_VERSION,
 };
