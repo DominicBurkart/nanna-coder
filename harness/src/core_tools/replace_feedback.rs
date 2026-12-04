@@ -65,10 +65,13 @@ pub(super) fn echo_of(new: &str) -> Option<String> {
     Some(shown.join("\n"))
 }
 
-fn already_applied_line(content: &str, new: &str) -> Option<usize> {
+fn already_applied_line(content: &str, old: &str, new: &str) -> Option<usize> {
     let wanted = new.replace("\r\n", "\n");
     let wanted = wanted.trim_matches('\n');
     if wanted.trim().chars().count() < ALREADY_APPLIED_MIN_CHARS {
+        return None;
+    }
+    if old.replace("\r\n", "\n").contains(wanted) {
         return None;
     }
     let normalised = content.replace("\r\n", "\n");
@@ -98,7 +101,7 @@ pub(super) fn annotate_no_match(
     if repeated {
         notes.push(REPEAT_NOTE.to_string());
     }
-    if let Some(line) = already_applied_line(content, new) {
+    if let Some(line) = already_applied_line(content, old, new) {
         notes.push(format!(
             "The text of new already appears at line {line}, so this edit was probably already applied; read_file to check before editing again."
         ));
@@ -222,6 +225,21 @@ mod tests {
             get(&dir, "a.rs"),
             "fn a() {}\nfn b_renamed() {}\nfn c() {}\n"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_that_is_part_of_old_is_not_reported_as_already_applied() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.rs", "let t = compute_total(a, b);\n");
+
+        let result = run(
+            &tool(&dir),
+            json!({"path": "a.rs", "old": "compute_total(a, b) + typo", "new": "compute_total(a, b)"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(!result["hint"].as_str().unwrap_or("").contains("already"));
     }
 
     #[tokio::test]
