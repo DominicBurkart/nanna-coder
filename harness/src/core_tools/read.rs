@@ -20,7 +20,7 @@ pub struct ReadFileArgs {
 }
 
 const DEFAULT_WINDOW_LINES: usize = 200;
-const MAX_CONTENT_CHARS: usize = 5_000;
+const MAX_CONTENT_CHARS: usize = 12_000;
 
 pub struct ReadFileTool {
     root: PathBuf,
@@ -42,7 +42,7 @@ impl TypedTool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read a text file. The content is the raw file text with no line-number gutter; pass it to replace exactly as returned. Returns at most 200 lines unless end_line is given, and never more than 5000 characters; when truncated is true, call again with start_line set to next_start_line, or use grep to find the lines you need."
+        "Read a text file. The content is the raw file text with no line-number gutter; pass it to replace exactly as returned. Returns at most 200 lines unless end_line is given, and never more than 12000 characters; when truncated is true, call again with start_line set to next_start_line, or use grep to find the lines you need."
     }
 
     fn effect_class(&self) -> EffectClass {
@@ -196,6 +196,19 @@ mod tests {
         assert_eq!(result["data"]["end_line"], 200);
         assert_eq!(result["data"]["truncated"], true);
         assert_eq!(result["data"]["next_start_line"], 201);
+    }
+
+    #[tokio::test]
+    async fn a_default_window_of_ordinary_source_lines_is_not_cut_by_the_character_cap() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("src.py"), numbered_lines(400, 50)).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "src.py"})).await;
+
+        assert_eq!(result["data"]["end_line"], 200);
+        assert_eq!(result["data"]["truncated"], true);
+        assert_eq!(result["data"]["next_start_line"], 201);
+        assert!(result["data"].get("line_cut").is_none());
     }
 
     #[tokio::test]

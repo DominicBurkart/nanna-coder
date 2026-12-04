@@ -633,6 +633,7 @@ impl SweLoop {
                 break;
             };
             cut_error_text(&mut outcome);
+            hint_repeated_read(ledger, &call, &mut outcome);
             self.note("tool_call", || {
                 json!({
                     "iteration": iteration,
@@ -743,6 +744,34 @@ fn cut_error_text(outcome: &mut ToolOutcome) {
     if let Some(hint) = &mut outcome.hint {
         cut_to(hint, MAX_ERROR_HINT_CHARS);
     }
+}
+
+fn hint_repeated_read(ledger: &[ToolCallRecord], call: &ToolCall, outcome: &mut ToolOutcome) {
+    if call.function.name != "read_file" || !outcome.ok || outcome.hint.is_some() {
+        return;
+    }
+    let repeated = ledger.iter().any(|record| {
+        record.tool_name == "read_file"
+            && record.arguments == call.function.arguments
+            && record
+                .outcome
+                .as_ref()
+                .is_some_and(|earlier| earlier.ok && earlier.data == outcome.data)
+    });
+    if !repeated {
+        return;
+    }
+    let next = outcome
+        .data
+        .get("next_start_line")
+        .and_then(Value::as_u64)
+        .filter(|_| outcome.data.get("truncated") == Some(&Value::Bool(true)));
+    outcome.hint = Some(match next {
+        Some(next) => format!(
+            "identical to your earlier read_file call and the file has not changed; this view was cut, so call read_file with start_line={next} to see the rest instead of re-reading"
+        ),
+        None => "identical to your earlier read_file call and the file has not changed; do not read it again, act on it or read a different range".to_string(),
+    });
 }
 
 fn nudge_text(last_failure: Option<&(ErrorCode, String)>) -> String {
@@ -1521,6 +1550,74 @@ mod tests {
             assert!(crate::agent::context_window::conversation_chars(&request.messages) <= 12_000);
             assert_eq!(request.messages[1].content.as_deref(), Some("THE TASK"));
         }
+    }
+
+    fn read_data(content: &str, next: Option<u64>) -> crate::tools::ToolResult<Value> {
+        let mut data = json!({"path": "a.rs", "content": content, "truncated": next.is_some()});
+        if let Some(next) = next {
+            data["next_start_line"] = json!(next);
+        }
+        ok_outcome(data)
+    }
+
+    async fn shown_for_reads(
+        results: Vec<crate::tools::ToolResult<Value>>,
+        edit_after: Option<usize>,
+    ) -> Vec<String> {
+        let count = results.len();
+        let registry = scripted_registry(vec![
+            ScriptedTool::new("read_file", EffectClass::None, results),
+            edit_tool(vec![ok_outcome(json!({"path": "a.rs"}))]),
+        ]);
+        let mut responses = Vec::new();
+        for index in 0..count {
+            if edit_after == Some(index) {
+                responses.push(tool_call_response("edit_file", edit_args()));
+            }
+            responses.push(tool_call_response("read_file", json!({"path": "a.rs"})));
+        }
+        responses.push(plain_response("CANNOT: stop"));
+        let sink = CollectingSink::default();
+        let mut swe = SweLoop::new(MockProvider::new(responses), registry, "", slot(), limits())
+            .with_transcript(Arc::new(sink.clone()));
+        swe.run("go").await;
+        sink.named("tool_call")
+            .iter()
+            .filter(|call| call["name"] == "read_file")
+            .map(|call| call["shown_to_model"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_identical_repeated_read_is_told_it_is_unchanged() {
+        let shown =
+            shown_for_reads(vec![read_data("one", None), read_data("one", None)], None).await;
+
+        assert!(!shown[0].contains("hint:"), "{}", shown[0]);
+        assert!(shown[1].contains("hint: identical to your earlier read_file"));
+        assert!(shown[1].contains("----- content -----\none"));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_truncated_read_points_at_the_next_start_line() {
+        let shown = shown_for_reads(
+            vec![read_data("one", Some(144)), read_data("one", Some(144))],
+            None,
+        )
+        .await;
+
+        assert!(shown[1].contains("start_line=144"), "{}", shown[1]);
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_content_changed_gets_no_repeat_hint() {
+        let shown = shown_for_reads(
+            vec![read_data("one", None), read_data("two", None)],
+            Some(1),
+        )
+        .await;
+
+        assert!(!shown[1].contains("hint:"), "{}", shown[1]);
     }
 
     #[tokio::test]
