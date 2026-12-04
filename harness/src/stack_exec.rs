@@ -1394,5 +1394,69 @@ mod tests {
                 .unwrap()
                 .contains("leased"));
         }
+
+        #[derive(Debug)]
+        struct PanickingSys;
+
+        impl crate::exec_sandbox::Sys for PanickingSys {
+            fn euid(&self) -> u32 {
+                panic!("the sandbox cannot be set up")
+            }
+            fn setgroups_none(&self) -> i32 {
+                0
+            }
+            fn setresgid(&self, _id: u32) -> i32 {
+                0
+            }
+            fn setresuid(&self, _id: u32) -> i32 {
+                0
+            }
+            fn setrlimit(&self, _resource: i32, _value: u64) -> i32 {
+                0
+            }
+            fn unshare(&self, _flags: i32) -> i32 {
+                0
+            }
+            fn make_mounts_private(&self) -> i32 {
+                0
+            }
+            fn mount_tmpfs(&self, _target: &std::ffi::CStr) -> i32 {
+                0
+            }
+            fn prctl(&self, _option: i32, _arg: u64) -> i32 {
+                0
+            }
+            fn kill_all(&self, _signal: i32) -> i32 {
+                0
+            }
+            fn chown(&self, _path: &std::ffi::CStr, _id: u32) -> i32 {
+                0
+            }
+            fn chdir(&self, _path: &std::path::Path) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_verb_run_that_panics_is_reported_as_an_exec_failure() {
+            let rig = rig();
+            let exec = SandboxedExec::new(
+                fake_config(fake_helper(rig.helper_dir.path())),
+                rig.work.path().to_path_buf(),
+                ExecProfile::Generic,
+            )
+            .with_sys(Arc::new(PanickingSys));
+            let tool = crate::tool_contract::Typed(VerbTool::new(
+                "say",
+                verb(&["echo", "hi"], vec![]),
+                ExecTarget::Ephemeral(Arc::new(exec)),
+                Vec::new(),
+            ));
+
+            let wire = tool.execute(serde_json::json!({})).await.unwrap();
+
+            assert_eq!(wire["ok"], false);
+            assert_eq!(wire["error_code"], "exec_failed");
+        }
     }
 }

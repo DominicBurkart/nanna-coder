@@ -289,10 +289,17 @@ pub fn selftest_with(
 }
 
 pub fn kill_uid(uid: u32) -> Result<(), String> {
+    kill_uid_with(uid, kill_all_as)
+}
+
+pub fn kill_uid_with(
+    uid: u32,
+    kill_all: impl FnOnce(u32) -> Result<(), String>,
+) -> Result<(), String> {
     if !(UID_BASE..UID_BASE + UID_SPAN).contains(&uid) {
         return Err(format!("uid {uid} is outside the sandbox range"));
     }
-    kill_all_as(uid)
+    kill_all(uid)
 }
 
 #[cfg(target_os = "linux")]
@@ -594,7 +601,7 @@ impl SandboxedExec {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    fn with_sys(mut self, sys: std::sync::Arc<dyn Sys>) -> Self {
+    pub(crate) fn with_sys(mut self, sys: std::sync::Arc<dyn Sys>) -> Self {
         self.sys = sys;
         self
     }
@@ -1693,6 +1700,18 @@ exit 2
         assert!(SandboxConfig::from_environment(&env).is_none());
         env.helper = None;
         assert!(SandboxConfig::for_stack(&env).is_none());
+    }
+
+    #[test]
+    fn a_uid_is_signalled_only_inside_the_sandbox_range() {
+        assert!(kill_uid_with(5, |_| Ok(()))
+            .unwrap_err()
+            .contains("outside"));
+        assert_eq!(kill_uid_with(UID_BASE, |_| Ok(())), Ok(()));
+        assert_eq!(
+            kill_uid_with(UID_BASE + 1, |uid| Err(format!("no {uid}"))),
+            Err(format!("no {}", UID_BASE + 1))
+        );
     }
 
     #[test]

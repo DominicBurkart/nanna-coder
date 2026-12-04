@@ -92,7 +92,13 @@ pub fn policy_path_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<Pat
 }
 
 pub fn load_default_policy() -> Result<HostPolicy, PluginError> {
-    match policy_path_from(&|key| std::env::var_os(key)) {
+    load_default_policy_from(&|key| std::env::var_os(key))
+}
+
+pub fn load_default_policy_from(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<HostPolicy, PluginError> {
+    match policy_path_from(lookup) {
         Some(path) => load_policy(&path),
         None => Ok(HostPolicy::default()),
     }
@@ -285,5 +291,20 @@ mod tests {
     #[test]
     fn the_default_policy_loads_from_the_configuration_directory() {
         assert!(load_default_policy().is_ok());
+    }
+
+    #[test]
+    fn without_a_configuration_directory_the_default_policy_applies() {
+        assert_eq!(
+            load_default_policy_from(&|_| None).unwrap(),
+            HostPolicy::default()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().as_os_str().to_os_string();
+        let found = load_default_policy_from(&|key| match key {
+            "NANNA_CONFIG_DIR" => Some(root.clone()),
+            _ => None,
+        });
+        assert_eq!(found.unwrap(), HostPolicy::default());
     }
 }

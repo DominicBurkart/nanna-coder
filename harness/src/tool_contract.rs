@@ -551,4 +551,20 @@ mod tests {
         assert_eq!(BuildState::NotRun.error_count(), 0);
         assert_eq!(BuildState::TimedOut.error_count(), 0);
     }
+
+    #[test]
+    fn a_protected_path_denial_is_a_denied_outcome() {
+        let denial = ScopeDenial {
+            identity: "i".to_string(),
+            tool: "write_file".to_string(),
+            reason: DenialReason::ProtectedPath {
+                path: ".nanna/x".to_string(),
+                rule: ".nanna/**".to_string(),
+            },
+        };
+
+        let outcome = ToolOutcome::from(&ToolError::ScopeDenied(denial));
+
+        assert_eq!(outcome.error_code, Some(ErrorCode::Denied));
+    }
 }

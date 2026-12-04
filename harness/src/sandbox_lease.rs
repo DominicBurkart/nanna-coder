@@ -250,4 +250,15 @@ mod tests {
         let lease = SandboxLease::allocate(exec).unwrap();
         assert!(lease.root().is_dir());
     }
+
+    #[test]
+    fn a_lease_exposes_the_exec_it_runs_through() {
+        let exec = SandboxedExec::new(
+            fake_config(PathBuf::from("/nonexistent/helper")),
+            PathBuf::from("/w"),
+            ExecProfile::Generic,
+        );
+        let lease = SandboxLease::allocate(exec).unwrap();
+        assert_eq!(lease.exec().workspace(), Path::new("/w"));
+    }
 }
