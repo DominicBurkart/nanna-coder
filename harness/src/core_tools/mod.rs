@@ -59,10 +59,29 @@ pub(crate) fn error_outcome(error: ToolError, root: &Path, path: &str) -> ToolOu
         && !escapes
         && !root.join(candidate).exists()
     {
-        return ToolOutcome::failure(ErrorCode::NotFound, format!("{path} does not exist"))
-            .with_hint("use list_directory to see what exists");
+        let nearest = nearest_existing_dir(root, candidate);
+        return ToolOutcome::failure(ErrorCode::NotFound, format!("{path} does not exist")).with_hint(
+            format!(
+                "use list_directory on `{nearest}` to see what exists, or grep to find the file by content"
+            ),
+        );
     }
     ToolOutcome::from(&error)
+}
+
+fn nearest_existing_dir(root: &Path, candidate: &Path) -> String {
+    let (mut ancestor, _) = crate::scope::existing_ancestor(&root.join(candidate));
+    while !ancestor.is_dir() && ancestor.pop() {}
+    let relative = ancestor.strip_prefix(root).unwrap_or(Path::new(""));
+    let hint: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    if hint.is_empty() {
+        ".".to_string()
+    } else {
+        hint.join("/")
+    }
 }
 
 pub(crate) fn io_outcome(error: &std::io::Error, path: &str) -> ToolOutcome {
@@ -116,6 +135,34 @@ mod tests {
             assert_eq!(tool.name(), *name);
             assert_eq!(tool.definition().function.name, *name);
         }
+    }
+
+    #[test]
+    fn a_missing_path_hint_names_the_nearest_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+        let missing = ToolError::PathSecurityViolation {
+            message: "x".into(),
+        };
+        let outcome = error_outcome(missing, dir.path(), "pkg/sub/nope/deep.py");
+        let hint = outcome.hint.unwrap();
+        assert!(hint.contains("pkg/sub"), "{hint}");
+        assert!(hint.contains("list_directory"), "{hint}");
+    }
+
+    #[test]
+    fn a_missing_path_under_a_file_names_the_enclosing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/mod.py"), "x").unwrap();
+        let error = ToolError::PathSecurityViolation {
+            message: "x".into(),
+        };
+        let hint = error_outcome(error, dir.path(), "pkg/mod.py/inner.py")
+            .hint
+            .unwrap();
+        assert!(hint.contains("`pkg`"), "{hint}");
+        assert!(hint.contains("grep"), "{hint}");
     }
 
     #[test]

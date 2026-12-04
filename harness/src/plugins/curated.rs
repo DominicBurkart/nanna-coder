@@ -151,6 +151,16 @@ mod tests {
     }
 
     #[test]
+    fn the_implementer_prompt_steers_edits_to_source_found_by_discovery() {
+        let set = curated_set();
+        let prompt = set.roles["implementer"].value.prompt.to_lowercase();
+        assert!(prompt.contains("not the example, test or reproduction"));
+        assert!(prompt.contains("list_directory or grep"));
+        assert!(prompt.contains("do not create new standalone"));
+        assert!(prompt.contains("never edit configuration unrelated"));
+    }
+
+    #[test]
     fn the_implementer_renders_against_every_curated_stack() {
         let set = curated_set();
         let role = &set.roles["implementer"].value;
