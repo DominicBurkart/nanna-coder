@@ -292,7 +292,7 @@ impl TypedTool for ReplaceTool {
             "now_reads": replace_feedback::echo_of(&args.new),
         });
         if repeated {
-            data["warning"] = json!(replace_feedback::REPEAT_NOTE);
+            data["warning"] = json!(replace_feedback::REPEAT_APPLIED_NOTE);
         }
         ToolOutcome::success(data)
     }

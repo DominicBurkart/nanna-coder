@@ -10,6 +10,8 @@ const REAL_LINES_SHOWN: usize = 4;
 const REAL_LINE_CHARS: usize = 100;
 const ALREADY_APPLIED_MIN_CHARS: usize = 12;
 
+pub(super) const REPEAT_APPLIED_NOTE: &str = "This call is identical to an earlier replace that succeeded in this session and it applied again; check that you are not looping.";
+
 pub(super) const REPEAT_NOTE: &str = "This call is identical to an earlier replace that succeeded in this session, so that edit is probably already in place; read_file to check.";
 
 #[derive(Default)]
@@ -453,5 +455,8 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("identical to an earlier replace that succeeded"));
+        let warning = second["data"]["warning"].as_str().unwrap();
+        assert!(!warning.contains("already in place"), "{warning}");
+        assert!(warning.contains("applied again"), "{warning}");
     }
 }
