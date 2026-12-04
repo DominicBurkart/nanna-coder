@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 const ECHO_MAX_LINES: usize = 40;
 const ECHO_LINE_CHARS: usize = 200;
-const REAL_LINES_SHOWN: usize = 5;
+const REAL_LINES_SHOWN: usize = 4;
 const REAL_LINE_CHARS: usize = 100;
 const ALREADY_APPLIED_MIN_CHARS: usize = 12;
 
@@ -76,12 +76,15 @@ fn already_applied_line(content: &str, new: &str) -> Option<usize> {
     Some(normalised[..index].matches('\n').count() + 1)
 }
 
-fn first_line_hit(content: &str, old: &str) -> Option<usize> {
+fn unique_first_line_hit(content: &str, old: &str) -> Option<usize> {
     let first = old.lines().map(str::trim).find(|line| !line.is_empty())?;
-    content
+    let mut hits = content
         .lines()
-        .position(|line| line.contains(first))
-        .map(|index| index + 1)
+        .enumerate()
+        .filter(|(_, line)| line.contains(first))
+        .map(|(index, _)| index + 1);
+    let only = hits.next()?;
+    hits.next().is_none().then_some(only)
 }
 
 pub(super) fn annotate_no_match(
@@ -100,7 +103,7 @@ pub(super) fn annotate_no_match(
             "The text of new already appears at line {line}, so this edit was probably already applied; read_file to check before editing again."
         ));
     }
-    if let Some(hit) = first_line_hit(content, old) {
+    if let Some(hit) = unique_first_line_hit(content, old) {
         let real: Vec<String> = content
             .lines()
             .skip(hit - 1)
@@ -255,6 +258,24 @@ mod tests {
         assert!(message.contains(
             "file has, from line 2:\n    if cond:\n        mask = data.mask\n        run()"
         ));
+    }
+
+    #[tokio::test]
+    async fn a_first_line_that_occurs_twice_gets_no_excerpt_that_could_mislead() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.py", "x = f()\nfirst\nsecond\nx = f()\nthird\n");
+
+        let result = run(
+            &tool(&dir),
+            json!({"path": "a.py", "old": "x = f()\nmissing", "new": "q"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(!result["hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("file has, from line"));
     }
 
     #[tokio::test]
