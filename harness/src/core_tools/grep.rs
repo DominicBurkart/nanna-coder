@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_MAX_RESULTS: u32 = 50;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_OUTPUT_CHARS: usize = 5_000;
+const REGEX_HINT: &str = "pattern is a regular expression: put a backslash before ( ) [ ] { } . * + ? | ^ $ and backslash to match them literally";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +163,7 @@ impl TypedTool for GrepTool {
                     ErrorCode::InvalidArgs,
                     format!("invalid regex: {error}"),
                 )
+                .with_hint(REGEX_HINT)
             }
         };
         let glob = match args.glob.as_deref().map(glob::Pattern::new).transpose() {
@@ -468,6 +470,18 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert_eq!(result["error_code"], "invalid_args");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_regex_hint_explains_escaping() {
+        let dir = TempDir::new().unwrap();
+
+        let result = run(&tool(&dir, None), json!({"pattern": "def f("})).await;
+
+        assert_eq!(result["error_code"], "invalid_args");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("backslash"));
+        assert!(!hint.contains("fixed_string"));
     }
 
     #[tokio::test]

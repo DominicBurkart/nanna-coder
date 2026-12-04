@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 const NEAR_MATCH_LINE_CHARS: usize = 80;
 const NEAR_MATCH_MAX_LINES: usize = 5;
+const ESCAPE_HINT: &str = "old contains a literal backslash followed by n (or t); send real newline and tab characters in old and new, not escape sequences";
+const ABSENT_HINT: &str = "grep for a distinctive line of the target code to find where it really is, then read_file there; text quoted in the task description is not necessarily in the file";
 const GUTTER_HINT: &str = "old looks like it was copied with line numbers; copy the text from read_file's content, without line numbers";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -77,10 +79,46 @@ fn looks_like_gutter(old: &str) -> bool {
     }
 }
 
+fn unescaped(old: &str) -> Option<String> {
+    (old.contains("\\n") || old.contains("\\t"))
+        .then(|| old.replace("\\n", "\n").replace("\\t", "\t"))
+}
+
+fn reread_hint(path: &str, hits: &[usize], content: &str, old: &str) -> String {
+    let wanted: Vec<&str> = old
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.is_empty())
+        .collect();
+    let span = wanted.len().max(1);
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+    let matching: Vec<usize> = hits
+        .iter()
+        .copied()
+        .filter(|hit| lines.get(hit - 1..hit - 1 + span) == Some(wanted.as_slice()))
+        .collect();
+    let chosen = match (hits, matching.as_slice()) {
+        ([only], _) => Some(*only),
+        (_, [only]) => Some(*only),
+        _ => None,
+    };
+    match chosen {
+        Some(start) => format!(
+            "read_file {path} with start_line {start} and end_line {}, then copy old from that output exactly, keeping its indentation and blank lines",
+            start + span - 1
+        ),
+        None => format!(
+            "read_file {path} around the line you mean (the first line appears at several places listed above), then copy old from that output exactly, keeping its indentation and blank lines"
+        ),
+    }
+}
+
 fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
     let mut message = format!(
         "old matched 0 times in {path}. Call read_file on this path and copy the text exactly, including indentation and blank lines."
     );
+    let mut first_line_absent = false;
+    let mut all_hits: Vec<usize> = Vec::new();
     let first = old
         .lines()
         .map(str::trim)
@@ -96,10 +134,12 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
             .take(NEAR_MATCH_MAX_LINES)
             .collect();
         if hits.is_empty() {
+            first_line_absent = true;
             message.push_str(&format!(
                 " The first line of old `{shown}` does not appear in the file."
             ));
         } else {
+            all_hits = hits.clone();
             message.push_str(&format!(
                 " The first line of old `{shown}` appears at {}; only the rest or the indentation differs.",
                 line_list(&hits)
@@ -109,6 +149,12 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
     let outcome = ToolOutcome::failure(ErrorCode::NoMatch, message);
     if looks_like_gutter(old) {
         outcome.with_hint(GUTTER_HINT)
+    } else if unescaped(old).is_some_and(|plain| content.contains(&plain)) {
+        outcome.with_hint(ESCAPE_HINT)
+    } else if first_line_absent {
+        outcome.with_hint(ABSENT_HINT)
+    } else if !all_hits.is_empty() {
+        outcome.with_hint(reread_hint(path, &all_hits, content, old))
     } else {
         outcome
     }
@@ -141,7 +187,7 @@ impl TypedTool for ReplaceTool {
                 ErrorCode::InvalidArgs,
                 "old and new are identical, so nothing would change",
             )
-            .with_hint("put the corrected text in new");
+            .with_hint("new must differ from old; if old already is the code you want, the edit is already in place, so read_file the lines to confirm and move on; otherwise put the corrected text in new");
         }
         let path = Path::new(&args.path);
         let safe = match resolve_write_target(
@@ -217,7 +263,9 @@ impl TypedTool for ReplaceTool {
                         some_lines(&lines)
                     ),
                 )
-                .with_hint("pass line set to the start line of the occurrence to replace, or add surrounding text to old so it is unique")
+                .with_hint(
+                    "set \"line\" to the start line of the occurrence you intend to change (one of the listed lines; read_file around them if unsure which), or add surrounding text to old so it is unique",
+                )
             }
             Some(line) => {
                 let wanted = line as usize;
@@ -230,6 +278,11 @@ impl TypedTool for ReplaceTool {
                 match candidates.as_slice() {
                     [only] => *only,
                     [] => {
+                        let nearest = lines
+                            .iter()
+                            .copied()
+                            .min_by_key(|start| start.abs_diff(wanted))
+                            .unwrap_or(1);
                         return ToolOutcome::failure(
                             ErrorCode::NoMatch,
                             format!(
@@ -238,7 +291,9 @@ impl TypedTool for ReplaceTool {
                                 some_lines(&lines)
                             ),
                         )
-                        .with_hint("set line to one of the listed start lines")
+                        .with_hint(format!(
+                            "set line to one of the listed start lines, e.g. \"line\": {nearest}"
+                        ))
                     }
                     _ => {
                         return ToolOutcome::failure(
@@ -373,6 +428,198 @@ mod tests {
         assert!(message.contains("0 times"));
         assert!(message.contains("`beta`"));
         assert!(message.contains("line 2"));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_match_hint_does_not_steer_to_the_first_occurrence() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "x = 1\nfoo\nx = 1\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "x = 1", "new": "x = 2"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "ambiguous_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(!hint.contains("\"line\": 1"));
+        assert!(hint.contains("occurrence you intend"));
+        assert_eq!(get(&dir, "a.txt"), "x = 1\nfoo\nx = 1\n");
+    }
+
+    #[tokio::test]
+    async fn a_first_line_found_but_rest_differing_hint_names_the_lines_to_read() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\nif x:\n    one()\n    two()\nz\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "if x:\n  one()\n  two()", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("read_file"));
+        assert!(hint.contains("a.txt"));
+        assert!(hint.contains("start_line 2"));
+        assert!(hint.contains("end_line 4"));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_first_line_points_at_the_occurrence_whose_rest_matches() {
+        let dir = TempDir::new().unwrap();
+        put(
+            &dir,
+            "a.txt",
+            "c = chain()\nreturn c\nf\nf\nf\nc = chain()\nif neg:\n    add(1)\n",
+        );
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "c = chain()\nif neg:\n  add(1)", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("start_line 6"));
+        assert!(hint.contains("end_line 8"));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_repeated_first_line_does_not_name_a_single_range() {
+        let dir = TempDir::new().unwrap();
+        put(
+            &dir,
+            "a.txt",
+            "c = chain()\nreturn c\nf\nc = chain()\nreturn d\n",
+        );
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "c = chain()\nother()", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("read_file"));
+        assert!(!hint.contains("start_line 1 "));
+        assert!(!hint.contains("end_line"));
+    }
+
+    #[tokio::test]
+    async fn leading_blank_lines_in_old_do_not_shift_the_window() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\nif x:\n    one()\nz\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "\n\nif x:\n  one()", "new": "y"}),
+        )
+        .await;
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("start_line 2"));
+        assert!(hint.contains("end_line 3"));
+    }
+
+    #[tokio::test]
+    async fn identical_old_and_new_hint_says_the_edit_may_already_be_in_place() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "x");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "x", "new": "x"}),
+        )
+        .await;
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("already"));
+        assert!(hint.contains("read_file"));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_line_among_several_occurrences_names_the_nearest_start() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "x\nfoo\nx\nfoo\nfoo\nx\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "x", "new": "y", "line": 4}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(result["hint"].as_str().unwrap().contains("\"line\": 3"));
+        assert_eq!(get(&dir, "a.txt"), "x\nfoo\nx\nfoo\nfoo\nx\n");
+    }
+
+    #[tokio::test]
+    async fn literal_backslash_n_in_old_gets_an_escape_hint_when_real_newlines_would_match() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "one\ntwo\nthree\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "one\\ntwo", "new": "1"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("backslash"));
+        assert_eq!(get(&dir, "a.txt"), "one\ntwo\nthree\n");
+    }
+
+    #[tokio::test]
+    async fn literal_backslash_t_alone_in_old_gets_an_escape_hint() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\tb\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "a\\tb", "new": "1"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(result["hint"].as_str().unwrap().contains("backslash"));
+    }
+
+    #[tokio::test]
+    async fn a_literal_backslash_n_that_would_not_match_either_way_gets_no_escape_hint() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "one\ntwo\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "zzz\\nyyy", "new": "1"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(!result["hint"].as_str().unwrap_or("").contains("backslash"));
+    }
+
+    #[tokio::test]
+    async fn a_first_line_absent_from_the_file_points_at_grep_and_the_task_text() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "alpha\nbeta\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "# from the task text\nbeta", "new": "q"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("grep"));
+        assert!(hint.contains("task description"));
     }
 
     #[tokio::test]
