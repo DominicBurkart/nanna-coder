@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_MAX_RESULTS: u32 = 50;
 const MAX_LINE_CHARS: usize = 200;
 const MAX_OUTPUT_CHARS: usize = 5_000;
+const REGEX_HINT: &str = "pattern is a regular expression: put a backslash before ( ) [ ] { } . * + ? | ^ $ and backslash to match them literally, or set fixed_string to true to search for the text as written";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +27,10 @@ pub struct GrepArgs {
     pub glob: Option<String>,
     #[schemars(description = "Maximum matching lines to return (default 50)")]
     pub max_results: Option<u32>,
+    #[schemars(
+        description = "Treat pattern as plain text instead of a regular expression (default false)"
+    )]
+    pub fixed_string: Option<bool>,
 }
 
 pub struct GrepTool {
@@ -155,13 +160,19 @@ impl TypedTool for GrepTool {
     }
 
     async fn run(&self, args: GrepArgs) -> ToolOutcome {
-        let regex = match regex::Regex::new(&args.pattern) {
+        let source = if args.fixed_string.unwrap_or(false) {
+            regex::escape(&args.pattern)
+        } else {
+            args.pattern.clone()
+        };
+        let regex = match regex::Regex::new(&source) {
             Ok(regex) => regex,
             Err(error) => {
                 return ToolOutcome::failure(
                     ErrorCode::InvalidArgs,
                     format!("invalid regex: {error}"),
                 )
+                .with_hint(REGEX_HINT)
             }
         };
         let glob = match args.glob.as_deref().map(glob::Pattern::new).transpose() {
@@ -468,6 +479,49 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert_eq!(result["error_code"], "invalid_args");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_regex_hint_explains_escaping_and_fixed_string() {
+        let dir = TempDir::new().unwrap();
+
+        let result = run(&tool(&dir, None), json!({"pattern": "def f("})).await;
+
+        assert_eq!(result["error_code"], "invalid_args");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("backslash"));
+        assert!(hint.contains("fixed_string"));
+    }
+
+    #[tokio::test]
+    async fn fixed_string_matches_regex_metacharacters_literally() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.py"), "def f(x):\ndef g(y):\nfx\n").unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"pattern": "def f(", "fixed_string": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+        let text = result["data"]["matches"].to_string();
+        assert!(text.contains("a.py:1:def f(x):"));
+        assert!(!text.contains("def g"));
+    }
+
+    #[tokio::test]
+    async fn fixed_string_false_keeps_regex_semantics() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.py"), "ab\naxb\n").unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"pattern": "a.b", "fixed_string": false}),
+        )
+        .await;
+
+        assert!(result["data"]["matches"].to_string().contains("axb"));
     }
 
     #[tokio::test]

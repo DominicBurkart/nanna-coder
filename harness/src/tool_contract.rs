@@ -104,6 +104,39 @@ pub trait TypedTool: Send + Sync {
 
 pub struct Typed<T>(pub T);
 
+fn arguments_hint(schema: &Value) -> String {
+    let names = |keys: &[String]| keys.join(", ");
+    let required: Vec<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let optional: Vec<String> = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| {
+            props
+                .keys()
+                .filter(|k| !required.contains(k))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut hint = format!(
+        "send every required argument: required arguments: {}",
+        names(&required)
+    );
+    if !optional.is_empty() {
+        hint.push_str(&format!("; optional: {}", names(&optional)));
+    }
+    hint
+}
+
 pub fn schema_for_args<A: JsonSchema>() -> Value {
     let settings = SchemaSettings::draft07().with(|settings| {
         settings.inline_subschemas = true;
@@ -140,7 +173,8 @@ impl<T: TypedTool> Tool for Typed<T> {
     async fn execute(&self, args: Value) -> ToolResult<Value> {
         let outcome = match serde_json::from_value::<T::Args>(args) {
             Ok(parsed) => self.0.run(parsed).await,
-            Err(error) => ToolOutcome::failure(ErrorCode::InvalidArgs, error.to_string()),
+            Err(error) => ToolOutcome::failure(ErrorCode::InvalidArgs, error.to_string())
+                .with_hint(arguments_hint(&self.0.parameters_schema())),
         };
         Ok(serde_json::to_value(outcome)?)
     }
@@ -464,6 +498,15 @@ mod tests {
         assert_eq!(result["ok"], false);
         assert_eq!(result["error_code"], "invalid_args");
         assert!(result["message"].as_str().unwrap().contains("text"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_required_argument_hint_lists_every_required_argument() {
+        let result = Typed(EchoTyped).execute(json!({})).await.unwrap();
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("required arguments: text"));
+        assert!(hint.contains("optional: times"));
     }
 
     #[test]
