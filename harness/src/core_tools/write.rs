@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,32 @@ pub struct WriteFileArgs {
     #[schemars(description = "Replace the file if it already exists (default false)")]
     #[serde(default)]
     pub overwrite: bool,
+    #[schemars(
+        description = "Confirm that overwriting a large existing file with much shorter content is intended (default false)"
+    )]
+    #[serde(default)]
+    pub allow_shrink: bool,
+}
+
+const SHRINK_GUARD_MIN_BYTES: usize = 1024;
+
+fn diff_stat(before: &str, after: &str) -> String {
+    let mut unmatched: HashMap<&str, usize> = HashMap::new();
+    for line in before.lines() {
+        *unmatched.entry(line).or_default() += 1;
+    }
+    let mut added = 0;
+    for line in after.lines() {
+        match unmatched.get_mut(line) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => added += 1,
+        }
+    }
+    let removed: usize = unmatched.values().sum();
+    if added == 0 && removed == 0 && before != after {
+        return "+0 -0 lines (order or line endings changed)".to_string();
+    }
+    format!("+{added} -{removed} lines")
 }
 
 pub struct WriteFile {
@@ -57,7 +84,7 @@ impl TypedTool for WriteFile {
     }
 
     fn description(&self) -> &str {
-        "Create a new file with the given content, creating parent directories. Fails if the file exists unless overwrite is true; to change part of an existing file use replace."
+        "Create a new file with the given content, creating parent directories. Fails if the file exists unless overwrite is true, and the content must then be the complete new file; to change part of an existing file use replace. Overwriting a large file with much shorter content is refused unless allow_shrink is true."
     }
 
     fn effect_class(&self) -> EffectClass {
@@ -136,6 +163,25 @@ impl TypedTool for WriteFile {
             return io_outcome(&error, &args.path);
         }
         let lines_before = line_count(&String::from_utf8_lossy(&before));
+        if !args.allow_shrink
+            && before.len() >= SHRINK_GUARD_MIN_BYTES
+            && bytes_after.saturating_mul(2) < before.len()
+        {
+            return ToolOutcome::failure(
+                ErrorCode::InvalidArgs,
+                format!(
+                    "refusing to overwrite {}: it would shrink from {} bytes ({} lines) to {} bytes ({} lines) and the file was not changed",
+                    args.path,
+                    before.len(),
+                    lines_before,
+                    bytes_after,
+                    lines_after
+                ),
+            )
+            .with_hint(
+                "write_file replaces the whole file, so content must be the complete new file; to change part of it use replace, or pass allow_shrink true if the shrink is intended",
+            );
+        }
         let written = file
             .set_len(0)
             .and_then(|_| std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)))
@@ -152,6 +198,7 @@ impl TypedTool for WriteFile {
             "lines_before": lines_before,
             "bytes_after": bytes_after,
             "lines_after": lines_after,
+            "diff_stat": diff_stat(&String::from_utf8_lossy(&before), &args.content),
         }))
     }
 }
@@ -242,6 +289,177 @@ mod tests {
             std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "x\n"
         );
+    }
+
+    fn big_file(dir: &TempDir, name: &str, lines: usize) -> String {
+        let body: String = (0..lines).map(|i| format!("line number {i}\n")).collect();
+        std::fs::write(dir.path().join(name), &body).unwrap();
+        body
+    }
+
+    #[tokio::test]
+    async fn overwrite_that_shrinks_a_large_file_is_refused_and_leaves_it_intact() {
+        let dir = TempDir::new().unwrap();
+        let body = big_file(&dir, "big.txt", 400);
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "big.txt", "content": "fragment\n", "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error_code"], "invalid_args");
+        let message = result["message"].as_str().unwrap();
+        assert!(message.contains(&body.len().to_string()), "{message}");
+        assert!(message.contains("400"), "{message}");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("replace") && hint.contains("allow_shrink"),
+            "{hint}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("big.txt")).unwrap(),
+            body
+        );
+    }
+
+    #[tokio::test]
+    async fn allow_shrink_confirms_a_large_shrink() {
+        let dir = TempDir::new().unwrap();
+        big_file(&dir, "big.txt", 400);
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "big.txt", "content": "x\n", "overwrite": true, "allow_shrink": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["lines_before"], 400);
+        assert_eq!(result["data"]["lines_after"], 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("big.txt")).unwrap(),
+            "x\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn overwrite_of_a_large_file_without_a_big_shrink_succeeds() {
+        let dir = TempDir::new().unwrap();
+        let body = big_file(&dir, "big.txt", 400);
+        let edited = body.replacen("line number 5\n", "line number five\n", 1);
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "big.txt", "content": edited, "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("big.txt")).unwrap(),
+            edited
+        );
+    }
+
+    #[tokio::test]
+    async fn shrinking_a_small_file_needs_no_confirmation() {
+        let dir = TempDir::new().unwrap();
+        big_file(&dir, "small.txt", 20);
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "small.txt", "content": "x\n", "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_result_carries_a_diff_stat() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "one\nTWO\nthree\nfour\nfive\n", "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["data"]["diff_stat"], "+2 -1 lines");
+    }
+
+    #[tokio::test]
+    async fn an_identical_overwrite_has_an_empty_diff_stat() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "one\ntwo\n", "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["data"]["diff_stat"], "+0 -0 lines");
+    }
+
+    #[tokio::test]
+    async fn a_reorder_or_line_ending_change_does_not_read_as_no_change() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+
+        let reordered = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "two\none\n", "overwrite": true}),
+        )
+        .await;
+        let crlf = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "two\r\none\r\n", "overwrite": true}),
+        )
+        .await;
+
+        for result in [reordered, crlf] {
+            let stat = result["data"]["diff_stat"].as_str().unwrap();
+            assert!(stat.starts_with("+0 -0 lines"), "{stat}");
+            assert!(stat.contains("order or line endings"), "{stat}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_refusal_at_exactly_half_size_is_not_triggered() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a".repeat(2048)).unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "a".repeat(1024), "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_file_just_under_the_size_floor_is_not_guarded() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a".repeat(1023)).unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "", "overwrite": true}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], true);
+    }
+
+    #[test]
+    fn schema_documents_allow_shrink() {
+        let schema = serde_json::to_string(&schemars::schema_for!(WriteFileArgs)).unwrap();
+        assert!(schema.contains("allow_shrink"));
     }
 
     #[tokio::test]
