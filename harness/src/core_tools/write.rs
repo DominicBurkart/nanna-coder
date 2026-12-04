@@ -44,6 +44,9 @@ fn diff_stat(before: &str, after: &str) -> String {
         }
     }
     let removed: usize = unmatched.values().sum();
+    if added == 0 && removed == 0 && before != after {
+        return "+0 -0 lines (order or line endings changed)".to_string();
+    }
     format!("+{added} -{removed} lines")
 }
 
@@ -400,6 +403,29 @@ mod tests {
         .await;
 
         assert_eq!(result["data"]["diff_stat"], "+0 -0 lines");
+    }
+
+    #[tokio::test]
+    async fn a_reorder_or_line_ending_change_does_not_read_as_no_change() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+
+        let reordered = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "two\none\n", "overwrite": true}),
+        )
+        .await;
+        let crlf = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "two\r\none\r\n", "overwrite": true}),
+        )
+        .await;
+
+        for result in [reordered, crlf] {
+            let stat = result["data"]["diff_stat"].as_str().unwrap();
+            assert!(stat.starts_with("+0 -0 lines"), "{stat}");
+            assert!(stat.contains("order or line endings"), "{stat}");
+        }
     }
 
     #[tokio::test]
