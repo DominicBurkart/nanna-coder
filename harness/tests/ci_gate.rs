@@ -484,3 +484,61 @@ fn comment_style_line_in_allow_list_grants_nothing() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+fn job_text(ci: &str, job: &str) -> String {
+    let header = format!("  {job}:");
+    let mut out = String::new();
+    let mut inside = false;
+    for line in ci.lines() {
+        let top_level_key =
+            line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':');
+        if inside && top_level_key {
+            break;
+        }
+        if line == header {
+            inside = true;
+        }
+        if inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(inside, "job {job} not in ci.yml");
+    out
+}
+
+#[test]
+fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let job = job_text(&ci, "build-containers");
+    let scan = job
+        .find("aquasecurity/trivy-action@")
+        .expect("trivy step in build-containers");
+    let push = job
+        .find("- name: Push container images")
+        .expect("push step");
+    assert!(scan < push, "the scan must run before the push");
+    let step = &job[scan..push];
+    assert!(step.contains("exit-code: '1'"), "{step}");
+    assert!(step.contains("severity: HIGH,CRITICAL"), "{step}");
+    assert!(step.contains("ignore-unfixed: true"), "{step}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+    assert!(!job.contains("|| true"), "{job}");
+    let list =
+        std::fs::read_to_string(repo_root().join(".github/workflows/ci-gate-allowed-skips.txt"))
+            .unwrap();
+    assert!(
+        !list.lines().any(|l| l.starts_with("build-containers")),
+        "build-containers must never be skippable"
+    );
+}
+
+#[test]
+fn registry_scan_fails_the_job_and_still_uploads_sarif() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let job = job_text(&ci, "security-scan");
+    assert!(job.contains("exit-code: '1'"), "{job}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+    let upload = job.find("upload-sarif").expect("sarif upload");
+    assert!(job[..upload].rfind("if: always()").is_some(), "{job}");
+}

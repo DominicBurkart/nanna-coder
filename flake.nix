@@ -292,7 +292,10 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import rust-overlay) ];
+            overlays = [
+              (import rust-overlay)
+              (final: prev: { ollama = (import nixpkgs-ollama { inherit system; config.allowUnfree = false; }).ollama; })
+            ];
             config.allowUnfree = false;
           };
           rustToolchain = pkgs.rust-bin.stable."1.87.0".default.override {

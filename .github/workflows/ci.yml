@@ -465,6 +465,15 @@ jobs:
 
         echo "✅ Images tagged successfully"
 
+    - name: Scan container image for vulnerabilities (Trivy)
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ matrix.image == 'harness' && 'nanna-coder-harness:latest' || 'nanna-coder-ollama:latest' }}
+        scanners: vuln
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
+        exit-code: '1'
+
     - name: Push container images
       if: github.event_name != 'pull_request'
       run: |
@@ -496,6 +505,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: build-containers
     if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [harness, ollama]
     permissions:
       contents: read
       security-events: write
@@ -509,14 +522,19 @@ jobs:
       run: echo "lowercase=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
 
     - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
-        image-ref: ${{ env.REGISTRY }}/${{ steps.repo.outputs.lowercase }}/harness:latest
+        image-ref: ${{ env.REGISTRY }}/${{ steps.repo.outputs.lowercase }}/${{ matrix.image }}:latest
+        scanners: vuln
+        severity: HIGH,CRITICAL
+        ignore-unfixed: true
         format: 'sarif'
         output: 'trivy-results.sarif'
+        exit-code: '1'
 
     - name: Upload Trivy scan results
-      uses: github/codeql-action/upload-sarif@v3
+      if: always()
+      uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
       with:
         sarif_file: 'trivy-results.sarif'
 
