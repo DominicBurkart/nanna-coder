@@ -124,12 +124,10 @@ pub(super) fn annotate_no_match(
     if notes.is_empty() {
         return;
     }
-    let mut hint = outcome.hint.take().unwrap_or_default();
-    for note in notes {
-        if !hint.is_empty() {
-            hint.push('\n');
-        }
-        hint.push_str(&note);
+    let mut hint = notes.join("\n");
+    if let Some(existing) = outcome.hint.take() {
+        hint.push('\n');
+        hint.push_str(&existing);
     }
     outcome.hint = Some(hint);
 }
@@ -262,6 +260,22 @@ mod tests {
 
         assert_eq!(result["error_code"], "no_match");
         assert!(!result["hint"].as_str().unwrap_or("").contains("already"));
+    }
+
+    #[tokio::test]
+    async fn the_notes_come_before_a_hint_the_base_error_already_set() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "12  total = 1\nrest\n");
+
+        let result = run(
+            &tool(&dir),
+            json!({"path": "a.txt", "old": "12  total = 1\n13  other()", "new": "q"}),
+        )
+        .await;
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.starts_with("The file has, from line 1:"), "{hint}");
+        assert!(hint.contains("line numbers"), "{hint}");
     }
 
     #[tokio::test]
