@@ -1,4 +1,4 @@
-use super::{error_outcome, io_outcome, read_text, too_large, MAX_FILE_BYTES};
+use super::{error_outcome, io_outcome, read_text, real_ops, too_large, FileOps, MAX_FILE_BYTES};
 use crate::effects::EffectClass;
 use crate::scope::{resolve_path, PathAccess, PathScope};
 use crate::tool_contract::{ErrorCode, ToolOutcome, TypedTool};
@@ -25,11 +25,22 @@ const MAX_CONTENT_CHARS: usize = 5_000;
 pub struct ReadFileTool {
     root: PathBuf,
     scope: Option<PathScope>,
+    ops: std::sync::Arc<dyn FileOps>,
 }
 
 impl ReadFileTool {
     pub fn new(root: PathBuf, scope: Option<PathScope>) -> Self {
-        Self { root, scope }
+        Self {
+            root,
+            scope,
+            ops: real_ops(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ops(mut self, ops: std::sync::Arc<dyn FileOps>) -> Self {
+        self.ops = ops;
+        self
     }
 }
 
@@ -60,7 +71,7 @@ impl TypedTool for ReadFileTool {
             Ok(path) => path,
             Err(error) => return error_outcome(error, &self.root, &args.path),
         };
-        let metadata = match std::fs::metadata(&safe) {
+        let metadata = match self.ops.metadata(&safe) {
             Ok(metadata) => metadata,
             Err(error) => return io_outcome(&error, &args.path),
         };
@@ -451,5 +462,20 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         assert_eq!(result["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn a_refused_stat_is_an_io_failure() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let tool = Typed(
+            ReadFileTool::new(dir.path().to_path_buf(), None)
+                .with_ops(crate::core_tools::test_ops::FailingOps::at("metadata")),
+        );
+
+        let result = run(&tool, json!({"path": "a.txt"})).await;
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error_code"], "io");
     }
 }

@@ -67,10 +67,7 @@ impl TypedTool for ListDirectoryTool {
             )
             .with_hint("use read_file to read a file");
         }
-        let root = match canonical_root(&self.root) {
-            Ok(root) => root,
-            Err(error) => return ToolOutcome::from(&error),
-        };
+        let root = canonical_root(&self.root).unwrap_or_else(|_| self.root.clone());
         let reader = match std::fs::read_dir(&target) {
             Ok(reader) => reader,
             Err(error) => return io_outcome(&error, path_arg),

@@ -50,13 +50,11 @@ impl ToolOutcome {
     }
 
     pub fn failure(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            data: Value::Null,
-            error_code: Some(code),
-            message: message.into(),
-            hint: None,
-        }
+        let mut outcome = Self::success(Value::Null);
+        outcome.ok = false;
+        outcome.error_code = Some(code);
+        outcome.message = message.into();
+        outcome
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

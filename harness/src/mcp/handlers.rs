@@ -161,9 +161,7 @@ pub async fn handle_assign_task(
     let layered = spawn_gate
         .context()
         .with_repo_overrides(&repo_path)
-        .map_err(|e| {
-            AssignError::refused(format!("repo-local identity overrides rejected: {e}"))
-        })?;
+        .map_err(overrides_rejected)?;
     resolve::precheck(&layered, &request, &repo_path, ctx, spawn_gate.log())?;
     let submission = task_manager
         .submit_for_audit(
@@ -206,6 +204,10 @@ pub async fn handle_assign_task(
         task_manager.set_closes(&submission.task_id, closes);
     }
     Ok(wire)
+}
+
+fn overrides_rejected(error: impl std::fmt::Display) -> AssignError {
+    AssignError::refused(format!("repo-local identity overrides rejected: {error}"))
 }
 
 fn select_identity(requested: Option<&Value>, spawn_gate: &SpawnGate) -> Result<String, Refusal> {
@@ -425,6 +427,12 @@ pub(crate) fn task_result_with_extra(task_id: &str, status: &TaskStatus, extra: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rejected_overrides_are_reported_as_a_refusal_naming_the_cause() {
+        let error = super::overrides_rejected("widens scope");
+        assert!(format!("{error:?}").contains("widens scope"), "{error:?}");
+    }
+
     use super::*;
     use crate::auditor::test_support::{repo_with_origin, shared_repo};
     use crate::task::{FailureDiagnostics, TaskId, TaskManager, TaskResult};

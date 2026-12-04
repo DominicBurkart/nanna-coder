@@ -236,6 +236,17 @@ fn attach_capture(task: &mut Task, capture: ChangeCapture) {
     }
 }
 
+fn parse_failure(path: &Path, source: serde_json::Error) -> ResultStoreError {
+    ResultStoreError::Parse {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn is_durable(status: &TaskStatus) -> bool {
+    matches!(status, TaskStatus::Running { .. }) || status.is_terminal()
+}
+
 #[derive(Debug, Clone)]
 pub struct ResultStore {
     dir: PathBuf,
@@ -299,10 +310,7 @@ impl ResultStore {
         let Ok(path) = self.path_for(id) else {
             return;
         };
-        let _turn = self
-            .gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _turn = crate::race::locked(&self.gate);
         self.closes_map().insert(id.clone(), closes.clone());
         let Ok(body) = Self::read_bounded(&path, MAX_RESULT_BYTES) else {
             return;
@@ -350,12 +358,8 @@ impl ResultStore {
 
     fn write_sidecar(&self, id: &TaskId, capture: &ChangeCapture) -> Result<(), ResultStoreError> {
         let target = self.sidecar_path_for(id)?;
-        let body = serde_json::to_vec(&Sidecar::from_capture(id, capture)).map_err(|source| {
-            ResultStoreError::Parse {
-                path: target.clone(),
-                source,
-            }
-        })?;
+        let body = serde_json::to_vec(&Sidecar::from_capture(id, capture))
+            .map_err(|source| parse_failure(&target, source))?;
         if body.len() as u64 > MAX_SIDECAR_BYTES {
             return Err(ResultStoreError::Unsafe {
                 path: target,
@@ -418,15 +422,11 @@ impl ResultStore {
         &self,
         read: impl FnOnce() -> Option<Task>,
     ) -> Result<bool, ResultStoreError> {
-        let _turn = self
-            .gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _turn = crate::race::locked(&self.gate);
         let Some(task) = read() else {
             return Ok(false);
         };
-        let durable =
-            matches!(task.status, TaskStatus::Running { .. }) || task.status.is_terminal();
+        let durable = is_durable(&task.status);
         if !durable || is_parked_failure(&task.status) {
             return Ok(false);
         }
@@ -1625,5 +1625,13 @@ mod tests {
     #[test]
     fn a_task_without_a_finished_status_carries_no_capture() {
         assert!(captured_of(&task("t", running())).is_none());
+    }
+
+    #[test]
+    fn a_parse_failure_names_the_file_and_only_running_or_finished_tasks_are_durable() {
+        let error = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let failure = parse_failure(Path::new("/x/y.json"), error);
+        assert!(failure.to_string().contains("/x/y.json"), "{failure}");
+        assert!(!is_durable(&TaskStatus::Pending));
     }
 }

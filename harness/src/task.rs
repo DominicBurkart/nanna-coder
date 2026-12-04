@@ -1996,12 +1996,9 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
                     lost.insert(task.id.clone());
                 }
             }
-            let interrupted = matches!(task.status, TaskStatus::Running { .. });
-            if interrupted {
-                let iterations = match task.status {
-                    TaskStatus::Running { iterations, .. } => iterations,
-                    _ => 0,
-                };
+            let running = running_iterations(&task.status);
+            let interrupted = running.is_some();
+            if let Some(iterations) = running {
                 let now = Utc::now();
                 task.status = crate::result_store::daemon_restarted_status(now, iterations);
                 task.last_updated_at = now;
@@ -2323,15 +2320,7 @@ impl TaskRunner {
             store.persist_latest(|| tasks.blocking_read().get(&id).filter(durable).cloned())
         })
         .await;
-        match written {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::error!(task_id = %task_id, %error, "Failed to persist the task result")
-            }
-            Err(error) => {
-                tracing::error!(task_id = %task_id, %error, "Result persistence task failed")
-            }
-        }
+        log_persist_outcome(task_id, written);
     }
 
     async fn find_by_client_ref(&self, identity: &str, client_ref: &str) -> Option<TaskId> {
@@ -3227,10 +3216,50 @@ fn parse_modified_files(diff: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+fn running_iterations(status: &TaskStatus) -> Option<usize> {
+    match status {
+        TaskStatus::Running { iterations, .. } => Some(*iterations),
+        _ => None,
+    }
+}
+
+fn log_persist_outcome(
+    task_id: &TaskId,
+    written: Result<Result<bool, crate::result_store::ResultStoreError>, tokio::task::JoinError>,
+) {
+    match written {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::error!(task_id = %task_id, %error, "Failed to persist the task result")
+        }
+        Err(error) => {
+            tracing::error!(task_id = %task_id, %error, "Result persistence task failed")
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::{AgentConfig, AgentContext, AgentLoop};
+
+    #[tokio::test]
+    async fn every_persistence_outcome_is_logged_without_failing_the_task() {
+        let id = TaskId("t".to_string());
+        log_persist_outcome(&id, Ok(Ok(true)));
+        let refused = crate::result_store::ResultStoreError::Unsafe {
+            path: std::path::PathBuf::from("/x"),
+            reason: "no".to_string(),
+        };
+        log_persist_outcome(&id, Ok(Err(refused)));
+        let panicked = tokio::task::spawn_blocking(
+            || -> Result<bool, crate::result_store::ResultStoreError> {
+                panic!("the blocking task panicked")
+            },
+        )
+        .await;
+        log_persist_outcome(&id, panicked);
+    }
     use crate::entities::InMemoryEntityStore;
     use crate::tools::{EchoTool, ToolRegistry};
     use async_trait::async_trait;

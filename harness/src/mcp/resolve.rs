@@ -290,24 +290,27 @@ fn parse_query(input: &str) -> Option<(Query, Option<String>)> {
 }
 
 fn matches<'a>(query: &Query, repos: &'a [RepoEntry]) -> Vec<&'a RepoEntry> {
-    repos
-        .iter()
-        .filter(|repo| match query {
-            Query::Slug(slug) => repo
-                .origin_slug
-                .as_deref()
-                .is_some_and(|own| own.eq_ignore_ascii_case(slug)),
-            Query::OwnerName(wanted) => repo
-                .slug_owner_name()
-                .is_some_and(|own| own.eq_ignore_ascii_case(wanted)),
-            Query::Name(wanted) => {
-                repo.name.eq_ignore_ascii_case(wanted)
-                    || repo
-                        .slug_name()
-                        .is_some_and(|own| own.eq_ignore_ascii_case(wanted))
-            }
-        })
-        .collect()
+    let mut found = Vec::new();
+    for repo in repos {
+        if repo_matches(query, repo) {
+            found.push(repo);
+        }
+    }
+    found
+}
+
+fn same_ignoring_case(own: Option<&str>, wanted: &str) -> bool {
+    own.is_some_and(|own| own.eq_ignore_ascii_case(wanted))
+}
+
+fn repo_matches(query: &Query, repo: &RepoEntry) -> bool {
+    match query {
+        Query::Slug(slug) => same_ignoring_case(repo.origin_slug.as_deref(), slug),
+        Query::OwnerName(wanted) => same_ignoring_case(repo.slug_owner_name(), wanted),
+        Query::Name(wanted) => {
+            repo.name.eq_ignore_ascii_case(wanted) || same_ignoring_case(repo.slug_name(), wanted)
+        }
+    }
 }
 
 fn repo_listing(repos: &[RepoEntry]) -> Value {
@@ -567,11 +570,7 @@ fn record_denial(denial: &Denial, request: &SpawnRequest, ctx: &AssignContext, l
         request.requested_effect,
         request.dev_loop
     );
-    let admitted = ctx
-        .limiter
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .admit(key);
+    let admitted = crate::race::locked(&ctx.limiter).admit(key);
     let Some((repeats, suppressed)) = admitted else {
         tracing::warn!(identity = %identity, "early refusal not logged: repeated or rate-limited");
         return;
@@ -680,13 +679,10 @@ fn evaluate_precheck(
             suggestion: verdict.suggestion().cloned(),
         }));
     }
-    let Some(card) = catalog.get(&request.identity) else {
-        return Err(Denial::plain(
-            not_assignable(&request.identity, catalog),
-            ReasonCode::UnknownIdentity,
-        ));
-    };
-    if let Err(error) = check_repo(card, repo_path) {
+    let checked = catalog
+        .get(&request.identity)
+        .map(|card| check_repo(card, repo_path));
+    if let Some(Err(error)) = checked {
         let slug = origin_slug(repo_path);
         return Err(Denial::plain(
             outside_scope(&request.identity, error, catalog, root, slug.as_deref()),

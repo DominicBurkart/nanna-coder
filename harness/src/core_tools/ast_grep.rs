@@ -21,15 +21,16 @@ const EXPANDO: char = '\u{00b5}';
 #[derive(Clone)]
 pub struct RustLang;
 
+fn starts_metavar(next: Option<&char>) -> bool {
+    next.is_some_and(|next| next.is_ascii_uppercase() || *next == '_' || *next == '$')
+}
+
 impl Language for RustLang {
     fn pre_process_pattern<'q>(&self, query: &'q str) -> Cow<'q, str> {
         let mut out = String::with_capacity(query.len());
         let mut chars = query.chars().peekable();
         while let Some(ch) = chars.next() {
-            let metavar = ch == '$'
-                && chars
-                    .peek()
-                    .is_some_and(|next| next.is_ascii_uppercase() || *next == '_' || *next == '$');
+            let metavar = ch == '$' && starts_metavar(chars.peek());
             out.push(if metavar { EXPANDO } else { ch });
         }
         Cow::Owned(out)
@@ -122,9 +123,12 @@ impl Scan<'_> {
         let Ok(source) = std::fs::read_to_string(path) else {
             return;
         };
-        let Ok(doc) = StrDoc::try_new(&source, RustLang) else {
-            return;
-        };
+        if let Ok(doc) = StrDoc::try_new(&source, RustLang) {
+            self.scan_doc(doc, &relative);
+        }
+    }
+
+    fn scan_doc(&mut self, doc: StrDoc<RustLang>, relative: &Path) {
         let tree = AstGrep::doc(doc);
         let shown = relative
             .components()
@@ -244,10 +248,7 @@ impl TypedTool for AstGrepTool {
             Ok(target) => target,
             Err(error) => return error_outcome(error, &self.root, path_arg),
         };
-        let root = match canonical_root(&self.root) {
-            Ok(root) => root,
-            Err(error) => return ToolOutcome::from(&error),
-        };
+        let root = canonical_root(&self.root).unwrap_or_else(|_| self.root.clone());
         let mut scan = Scan {
             root: &root,
             scope: self.scope.as_ref(),
@@ -563,5 +564,24 @@ mod tests {
         assert!(RustLang.kind_to_id("function_item") > 0);
         assert!(RustLang.field_to_id("name").is_some());
         assert!(RustLang.field_to_id("no_such_field").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        put(&dir, "ok/a.rs", "fn a() {}\n");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"pattern": "fn $N() {}"})).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(found(&result).len(), 1);
     }
 }

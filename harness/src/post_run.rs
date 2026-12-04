@@ -56,16 +56,22 @@ impl FormatRunner for CommandFormatRunner {
             }
         };
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) => FormatRun::Finished {
-                success: output.status.success(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            },
-            Ok(Err(error)) => FormatRun::Finished {
-                success: false,
-                stderr: error.to_string(),
-            },
+            Ok(result) => finished(result),
             Err(_) => FormatRun::TimedOut,
         }
+    }
+}
+
+fn finished(result: std::io::Result<std::process::Output>) -> FormatRun {
+    match result {
+        Ok(output) => FormatRun::Finished {
+            success: output.status.success(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        },
+        Err(error) => FormatRun::Finished {
+            success: false,
+            stderr: error.to_string(),
+        },
     }
 }
 
@@ -436,5 +442,17 @@ mod tests {
             refused,
             FormatRun::Finished { success: false, .. }
         ));
+    }
+
+    #[test]
+    fn a_wait_that_failed_is_a_failed_run_with_the_reason() {
+        let failed = finished(Err(std::io::Error::other("pipe broke")));
+        assert_eq!(
+            failed,
+            FormatRun::Finished {
+                success: false,
+                stderr: "pipe broke".to_string()
+            }
+        );
     }
 }

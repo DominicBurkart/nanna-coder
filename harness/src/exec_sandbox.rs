@@ -492,15 +492,10 @@ fn drain<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Str
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if kept.len() < OUTPUT_CAP {
-                        let room = OUTPUT_CAP - kept.len();
-                        kept.extend_from_slice(&buf[..n.min(room)]);
-                    }
-                }
+        while let Ok(n @ 1..) = reader.read(&mut buf) {
+            if kept.len() < OUTPUT_CAP {
+                let room = OUTPUT_CAP - kept.len();
+                kept.extend_from_slice(&buf[..n.min(room)]);
             }
         }
         String::from_utf8_lossy(&kept).into_owned()

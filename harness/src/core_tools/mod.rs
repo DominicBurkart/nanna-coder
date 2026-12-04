@@ -65,6 +65,105 @@ pub(crate) fn error_outcome(error: ToolError, root: &Path, path: &str) -> ToolOu
     ToolOutcome::from(&error)
 }
 
+pub(crate) trait FileOps: Send + Sync {
+    fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata>;
+    fn create_new(&self, path: &Path) -> std::io::Result<std::fs::File>;
+    fn read_to_end(&self, file: &mut std::fs::File, into: &mut Vec<u8>) -> std::io::Result<usize>;
+    fn write_all(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()>;
+    fn rewrite(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()>;
+}
+
+pub(crate) struct RealFileOps;
+
+impl FileOps for RealFileOps {
+    fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        std::fs::metadata(path)
+    }
+
+    fn create_new(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+
+    fn read_to_end(&self, file: &mut std::fs::File, into: &mut Vec<u8>) -> std::io::Result<usize> {
+        std::io::Read::read_to_end(file, into)
+    }
+
+    fn write_all(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        std::io::Write::write_all(file, bytes)
+    }
+
+    fn rewrite(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        file.seek(SeekFrom::Start(0))?;
+        file.set_len(0)?;
+        file.write_all(bytes)
+    }
+}
+
+pub(crate) fn real_ops() -> std::sync::Arc<dyn FileOps> {
+    std::sync::Arc::new(RealFileOps)
+}
+
+#[cfg(test)]
+pub(crate) mod test_ops {
+    use super::*;
+
+    pub(crate) struct FailingOps {
+        fail: &'static str,
+    }
+
+    impl FailingOps {
+        pub(crate) fn at(fail: &'static str) -> std::sync::Arc<dyn FileOps> {
+            std::sync::Arc::new(Self { fail })
+        }
+
+        fn refuse(&self, step: &str) -> std::io::Result<()> {
+            if self.fail == step {
+                Err(std::io::Error::other(format!("{step} refused")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl FileOps for FailingOps {
+        fn metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            self.refuse("metadata")?;
+            std::fs::metadata(path)
+        }
+
+        fn create_new(&self, path: &Path) -> std::io::Result<std::fs::File> {
+            if self.fail == "exists" {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            self.refuse("create")?;
+            RealFileOps.create_new(path)
+        }
+
+        fn read_to_end(
+            &self,
+            file: &mut std::fs::File,
+            into: &mut Vec<u8>,
+        ) -> std::io::Result<usize> {
+            self.refuse("read")?;
+            RealFileOps.read_to_end(file, into)
+        }
+
+        fn write_all(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            self.refuse("write")?;
+            RealFileOps.write_all(file, bytes)
+        }
+
+        fn rewrite(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            self.refuse("rewrite")?;
+            RealFileOps.rewrite(file, bytes)
+        }
+    }
+}
+
 pub(crate) fn io_outcome(error: &std::io::Error, path: &str) -> ToolOutcome {
     ToolOutcome::failure(ErrorCode::Io, format!("{path}: {error}"))
 }

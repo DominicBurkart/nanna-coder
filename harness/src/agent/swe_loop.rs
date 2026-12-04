@@ -4,6 +4,7 @@ use crate::agent::context_window::{conversation_chars, fit_context, DEFAULT_CONT
 use crate::agent::render::render_for_model;
 use crate::effects::EffectRecord;
 use crate::entities::context::types::ToolCallRecord;
+use crate::race::{first_of, Either};
 use crate::tool_contract::{EditObserver, ErrorCode, FinishClaim, FinishSlot, ToolOutcome};
 use crate::tools::{ToolError, ToolRegistry};
 use model::provider::{ModelError, ModelProvider};
@@ -235,10 +236,9 @@ impl Clock {
                 std::future::pending::<()>().await;
             }
         };
-        tokio::select! {
-            biased;
-            () = interrupted => None,
-            done = timed => done,
+        match first_of(interrupted, timed).await {
+            Either::Left(()) => None,
+            Either::Right(done) => done,
         }
     }
 

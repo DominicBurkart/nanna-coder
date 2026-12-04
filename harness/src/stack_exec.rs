@@ -564,11 +564,7 @@ impl AutoChecker {
             spec: Arc::new(CheckSpec {
                 argv,
                 verb: check.clone(),
-                env: stack
-                    .env
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
+                env: stack.env.clone().into_iter().collect(),
                 cap: Duration::from_secs(DEFAULT_AUTO_CHECK_SECS),
             }),
             sources: compile(&stack.source_globs),
@@ -1458,5 +1454,12 @@ mod tests {
             assert_eq!(wire["ok"], false);
             assert_eq!(wire["error_code"], "exec_failed");
         }
+    }
+
+    #[test]
+    fn empty_braces_stay_literal_text_in_an_argv() {
+        let v = verb(&["echo", "a{{ }}b"], vec![]);
+        let argv = render_argv(&v, &params(vec![])).unwrap();
+        assert_eq!(argv, ["echo", "a{{ }}b"]);
     }
 }

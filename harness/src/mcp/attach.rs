@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use crate::race::{first_of, Either};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,28 +90,35 @@ where
         copied
     };
     tokio::pin!(up, down);
-    tokio::select! {
-        closed = &mut down => {
-            if let Err(error) = closed {
-                return Err(match error.kind() {
-                    std::io::ErrorKind::ConnectionReset => AttachError::DaemonClosed,
-                    _ => AttachError::Io(error),
-                });
-            }
-            if stdin_closed.load(Ordering::SeqCst) {
-                Ok(())
-            } else {
-                Err(AttachError::DaemonClosed)
-            }
-        }
-        sent = &mut up => {
-            if sent.is_err() {
-                return Err(AttachError::DaemonClosed);
-            }
-            down.await?;
-            Ok(())
-        }
+    match first_of(&mut down, &mut up).await {
+        Either::Left(closed) => after_daemon_closed(closed, &stdin_closed),
+        Either::Right(sent) => after_stdin_closed(sent, down).await,
     }
+}
+
+fn after_daemon_closed(
+    closed: std::io::Result<u64>,
+    stdin_closed: &AtomicBool,
+) -> Result<(), AttachError> {
+    match closed {
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+            Err(AttachError::DaemonClosed)
+        }
+        Err(error) => Err(AttachError::Io(error)),
+        Ok(_) if stdin_closed.load(Ordering::SeqCst) => Ok(()),
+        Ok(_) => Err(AttachError::DaemonClosed),
+    }
+}
+
+async fn after_stdin_closed(
+    sent: std::io::Result<u64>,
+    down: impl std::future::Future<Output = std::io::Result<u64>>,
+) -> Result<(), AttachError> {
+    if sent.is_err() {
+        return Err(AttachError::DaemonClosed);
+    }
+    down.await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -169,7 +178,9 @@ mod tests {
             }
         }
 
-        async fn daemon(dir: &Path) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        async fn daemon(
+            dir: &Path,
+        ) -> (PathBuf, tokio::task::JoinHandle<std::convert::Infallible>) {
             let path = dir.join("mcp.sock");
             let server = Arc::new(NannaMcpServer::new(
                 Arc::new(TaskManager::new(0)),
@@ -311,5 +322,44 @@ mod tests {
             let result = client.await;
             assert!(matches!(result, Err(AttachError::DaemonClosed)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_closed_first_is_fine_only_when_stdin_had_already_closed() {
+        let closed = AtomicBool::new(true);
+        let open = AtomicBool::new(false);
+        assert!(after_daemon_closed(Ok(3), &closed).is_ok());
+        assert!(matches!(
+            after_daemon_closed(Ok(3), &open),
+            Err(AttachError::DaemonClosed)
+        ));
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert!(matches!(
+            after_daemon_closed(Err(reset), &closed),
+            Err(AttachError::DaemonClosed)
+        ));
+        let other = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(matches!(
+            after_daemon_closed(Err(other), &closed),
+            Err(AttachError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn after_stdin_closes_the_daemon_side_is_drained_and_its_failure_reported() {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(matches!(
+            after_stdin_closed(Err(broken), std::future::ready(Ok(1))).await,
+            Err(AttachError::DaemonClosed)
+        ));
+        assert!(after_stdin_closed(Ok(1), std::future::ready(Ok(1)))
+            .await
+            .is_ok());
+        let failed = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(after_stdin_closed(Ok(1), std::future::ready(Err(failed)))
+            .await
+            .is_err());
     }
 }

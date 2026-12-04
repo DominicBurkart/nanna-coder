@@ -2742,14 +2742,8 @@ impl Tool for SandboxedCargoTool {
     async fn execute(&self, args: Value) -> ToolResult<Value> {
         let argv = self.verb.argv(&args)?;
         let sandbox = std::sync::Arc::clone(&self.sandbox);
-        tokio::task::spawn_blocking(move || sandbox.run_json(&argv))
-            .await
-            .map_err(|e| ToolError::ExecutionFailed {
-                message: e.to_string(),
-            })?
-            .map_err(|e| ToolError::ExecutionFailed {
-                message: e.to_string(),
-            })
+        let ran = tokio::task::spawn_blocking(move || sandbox.run_json(&argv)).await;
+        ran.map_err(exec_failed)?.map_err(exec_failed)
     }
 
     fn name(&self) -> &str {
@@ -4205,9 +4199,21 @@ pub fn create_container_tool_registry_for_guarded(
     Ok(registry.scoped_for(identity))
 }
 
+fn exec_failed(error: impl std::fmt::Display) -> ToolError {
+    ToolError::ExecutionFailed {
+        message: error.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_is_reported_with_the_underlying_message() {
+        let error = exec_failed("boom");
+        assert!(matches!(&error, ToolError::ExecutionFailed { message } if message == "boom"));
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

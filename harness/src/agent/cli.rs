@@ -240,18 +240,26 @@ pub fn choose_stack(detected: &[&str]) -> String {
 
 fn render_for_checkout(root: &Path) -> Result<RenderedAgent, String> {
     let set = plugin_set(Some(root)).map_err(|error| error.to_string())?;
+    render_from_set(&set, root)
+}
+
+fn undefined(kind: &str, name: &str) -> String {
+    format!("{kind} `{name}` is not defined")
+}
+
+fn render_from_set(
+    set: &crate::plugins::load::PluginSet,
+    root: &Path,
+) -> Result<RenderedAgent, String> {
     let stack_name = choose_stack(&set.detect(root));
-    let mut stack = set
-        .stacks
-        .get(&stack_name)
-        .ok_or_else(|| format!("stack `{stack_name}` is not defined"))?
-        .value
-        .clone();
+    let Some(entry) = set.stacks.get(&stack_name) else {
+        return Err(undefined("stack", &stack_name));
+    };
+    let mut stack = entry.value.clone();
     stack.verbs.clear();
-    let role = set
-        .roles
-        .get(CLI_ROLE)
-        .ok_or_else(|| format!("role `{CLI_ROLE}` is not defined"))?;
+    let Some(role) = set.roles.get(CLI_ROLE) else {
+        return Err(undefined("role", CLI_ROLE));
+    };
     let composition = Composition {
         name: format!("{stack_name}-{CLI_ROLE}"),
         role: CLI_ROLE.to_string(),
@@ -1003,5 +1011,18 @@ mod tests {
         assert_eq!(report.error_detail.as_deref(), Some("no stack"));
         assert_eq!(report.to_json()["limits"]["max_iterations"], 3);
         assert_eq!(report.to_json()["wall_time_ms"], 0);
+    }
+
+    #[test]
+    fn a_plugin_set_without_the_stack_or_the_role_is_a_setup_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let no_stack = render_from_set(&crate::plugins::load::PluginSet::default(), dir.path());
+        let mut curated = crate::plugins::curated::curated_set();
+        curated.roles.clear();
+        let no_role = render_from_set(&curated, dir.path());
+
+        assert_eq!(no_stack.unwrap_err(), "stack `generic` is not defined");
+        assert_eq!(no_role.unwrap_err(), "role `implementer` is not defined");
     }
 }

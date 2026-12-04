@@ -36,7 +36,7 @@ pub use history_fit::{context_budget_chars_from, context_budget_chars_from_env};
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};
 
 use crate::action_auditor::{ActionAuditLogEntry, ActionDenied};
-use crate::effects::EffectRecord;
+use crate::effects::{EffectClass, EffectRecord};
 use crate::entities::context::types::{ContextEntity, ToolCallRecord};
 use crate::entities::{EntityStore, InMemoryEntityStore};
 use crate::scope::ScopeDenial;
@@ -668,9 +668,8 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     }
 
     fn reaches_repository(&self) -> bool {
-        !self
-            .tool_names_where(|class| class >= crate::effects::EffectClass::Repository)
-            .is_empty()
+        let names = self.tool_names_where(|class| class >= EffectClass::Repository);
+        !names.is_empty()
     }
 
     fn read_tool_names(&self) -> Vec<String> {
@@ -692,12 +691,13 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         if self.progress.turns_since_edit >= MAX_TURNS_WITHOUT_EDIT {
             return Some(ProgressLimit::Turns);
         }
-        self.config
-            .max_inactivity
-            .filter(|window| self.progress.last_progress.elapsed() >= *window)
-            .map(|window| ProgressLimit::Window {
-                secs: window.as_secs(),
-            })
+        let window = self.config.max_inactivity?;
+        if self.progress.last_progress.elapsed() < window {
+            return None;
+        }
+        Some(ProgressLimit::Window {
+            secs: window.as_secs(),
+        })
     }
 
     fn stop_limit(&self) -> ProgressLimit {
@@ -717,14 +717,17 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         Ok(())
     }
 
+    fn has_effect(&self, name: &str) -> bool {
+        let Some(registry) = self.tool_registry.as_ref() else {
+            return false;
+        };
+        registry
+            .effect_class_of(name)
+            .is_some_and(|c| c > EffectClass::None)
+    }
+
     fn note_tool_call(&mut self, name: &str, succeeded: bool) {
-        let writes = succeeded
-            && FILE_EDIT_TOOLS.contains(&name)
-            && self
-                .tool_registry
-                .as_ref()
-                .and_then(|registry| registry.effect_class_of(name))
-                .is_some_and(|class| class > crate::effects::EffectClass::None);
+        let writes = succeeded && FILE_EDIT_TOOLS.contains(&name) && self.has_effect(name);
         if !succeeded && FILE_EDIT_TOOLS.contains(&name) {
             self.progress.failed_edits += 1;
         }
@@ -748,11 +751,8 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         let error = error.to_string();
         self.progress.last_tool_error =
             Some(bounded_chars(&error, MAX_NO_PROGRESS_TOOL_ERROR_CHARS));
-        let earlier = self
-            .progress
-            .failed_calls
-            .iter_mut()
-            .find(|call| call.name == name && call.arguments == *arguments);
+        let same_call = |call: &&mut FailedCall| call.name == name && call.arguments == *arguments;
+        let earlier = self.progress.failed_calls.iter_mut().find(same_call);
         match earlier {
             Some(call) if call.error == error => return tool_output::render_repeat(&error),
             Some(call) => call.error = error,
@@ -1181,8 +1181,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
             let editors = self.write_tool_names();
             let mut readers = self.read_tool_names();
             readers.sort();
-            let mut others =
-                self.tool_names_where(|class| class > crate::effects::EffectClass::None);
+            let mut others = self.tool_names_where(|class| class > EffectClass::None);
             others.retain(|name| !editors.contains(name));
             others.sort();
 
@@ -1502,20 +1501,19 @@ impl<S: EntityStore + Send> AgentLoop<S> {
             let is_tool_calls = matches!(finish_reason, Some(FinishReason::ToolCalls));
 
             if is_stop {
-                match self.judge_stop(&stop_text) {
-                    StopVerdict::Accept => {
-                        return Ok(self.complete_tool_loop(&context, total_usage).await)
-                    }
-                    StopVerdict::Nudge => continue,
-                    StopVerdict::GiveUp => {
-                        return Err(self.no_progress_error(self.stop_limit(), &stop_text))
-                    }
+                let verdict = self.judge_stop(&stop_text);
+                if let StopVerdict::Accept = verdict {
+                    return Ok(self.complete_tool_loop(&context, total_usage).await);
                 }
+                if let StopVerdict::GiveUp = verdict {
+                    return Err(self.no_progress_error(self.stop_limit(), &stop_text));
+                }
+            } else {
+                if !is_tool_calls {
+                    return Err(self.enrich_error(bare_state_error("Unexpected finish reason")));
+                }
+                self.dispatch_tool_calls(tool_calls).await?;
             }
-            if !is_tool_calls {
-                return Err(self.enrich_error(bare_state_error("Unexpected finish reason")));
-            }
-            self.dispatch_tool_calls(tool_calls).await?;
         }
 
         Err(self.enrich_error(bare_max_iterations(self.iterations)))
@@ -1569,11 +1567,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 (fitted.messages, fitted.chars + schema_chars)
             }
             None => {
-                let chars: usize = self
-                    .conversation_history
-                    .iter()
-                    .map(history_fit::message_chars)
-                    .sum();
+                let chars = history_chars(&self.conversation_history);
                 (self.conversation_history.clone(), chars + schema_chars)
             }
         }
@@ -1628,91 +1622,108 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         // Add plan context if available, rather than resetting the conversation
         self.history_fit.pin_plan(self.conversation_history.len());
         if let Some(plan) = &self.plan_cache {
-            self.conversation_history.push(ChatMessage::user(format!(
-                "Execute the following plan using the available tools: {}",
-                plan
-            )));
+            let message = format!("Execute the following plan using the available tools: {plan}");
+            self.conversation_history.push(ChatMessage::user(message));
         } else {
             self.conversation_history
                 .push(ChatMessage::user(&context.user_prompt));
         }
 
         self.start_perform_pass();
-        loop {
-            if let Some(limit) = self.cutoff() {
-                self.require_an_edit(limit)?;
-                self.progress.cut_off = true;
-                break;
-            }
-
-            let (messages, estimated_chars) = self.history_for_request(&tool_defs);
-            let request = ChatRequest::new(&self.config.model_name, messages)
-                .with_tools(tool_defs.clone())
-                .with_temperature(COMPLETION_TEMPERATURE);
-
-            let response = self
-                .call_llm_with_retry(provider, request, "perform")
-                .await?;
-            log_context_estimate(estimated_chars, &response);
-
-            if response.choices.is_empty() {
-                self.require_an_edit(ProgressLimit::EmptyResponse)?;
-                break;
-            }
-            self.progress.turns_since_edit += 1;
-
-            let choice = response.choices.into_iter().next().unwrap();
-
-            let has_tool_calls = choice
-                .message
-                .tool_calls
-                .as_ref()
-                .map(|tc| !tc.is_empty())
-                .unwrap_or(false);
-
-            if has_tool_calls {
-                let tool_calls = choice.message.tool_calls.clone().unwrap();
-                self.conversation_history.push(choice.message.clone());
-
-                for tc in &tool_calls {
-                    let result = self
-                        .tool_registry
-                        .as_ref()
-                        .unwrap()
-                        .execute(&tc.function.name, tc.function.arguments.clone())
-                        .await;
-                    let escalated = is_escalation(&result);
-
-                    let content =
-                        self.answer_tool_call(&tc.function.name, &tc.function.arguments, &result);
-
-                    self.conversation_history
-                        .push(ChatMessage::tool_response(tc.id.clone(), content));
-
-                    if escalated {
-                        let name = tc.function.name.clone();
-                        let message = format!(
-                            "action review escalated `{name}`; see action_audit in the task result"
-                        );
-                        return Err(self.enrich_error(bare_state_error(message)));
-                    }
-                }
-            } else {
-                let stop_text = choice.message.content.clone().unwrap_or_default();
-                self.conversation_history.push(choice.message);
-                match self.judge_stop(&stop_text) {
-                    StopVerdict::Accept => break,
-                    StopVerdict::Nudge => continue,
-                    StopVerdict::GiveUp => {
-                        return Err(self.no_progress_error(self.stop_limit(), &stop_text))
-                    }
-                }
-            }
-        }
+        while matches!(
+            self.perform_turn(provider, &tool_defs).await?,
+            Turn::Continue
+        ) {}
 
         self.performed_actions += 1;
         Ok(())
     }
+
+    async fn perform_turn(
+        &mut self,
+        provider: &Arc<dyn ModelProvider>,
+        tool_defs: &[ToolDefinition],
+    ) -> AgentResult<Turn> {
+        if let Some(limit) = self.cutoff() {
+            self.require_an_edit(limit)?;
+            self.progress.cut_off = true;
+            return Ok(Turn::Done);
+        }
+
+        let (messages, estimated_chars) = self.history_for_request(tool_defs);
+        let request = ChatRequest::new(&self.config.model_name, messages)
+            .with_tools(tool_defs.to_vec())
+            .with_temperature(COMPLETION_TEMPERATURE);
+
+        let response = self
+            .call_llm_with_retry(provider, request, "perform")
+            .await?;
+        log_context_estimate(estimated_chars, &response);
+
+        if response.choices.is_empty() {
+            self.require_an_edit(ProgressLimit::EmptyResponse)?;
+            return Ok(Turn::Done);
+        }
+        self.progress.turns_since_edit += 1;
+
+        let choice = response.choices.into_iter().next().unwrap();
+
+        let has_tool_calls = choice
+            .message
+            .tool_calls
+            .as_ref()
+            .map(|tc| !tc.is_empty())
+            .unwrap_or(false);
+
+        if has_tool_calls {
+            let tool_calls = choice.message.tool_calls.clone().unwrap();
+            self.conversation_history.push(choice.message.clone());
+
+            for tc in &tool_calls {
+                let result = self
+                    .tool_registry
+                    .as_ref()
+                    .unwrap()
+                    .execute(&tc.function.name, tc.function.arguments.clone())
+                    .await;
+                let escalated = is_escalation(&result);
+
+                let content =
+                    self.answer_tool_call(&tc.function.name, &tc.function.arguments, &result);
+
+                self.conversation_history
+                    .push(ChatMessage::tool_response(tc.id.clone(), content));
+
+                if escalated {
+                    let name = tc.function.name.clone();
+                    let message = format!(
+                        "action review escalated `{name}`; see action_audit in the task result"
+                    );
+                    return Err(self.enrich_error(bare_state_error(message)));
+                }
+            }
+        } else {
+            let stop_text = choice.message.content.clone().unwrap_or_default();
+            self.conversation_history.push(choice.message);
+            match self.judge_stop(&stop_text) {
+                StopVerdict::Accept => return Ok(Turn::Done),
+                StopVerdict::Nudge => return Ok(Turn::Continue),
+                StopVerdict::GiveUp => {
+                    return Err(self.no_progress_error(self.stop_limit(), &stop_text))
+                }
+            }
+        }
+        Ok(Turn::Continue)
+    }
+}
+
+enum Turn {
+    Continue,
+    Done,
+}
+
+fn history_chars(history: &[ChatMessage]) -> usize {
+    history.iter().map(history_fit::message_chars).sum()
 }
 
 /// Trait for components that can interact with the agent
@@ -3957,6 +3968,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_error_kind_is_enriched_with_the_run_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = AgentLoop::with_tools(
+            AgentConfig::default(),
+            InMemoryEntityStore::new(),
+            MockProvider::new(vec![]),
+            crate::tools::create_tool_registry(dir.path()),
+        );
+        agent.iterations = 4;
+        agent.conversation_history.push(ChatMessage::user("hello"));
+
+        let errors = [
+            bare_state_error("state"),
+            bare_task_check_failed("check"),
+            bare_max_iterations(1),
+            agent.wall_clock_exceeded(9),
+            agent.no_progress_error(ProgressLimit::Reminders, "stuck"),
+        ];
+
+        for (error, expected) in errors.into_iter().zip([4, 4, 1, 4, 4]) {
+            let enriched = agent.enrich_error(error);
+            let message = enriched.to_string();
+            assert!(!message.is_empty());
+            let (iterations, snapshot) = match enriched {
+                AgentError::StateError {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::TaskCheckFailed {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::MaxIterationsExceeded {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::WallClockExceeded {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::NoProgress {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                } => (iterations_completed, conversation_snapshot),
+            };
+            assert_eq!(iterations, expected, "{message}");
+            assert_eq!(snapshot.len(), 1, "{message}");
+        }
+    }
+
     #[tokio::test]
     async fn the_planning_request_names_the_registered_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -4777,5 +4844,22 @@ mod kani_proofs {
         let result = AgentLoop::is_legal_transition(&from, &to);
         let expected = to_idx == 5; // EntityModificationDecision
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn an_agent_without_a_registry_has_no_effect_for_any_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = write_capable_registry(dir.path());
+        let with = AgentLoop::with_tools(
+            AgentConfig::default(),
+            InMemoryEntityStore::new(),
+            MockProvider::new(vec![]),
+            registry,
+        );
+        let without = AgentLoop::new(AgentConfig::default());
+
+        assert!(with.has_effect("write_file"));
+        assert!(!with.has_effect("read_file"));
+        assert!(!without.has_effect("write_file"));
     }
 }

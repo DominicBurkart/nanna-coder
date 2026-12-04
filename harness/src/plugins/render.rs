@@ -175,25 +175,39 @@ pub fn render_text(template: &str, stack: &Stack) -> Result<String, PluginError>
     render_pieces(parse(template)?, stack)
 }
 
+fn push_unique(out: &mut Vec<String>, value: String) {
+    if !out.contains(&value) {
+        out.push(value);
+    }
+}
+
+fn expand_item(item: &str, stack: &Stack) -> Result<Vec<String>, PluginError> {
+    let pieces = parse(item)?;
+    if let [Piece::Var(name)] = pieces.as_slice() {
+        return Ok(match resolve(stack, name)? {
+            Resolved::List(values) => values.to_vec(),
+            Resolved::Text(text) => vec![text],
+        });
+    }
+    Ok(vec![render_pieces(pieces, stack)?])
+}
+
 pub fn render_list(items: &[String], stack: &Stack) -> Result<Vec<String>, PluginError> {
     let mut out: Vec<String> = Vec::new();
-    let mut push = |value: String| {
-        if !out.contains(&value) {
-            out.push(value);
-        }
-    };
     for item in items {
-        let pieces = parse(item)?;
-        if let [Piece::Var(name)] = pieces.as_slice() {
-            match resolve(stack, name)? {
-                Resolved::List(values) => values.iter().cloned().for_each(&mut push),
-                Resolved::Text(text) => push(text),
-            }
-            continue;
+        for value in expand_item(item, stack)? {
+            push_unique(&mut out, value);
         }
-        push(render_pieces(pieces, stack)?);
     }
     Ok(out)
+}
+
+fn invalid_tool(file: &Path, index: usize, error: impl std::fmt::Display) -> IdentityError {
+    IdentityError::InvalidField {
+        file: file.to_path_buf(),
+        field: format!("scope.tools[{index}]"),
+        reason: error.to_string(),
+    }
 }
 
 fn builtin_effect(tool: &str) -> Option<EffectClass> {
@@ -416,12 +430,7 @@ impl RenderedAgent {
         let file = file.as_ref();
         let mut tools = Vec::with_capacity(self.tools.len());
         for (index, tool) in self.tools.iter().enumerate() {
-            let pattern =
-                ToolPattern::new(&tool.name).map_err(|e| IdentityError::InvalidField {
-                    file: file.to_path_buf(),
-                    field: format!("scope.tools[{index}]"),
-                    reason: e.to_string(),
-                })?;
+            let pattern = ToolPattern::new(&tool.name).map_err(|e| invalid_tool(file, index, e))?;
             tools.push(pattern);
         }
         let read_paths = match self.read_paths.as_slice() {

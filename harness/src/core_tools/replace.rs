@@ -1,15 +1,13 @@
-use super::{error_outcome, io_outcome, read_text, too_large, MAX_FILE_BYTES};
+use super::{error_outcome, io_outcome, read_text, real_ops, too_large, FileOps, MAX_FILE_BYTES};
 use crate::effects::EffectClass;
 use crate::protected::ProtectedPaths;
 use crate::scope::PathScope;
 use crate::tool_contract::{ErrorCode, ToolOutcome, TypedTool};
 use crate::tools::{line_list, reject_hardlinked, resolve_write_target, to_crlf, uses_crlf};
 use async_trait::async_trait;
-use regex::Regex;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const NEAR_MATCH_LINE_CHARS: usize = 80;
@@ -35,6 +33,7 @@ pub struct ReplaceTool {
     root: PathBuf,
     scope: Option<PathScope>,
     protected: ProtectedPaths,
+    ops: std::sync::Arc<dyn FileOps>,
 }
 
 impl ReplaceTool {
@@ -43,7 +42,14 @@ impl ReplaceTool {
             root,
             scope,
             protected,
+            ops: real_ops(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ops(mut self, ops: std::sync::Arc<dyn FileOps>) -> Self {
+        self.ops = ops;
+        self
     }
 }
 
@@ -71,10 +77,19 @@ fn some_lines(lines: &[usize]) -> String {
 }
 
 fn looks_like_gutter(old: &str) -> bool {
-    match Regex::new(r"^\s*\d+\s{2}") {
-        Ok(pattern) => old.lines().next().is_some_and(|l| pattern.is_match(l)),
-        Err(_) => false,
-    }
+    old.lines().next().is_some_and(numbered_line)
+}
+
+fn numbered_line(line: &str) -> bool {
+    let rest = line.trim_start();
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    digits > 0
+        && rest[digits..]
+            .chars()
+            .take(2)
+            .filter(|c| c.is_whitespace())
+            .count()
+            == 2
 }
 
 fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
@@ -154,7 +169,7 @@ impl TypedTool for ReplaceTool {
             Ok(safe) => safe,
             Err(error) => return error_outcome(error, &self.root, &args.path),
         };
-        match std::fs::metadata(&safe) {
+        match self.ops.metadata(&safe) {
             Ok(metadata) if metadata.is_file() => {
                 if metadata.len() > MAX_FILE_BYTES {
                     return too_large(&args.path);
@@ -262,11 +277,7 @@ impl TypedTool for ReplaceTool {
         if updated.len() as u64 > MAX_FILE_BYTES {
             return too_large(&args.path);
         }
-        let written = file
-            .seek(SeekFrom::Start(0))
-            .and_then(|_| file.set_len(0))
-            .and_then(|_| file.write_all(updated.as_bytes()));
-        if let Err(error) = written {
+        if let Err(error) = self.ops.rewrite(&mut file, updated.as_bytes()) {
             return io_outcome(&error, &args.path);
         }
         ToolOutcome::success(json!({
@@ -735,5 +746,43 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert_eq!(get(&dir, "a.txt"), "alpha\n");
+    }
+
+    fn failing_tool(dir: &TempDir, step: &'static str) -> Typed<ReplaceTool> {
+        Typed(
+            ReplaceTool::new(
+                dir.path().to_path_buf(),
+                None,
+                ProtectedPaths::for_repo(dir.path()),
+            )
+            .with_ops(crate::core_tools::test_ops::FailingOps::at(step)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_stat_or_rewrite_is_an_io_failure_and_leaves_the_file_alone() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "alpha\n");
+        let args = json!({"path": "a.txt", "old": "alpha", "new": "beta"});
+
+        let stat = run(&failing_tool(&dir, "metadata"), args.clone()).await;
+        let rewrite = run(&failing_tool(&dir, "rewrite"), args).await;
+
+        for result in [stat, rewrite] {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error_code"], "io");
+        }
+        assert_eq!(get(&dir, "a.txt"), "alpha\n");
+    }
+
+    #[test]
+    fn a_line_number_gutter_needs_digits_then_two_whitespace_characters() {
+        assert!(numbered_line("12  fn main() {}"));
+        assert!(numbered_line("  7\t x"));
+        assert!(!numbered_line("12 fn"));
+        assert!(!numbered_line("fn 12  x"));
+        assert!(!numbered_line(""));
+        assert!(looks_like_gutter("3  a\nb"));
+        assert!(!looks_like_gutter(""));
     }
 }

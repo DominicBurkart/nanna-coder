@@ -98,11 +98,13 @@ pub async fn serve_unix(server: Arc<NannaMcpServer>, path: &Path) -> Result<(), 
     let listener = bind_private(path).await?;
     let _guard = SocketGuard(path.to_path_buf());
     tracing::info!(socket = %path.display(), "Listening for MCP clients");
-    accept_loop(server, listener).await;
-    Ok(())
+    match accept_loop(server, listener).await {}
 }
 
-pub async fn accept_loop(server: Arc<NannaMcpServer>, listener: UnixListener) {
+pub async fn accept_loop(
+    server: Arc<NannaMcpServer>,
+    listener: UnixListener,
+) -> std::convert::Infallible {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
@@ -211,7 +213,11 @@ mod tests {
 
     async fn listening(
         manager: Arc<TaskManager>,
-    ) -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<()>) {
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        tokio::task::JoinHandle<std::convert::Infallible>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run").join("mcp.sock");
         let server = server_over(manager);

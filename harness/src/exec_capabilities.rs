@@ -91,18 +91,12 @@ impl Environment {
         let is_root = effective_uid_is_root();
         let helper = locate_helper(&path_dirs);
         let hidden = match lookup("NANNA_SANDBOX_HIDE").and_then(|v| v.into_string().ok()) {
-            Some(list) => list
-                .split(':')
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            Some(list) => parse_hidden(&list),
             None => DEFAULT_HIDDEN.iter().map(PathBuf::from).collect(),
         };
         let isolation = match &helper {
             Some(helper) => crate::exec_sandbox::probe(helper),
-            None => Err(format!(
-                "{HELPER_NAME} is not installed next to nanna or on PATH"
-            )),
+            None => Err(missing_helper_message()),
         };
         Self {
             path_dirs,
@@ -122,6 +116,20 @@ impl Environment {
             .map(|dir| dir.join(name))
             .find(|candidate| is_executable(candidate))
     }
+}
+
+pub(crate) fn parse_hidden(list: &str) -> Vec<PathBuf> {
+    let mut hidden = Vec::new();
+    for part in list.split(':') {
+        if !part.is_empty() {
+            hidden.push(PathBuf::from(part));
+        }
+    }
+    hidden
+}
+
+pub(crate) fn missing_helper_message() -> String {
+    format!("{HELPER_NAME} is not installed next to nanna or on PATH")
 }
 
 fn locate_helper(path_dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -274,11 +282,12 @@ pub fn tool_names(stack: &Stack, verb: &str) -> Vec<String> {
 }
 
 pub fn verb_for_tool<'a>(stack: &'a Stack, tool: &str) -> Option<(&'a str, &'a VerbSpec)> {
-    stack
-        .verbs
-        .iter()
-        .find(|(verb, _)| tool_names(stack, verb).iter().any(|name| name == tool))
-        .map(|(verb, spec)| (verb.as_str(), spec))
+    for (verb, spec) in &stack.verbs {
+        if tool_names(stack, verb).iter().any(|name| name == tool) {
+            return Some((verb.as_str(), spec));
+        }
+    }
+    None
 }
 
 pub fn capability_for_stack(stack: &Stack) -> StackCapability {
@@ -396,16 +405,13 @@ pub fn requested_tools<'a>(
     spec: &'a CapabilitySpec,
     identity: &AgentIdentity,
 ) -> Vec<&'a &'static str> {
-    spec.tools
-        .iter()
-        .filter(|tool| {
-            identity
-                .scope
-                .tools
-                .iter()
-                .any(|pattern| pattern.as_str() == **tool)
-        })
-        .collect()
+    let mut requested = Vec::new();
+    for tool in spec.tools {
+        if identity.scope.tools.iter().any(|p| p.as_str() == *tool) {
+            requested.push(tool);
+        }
+    }
+    requested
 }
 
 #[derive(Debug, Default)]
@@ -890,5 +896,15 @@ network = true
         assert!(go.toolchain.is_empty());
         assert!(!go.offline_cargo_home);
         assert_eq!(go.workspace_signal.as_deref(), Some("go.mod"));
+    }
+
+    #[test]
+    fn the_hide_list_drops_empty_entries_and_the_missing_helper_has_a_message() {
+        assert_eq!(
+            parse_hidden("/a::/b:"),
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        assert!(parse_hidden("").is_empty());
+        assert!(missing_helper_message().contains(HELPER_NAME));
     }
 }

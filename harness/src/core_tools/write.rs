@@ -1,4 +1,4 @@
-use super::{error_outcome, io_outcome};
+use super::{error_outcome, io_outcome, real_ops, FileOps};
 use crate::effects::EffectClass;
 use crate::protected::ProtectedPaths;
 use crate::scope::PathScope;
@@ -8,7 +8,6 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -27,6 +26,7 @@ pub struct WriteFile {
     root: PathBuf,
     scope: Option<PathScope>,
     protected: ProtectedPaths,
+    ops: std::sync::Arc<dyn FileOps>,
 }
 
 impl WriteFile {
@@ -35,7 +35,14 @@ impl WriteFile {
             root,
             scope,
             protected,
+            ops: real_ops(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ops(mut self, ops: std::sync::Arc<dyn FileOps>) -> Self {
+        self.ops = ops;
+        self
     }
 }
 
@@ -99,10 +106,7 @@ impl TypedTool for WriteFile {
         let bytes_after = args.content.len();
         let lines_after = line_count(&args.content);
         if !existing {
-            let created = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&safe);
+            let created = self.ops.create_new(&safe);
             let mut file = match created {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -110,7 +114,7 @@ impl TypedTool for WriteFile {
                 }
                 Err(error) => return io_outcome(&error, &args.path),
             };
-            if let Err(error) = file.write_all(args.content.as_bytes()) {
+            if let Err(error) = self.ops.write_all(&mut file, args.content.as_bytes()) {
                 return io_outcome(&error, &args.path);
             }
             return ToolOutcome::success(json!({
@@ -132,15 +136,11 @@ impl TypedTool for WriteFile {
             return ToolOutcome::from(&error);
         }
         let mut before = Vec::new();
-        if let Err(error) = std::io::Read::read_to_end(&mut file, &mut before) {
+        if let Err(error) = self.ops.read_to_end(&mut file, &mut before) {
             return io_outcome(&error, &args.path);
         }
         let lines_before = line_count(&String::from_utf8_lossy(&before));
-        let written = file
-            .set_len(0)
-            .and_then(|_| std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(args.content.as_bytes()));
-        if let Err(error) = written {
+        if let Err(error) = self.ops.rewrite(&mut file, args.content.as_bytes()) {
             return io_outcome(&error, &args.path);
         }
         ToolOutcome::success(json!({
@@ -440,5 +440,73 @@ mod tests {
 
         assert_eq!(result["ok"], false);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    }
+
+    fn failing_tool(dir: &TempDir, step: &'static str) -> Typed<WriteFile> {
+        Typed(
+            WriteFile::new(
+                dir.path().to_path_buf(),
+                None,
+                ProtectedPaths::for_repo(dir.path()),
+            )
+            .with_ops(crate::core_tools::test_ops::FailingOps::at(step)),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_read_or_rewrite_is_an_io_failure() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("old.txt"), "keep").unwrap();
+
+        let create = run(
+            &failing_tool(&dir, "write"),
+            json!({"path": "new.txt", "content": "x"}),
+        )
+        .await;
+        let read = run(
+            &failing_tool(&dir, "read"),
+            json!({"path": "old.txt", "content": "x", "overwrite": true}),
+        )
+        .await;
+        let rewrite = run(
+            &failing_tool(&dir, "rewrite"),
+            json!({"path": "old.txt", "content": "x", "overwrite": true}),
+        )
+        .await;
+
+        for result in [create, read, rewrite] {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error_code"], "io");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_appears_while_creating_is_reported_as_existing() {
+        let dir = TempDir::new().unwrap();
+
+        let raced = run(
+            &failing_tool(&dir, "exists"),
+            json!({"path": "new.txt", "content": "x"}),
+        )
+        .await;
+        let refused = run(
+            &failing_tool(&dir, "create"),
+            json!({"path": "new.txt", "content": "x"}),
+        )
+        .await;
+
+        assert_eq!(raced["error_code"], "file_exists");
+        assert_eq!(refused["error_code"], "io");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_symlink_at_the_target_counts_as_an_existing_file() {
+        let dir = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("a.txt")).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "a.txt", "content": "x"})).await;
+
+        assert_eq!(result["ok"], false);
     }
 }

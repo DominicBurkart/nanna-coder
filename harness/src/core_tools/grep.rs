@@ -182,10 +182,7 @@ impl TypedTool for GrepTool {
             Ok(target) => target,
             Err(error) => return error_outcome(error, &self.root, path_arg),
         };
-        let root = match canonical_root(&self.root) {
-            Ok(root) => root,
-            Err(error) => return ToolOutcome::from(&error),
-        };
+        let root = canonical_root(&self.root).unwrap_or_else(|_| self.root.clone());
         let mut search = Search {
             root: &root,
             scope: self.scope.as_ref(),
@@ -535,5 +532,25 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
 
         assert_eq!(result["ok"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        put(&dir, "ok/a.txt", "needle\n");
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"pattern": "needle"})).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["matches"].as_array().unwrap().len(), 1);
     }
 }
