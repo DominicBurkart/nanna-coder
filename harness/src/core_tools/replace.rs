@@ -80,7 +80,7 @@ fn looks_like_gutter(old: &str) -> bool {
 }
 
 fn unescaped(old: &str) -> Option<String> {
-    old.contains("\\n")
+    (old.contains("\\n") || old.contains("\\t"))
         .then(|| old.replace("\\n", "\n").replace("\\t", "\t"))
 }
 
@@ -493,6 +493,21 @@ mod tests {
         let hint = result["hint"].as_str().unwrap();
         assert!(hint.contains("backslash"));
         assert_eq!(get(&dir, "a.txt"), "one\ntwo\nthree\n");
+    }
+
+    #[tokio::test]
+    async fn literal_backslash_t_alone_in_old_gets_an_escape_hint() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\tb\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "a\\tb", "new": "1"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(result["hint"].as_str().unwrap().contains("backslash"));
     }
 
     #[tokio::test]
