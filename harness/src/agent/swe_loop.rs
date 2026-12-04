@@ -168,34 +168,66 @@ struct TurnEntry {
     legacy_raw: Option<String>,
 }
 
+const REFUSAL_PREFIX: &str = "finish refused";
+
 fn finish_refusal<'a>(
-    mut history: impl Iterator<Item = (&'a str, &'a ToolOutcome)>,
+    history: impl Iterator<Item = (&'a str, &'a ToolOutcome)>,
 ) -> Option<ToolOutcome> {
-    history.find_map(|(tool, outcome)| {
-        if tool == FINISH_TOOL && outcome.error_code == Some(ErrorCode::Denied) {
-            return Some(None);
+    let mut settled = false;
+    let mut pending: Option<(&str, &ToolOutcome)> = None;
+    let mut any_success = false;
+    let mut first_failure: Option<(&str, &ToolOutcome)> = None;
+    for (tool, outcome) in history {
+        if tool == FINISH_TOOL && outcome.message.starts_with(REFUSAL_PREFIX) {
+            settled = true;
+            continue;
         }
         if !FILE_EDIT_TOOLS.contains(&tool) {
-            return None;
+            continue;
         }
         if outcome.ok {
-            return Some(None);
+            any_success = true;
+            settled = true;
+        } else {
+            first_failure.get_or_insert((tool, outcome));
+            if !settled {
+                pending = Some((tool, outcome));
+                settled = true;
+            }
         }
-        Some(Some(
+    }
+    if !any_success {
+        let (tool, outcome) = first_failure?;
+        return Some(
             ToolOutcome::failure(
                 ErrorCode::Denied,
                 format!(
-                    "finish refused: your last edit call ({tool}) failed with: {}. \
-                     The change it described was not applied.",
+                    "{REFUSAL_PREFIX}: no edit has succeeded, so the tree is unchanged. Your last \
+                     edit call ({tool}) failed with: {}.",
                     outcome.message
                 ),
             )
             .with_hint(
-                "retry the edit and check it succeeded, or call finish again if you accept the \
-                 tree as it is",
+                "retry the edit until it succeeds, or reply CANNOT: <reason> if you cannot make \
+                 the change",
             ),
-        ))
-    })?
+        );
+    }
+    let (tool, outcome) = pending?;
+    Some(
+        ToolOutcome::failure(
+            ErrorCode::Denied,
+            format!(
+                "{REFUSAL_PREFIX}: your last edit call ({tool}) failed with: {}. \
+                 The change it described was not applied.",
+                outcome.message
+            ),
+        )
+        .with_hint(
+            "retry the edit and check it succeeded, or call finish again if you accept the \
+             tree as it is",
+        ),
+    )
 }
 
 enum TurnEnd {
@@ -943,11 +975,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_after_a_failed_edit_is_refused_once_then_accepted_when_repeated() {
+    async fn finish_is_refused_every_time_while_no_edit_has_succeeded() {
         let finish = slot();
         let registry =
             scripted_registry(vec![edit_tool(vec![failed_edit()]), finish_tool(&finish)]);
         let provider = MockProvider::new(vec![
+            tool_call_response("edit_file", edit_args()),
+            tool_call_response("finish", json!({})),
+            tool_call_response("finish", json!({})),
+            tool_call_response("finish", json!({})),
+            plain_response("CANNOT: giving up"),
+        ]);
+        let mut swe = SweLoop::new(provider, registry, "", finish.clone(), limits());
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(finish_results(&run), vec![false, false, false]);
+        assert!(!matches!(run.outcome, LoopOutcome::Completed(_)));
+        assert!(finish.lock().unwrap().is_none());
+        let refusal = run.ledger[1].outcome.as_ref().unwrap();
+        assert!(refusal.message.contains("missing field `path`"));
+        assert!(refusal.message.contains("no edit has succeeded"));
+    }
+
+    #[tokio::test]
+    async fn finish_after_a_failed_edit_following_a_success_is_refused_once_then_accepted() {
+        let finish = slot();
+        let registry = scripted_registry(vec![
+            edit_tool(vec![ok_outcome(json!({"changed": true})), failed_edit()]),
+            finish_tool(&finish),
+        ]);
+        let provider = MockProvider::new(vec![
+            tool_call_response("edit_file", edit_args()),
             tool_call_response("edit_file", edit_args()),
             tool_call_response("finish", json!({})),
             tool_call_response("finish", json!({})),
@@ -957,11 +1016,48 @@ mod tests {
         let run = swe.run("do it").await;
 
         assert_eq!(run.outcome, LoopOutcome::Completed(claim()));
-        assert_eq!(run.iterations, 3);
+        assert_eq!(run.iterations, 4);
         assert_eq!(finish_results(&run), vec![false, true]);
-        let refusal = run.ledger[1].outcome.as_ref().unwrap();
+        let refusal = run.ledger[2].outcome.as_ref().unwrap();
         assert!(refusal.message.contains("edit_file"));
         assert!(refusal.message.contains("missing field `path`"));
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_denied_finish_does_not_excuse_a_failed_edit() {
+        let finish = slot();
+        let registry = scripted_registry(vec![
+            edit_tool(vec![ok_outcome(json!({"changed": true})), failed_edit()]),
+            ScriptedTool::new(
+                "finish",
+                EffectClass::None,
+                vec![
+                    err_outcome(ErrorCode::Denied, "scope check failed"),
+                    ok_outcome(json!({"finished": true})),
+                    ok_outcome(json!({"finished": true})),
+                ],
+            )
+            .on_run({
+                let slot = finish.clone();
+                move || {
+                    *slot.lock().unwrap() = Some(claim());
+                }
+            }),
+        ]);
+        let provider = MockProvider::new(vec![
+            tool_call_response("edit_file", edit_args()),
+            tool_call_response("edit_file", edit_args()),
+            tool_call_response("finish", json!({})),
+            tool_call_response("finish", json!({})),
+            tool_call_response("finish", json!({})),
+        ]);
+        let mut swe = SweLoop::new(provider, registry, "", finish, limits());
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(finish_results(&run), vec![false, false, true]);
+        let refusal = run.ledger[3].outcome.as_ref().unwrap();
+        assert!(refusal.message.starts_with("finish refused"));
     }
 
     #[tokio::test]
@@ -985,9 +1081,12 @@ mod tests {
     #[tokio::test]
     async fn finish_after_a_failed_edit_in_the_same_turn_is_refused() {
         let finish = slot();
-        let registry =
-            scripted_registry(vec![edit_tool(vec![failed_edit()]), finish_tool(&finish)]);
+        let registry = scripted_registry(vec![
+            edit_tool(vec![ok_outcome(json!({"changed": true})), failed_edit()]),
+            finish_tool(&finish),
+        ]);
         let provider = MockProvider::new(vec![
+            tool_call_response("edit_file", edit_args()),
             multi_call_response(vec![("edit_file", edit_args()), ("finish", json!({}))]),
             tool_call_response("finish", json!({})),
         ]);
@@ -1024,10 +1123,15 @@ mod tests {
     async fn a_new_failed_edit_after_a_refusal_earns_another_refusal() {
         let finish = slot();
         let registry = scripted_registry(vec![
-            edit_tool(vec![failed_edit(), failed_edit()]),
+            edit_tool(vec![
+                ok_outcome(json!({"changed": true})),
+                failed_edit(),
+                failed_edit(),
+            ]),
             finish_tool(&finish),
         ]);
         let provider = MockProvider::new(vec![
+            tool_call_response("edit_file", edit_args()),
             tool_call_response("edit_file", edit_args()),
             tool_call_response("finish", json!({})),
             tool_call_response("edit_file", edit_args()),
