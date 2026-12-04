@@ -10,6 +10,7 @@ pub mod grep;
 pub mod list;
 pub mod read;
 pub mod replace;
+mod replace_feedback;
 pub mod write;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
