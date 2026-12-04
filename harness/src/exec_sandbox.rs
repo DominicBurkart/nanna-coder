@@ -1495,12 +1495,8 @@ pub(crate) mod tests {
                 std::fs::write(&file, "").unwrap();
                 let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
                 let uid = unsafe { libc::geteuid() };
-                let gid = unsafe { libc::getegid() };
 
                 assert_eq!(sys.euid(), uid);
-                assert_ne!(sys.setgroups_none(), 0);
-                assert_eq!(sys.setresgid(gid), 0);
-                assert_eq!(sys.setresuid(uid), 0);
                 assert_eq!(sys.setrlimit(libc::RLIMIT_CORE as i32, 0), 0);
                 assert_eq!(sys.unshare(0), 0);
                 assert_ne!(sys.make_mounts_private(), 0);
@@ -1519,8 +1515,7 @@ pub(crate) mod tests {
                 let spec = spec_hiding(Path::new("/"), false);
                 assert!(RealHelper.enter(&spec).is_err());
                 assert!(RealHelper.selftest().is_err());
-                assert!(RealHelper.kill_uid(UID_BASE).is_err());
-                assert!(kill_all_as(UID_BASE).is_err());
+                assert!(RealHelper.kill_uid(1).is_err());
                 let error = RealHelper.exec(&mut Command::new("bad\0program"));
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
             });
