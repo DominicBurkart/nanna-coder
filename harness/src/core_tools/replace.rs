@@ -84,11 +84,20 @@ fn unescaped(old: &str) -> Option<String> {
         .then(|| old.replace("\\n", "\n").replace("\\t", "\t"))
 }
 
+fn reread_hint(path: &str, first_hit: usize, old: &str) -> String {
+    let span = old.lines().count().max(1);
+    format!(
+        "read_file {path} with start_line {first_hit} and end_line {}, then copy old from that output exactly, keeping its indentation and blank lines",
+        first_hit + span - 1
+    )
+}
+
 fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
     let mut message = format!(
         "old matched 0 times in {path}. Call read_file on this path and copy the text exactly, including indentation and blank lines."
     );
     let mut first_line_absent = false;
+    let mut first_hit = None;
     let first = old
         .lines()
         .map(str::trim)
@@ -109,6 +118,7 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
                 " The first line of old `{shown}` does not appear in the file."
             ));
         } else {
+            first_hit = hits.first().copied();
             message.push_str(&format!(
                 " The first line of old `{shown}` appears at {}; only the rest or the indentation differs.",
                 line_list(&hits)
@@ -122,6 +132,8 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
         outcome.with_hint(ESCAPE_HINT)
     } else if first_line_absent {
         outcome.with_hint(ABSENT_HINT)
+    } else if let Some(hit) = first_hit {
+        outcome.with_hint(reread_hint(path, hit, old))
     } else {
         outcome
     }
@@ -154,7 +166,7 @@ impl TypedTool for ReplaceTool {
                 ErrorCode::InvalidArgs,
                 "old and new are identical, so nothing would change",
             )
-            .with_hint("put the corrected text in new");
+            .with_hint("new must differ from old; if old already is the code you want, the edit is already in place, so read_file the lines to confirm and move on; otherwise put the corrected text in new");
         }
         let path = Path::new(&args.path);
         let safe = match resolve_write_target(
@@ -230,10 +242,9 @@ impl TypedTool for ReplaceTool {
                         some_lines(&lines)
                     ),
                 )
-                .with_hint(format!(
-                    "retry this same call with \"line\": {} (or another listed start line), or add surrounding text to old so it is unique",
-                    lines[0]
-                ))
+                .with_hint(
+                    "set \"line\" to the start line of the occurrence you intend to change (one of the listed lines; read_file around them if unsure which), or add surrounding text to old so it is unique",
+                )
             }
             Some(line) => {
                 let wanted = line as usize;
@@ -399,7 +410,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ambiguous_match_hint_names_the_first_line_to_retry_with() {
+    async fn an_ambiguous_match_hint_does_not_steer_to_the_first_occurrence() {
         let dir = TempDir::new().unwrap();
         put(&dir, "a.txt", "x = 1\nfoo\nx = 1\n");
 
@@ -410,7 +421,45 @@ mod tests {
         .await;
 
         assert_eq!(result["error_code"], "ambiguous_match");
-        assert!(result["hint"].as_str().unwrap().contains("\"line\": 1"));
+        let hint = result["hint"].as_str().unwrap();
+        assert!(!hint.contains("\"line\": 1"));
+        assert!(hint.contains("occurrence you intend"));
+        assert_eq!(get(&dir, "a.txt"), "x = 1\nfoo\nx = 1\n");
+    }
+
+    #[tokio::test]
+    async fn a_first_line_found_but_rest_differing_hint_names_the_lines_to_read() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\nif x:\n    one()\n    two()\nz\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "if x:\n  one()\n  two()", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("read_file"));
+        assert!(hint.contains("a.txt"));
+        assert!(hint.contains("start_line 2"));
+        assert!(hint.contains("end_line 4"));
+    }
+
+    #[tokio::test]
+    async fn identical_old_and_new_hint_says_the_edit_may_already_be_in_place() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "x");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "x", "new": "x"}),
+        )
+        .await;
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("already"));
+        assert!(hint.contains("read_file"));
     }
 
     #[tokio::test]
