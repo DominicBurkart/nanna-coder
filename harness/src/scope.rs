@@ -500,7 +500,7 @@ pub fn validate_path_within_workspace(path: &Path, workspace_root: &Path) -> Too
 
 /// The deepest existing ancestor of `path` (possibly `path` itself) and
 /// the components below it.
-fn existing_ancestor(path: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn existing_ancestor(path: &Path) -> (PathBuf, PathBuf) {
     let mut ancestor = path.to_path_buf();
     let mut remainder = PathBuf::new();
     while ancestor.symlink_metadata().is_err() {

@@ -70,14 +70,18 @@ pub(crate) fn error_outcome(error: ToolError, root: &Path, path: &str) -> ToolOu
 }
 
 fn nearest_existing_dir(root: &Path, candidate: &Path) -> String {
-    let mut current = candidate.parent();
-    while let Some(dir) = current {
-        if !dir.as_os_str().is_empty() && root.join(dir).is_dir() {
-            return dir.to_string_lossy().replace('\\', "/");
-        }
-        current = dir.parent();
+    let (mut ancestor, _) = crate::scope::existing_ancestor(&root.join(candidate));
+    while !ancestor.is_dir() && ancestor.pop() {}
+    let relative = ancestor.strip_prefix(root).unwrap_or(Path::new(""));
+    let hint: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    if hint.is_empty() {
+        ".".to_string()
+    } else {
+        hint.join("/")
     }
-    ".".to_string()
 }
 
 pub(crate) fn io_outcome(error: &std::io::Error, path: &str) -> ToolOutcome {
@@ -144,11 +148,20 @@ mod tests {
         let hint = outcome.hint.unwrap();
         assert!(hint.contains("pkg/sub"), "{hint}");
         assert!(hint.contains("list_directory"), "{hint}");
-        let at_root = ToolError::PathSecurityViolation {
+    }
+
+    #[test]
+    fn a_missing_path_under_a_file_names_the_enclosing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/mod.py"), "x").unwrap();
+        let error = ToolError::PathSecurityViolation {
             message: "x".into(),
         };
-        let hint = error_outcome(at_root, dir.path(), "gone.py").hint.unwrap();
-        assert!(hint.contains("list_directory"), "{hint}");
+        let hint = error_outcome(error, dir.path(), "pkg/mod.py/inner.py")
+            .hint
+            .unwrap();
+        assert!(hint.contains("`pkg`"), "{hint}");
         assert!(hint.contains("grep"), "{hint}");
     }
 
