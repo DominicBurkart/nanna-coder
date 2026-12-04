@@ -59,10 +59,25 @@ pub(crate) fn error_outcome(error: ToolError, root: &Path, path: &str) -> ToolOu
         && !escapes
         && !root.join(candidate).exists()
     {
-        return ToolOutcome::failure(ErrorCode::NotFound, format!("{path} does not exist"))
-            .with_hint("use list_directory to see what exists");
+        let nearest = nearest_existing_dir(root, candidate);
+        return ToolOutcome::failure(ErrorCode::NotFound, format!("{path} does not exist")).with_hint(
+            format!(
+                "use list_directory on `{nearest}` to see what exists, or grep to find the file by content"
+            ),
+        );
     }
     ToolOutcome::from(&error)
+}
+
+fn nearest_existing_dir(root: &Path, candidate: &Path) -> String {
+    let mut current = candidate.parent();
+    while let Some(dir) = current {
+        if !dir.as_os_str().is_empty() && root.join(dir).is_dir() {
+            return dir.to_string_lossy().replace('\\', "/");
+        }
+        current = dir.parent();
+    }
+    ".".to_string()
 }
 
 pub(crate) fn io_outcome(error: &std::io::Error, path: &str) -> ToolOutcome {
@@ -116,6 +131,25 @@ mod tests {
             assert_eq!(tool.name(), *name);
             assert_eq!(tool.definition().function.name, *name);
         }
+    }
+
+    #[test]
+    fn a_missing_path_hint_names_the_nearest_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+        let missing = ToolError::PathSecurityViolation {
+            message: "x".into(),
+        };
+        let outcome = error_outcome(missing, dir.path(), "pkg/sub/nope/deep.py");
+        let hint = outcome.hint.unwrap();
+        assert!(hint.contains("pkg/sub"), "{hint}");
+        assert!(hint.contains("list_directory"), "{hint}");
+        let at_root = ToolError::PathSecurityViolation {
+            message: "x".into(),
+        };
+        let hint = error_outcome(at_root, dir.path(), "gone.py").hint.unwrap();
+        assert!(hint.contains("list_directory"), "{hint}");
+        assert!(hint.contains("grep"), "{hint}");
     }
 
     #[test]
