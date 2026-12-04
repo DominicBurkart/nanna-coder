@@ -14,7 +14,13 @@ mapp() {
   esac
 }
 
-alive() { [ -f "$C/$1/pid" ] && kill -0 "$(cat "$C/$1/pid")" 2>/dev/null; }
+alive() {
+  [ -f "$C/$1/pid" ] || return 1
+  local pid
+  pid="$(cat "$C/$1/pid")"
+  kill -0 "$pid" 2>/dev/null || return 1
+  ! grep -q '^[0-9]* ([^)]*) Z' "/proc/$pid/stat" 2>/dev/null
+}
 
 launch() {
   local name="$1" d="$C/$1"
@@ -30,9 +36,9 @@ launch() {
     envs+=("$key=$(mapp "$value" "$name")")
   done < "$d/env"
   case "$(cat "$d/mode" 2>/dev/null)" in
-    exit) ( setsid false > "$d/log" 2>&1 & echo $! > "$d/pid" ) ;;
-    hang) ( setsid sleep 3600 > "$d/log" 2>&1 & echo $! > "$d/pid" ) ;;
-    *) ( env "${envs[@]}" HOME="$FAKE_PODMAN_DIR" NANNA_REPOS_DIR="$d/repos" NANNA_MODEL="$model" setsid "$NANNA_BIN" mcp-serve --listen "$socket" > "$d/log" 2>&1 < /dev/null & echo $! > "$d/pid" ) ;;
+    exit) ( false > "$d/log" 2>&1 & echo $! > "$d/pid" ) ;;
+    hang) ( sleep 3600 > "$d/log" 2>&1 & echo $! > "$d/pid" ) ;;
+    *) ( env "${envs[@]}" HOME="$FAKE_PODMAN_DIR" NANNA_REPOS_DIR="$d/repos" NANNA_MODEL="$model" "$NANNA_BIN" mcp-serve --listen "$socket" > "$d/log" 2>&1 < /dev/null & echo $! > "$d/pid" ) ;;
   esac
 }
 

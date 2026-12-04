@@ -68,7 +68,7 @@ impl Fake {
         let root = dir.path();
         let script = root.join("podman");
         let header = format!(
-            "#!/bin/bash\nexport FAKE_PODMAN_DIR='{}'\nexport NANNA_BIN='{}'\n",
+            "#!/usr/bin/env bash\nexport FAKE_PODMAN_DIR='{}'\nexport NANNA_BIN='{}'\n",
             root.join("fake").display(),
             env!("CARGO_BIN_EXE_nanna")
         );
@@ -128,19 +128,9 @@ impl Fake {
 
     fn crash(&self) {
         let pid = self.pid();
-        let status = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline
-            && std::process::Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .unwrap()
-                .success()
-        {
+        while Instant::now() < deadline && process_runs(pid) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -168,14 +158,28 @@ impl Fake {
 
 impl Drop for Fake {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("pkill")
-            .args(["-f", &format!("{}", self.dir.path().display())])
-            .status();
         if let Ok(pid) = std::fs::read_to_string(self.container_dir().join("pid")) {
-            let _ = std::process::Command::new("kill")
-                .args(["-9", pid.trim()])
-                .status();
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
         }
+    }
+}
+
+fn process_runs(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .starts_with('Z'),
+        Err(_) => true,
     }
 }
 
