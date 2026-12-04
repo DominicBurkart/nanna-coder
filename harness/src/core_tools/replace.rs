@@ -219,9 +219,13 @@ impl TypedTool for ReplaceTool {
             return outcome;
         }
         let lines = start_lines(&content, &positions);
-        if let Some(outcome) =
-            replace_feedback::repeat_at_unmatched_line(repeated, args.line, &lines, &args.path)
-        {
+        if let Some(outcome) = replace_feedback::repeat_at_unmatched_line(
+            repeated,
+            args.line,
+            &lines,
+            &args.path,
+            &some_lines(&lines),
+        ) {
             return outcome;
         }
         let chosen = match args.line {

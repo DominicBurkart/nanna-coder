@@ -100,6 +100,7 @@ pub(super) fn repeat_at_unmatched_line(
     line: Option<u32>,
     starts: &[usize],
     path: &str,
+    listed: &str,
 ) -> Option<ToolOutcome> {
     let wanted = line? as usize;
     if !repeated || starts.contains(&wanted) {
@@ -108,9 +109,13 @@ pub(super) fn repeat_at_unmatched_line(
     Some(
         ToolOutcome::failure(
             ErrorCode::NoMatch,
-            format!("no occurrence of old starts on line {wanted} of {path}"),
+            format!(
+                "no occurrence of old starts on line {wanted} of {path}; occurrences start at {listed}"
+            ),
         )
-        .with_hint(REPEAT_NOTE),
+        .with_hint(format!(
+            "{REPEAT_NOTE}\nset line to one of the listed start lines"
+        )),
     )
 }
 
@@ -404,6 +409,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("identical to an earlier replace that succeeded"));
+        assert!(second["message"]
+            .as_str()
+            .unwrap()
+            .contains("occurrences start at line 3"));
         assert_eq!(get(&dir, "a.txt"), "x = 2\nfoo\nx = 1\n");
     }
 
