@@ -6,11 +6,11 @@ use std::sync::Mutex;
 
 const ECHO_MAX_LINES: usize = 40;
 const ECHO_LINE_CHARS: usize = 200;
-const REAL_LINES_SHOWN: usize = 8;
-const REAL_LINE_CHARS: usize = 160;
+const REAL_LINES_SHOWN: usize = 5;
+const REAL_LINE_CHARS: usize = 100;
 const ALREADY_APPLIED_MIN_CHARS: usize = 12;
 
-pub(super) const REPEAT_NOTE: &str = "This call is identical to an earlier replace that succeeded in this session, so unless something later changed the file that edit is already in place; read_file the lines to check before repeating it.";
+pub(super) const REPEAT_NOTE: &str = "This call is identical to an earlier replace that succeeded in this session, so that edit is probably already in place; read_file to check.";
 
 #[derive(Default)]
 pub(super) struct ReplaceMemory {
@@ -91,13 +91,13 @@ pub(super) fn annotate_no_match(
     new: &str,
     repeated: bool,
 ) {
+    let mut notes: Vec<String> = Vec::new();
     if repeated {
-        outcome.message.push(' ');
-        outcome.message.push_str(REPEAT_NOTE);
+        notes.push(REPEAT_NOTE.to_string());
     }
     if let Some(line) = already_applied_line(content, new) {
-        outcome.message.push_str(&format!(
-            " The text of new already appears at line {line}, so this edit was probably already applied; read_file to check before editing again."
+        notes.push(format!(
+            "The text of new already appears at line {line}, so this edit was probably already applied; read_file to check before editing again."
         ));
     }
     if let Some(hit) = first_line_hit(content, old) {
@@ -107,11 +107,22 @@ pub(super) fn annotate_no_match(
             .take(REAL_LINES_SHOWN)
             .map(|line| cut_line(line, REAL_LINE_CHARS))
             .collect();
-        outcome.message.push_str(&format!(
-            " The file has, from line {hit}:\n{}",
+        notes.push(format!(
+            "The file has, from line {hit}:\n{}",
             real.join("\n")
         ));
     }
+    if notes.is_empty() {
+        return;
+    }
+    let mut hint = outcome.hint.take().unwrap_or_default();
+    for note in notes {
+        if !hint.is_empty() {
+            hint.push('\n');
+        }
+        hint.push_str(&note);
+    }
+    outcome.hint = Some(hint);
 }
 
 #[cfg(test)]
@@ -201,9 +212,9 @@ mod tests {
         let second = run(&tool(&dir), args).await;
 
         assert_eq!(second["error_code"], "no_match");
-        let message = second["message"].as_str().unwrap();
-        assert!(message.contains("new already appears at line 2"));
-        assert!(message.contains("already applied"));
+        let hint = second["hint"].as_str().unwrap();
+        assert!(hint.contains("new already appears at line 2"));
+        assert!(hint.contains("already applied"));
         assert_eq!(
             get(&dir, "a.rs"),
             "fn a() {}\nfn b_renamed() {}\nfn c() {}\n"
@@ -221,7 +232,7 @@ mod tests {
         )
         .await;
 
-        assert!(!result["message"].as_str().unwrap().contains("already"));
+        assert!(!result["hint"].as_str().unwrap_or("").contains("already"));
     }
 
     #[tokio::test]
@@ -240,7 +251,7 @@ mod tests {
         .await;
 
         assert_eq!(result["error_code"], "no_match");
-        let message = result["message"].as_str().unwrap();
+        let message = result["hint"].as_str().unwrap();
         assert!(message.contains(
             "file has, from line 2:\n    if cond:\n        mask = data.mask\n        run()"
         ));
@@ -260,9 +271,9 @@ mod tests {
         )
         .await;
 
-        let message = result["message"].as_str().unwrap();
+        let message = result["hint"].as_str().unwrap();
         assert!(!message.contains("row 20"));
-        assert!(message.len() < 3000);
+        assert!(message.chars().count() < 800);
     }
 
     #[tokio::test]
@@ -277,8 +288,8 @@ mod tests {
         let second = run(&replace, args).await;
 
         assert_eq!(second["error_code"], "no_match");
-        let message = second["message"].as_str().unwrap();
-        assert!(message.contains("identical to an earlier replace that succeeded"));
+        let hint = second["hint"].as_str().unwrap();
+        assert!(hint.contains("identical to an earlier replace that succeeded"));
     }
 
     #[tokio::test]
@@ -303,6 +314,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_note_together_stays_inside_the_budget_the_loop_allows() {
+        let dir = TempDir::new().unwrap();
+        let wide = "w".repeat(400);
+        put(&dir, "a.txt", "beta\nx\n");
+        let replace = tool(&dir);
+        let args = json!({"path": "a.txt", "old": "beta\nx", "new": "gamma long enough new text"});
+        run(&replace, args.clone()).await;
+        put(
+            &dir,
+            "a.txt",
+            &format!("beta2\n{wide}\n{wide}\n{wide}\n{wide}\n{wide}\n{wide}\n{wide}\ngamma long enough new text\n"),
+        );
+
+        let result = run(&replace, args).await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("identical to an earlier"));
+        assert!(hint.contains("already appears"));
+        assert!(hint.contains("file has, from line 1"));
+        assert!(hint.chars().count() <= 1000, "{}", hint.chars().count());
+        assert!(result["message"].as_str().unwrap().chars().count() <= 500);
+    }
+
+    #[tokio::test]
     async fn a_different_call_after_a_success_is_not_called_a_repeat() {
         let dir = TempDir::new().unwrap();
         put(&dir, "a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n");
@@ -319,9 +355,9 @@ mod tests {
         )
         .await;
 
-        assert!(!second["message"]
+        assert!(!second["hint"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .contains("identical to an earlier"));
     }
 
