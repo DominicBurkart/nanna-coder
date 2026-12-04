@@ -84,12 +84,33 @@ fn unescaped(old: &str) -> Option<String> {
         .then(|| old.replace("\\n", "\n").replace("\\t", "\t"))
 }
 
-fn reread_hint(path: &str, first_hit: usize, old: &str) -> String {
-    let span = old.lines().count().max(1);
-    format!(
-        "read_file {path} with start_line {first_hit} and end_line {}, then copy old from that output exactly, keeping its indentation and blank lines",
-        first_hit + span - 1
-    )
+fn reread_hint(path: &str, hits: &[usize], content: &str, old: &str) -> String {
+    let wanted: Vec<&str> = old
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.is_empty())
+        .collect();
+    let span = wanted.len().max(1);
+    let lines: Vec<&str> = content.lines().map(str::trim).collect();
+    let matching: Vec<usize> = hits
+        .iter()
+        .copied()
+        .filter(|hit| lines.get(hit - 1..hit - 1 + span) == Some(wanted.as_slice()))
+        .collect();
+    let chosen = match (hits, matching.as_slice()) {
+        ([only], _) => Some(*only),
+        (_, [only]) => Some(*only),
+        _ => None,
+    };
+    match chosen {
+        Some(start) => format!(
+            "read_file {path} with start_line {start} and end_line {}, then copy old from that output exactly, keeping its indentation and blank lines",
+            start + span - 1
+        ),
+        None => format!(
+            "read_file {path} around the line you mean (the first line appears at several places listed above), then copy old from that output exactly, keeping its indentation and blank lines"
+        ),
+    }
 }
 
 fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
@@ -97,7 +118,7 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
         "old matched 0 times in {path}. Call read_file on this path and copy the text exactly, including indentation and blank lines."
     );
     let mut first_line_absent = false;
-    let mut first_hit = None;
+    let mut all_hits: Vec<usize> = Vec::new();
     let first = old
         .lines()
         .map(str::trim)
@@ -118,7 +139,7 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
                 " The first line of old `{shown}` does not appear in the file."
             ));
         } else {
-            first_hit = hits.first().copied();
+            all_hits = hits.clone();
             message.push_str(&format!(
                 " The first line of old `{shown}` appears at {}; only the rest or the indentation differs.",
                 line_list(&hits)
@@ -132,8 +153,8 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
         outcome.with_hint(ESCAPE_HINT)
     } else if first_line_absent {
         outcome.with_hint(ABSENT_HINT)
-    } else if let Some(hit) = first_hit {
-        outcome.with_hint(reread_hint(path, hit, old))
+    } else if !all_hits.is_empty() {
+        outcome.with_hint(reread_hint(path, &all_hits, content, old))
     } else {
         outcome
     }
@@ -444,6 +465,65 @@ mod tests {
         assert!(hint.contains("a.txt"));
         assert!(hint.contains("start_line 2"));
         assert!(hint.contains("end_line 4"));
+    }
+
+    #[tokio::test]
+    async fn a_repeated_first_line_points_at_the_occurrence_whose_rest_matches() {
+        let dir = TempDir::new().unwrap();
+        put(
+            &dir,
+            "a.txt",
+            "c = chain()\nreturn c\nf\nf\nf\nc = chain()\nif neg:\n    add(1)\n",
+        );
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "c = chain()\nif neg:\n  add(1)", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("start_line 6"));
+        assert!(hint.contains("end_line 8"));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_repeated_first_line_does_not_name_a_single_range() {
+        let dir = TempDir::new().unwrap();
+        put(
+            &dir,
+            "a.txt",
+            "c = chain()\nreturn c\nf\nc = chain()\nreturn d\n",
+        );
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "c = chain()\nother()", "new": "y"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("read_file"));
+        assert!(!hint.contains("start_line 1 "));
+        assert!(!hint.contains("end_line"));
+    }
+
+    #[tokio::test]
+    async fn leading_blank_lines_in_old_do_not_shift_the_window() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "a\nif x:\n    one()\nz\n");
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "\n\nif x:\n  one()", "new": "y"}),
+        )
+        .await;
+
+        let hint = result["hint"].as_str().unwrap();
+        assert!(hint.contains("start_line 2"));
+        assert!(hint.contains("end_line 3"));
     }
 
     #[tokio::test]
