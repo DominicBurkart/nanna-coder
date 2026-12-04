@@ -32,7 +32,7 @@ Clients that send the MCP Tasks `task` field use the Tasks flow and read `tasks/
 2. `get_task_status` with that `task_id` reports `working`, `completed`, `failed` or `cancelled`.
 3. `get_task_result` with that `task_id` returns the outcome once terminal. It never blocks; while the task is working it returns the status, so call it again later, from this session or a later one.
 
-`assign_task` acknowledges as soon as the task is registered and persisted; the spawn audit runs afterwards and can take as long as the auditor model needs, so the first status is `working`. A request the audit refuses later reads as `failed` with the refusal reason, and nothing has run. Pass a `client_ref` (1 to 128 printable characters) so a retry is safe within the daemon's lifetime: a second call with the same `identity` and `client_ref` returns the existing task instead of starting another. The `client_ref` index is not part of the persisted task record, so after a daemon restart a finished task is still readable by its `task_id` but a retry with the same `client_ref` starts a new task.
+`assign_task` acknowledges as soon as the task is registered and persisted; the spawn audit runs afterwards and can take as long as the auditor model needs, so the first status is `working`. A request the audit refuses later reads as `failed` with the refusal reason, and nothing has run. Pass a `client_ref` (1 to 128 printable characters) so a retry is safe: a second call with the same `identity` and `client_ref` returns the existing task instead of starting another, including after a daemon restart (the key is stored in the task's result record).
 
 ## Results and restarts
 
@@ -85,6 +85,10 @@ Residual risks:
 - **Tasks vanished after a restart**: they are in `/state/results` for 14 days; check that the state volume still exists. A task that was running when the daemon died shows as `failed` with `DaemonRestarted`.
 - **A card lists `cargo_check` but the tool is absent**: the daemon was started without the cargo-home volume, the volume lacks `config.toml`, or containment is unavailable. The reason is in `tools_unavailable`.
 - **`assign_task` fails scope or repository checks**: `repo_path` must be the in-container `/repos/<name>` path and the identity's `scope.repos` must name the repository.
+
+## Persistent daemon and stdio proxy
+
+The proxy, daemon lifecycle and volume management that make this daemon persistent are described in [persistent-mcp-daemon.md](persistent-mcp-daemon.md).
 
 ## Tests
 

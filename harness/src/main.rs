@@ -159,6 +159,16 @@ enum Commands {
         #[arg(long, default_value = "unnamed")]
         client: String,
     },
+    /// Run and reach the persistent MCP daemon container.
+    ///
+    /// `nanna daemon connect` is the command an MCP client runs: a stdio
+    /// proxy to one long-lived daemon that owns tasks, queue and results.
+    Daemon {
+        #[command(flatten)]
+        args: harness::daemon::cli::DaemonArgs,
+        #[command(subcommand)]
+        command: harness::daemon::cli::DaemonCommand,
+    },
     /// Delegate a coding task through the MCP Tasks protocol.
     ///
     /// Drives an in-process MCP server as a Tasks client: submits an
@@ -575,7 +585,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env());
     if matches!(
         cli.command,
-        Commands::McpServe { .. } | Commands::McpAttach { .. }
+        Commands::McpServe { .. } | Commands::McpAttach { .. } | Commands::Daemon { .. }
     ) {
         logging.with_writer(std::io::stderr).init();
     } else {
@@ -745,6 +755,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 pi_route,
             )
             .await?;
+        }
+        Commands::Daemon { args, command } => {
+            let code = harness::daemon::cli::run(&args, command).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::McpAttach { socket, client } => {
             run_mcp_attach(&socket, &client).await?;
