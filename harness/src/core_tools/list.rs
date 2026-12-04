@@ -318,4 +318,35 @@ mod tests {
         assert_eq!(result["error_code"], "invalid_args");
         assert!(result["message"].as_str().unwrap().contains("recursive"));
     }
+
+    #[tokio::test]
+    async fn a_workspace_that_no_longer_exists_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let gone = tool(&dir, None);
+        let root = dir.path().to_path_buf();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let result = run(&gone, json!({})).await;
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(result["ok"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_read_is_an_io_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "locked"})).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(result["ok"], false);
+    }
 }

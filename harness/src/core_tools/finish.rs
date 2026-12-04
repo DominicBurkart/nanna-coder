@@ -131,4 +131,29 @@ mod tests {
         assert!(!description.contains("build"), "{description}");
         assert!(!description.contains("pass"), "{description}");
     }
+
+    #[tokio::test]
+    async fn finish_records_the_claim_even_when_the_slot_lock_was_poisoned() {
+        let slot = FinishSlot::default();
+        let held = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("poison the slot");
+        })
+        .join();
+        let tool = Typed(FinishTool::new(slot.clone()));
+
+        let result = tool
+            .execute(json!({"summary": "done", "files_changed": []}))
+            .await
+            .unwrap();
+
+        assert_eq!(result["ok"], true);
+        let claim = slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap();
+        assert_eq!(claim.summary, "done");
+    }
 }

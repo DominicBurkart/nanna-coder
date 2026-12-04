@@ -85,95 +85,167 @@ fn os_error(what: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn drop_to(uid: u32) -> Result<(), String> {
-    unsafe {
-        if libc::setgroups(0, std::ptr::null()) != 0 {
-            return Err(os_error("setgroups"));
+pub trait Sys: std::fmt::Debug + Send + Sync {
+    fn euid(&self) -> u32;
+    fn setgroups_none(&self) -> i32;
+    fn setresgid(&self, id: u32) -> i32;
+    fn setresuid(&self, id: u32) -> i32;
+    fn setrlimit(&self, resource: i32, value: u64) -> i32;
+    fn unshare(&self, flags: i32) -> i32;
+    fn make_mounts_private(&self) -> i32;
+    fn mount_tmpfs(&self, target: &std::ffi::CStr) -> i32;
+    fn prctl(&self, option: i32, arg: u64) -> i32;
+    fn kill_all(&self, signal: i32) -> i32;
+    fn chown(&self, path: &std::ffi::CStr, id: u32) -> i32;
+    fn chdir(&self, path: &Path) -> std::io::Result<()>;
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub struct RealSys;
+
+#[cfg(target_os = "linux")]
+impl Sys for RealSys {
+    fn euid(&self) -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    fn setgroups_none(&self) -> i32 {
+        unsafe { libc::setgroups(0, std::ptr::null()) }
+    }
+
+    fn setresgid(&self, id: u32) -> i32 {
+        unsafe { libc::setresgid(id, id, id) }
+    }
+
+    fn setresuid(&self, id: u32) -> i32 {
+        unsafe { libc::setresuid(id, id, id) }
+    }
+
+    fn setrlimit(&self, resource: i32, value: u64) -> i32 {
+        let rl = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        unsafe { libc::setrlimit(resource as _, &rl) }
+    }
+
+    fn unshare(&self, flags: i32) -> i32 {
+        unsafe { libc::unshare(flags) }
+    }
+
+    fn make_mounts_private(&self) -> i32 {
+        let root = CString::new("/").unwrap();
+        let none = CString::new("none").unwrap();
+        unsafe {
+            libc::mount(
+                none.as_ptr(),
+                root.as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
         }
-        if libc::setresgid(uid, uid, uid) != 0 {
-            return Err(os_error("setresgid"));
+    }
+
+    fn mount_tmpfs(&self, target: &std::ffi::CStr) -> i32 {
+        let src = CString::new("tmpfs").unwrap();
+        let opts = CString::new("size=4k,mode=0555").unwrap();
+        unsafe {
+            libc::mount(
+                src.as_ptr(),
+                target.as_ptr(),
+                src.as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                opts.as_ptr().cast(),
+            )
         }
-        if libc::setresuid(uid, uid, uid) != 0 {
-            return Err(os_error("setresuid"));
-        }
+    }
+
+    fn prctl(&self, option: i32, arg: u64) -> i32 {
+        unsafe { libc::prctl(option, arg, 0, 0, 0) }
+    }
+
+    fn kill_all(&self, signal: i32) -> i32 {
+        unsafe { libc::kill(-1, signal) }
+    }
+
+    fn chown(&self, path: &std::ffi::CStr, id: u32) -> i32 {
+        unsafe { libc::chown(path.as_ptr(), id, id) }
+    }
+
+    fn chdir(&self, path: &Path) -> std::io::Result<()> {
+        std::env::set_current_dir(path)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drop_to_with(sys: &dyn Sys, uid: u32) -> Result<(), String> {
+    if sys.setgroups_none() != 0 {
+        return Err(os_error("setgroups"));
+    }
+    if sys.setresgid(uid) != 0 {
+        return Err(os_error("setresgid"));
+    }
+    if sys.setresuid(uid) != 0 {
+        return Err(os_error("setresuid"));
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn limit(resource: libc::__rlimit_resource_t, value: u64) -> Result<(), String> {
-    let rl = libc::rlimit {
-        rlim_cur: value,
-        rlim_max: value,
-    };
-    if unsafe { libc::setrlimit(resource, &rl) } != 0 {
+fn limit_with(sys: &dyn Sys, resource: i32, value: u64) -> Result<(), String> {
+    if sys.setrlimit(resource, value) != 0 {
         return Err(os_error("setrlimit"));
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn hide(path: &Path) -> Result<(), String> {
+fn hide_with(sys: &dyn Sys, path: &Path) -> Result<(), String> {
     if !path.is_dir() {
         return Ok(());
     }
     let target = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    let src = CString::new("tmpfs").unwrap();
-    let opts = CString::new("size=4k,mode=0555").unwrap();
-    let rc = unsafe {
-        libc::mount(
-            src.as_ptr(),
-            target.as_ptr(),
-            src.as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            opts.as_ptr().cast(),
-        )
-    };
-    if rc != 0 {
+    if sys.mount_tmpfs(&target) != 0 {
         return Err(os_error(&format!("hide {}", path.display())));
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub fn enter(spec: &RunSpec) -> Result<(), String> {
-    if unsafe { libc::geteuid() } != 0 {
+pub fn enter_with(sys: &dyn Sys, spec: &RunSpec) -> Result<(), String> {
+    if sys.euid() != 0 {
         return Err("the sandbox helper must start as root to drop to its task uid".to_string());
     }
-    limit(libc::RLIMIT_CPU, spec.cpu_secs)?;
-    limit(libc::RLIMIT_FSIZE, spec.fsize_bytes)?;
-    limit(libc::RLIMIT_CORE, 0)?;
-    drop_to(spec.uid)?;
+    limit_with(sys, libc::RLIMIT_CPU as i32, spec.cpu_secs)?;
+    limit_with(sys, libc::RLIMIT_FSIZE as i32, spec.fsize_bytes)?;
+    limit_with(sys, libc::RLIMIT_CORE as i32, 0)?;
+    drop_to_with(sys, spec.uid)?;
     let mut flags =
         libc::CLONE_NEWUSER | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWNS;
     if !spec.network {
         flags |= libc::CLONE_NEWNET;
     }
-    if unsafe { libc::unshare(flags) } != 0 {
+    if sys.unshare(flags) != 0 {
         return Err(os_error("unshare"));
     }
-    let root = CString::new("/").unwrap();
-    let none = CString::new("none").unwrap();
-    let rc = unsafe {
-        libc::mount(
-            none.as_ptr(),
-            root.as_ptr(),
-            std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            std::ptr::null(),
-        )
-    };
-    if rc != 0 {
+    if sys.make_mounts_private() != 0 {
         return Err(os_error("make mounts private"));
     }
     for path in &spec.hidden {
-        hide(path)?;
+        hide_with(sys, path)?;
     }
-    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+    if sys.prctl(libc::PR_SET_NO_NEW_PRIVS, 1) != 0 {
         return Err(os_error("no_new_privs"));
     }
-    std::env::set_current_dir(&spec.chdir).map_err(|e| format!("chdir: {e}"))?;
+    sys.chdir(&spec.chdir).map_err(|e| format!("chdir: {e}"))?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn enter(spec: &RunSpec) -> Result<(), String> {
+    enter_with(&RealSys, spec)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -192,6 +264,13 @@ fn interfaces() -> Result<Vec<String>, String> {
 }
 
 pub fn selftest() -> Result<(), String> {
+    selftest_with(enter, interfaces)
+}
+
+pub fn selftest_with(
+    enter: impl FnOnce(&RunSpec) -> Result<(), String>,
+    nics: impl FnOnce() -> Result<Vec<String>, String>,
+) -> Result<(), String> {
     let spec = RunSpec {
         uid: UID_BASE + UID_SPAN - 1,
         cpu_secs: 60,
@@ -202,7 +281,7 @@ pub fn selftest() -> Result<(), String> {
         program: Vec::new(),
     };
     enter(&spec)?;
-    let nics = interfaces()?;
+    let nics = nics()?;
     if nics.iter().any(|n| n != "lo") {
         return Err(format!("network namespace is not private: {nics:?}"));
     }
@@ -217,10 +296,15 @@ pub fn kill_uid(uid: u32) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn kill_all_as(uid: u32) -> Result<(), String> {
-    drop_to(uid)?;
-    unsafe { libc::kill(-1, libc::SIGKILL) };
+fn kill_all_as_with(sys: &dyn Sys, uid: u32) -> Result<(), String> {
+    drop_to_with(sys, uid)?;
+    sys.kill_all(libc::SIGKILL);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn kill_all_as(uid: u32) -> Result<(), String> {
+    kill_all_as_with(&RealSys, uid)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -238,21 +322,56 @@ fn replace_process(_command: &mut Command) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, UNSUPPORTED)
 }
 
+pub trait Helper {
+    fn enter(&self, spec: &RunSpec) -> Result<(), String>;
+    fn selftest(&self) -> Result<(), String>;
+    fn kill_uid(&self, uid: u32) -> Result<(), String>;
+    fn exec(&self, command: &mut Command) -> std::io::Error;
+}
+
+pub struct RealHelper;
+
+impl Helper for RealHelper {
+    fn enter(&self, spec: &RunSpec) -> Result<(), String> {
+        enter(spec)
+    }
+
+    fn selftest(&self) -> Result<(), String> {
+        selftest()
+    }
+
+    fn kill_uid(&self, uid: u32) -> Result<(), String> {
+        kill_uid(uid)
+    }
+
+    fn exec(&self, command: &mut Command) -> std::io::Error {
+        replace_process(command)
+    }
+}
+
 pub fn helper_main(args: &[String]) -> i32 {
+    helper_main_with(&RealHelper, args)
+}
+
+pub fn helper_main_with(helper: &dyn Helper, args: &[String]) -> i32 {
     let usage = "usage: nanna-sandbox selftest | kill-uid UID | run [--uid U --hide DIR --chdir DIR --network true|false --cpu-secs N --fsize-bytes N] -- PROGRAM ARGS";
     let Some((verb, rest)) = args.split_first() else {
         eprintln!("{usage}");
         return 2;
     };
     match verb.as_str() {
-        "selftest" => match selftest() {
+        "selftest" => match helper.selftest() {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e}");
                 1
             }
         },
-        "kill-uid" => match rest.first().and_then(|u| u.parse().ok()).map(kill_uid) {
+        "kill-uid" => match rest
+            .first()
+            .and_then(|u| u.parse().ok())
+            .map(|uid| helper.kill_uid(uid))
+        {
             Some(Ok(())) => 0,
             Some(Err(e)) => {
                 eprintln!("{e}");
@@ -275,11 +394,11 @@ pub fn helper_main(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            if let Err(e) = enter(&spec) {
+            if let Err(e) = helper.enter(&spec) {
                 eprintln!("sandbox refused to start: {e}");
                 return 126;
             }
-            let err = replace_process(Command::new(&spec.program[0]).args(&spec.program[1..]));
+            let err = helper.exec(Command::new(&spec.program[0]).args(&spec.program[1..]));
             eprintln!("cannot execute {}: {err}", spec.program[0]);
             127
         }
@@ -408,20 +527,20 @@ fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Re
 }
 
 #[cfg(target_os = "linux")]
-fn own_dir(path: &Path, uid: u32) -> std::io::Result<()> {
+fn own_dir_with(sys: &dyn Sys, path: &Path, uid: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    chown_to(path, uid)
+    chown_to_with(sys, path, uid)
 }
 
 #[cfg(target_os = "linux")]
-fn chown_to(path: &Path, uid: u32) -> std::io::Result<()> {
-    if unsafe { libc::geteuid() } != 0 {
+fn chown_to_with(sys: &dyn Sys, path: &Path, uid: u32) -> std::io::Result<()> {
+    if sys.euid() != 0 {
         return Ok(());
     }
     let c = CString::new(path.as_os_str().as_encoded_bytes())?;
-    if unsafe { libc::chown(c.as_ptr(), uid, uid) } != 0 {
+    if sys.chown(&c, uid) != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -458,6 +577,8 @@ pub struct SandboxedExec {
     workspace: PathBuf,
     profile: ExecProfile,
     allow_network: bool,
+    #[cfg(target_os = "linux")]
+    sys: std::sync::Arc<dyn Sys>,
 }
 
 impl SandboxedExec {
@@ -467,7 +588,15 @@ impl SandboxedExec {
             workspace,
             profile,
             allow_network: false,
+            #[cfg(target_os = "linux")]
+            sys: std::sync::Arc::new(RealSys),
         }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn with_sys(mut self, sys: std::sync::Arc<dyn Sys>) -> Self {
+        self.sys = sys;
+        self
     }
 
     pub fn with_network_allowed(mut self, allowed: bool) -> Self {
@@ -598,7 +727,7 @@ impl SandboxedExec {
             request.argv = lock_flags(&request.argv, had_lock);
             if !had_lock {
                 std::fs::write(&lock, b"")?;
-                if let Err(error) = chown_to(&lock, uid) {
+                if let Err(error) = chown_to_with(&*self.sys, &lock, uid) {
                     let _ = std::fs::remove_file(&lock);
                     return Err(error);
                 }
@@ -621,7 +750,7 @@ impl SandboxedExec {
             scratch.join("tmp"),
             scratch.join("target"),
         ] {
-            own_dir(&dir, uid)?;
+            own_dir_with(&*self.sys, &dir, uid)?;
         }
         let mut command = Command::new(&self.config.helper);
         command
@@ -904,6 +1033,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     mod on_linux {
         use super::*;
+        use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::PermissionsExt;
 
         fn without_root(check: impl FnOnce()) {
@@ -953,11 +1083,11 @@ pub(crate) mod tests {
 
         #[test]
         fn limits_are_applied_and_a_refused_limit_is_reported() {
-            limit(libc::RLIMIT_CORE, 0).unwrap();
+            limit_with(&RealSys, libc::RLIMIT_CORE as i32, 0).unwrap();
             let core = limits_of(libc::RLIMIT_CORE);
             assert_eq!((core.rlim_cur, core.rlim_max), (0, 0));
             let before = limits_of(libc::RLIMIT_NOFILE).rlim_max;
-            let err = limit(libc::RLIMIT_NOFILE, u64::MAX).unwrap_err();
+            let err = limit_with(&RealSys, libc::RLIMIT_NOFILE as i32, u64::MAX).unwrap_err();
             assert!(err.starts_with("setrlimit: "), "{err}");
             assert_eq!(limits_of(libc::RLIMIT_NOFILE).rlim_max, before);
         }
@@ -965,10 +1095,10 @@ pub(crate) mod tests {
         #[test]
         fn hiding_skips_what_is_not_a_directory_and_reports_a_refused_mount() {
             let dir = tempfile::tempdir().unwrap();
-            hide(&dir.path().join("absent")).unwrap();
+            hide_with(&RealSys, &dir.path().join("absent")).unwrap();
             without_root(|| {
                 std::fs::write(dir.path().join("kept"), "x").unwrap();
-                let err = hide(dir.path()).unwrap_err();
+                let err = hide_with(&RealSys, dir.path()).unwrap_err();
                 let named = format!("hide {}: ", dir.path().display());
                 assert!(err.starts_with(&named), "{err}");
                 assert!(dir.path().join("kept").exists());
@@ -1012,11 +1142,11 @@ pub(crate) mod tests {
         fn a_scratch_directory_is_private_and_ownership_is_only_changed_by_root() {
             let dir = tempfile::tempdir().unwrap();
             let own = dir.path().join("a/b");
-            own_dir(&own, u32::MAX).unwrap();
+            own_dir_with(&RealSys, &own, u32::MAX).unwrap();
             let mode = std::fs::metadata(&own).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             without_root(|| {
-                own_dir(&own, UID_BASE).unwrap();
+                own_dir_with(&RealSys, &own, UID_BASE).unwrap();
                 let owner = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&own).unwrap());
                 assert_ne!(owner, UID_BASE);
             });
@@ -1114,6 +1244,379 @@ pub(crate) mod tests {
                 assert!(cargo.run_json(&strings(&["x"])).is_err());
             });
         }
+
+        #[derive(Debug)]
+        struct FakeSys {
+            euid: u32,
+            fail: Option<&'static str>,
+            log: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl FakeSys {
+            fn root() -> Self {
+                Self::failing(None)
+            }
+
+            fn failing(fail: Option<&'static str>) -> Self {
+                Self {
+                    euid: 0,
+                    fail,
+                    log: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+
+            fn step(&self, name: &'static str) -> i32 {
+                self.log.lock().unwrap().push(name.to_string());
+                i32::from(self.fail == Some(name))
+            }
+
+            fn calls(&self) -> Vec<String> {
+                self.log.lock().unwrap().clone()
+            }
+        }
+
+        impl Sys for FakeSys {
+            fn euid(&self) -> u32 {
+                self.euid
+            }
+            fn setgroups_none(&self) -> i32 {
+                self.step("setgroups")
+            }
+            fn setresgid(&self, _id: u32) -> i32 {
+                self.step("setresgid")
+            }
+            fn setresuid(&self, _id: u32) -> i32 {
+                self.step("setresuid")
+            }
+            fn setrlimit(&self, resource: i32, _value: u64) -> i32 {
+                if resource == libc::RLIMIT_CPU as i32 {
+                    self.step("rlimit-cpu")
+                } else if resource == libc::RLIMIT_FSIZE as i32 {
+                    self.step("rlimit-fsize")
+                } else {
+                    self.step("rlimit-core")
+                }
+            }
+            fn unshare(&self, flags: i32) -> i32 {
+                let net = if flags & libc::CLONE_NEWNET != 0 {
+                    "unshare-net"
+                } else {
+                    "unshare-host-net"
+                };
+                self.log.lock().unwrap().push(net.to_string());
+                self.step("unshare")
+            }
+            fn make_mounts_private(&self) -> i32 {
+                self.step("private")
+            }
+            fn mount_tmpfs(&self, _target: &std::ffi::CStr) -> i32 {
+                self.step("hide")
+            }
+            fn prctl(&self, _option: i32, _arg: u64) -> i32 {
+                self.step("no_new_privs")
+            }
+            fn kill_all(&self, signal: i32) -> i32 {
+                assert_eq!(signal, libc::SIGKILL);
+                self.step("kill")
+            }
+            fn chown(&self, _path: &std::ffi::CStr, _id: u32) -> i32 {
+                self.step("chown")
+            }
+            fn chdir(&self, path: &Path) -> std::io::Result<()> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("chdir {}", path.display()));
+                if self.fail == Some("chdir") {
+                    Err(std::io::Error::other("no such directory"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        fn spec_hiding(dir: &Path, network: bool) -> RunSpec {
+            RunSpec {
+                uid: UID_BASE + 5,
+                cpu_secs: 10,
+                fsize_bytes: 20,
+                hidden: vec![dir.to_path_buf(), dir.join("not-a-directory")],
+                chdir: PathBuf::from("/work"),
+                network,
+                program: strings(&["x"]),
+            }
+        }
+
+        #[test]
+        fn a_root_helper_applies_every_step_in_order_and_skips_hiding_what_is_not_a_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let sys = FakeSys::root();
+
+            enter_with(&sys, &spec_hiding(dir.path(), false)).unwrap();
+
+            assert_eq!(
+                sys.calls(),
+                [
+                    "rlimit-cpu",
+                    "rlimit-fsize",
+                    "rlimit-core",
+                    "setgroups",
+                    "setresgid",
+                    "setresuid",
+                    "unshare-net",
+                    "unshare",
+                    "private",
+                    "hide",
+                    "no_new_privs",
+                    "chdir /work"
+                ]
+            );
+        }
+
+        #[test]
+        fn a_helper_that_may_use_the_network_keeps_the_host_network_namespace() {
+            let dir = tempfile::tempdir().unwrap();
+            let sys = FakeSys::root();
+
+            enter_with(&sys, &spec_hiding(dir.path(), true)).unwrap();
+
+            assert!(sys.calls().contains(&"unshare-host-net".to_string()));
+            assert!(!sys.calls().contains(&"unshare-net".to_string()));
+        }
+
+        #[test]
+        fn every_failing_step_stops_the_helper_with_a_named_error_and_nothing_after_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let order = [
+                ("rlimit-cpu", "setrlimit"),
+                ("rlimit-fsize", "setrlimit"),
+                ("rlimit-core", "setrlimit"),
+                ("setgroups", "setgroups"),
+                ("setresgid", "setresgid"),
+                ("setresuid", "setresuid"),
+                ("unshare", "unshare"),
+                ("private", "make mounts private"),
+                ("hide", "hide"),
+                ("no_new_privs", "no_new_privs"),
+                ("chdir", "chdir"),
+            ];
+            for (step, label) in order {
+                let sys = FakeSys::failing(Some(step));
+                let error = enter_with(&sys, &spec_hiding(dir.path(), false)).unwrap_err();
+                assert!(error.contains(label), "{step}: {error}");
+                let calls = sys.calls();
+                let last = calls.last().unwrap();
+                assert!(
+                    last == step || last.starts_with("chdir"),
+                    "{step}: {calls:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_helper_without_root_refuses_before_changing_anything() {
+            let sys = FakeSys {
+                euid: 1000,
+                ..FakeSys::root()
+            };
+            let dir = tempfile::tempdir().unwrap();
+
+            let error = enter_with(&sys, &spec_hiding(dir.path(), false)).unwrap_err();
+
+            assert!(error.contains("must start as root"));
+            assert!(sys.calls().is_empty());
+        }
+
+        #[test]
+        fn killing_a_uid_drops_to_it_first_and_signals_everything_it_can() {
+            let sys = FakeSys::root();
+            kill_all_as_with(&sys, UID_BASE + 1).unwrap();
+            assert_eq!(sys.calls(), ["setgroups", "setresgid", "setresuid", "kill"]);
+
+            let refused = FakeSys::failing(Some("setresuid"));
+            assert!(kill_all_as_with(&refused, UID_BASE + 1).is_err());
+            assert!(!refused.calls().contains(&"kill".to_string()));
+        }
+
+        #[test]
+        fn ownership_is_changed_only_by_root_and_a_refused_change_is_an_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("f");
+            std::fs::write(&file, "").unwrap();
+
+            let user = FakeSys {
+                euid: 1000,
+                ..FakeSys::root()
+            };
+            chown_to_with(&user, &file, UID_BASE).unwrap();
+            assert!(user.calls().is_empty());
+
+            let root = FakeSys::root();
+            chown_to_with(&root, &file, UID_BASE).unwrap();
+            assert_eq!(root.calls(), ["chown"]);
+
+            let refusing = FakeSys::failing(Some("chown"));
+            assert!(chown_to_with(&refusing, &file, UID_BASE).is_err());
+
+            let nul = Path::new(std::ffi::OsStr::from_bytes(b"a\0b"));
+            assert!(chown_to_with(&FakeSys::root(), nul, UID_BASE).is_err());
+
+            let scratch = dir.path().join("own/me");
+            own_dir_with(&FakeSys::root(), &scratch, UID_BASE).unwrap();
+            assert!(scratch.is_dir());
+        }
+
+        #[test]
+        fn a_run_whose_lock_placeholder_cannot_be_owned_fails_and_leaves_no_lock_behind() {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let scratch = tempfile::tempdir().unwrap();
+            let exec = SandboxedExec::new(
+                fake_config(fake_helper(dir.path())),
+                workspace.path().to_path_buf(),
+                ExecProfile::Cargo,
+            )
+            .with_sys(std::sync::Arc::new(FakeSys::failing(Some("chown"))));
+
+            let error = exec
+                .run_leased(UID_BASE + 3, scratch.path(), &request(&["cargo", "check"]))
+                .unwrap_err();
+
+            assert!(!error.to_string().is_empty());
+            assert!(!workspace.path().join("Cargo.lock").exists());
+        }
+
+        #[test]
+        fn the_real_syscall_wrappers_do_nothing_harmful_without_root() {
+            without_root(|| {
+                let sys = RealSys;
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("f");
+                std::fs::write(&file, "").unwrap();
+                let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+                let uid = unsafe { libc::geteuid() };
+                let gid = unsafe { libc::getegid() };
+
+                assert_eq!(sys.euid(), uid);
+                assert_ne!(sys.setgroups_none(), 0);
+                assert_eq!(sys.setresgid(gid), 0);
+                assert_eq!(sys.setresuid(uid), 0);
+                assert_eq!(sys.setrlimit(libc::RLIMIT_CORE as i32, 0), 0);
+                assert_eq!(sys.unshare(0), 0);
+                assert_ne!(sys.make_mounts_private(), 0);
+                assert_ne!(sys.mount_tmpfs(&path), 0);
+                assert!(sys.prctl(libc::PR_GET_NO_NEW_PRIVS, 0) >= 0);
+                let _ = sys.kill_all(0);
+                assert_eq!(sys.chown(&path, uid), 0);
+                sys.chdir(&std::env::current_dir().unwrap()).unwrap();
+                assert!(sys.chdir(&dir.path().join("absent")).is_err());
+            });
+        }
+
+        #[test]
+        fn the_real_helper_refuses_without_root_and_reports_an_unrunnable_program() {
+            without_root(|| {
+                let spec = spec_hiding(Path::new("/"), false);
+                assert!(RealHelper.enter(&spec).is_err());
+                assert!(RealHelper.selftest().is_err());
+                assert!(RealHelper.kill_uid(UID_BASE).is_err());
+                assert!(kill_all_as(UID_BASE).is_err());
+                let error = RealHelper.exec(&mut Command::new("bad\0program"));
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            });
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeHelper {
+        enter: Option<String>,
+        selftest: Option<String>,
+        kill: Option<String>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl Helper for FakeHelper {
+        fn enter(&self, spec: &RunSpec) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("enter {}", spec.uid));
+            self.enter.clone().map_or(Ok(()), Err)
+        }
+        fn selftest(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("selftest".to_string());
+            self.selftest.clone().map_or(Ok(()), Err)
+        }
+        fn kill_uid(&self, uid: u32) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("kill {uid}"));
+            self.kill.clone().map_or(Ok(()), Err)
+        }
+        fn exec(&self, command: &mut Command) -> std::io::Error {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("exec {}", command.get_program().to_string_lossy()));
+            std::io::Error::other("exec failed")
+        }
+    }
+
+    #[test]
+    fn the_helper_entry_point_dispatches_each_verb_and_maps_failures_to_exit_codes() {
+        let ok = FakeHelper::default();
+        assert_eq!(helper_main_with(&ok, &strings(&["selftest"])), 0);
+        assert_eq!(helper_main_with(&ok, &strings(&["kill-uid", "20005"])), 0);
+        assert_eq!(helper_main_with(&ok, &strings(&["kill-uid"])), 2);
+        assert_eq!(helper_main_with(&ok, &strings(&["kill-uid", "x"])), 2);
+        assert_eq!(
+            helper_main_with(&ok, &strings(&["run", "--uid", "20005", "--", "prog", "a"])),
+            127
+        );
+        assert_eq!(
+            ok.calls.lock().unwrap().clone(),
+            ["selftest", "kill 20005", "enter 20005", "exec prog"]
+        );
+        assert_eq!(
+            helper_main_with(&ok, &strings(&["run", "--uid", "20005", "--"])),
+            2
+        );
+        assert_eq!(
+            helper_main_with(&ok, &strings(&["run", "--uid", "5", "--", "x"])),
+            2
+        );
+        assert_eq!(helper_main_with(&ok, &strings(&["nope"])), 2);
+        assert_eq!(helper_main_with(&ok, &[]), 2);
+
+        let failing = FakeHelper {
+            enter: Some("no".to_string()),
+            selftest: Some("no".to_string()),
+            kill: Some("no".to_string()),
+            ..FakeHelper::default()
+        };
+        assert_eq!(helper_main_with(&failing, &strings(&["selftest"])), 1);
+        assert_eq!(
+            helper_main_with(&failing, &strings(&["kill-uid", "20005"])),
+            1
+        );
+        assert_eq!(
+            helper_main_with(&failing, &strings(&["run", "--uid", "20005", "--", "p"])),
+            126
+        );
+    }
+
+    #[test]
+    fn the_selftest_wants_a_private_network_and_passes_the_entry_error_through() {
+        let lo = || Ok(strings(&["lo"]));
+        assert_eq!(selftest_with(|_| Ok(()), lo), Ok(()));
+        let leaky = selftest_with(|_| Ok(()), || Ok(strings(&["lo", "eth0"])));
+        assert!(leaky.unwrap_err().contains("not private"));
+        assert_eq!(
+            selftest_with(|_| Err("no root".to_string()), lo),
+            Err("no root".to_string())
+        );
+        assert_eq!(
+            selftest_with(|_| Ok(()), || Err("no proc".to_string())),
+            Err("no proc".to_string())
+        );
     }
 
     #[test]
@@ -1175,6 +1678,47 @@ exit 2
 
     fn request(parts: &[&str]) -> ExecRequest {
         ExecRequest::new(strings(parts))
+    }
+
+    #[test]
+    fn a_stack_config_without_a_cargo_home_uses_an_empty_one_and_needs_a_helper() {
+        let mut env = crate::exec_capabilities::Environment {
+            path_dirs: vec![PathBuf::from("/usr/bin")],
+            cargo_home: None,
+            cargo_home_read_only: false,
+            offline: false,
+            is_root: true,
+            helper: Some(PathBuf::from("/bin/nanna-sandbox")),
+            isolation: Ok(()),
+            hidden: vec![PathBuf::from("/repos")],
+        };
+        let config = SandboxConfig::for_stack(&env).unwrap();
+        assert_eq!(config.cargo_home, PathBuf::new());
+        assert_eq!(config.helper, PathBuf::from("/bin/nanna-sandbox"));
+        assert!(SandboxConfig::from_environment(&env).is_none());
+        env.helper = None;
+        assert!(SandboxConfig::for_stack(&env).is_none());
+    }
+
+    #[test]
+    fn an_exec_reports_the_workspace_it_runs_in() {
+        let exec = SandboxedExec::new(config(), PathBuf::from("/w"), ExecProfile::Generic);
+        assert_eq!(exec.workspace(), Path::new("/w"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cargo_run_as_json_carries_the_outcome_and_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let cargo = SandboxedCargo::new(
+            fake_config(fake_helper(dir.path())),
+            work.path().to_path_buf(),
+        );
+        let report = cargo.run_json(&strings(&["echo", "built"])).unwrap();
+        assert_eq!(report["success"], true);
+        assert_eq!(report["stdout"], "built\n");
+        assert_eq!(report["command"], "echo built");
     }
 
     #[cfg(target_os = "linux")]

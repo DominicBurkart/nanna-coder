@@ -908,6 +908,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parameter_values_convert_from_text_owned_text_and_lists() {
+        assert_eq!(ParamValue::from("a"), ParamValue::Text("a".to_string()));
+        assert_eq!(
+            ParamValue::from("b".to_string()),
+            ParamValue::Text("b".to_string())
+        );
+        assert_eq!(
+            ParamValue::from(vec!["c".to_string()]),
+            ParamValue::List(vec!["c".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_value_with_a_nul_byte_is_refused_before_it_reaches_an_argv() {
+        let v = verb(
+            &["echo", "{{p}}"],
+            vec![("p", param(ParamKind::String, true))],
+        );
+
+        let error = render_argv(&v, &params(vec![("p", text("a\0b"))])).unwrap_err();
+
+        assert!(matches!(error, RenderError::InvalidValue(_)), "{error}");
+    }
+
+    #[test]
+    fn output_tails_never_split_a_character() {
+        assert_eq!(tail("short", 100), "short");
+        assert_eq!(tail("ééé", 3), "é");
+        assert_eq!(tail("abcdef", 2), "ef");
+    }
+
+    #[test]
+    fn the_args_type_describes_itself_as_a_free_form_object() {
+        assert_eq!(VerbArgs::schema_name(), "VerbArgs");
+        let mut generator = SchemaGenerator::default();
+        assert!(matches!(
+            VerbArgs::json_schema(&mut generator),
+            Schema::Object(_)
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     mod sandboxed {
         use super::*;
@@ -1312,6 +1354,45 @@ mod tests {
             assert_eq!(timeout.text, "build: check timed out (300s)");
             let fresh = feedback_for(&BuildState::NotRun, &fail(&[1]), None, cap);
             assert_eq!(fresh.text, "build: fail (1 error)\nf1.rs:1 m1");
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_whose_sandbox_cannot_start_reports_an_exec_failure() {
+            let rig = rig();
+            let mut config = fake_config(rig.helper_dir.path().join("missing-helper"));
+            config.timeout = std::time::Duration::from_secs(5);
+            let broken =
+                SandboxedExec::new(config, rig.work.path().to_path_buf(), ExecProfile::Generic);
+            let tool = crate::tool_contract::Typed(VerbTool::new(
+                "say",
+                verb(&["echo", "hi"], vec![]),
+                ExecTarget::Ephemeral(Arc::new(broken)),
+                Vec::new(),
+            ));
+
+            let wire = tool.execute(serde_json::json!({})).await.unwrap();
+
+            assert_eq!(wire["ok"], false);
+            assert_eq!(wire["error_code"], "exec_failed");
+        }
+
+        #[tokio::test]
+        async fn a_verb_tool_on_a_lease_runs_through_the_lease() {
+            let rig = rig();
+            let tool = crate::tool_contract::Typed(VerbTool::new(
+                "say",
+                verb(&["echo", "leased"], vec![]),
+                ExecTarget::Leased(lease(&rig)),
+                Vec::new(),
+            ));
+
+            let wire = tool.execute(serde_json::json!({})).await.unwrap();
+
+            assert_eq!(wire["ok"], true);
+            assert!(wire["data"]["stdout_tail"]
+                .as_str()
+                .unwrap()
+                .contains("leased"));
         }
     }
 }

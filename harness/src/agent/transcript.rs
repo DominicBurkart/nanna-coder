@@ -86,4 +86,12 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(text.starts_with("{\"event\":\"earlier\"}\n"));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_that_cannot_be_written_is_dropped_without_failing_the_run() {
+        let transcript = JsonlTranscript::append_to(Path::new("/dev/full")).unwrap();
+        transcript.record("run_start", json!({}));
+        transcript.record("run_end", json!({}));
+    }
 }

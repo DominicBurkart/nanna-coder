@@ -824,4 +824,89 @@ max_concurrent = 1
         assert_eq!(plain.len(), len);
         assert!(plain.get("rust-implementer").is_some());
     }
+
+    #[test]
+    fn a_model_given_to_the_catalog_reaches_curated_and_repo_agents() {
+        let repo = repo_with(&[
+            (".nanna/plugins/stacks/go.toml", GO_STACK),
+            (".nanna/plugins/agents/go-implementer.toml", GO_AGENT),
+        ]);
+
+        let built = build_catalog(
+            None,
+            Some(repo.path()),
+            &["github.com/example/repo".to_string()],
+            Some("some-model"),
+            &permissive(),
+        )
+        .unwrap();
+
+        assert!(!built.is_empty());
+        assert_eq!(
+            built.get("go-implementer").unwrap().identity.identity.model,
+            "some-model"
+        );
+        assert_eq!(
+            built
+                .get("rust-implementer")
+                .unwrap()
+                .identity
+                .identity
+                .model,
+            "some-model"
+        );
+    }
+
+    #[test]
+    fn an_agent_name_with_a_space_is_refused() {
+        let bad = GO_AGENT.replace("go-implementer", "go implementer");
+        let repo = repo_with(&[
+            (".nanna/plugins/stacks/go.toml", GO_STACK),
+            (".nanna/plugins/agents/bad.toml", bad.as_str()),
+        ]);
+
+        let error = catalog(repo.path(), None).unwrap_err();
+
+        assert!(
+            error.to_string().contains("not a valid plugin name"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_directory_that_is_a_symlink_is_refused() {
+        let repo = repo_with(&[("elsewhere/stacks/go.toml", GO_STACK)]);
+        fs::create_dir_all(repo.path().join(".nanna")).unwrap();
+        std::os::unix::fs::symlink(
+            repo.path().join("elsewhere"),
+            repo.path().join(".nanna/plugins"),
+        )
+        .unwrap();
+
+        let error = catalog(repo.path(), None).unwrap_err();
+
+        assert!(error.to_string().contains("symlink"), "{error}");
+    }
+
+    #[test]
+    fn a_plugin_root_beneath_a_file_or_that_is_a_file_is_an_io_error() {
+        let under_file = repo_with(&[(".nanna", "not a directory")]);
+        let is_file = repo_with(&[(".nanna/plugins", "not a directory")]);
+
+        for repo in [under_file, is_file] {
+            let error = catalog(repo.path(), None).unwrap_err();
+            assert!(matches!(error, PluginError::Io { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_directory_named_like_a_plugin_file_is_refused() {
+        let repo = repo_with(&[]);
+        fs::create_dir_all(repo.path().join(".nanna/plugins/stacks/go.toml")).unwrap();
+
+        let error = catalog(repo.path(), None).unwrap_err();
+
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+    }
 }

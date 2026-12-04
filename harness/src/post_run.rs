@@ -415,4 +415,26 @@ mod tests {
             .await;
         assert_eq!(slow, FormatRun::TimedOut);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_command_is_missing_and_one_that_cannot_be_executed_is_a_failed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CommandFormatRunner {
+            cwd: dir.path().to_path_buf(),
+        };
+        let script = dir.path().join("fmt");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+
+        let empty = runner.run(&[], Duration::from_secs(5)).await;
+        let refused = runner
+            .run(&[script.display().to_string()], Duration::from_secs(5))
+            .await;
+
+        assert_eq!(empty, FormatRun::Missing);
+        assert!(matches!(
+            refused,
+            FormatRun::Finished { success: false, .. }
+        ));
+    }
 }

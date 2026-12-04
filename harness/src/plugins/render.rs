@@ -829,4 +829,19 @@ stack = "rust-cargo"
             Err(PluginError::Identity(_))
         ));
     }
+
+    #[test]
+    fn a_tool_name_that_is_not_a_valid_pattern_cannot_become_an_identity() {
+        let mut agent = rendered();
+        agent.tools.push(RenderedTool {
+            name: "bad name!".to_string(),
+            effect: EffectClass::None,
+            network: false,
+            verb: None,
+        });
+
+        let error = agent.to_identity("agents/x.toml").unwrap_err();
+
+        assert!(error.to_string().contains("scope.tools"), "{error}");
+    }
 }

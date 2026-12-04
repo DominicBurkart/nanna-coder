@@ -234,4 +234,20 @@ mod tests {
         let outcome = lease.run(&req).unwrap();
         assert!(outcome.timed_out);
     }
+
+    #[test]
+    fn a_lease_in_an_unwritable_parent_fails_and_gives_its_uid_back() {
+        let exec = SandboxedExec::new(
+            fake_config(PathBuf::from("/nonexistent/helper")),
+            PathBuf::from("/w"),
+            ExecProfile::Generic,
+        );
+        let file = tempfile::NamedTempFile::new().unwrap();
+
+        let error = SandboxLease::allocate_in(exec.clone(), file.path());
+
+        assert!(error.is_err());
+        let lease = SandboxLease::allocate(exec).unwrap();
+        assert!(lease.root().is_dir());
+    }
 }

@@ -361,4 +361,84 @@ mod tests {
 
         assert_eq!(tool.effect_class(), crate::effects::EffectClass::Workspace);
     }
+
+    #[cfg(unix)]
+    fn restrict(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn running_as_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_path_through_a_file_is_an_io_failure_and_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "keep").unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt/b.txt", "content": "x"}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_that_cannot_be_written_is_an_io_failure() {
+        if running_as_root() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        restrict(&locked, 0o500);
+
+        let nested = run(
+            &tool(&dir, None),
+            json!({"path": "locked/sub/new.txt", "content": "x"}),
+        )
+        .await;
+        let direct = run(
+            &tool(&dir, None),
+            json!({"path": "locked/new.txt", "content": "x"}),
+        )
+        .await;
+        restrict(&locked, 0o700);
+
+        assert_eq!(nested["ok"], false);
+        assert_eq!(direct["ok"], false);
+        assert!(!locked.join("new.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_file_that_cannot_be_opened_for_writing_is_an_io_failure() {
+        if running_as_root() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "keep").unwrap();
+        restrict(&file, 0o400);
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "content": "x", "overwrite": true}),
+        )
+        .await;
+        restrict(&file, 0o600);
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+    }
 }

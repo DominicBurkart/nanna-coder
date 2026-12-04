@@ -713,4 +713,27 @@ mod tests {
         assert_eq!(text.lines().nth(89_999), Some("cd"));
         assert_eq!(text.matches("cd").count(), 1);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_for_writing_is_an_io_failure_and_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "alpha\n");
+        let file = dir.path().join("a.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"path": "a.txt", "old": "alpha", "new": "beta"}),
+        )
+        .await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(get(&dir, "a.txt"), "alpha\n");
+    }
 }

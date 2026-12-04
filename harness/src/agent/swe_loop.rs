@@ -1908,4 +1908,273 @@ mod tests {
         assert!(text.contains("2701"));
         assert!(text.contains("2700"));
     }
+
+    #[test]
+    fn the_default_limits_use_the_documented_iteration_and_context_caps() {
+        let limits = LoopLimits::default();
+        assert_eq!(limits.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert_eq!(limits.max_context_chars, DEFAULT_CONTEXT_CHARS);
+        assert_eq!(limits.max_wall_clock, None);
+    }
+
+    #[tokio::test]
+    async fn network_errors_are_unreachable_unless_the_request_timed_out() {
+        let refused = reqwest::Client::new()
+            .get("http://127.0.0.1:1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_model_error(&ModelError::Network(refused)),
+            ModelFailure::Unreachable
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let slow = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classify_model_error(&ModelError::Network(slow)),
+            ModelFailure::RequestTimeout
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_channel_whose_sender_is_gone_does_not_end_the_run() {
+        let (tx, rx) = watch::channel(None);
+        drop(tx);
+        let provider = MockProvider::new(vec![plain_response("CANNOT: x")]);
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_interrupt(rx);
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Blocked("x".to_string()));
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_during_a_slow_model_call_ends_the_run_with_the_signal() {
+        let (tx, rx) = watch::channel(None);
+        let provider = DelayedProvider::new(
+            Duration::from_secs(30),
+            vec![plain_response("CANNOT: too late")],
+        );
+        let mut swe = SweLoop::new(provider, scripted_registry(vec![]), "", slot(), limits())
+            .with_interrupt(rx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(Some("SIGTERM".to_string())).unwrap();
+        });
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(
+            run.outcome,
+            LoopOutcome::Interrupted {
+                signal: "SIGTERM".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn build_feedback_is_attached_beside_whatever_data_the_outcome_carried() {
+        let mut empty = ToolOutcome::success(Value::Null);
+        attach_build_feedback(&mut empty, "ok");
+        assert_eq!(empty.data, json!({"build": "ok"}));
+
+        let mut object = ToolOutcome::success(json!({"a": 1}));
+        attach_build_feedback(&mut object, "ok");
+        assert_eq!(object.data, json!({"a": 1, "build": "ok"}));
+
+        let mut scalar = ToolOutcome::success(json!(7));
+        attach_build_feedback(&mut scalar, "ok");
+        assert_eq!(scalar.data, json!({"result": 7, "build": "ok"}));
+    }
+
+    #[tokio::test]
+    async fn token_usage_is_summed_over_turns_and_an_empty_choice_list_is_a_model_error() {
+        let usage = |tokens: u32| Usage {
+            prompt_tokens: tokens,
+            completion_tokens: 1,
+            total_tokens: tokens + 1,
+        };
+        let mut first = plain_response("thinking");
+        first.usage = Some(usage(10));
+        let mut second = plain_response("CANNOT: x");
+        second.usage = Some(usage(20));
+        let mut swe = SweLoop::new(
+            MockProvider::new(vec![first, second]),
+            scripted_registry(vec![]),
+            "",
+            slot(),
+            limits(),
+        );
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(run.outcome, LoopOutcome::Blocked("x".to_string()));
+        let total = run.usage.unwrap();
+        assert_eq!(total.prompt_tokens, 30);
+        assert_eq!(total.completion_tokens, 2);
+        assert_eq!(total.total_tokens, 32);
+
+        let empty = ChatResponse {
+            choices: vec![],
+            usage: Some(usage(5)),
+        };
+        let mut swe = SweLoop::new(
+            MockProvider::new(vec![empty]),
+            scripted_registry(vec![]),
+            "",
+            slot(),
+            limits(),
+        );
+        let run = swe.run("do it").await;
+        assert!(matches!(
+            run.outcome,
+            LoopOutcome::ModelFailed {
+                failure: ModelFailure::Other,
+                ..
+            }
+        ));
+        assert_eq!(run.usage.unwrap().prompt_tokens, 5);
+    }
+
+    #[tokio::test]
+    async fn the_wall_clock_also_ends_a_run_that_is_waiting_to_retry_the_model() {
+        let provider = FlakyProvider::new(vec![server_error()], vec![plain_response("CANNOT: x")]);
+        let mut swe = SweLoop::new(
+            provider,
+            scripted_registry(vec![]),
+            "",
+            slot(),
+            LoopLimits {
+                max_wall_clock: Some(Duration::from_millis(100)),
+                ..limits()
+            },
+        )
+        .with_model_retries(3);
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(run.outcome, LoopOutcome::WallClockExceeded { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_escalated_call_ends_the_run_naming_the_tool() {
+        let push = ScriptedTool::new(
+            "push",
+            EffectClass::Workspace,
+            vec![Err(ToolError::ActionDenied(
+                crate::action_auditor::ActionDenied::Escalate { reasons: vec![] },
+            ))],
+        );
+        let provider = MockProvider::new(vec![tool_call_response("push", json!({}))]);
+        let mut swe = SweLoop::new(
+            provider,
+            scripted_registry(vec![push]),
+            "",
+            slot(),
+            limits(),
+        );
+
+        let run = swe.run("do it").await;
+
+        assert_eq!(
+            run.outcome,
+            LoopOutcome::Escalated {
+                tool: "push".to_string()
+            }
+        );
+    }
+
+    struct SlowTool;
+
+    #[async_trait]
+    impl crate::tools::Tool for SlowTool {
+        fn definition(&self) -> model::types::ToolDefinition {
+            model::types::ToolDefinition {
+                function: model::types::FunctionDefinition {
+                    name: "slow".to_string(),
+                    description: "never finishes".to_string(),
+                    raw_parameters: Some(json!({"type": "object"})),
+                    parameters: model::types::JsonSchema {
+                        schema_type: model::types::SchemaType::Object,
+                        properties: None,
+                        required: None,
+                    },
+                },
+            }
+        }
+
+        async fn execute(&self, _args: Value) -> crate::tools::ToolResult<Value> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(json!({"ok": true}))
+        }
+
+        fn name(&self) -> &str {
+            "slow"
+        }
+
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wall_clock_ends_a_run_stuck_in_a_tool_call() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(SlowTool));
+        let provider = MockProvider::new(vec![tool_call_response("slow", json!({}))]);
+        let mut swe = SweLoop::new(
+            provider,
+            registry,
+            "",
+            slot(),
+            LoopLimits {
+                max_wall_clock: Some(Duration::from_millis(100)),
+                ..limits()
+            },
+        );
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(run.outcome, LoopOutcome::WallClockExceeded { .. }));
+    }
+
+    struct SlowObserver;
+
+    #[async_trait]
+    impl EditObserver for SlowObserver {
+        async fn after_edits(&self, _touched: &[String]) -> Option<EditFeedback> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wall_clock_ends_a_run_stuck_in_the_edit_observer() {
+        let registry = scripted_registry(vec![edit_tool(vec![ok_outcome(json!({}))])]);
+        let provider = MockProvider::new(vec![tool_call_response("edit_file", edit_args())]);
+        let mut swe = SweLoop::new(
+            provider,
+            registry,
+            "",
+            slot(),
+            LoopLimits {
+                max_wall_clock: Some(Duration::from_millis(200)),
+                ..limits()
+            },
+        )
+        .with_observer(Arc::new(SlowObserver));
+
+        let run = swe.run("do it").await;
+
+        assert!(matches!(run.outcome, LoopOutcome::WallClockExceeded { .. }));
+    }
 }

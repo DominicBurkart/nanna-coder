@@ -270,4 +270,20 @@ mod tests {
         );
         assert_eq!(policy_path_from(&|_: &str| None), None);
     }
+
+    #[test]
+    fn a_policy_path_that_cannot_be_read_is_an_io_error_and_a_missing_one_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let unreadable = load_policy(dir.path()).unwrap_err();
+        let missing = load_policy(&dir.path().join("absent.toml")).unwrap();
+
+        assert!(matches!(unreadable, PluginError::Io { .. }), "{unreadable}");
+        assert_eq!(missing, HostPolicy::default());
+    }
+
+    #[test]
+    fn the_default_policy_loads_from_the_configuration_directory() {
+        assert!(load_default_policy().is_ok());
+    }
 }

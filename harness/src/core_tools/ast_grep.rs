@@ -483,4 +483,85 @@ mod tests {
         assert_eq!(result["error_code"], "invalid_args");
         assert!(result["message"].as_str().unwrap().contains("rewrite"));
     }
+
+    #[tokio::test]
+    async fn a_multi_metavariable_captures_every_matched_node_as_a_list() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.rs", "fn f(a: i32, b: i32) {}\n");
+
+        let result = run(&tool(&dir, None), json!({"pattern": "fn $N($$$ARGS) {}"})).await;
+
+        let matches = found(&result);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0]["captures"]["N"], "f");
+        assert!(matches[0]["captures"]["ARGS"].as_array().unwrap().len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_zero_result_limit_is_refused() {
+        let dir = TempDir::new().unwrap();
+
+        let result = run(
+            &tool(&dir, None),
+            json!({"pattern": "fn $N() {}", "max_results": 0}),
+        )
+        .await;
+
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error_code"], "invalid_args");
+    }
+
+    #[tokio::test]
+    async fn patterns_that_do_not_parse_as_rust_are_refused() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.rs", "fn a() {}\n");
+
+        for pattern in [
+            "fn $N( {", "let = ;", ")))", "struct {", "fn fn fn", "if if",
+        ] {
+            let result = run(&tool(&dir, None), json!({"pattern": pattern})).await;
+            assert_eq!(result["ok"], false, "{pattern}");
+            assert_eq!(result["error_code"], "invalid_args", "{pattern}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_file_path_is_searched_and_a_denied_one_is_refused() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "src/a.rs", "fn a() {}\n");
+        put(&dir, "secret/b.rs", "fn b() {}\n");
+        let scope =
+            PathScope::new("t", &["src/**".to_string()], Some(&["src/**".to_string()])).unwrap();
+        let tool = tool(&dir, Some(scope));
+
+        let allowed = run(&tool, json!({"pattern": "fn $N() {}", "path": "src/a.rs"})).await;
+        let denied = run(
+            &tool,
+            json!({"pattern": "fn $N() {}", "path": "secret/b.rs"}),
+        )
+        .await;
+
+        assert_eq!(found(&allowed).len(), 1);
+        assert_eq!(denied["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_no_longer_exists_is_an_error_not_an_empty_result() {
+        let dir = TempDir::new().unwrap();
+        let gone = tool(&dir, None);
+        let root = dir.path().to_path_buf();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let result = run(&gone, json!({"pattern": "fn $N() {}"})).await;
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(result["ok"], false);
+    }
+
+    #[test]
+    fn the_rust_language_maps_node_kinds_and_fields_to_tree_sitter_ids() {
+        assert!(RustLang.kind_to_id("function_item") > 0);
+        assert!(RustLang.field_to_id("name").is_some());
+        assert!(RustLang.field_to_id("no_such_field").is_none());
+    }
 }

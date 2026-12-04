@@ -523,4 +523,17 @@ mod tests {
         assert_eq!(result["error_code"], "invalid_args");
         assert!(result["message"].as_str().unwrap().contains("file_pattern"));
     }
+
+    #[tokio::test]
+    async fn a_workspace_that_no_longer_exists_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let gone = tool(&dir, None);
+        let root = dir.path().to_path_buf();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let result = run(&gone, json!({"pattern": "x"})).await;
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(result["ok"], false);
+    }
 }

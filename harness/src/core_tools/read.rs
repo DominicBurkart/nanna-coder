@@ -413,4 +413,43 @@ mod tests {
         assert_eq!(schema["required"], json!(["path"]));
         assert_eq!(schema["additionalProperties"], false);
     }
+
+    #[tokio::test]
+    async fn an_empty_file_reads_as_an_empty_window() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "empty.txt"})).await;
+
+        assert_eq!(result["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn a_file_over_the_size_cap_is_refused_without_reading_it() {
+        let dir = TempDir::new().unwrap();
+        let file = std::fs::File::create(dir.path().join("big.bin")).unwrap();
+        file.set_len(crate::core_tools::MAX_FILE_BYTES + 1).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "big.bin"})).await;
+
+        assert_eq!(result["ok"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_is_an_io_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("secret.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = run(&tool(&dir, None), json!({"path": "secret.txt"})).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(result["ok"], false);
+    }
 }

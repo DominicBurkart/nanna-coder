@@ -428,4 +428,18 @@ mod tests {
         assert_eq!(summary["blocking"], serde_json::json!(["no_changes"]));
         assert_eq!(summary["codes"].as_array().unwrap().len(), 2);
     }
+
+    #[test]
+    fn only_a_block_verdict_is_blocked() {
+        let blocked = EffectsAudit {
+            verdict: Verdict::Block,
+            findings: vec![],
+        };
+        let clear = EffectsAudit {
+            verdict: Verdict::Pass,
+            findings: vec![],
+        };
+        assert!(blocked.is_blocked());
+        assert!(!clear.is_blocked());
+    }
 }

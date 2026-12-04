@@ -217,4 +217,9 @@ mod tests {
         assert!(text[4].starts_with('b') && text[4].ends_with(CUT_RESULT));
         assert!(conversation_chars(&sent) <= 4_000);
     }
+
+    #[test]
+    fn an_empty_conversation_is_sent_unchanged() {
+        assert!(fit_context(&[], 100).is_empty());
+    }
 }

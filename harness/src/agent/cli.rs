@@ -655,4 +655,353 @@ mod tests {
         assert!(infrastructure.iter().all(|r| r.is_infrastructure()));
         assert!(attempts.iter().all(|r| !r.is_infrastructure()));
     }
+
+    use crate::agent::test_support::{plain_response, tool_call_response, MockProvider};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct Events(Mutex<Vec<(String, Value)>>);
+
+    impl TranscriptSink for Events {
+        fn record(&self, event: &str, data: Value) {
+            self.0.lock().unwrap().push((event.to_string(), data));
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        command
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        for var in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+            command.env_remove(var);
+        }
+        let output = command
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn checkout() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("greet.txt"), "hi\n").unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["add", "-A"]);
+        git(dir.path(), &["commit", "-q", "-m", "base"]);
+        dir
+    }
+
+    fn spec(dir: &Path, tools: bool, sink: Option<Arc<dyn TranscriptSink>>) -> CliSpec {
+        CliSpec {
+            prompt: "Make greet say hello".to_string(),
+            model: "fake".to_string(),
+            work_dir: dir.to_path_buf(),
+            tools,
+            max_iterations: 10,
+            num_ctx: 16_384,
+            max_wall_clock: Some(Duration::from_secs(600)),
+            max_inactivity: Some(Duration::from_secs(300)),
+            model_timeout_secs: 30,
+            connection_retries: 1,
+            guidance: "Repository guidance.".to_string(),
+            transcript: sink,
+            interrupt: None,
+        }
+    }
+
+    fn event_names(events: &Events) -> Vec<String> {
+        events
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_run_that_edits_and_finishes_reports_the_call_ledger_the_audit_and_the_transcript() {
+        let dir = checkout();
+        let events = Arc::new(Events(Mutex::new(Vec::new())));
+        let provider = MockProvider::new(vec![
+            tool_call_response(
+                "replace",
+                json!({"path": "greet.txt", "old": "hi", "new": "hello"}),
+            ),
+            tool_call_response(
+                "finish",
+                json!({"summary": "greeting changed", "files_changed": ["greet.txt"]}),
+            ),
+        ]);
+        let sink: Arc<dyn TranscriptSink> = events.clone();
+
+        let report = run_cli_agent(spec(dir.path(), true, Some(sink)), provider).await;
+
+        assert_eq!(report.reason, TerminalReason::Completed);
+        assert_eq!(report.error_detail, None);
+        assert!(report.base.task_completed);
+        assert_eq!(report.base.final_state, "Completed");
+        assert_eq!(report.base.result_summary, "greeting changed");
+        assert_eq!(report.base.tool_calls.len(), 2);
+        assert_eq!(report.ledger.len(), 2);
+        assert!(report.effects_audit.is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("greet.txt")).unwrap(),
+            "hello\n"
+        );
+        assert!(report.limits["context_budget_chars"].as_u64().unwrap() > 4_000);
+        let names = event_names(&events);
+        assert_eq!(names.first().map(String::as_str), Some("run_start"));
+        assert_eq!(names.last().map(String::as_str), Some("run_end"));
+        let json = report.to_json();
+        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["terminal_reason"], "completed");
+        assert_eq!(json["infrastructure_failure"], false);
+        assert_eq!(json["tool_calls"][0]["seq"], 0);
+        assert_eq!(json["tool_calls"][0]["ok"], true);
+        assert_eq!(json["model"], "fake");
+    }
+
+    #[tokio::test]
+    async fn the_report_is_written_as_json_to_the_given_path() {
+        let dir = checkout();
+        let provider = MockProvider::new(vec![tool_call_response(
+            "finish",
+            json!({"summary": "nothing to do", "files_changed": []}),
+        )]);
+        let report = run_cli_agent(spec(dir.path(), true, None), provider).await;
+        let out = tempfile::tempdir().unwrap();
+        let path = out.path().join("report.json");
+
+        report.write_to_path(&path).unwrap();
+
+        let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written["terminal_reason"], "completed");
+        assert_eq!(written["result_summary"], "nothing to do");
+        assert!(report
+            .write_to_path(&out.path().join("absent/r.json"))
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_checkout_that_cannot_be_prepared_is_a_setup_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Events(Mutex::new(Vec::new())));
+        let sink: Arc<dyn TranscriptSink> = events.clone();
+        let missing = dir.path().join("absent");
+        let provider = MockProvider::new(vec![]);
+
+        let report = run_cli_agent(spec(&missing, true, Some(sink)), provider.clone()).await;
+
+        assert_eq!(report.reason, TerminalReason::SetupError);
+        assert!(report.reason.is_infrastructure());
+        assert!(!report.base.task_completed);
+        assert!(report.error_detail.is_some());
+        assert!(provider.requests().is_empty());
+        assert_eq!(event_names(&events), ["run_end"]);
+        assert_eq!(report.to_json()["infrastructure_failure"], true);
+    }
+
+    #[tokio::test]
+    async fn without_tools_the_model_answers_once_and_that_text_is_the_summary() {
+        let dir = checkout();
+        let events = Arc::new(Events(Mutex::new(Vec::new())));
+        let sink: Arc<dyn TranscriptSink> = events.clone();
+        let provider = MockProvider::new(vec![plain_response("the answer")]);
+
+        let report = run_cli_agent(spec(dir.path(), false, Some(sink)), provider.clone()).await;
+
+        assert_eq!(report.reason, TerminalReason::Completed);
+        assert_eq!(report.base.result_summary, "the answer");
+        assert_eq!(report.base.iterations, 1);
+        assert!(report.base.tool_calls.is_empty());
+        assert!(report.effects_audit.is_none());
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(event_names(&events).first().unwrap(), "run_start");
+        assert_eq!(event_names(&events).last().unwrap(), "run_end");
+    }
+
+    #[tokio::test]
+    async fn without_tools_a_model_that_fails_is_reported_as_a_model_error() {
+        let dir = checkout();
+        let provider = MockProvider::new(vec![]);
+
+        let report = run_cli_agent(spec(dir.path(), false, None), provider).await;
+
+        assert_ne!(report.reason, TerminalReason::Completed);
+        assert!(report.reason.is_infrastructure());
+        assert!(report.error_detail.is_some());
+        assert!(!report.base.task_completed);
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_ends_a_run_before_the_model_is_asked() {
+        let dir = checkout();
+        let (tx, rx) = tokio::sync::watch::channel(Some("SIGTERM".to_string()));
+        let provider = MockProvider::new(vec![plain_response("late")]);
+        let mut tooled = spec(dir.path(), true, None);
+        tooled.interrupt = Some(rx.clone());
+        let mut bare = spec(dir.path(), false, None);
+        bare.interrupt = Some(rx);
+
+        let with_tools = run_cli_agent(tooled, provider.clone()).await;
+        let without = run_cli_agent(bare, provider).await;
+        drop(tx);
+
+        assert_eq!(with_tools.reason, TerminalReason::Interrupted);
+        assert!(with_tools.error_detail.unwrap().contains("SIGTERM"));
+        assert_eq!(without.reason, TerminalReason::Interrupted);
+    }
+
+    #[test]
+    fn every_loop_outcome_maps_to_one_terminal_reason() {
+        let claim = FinishClaim {
+            summary: "done".to_string(),
+            files_changed: vec![],
+        };
+        let cases = [
+            (LoopOutcome::Completed(claim), TerminalReason::Completed),
+            (
+                LoopOutcome::Blocked("why".to_string()),
+                TerminalReason::Blocked,
+            ),
+            (
+                LoopOutcome::NoProgress {
+                    last_error: None,
+                    last_message: "hm".to_string(),
+                },
+                TerminalReason::NoProgress,
+            ),
+            (
+                LoopOutcome::Inactive {
+                    elapsed: Duration::from_secs(9),
+                    window: Duration::from_secs(5),
+                },
+                TerminalReason::InactivityTimeout,
+            ),
+            (
+                LoopOutcome::WallClockExceeded {
+                    elapsed: Duration::from_secs(9),
+                    limit: Duration::from_secs(5),
+                },
+                TerminalReason::WallClockExceeded,
+            ),
+            (LoopOutcome::MaxIterations, TerminalReason::MaxIterations),
+            (
+                LoopOutcome::Escalated {
+                    tool: "push".to_string(),
+                },
+                TerminalReason::Escalated,
+            ),
+            (
+                LoopOutcome::Interrupted {
+                    signal: "SIGINT".to_string(),
+                },
+                TerminalReason::Interrupted,
+            ),
+        ];
+        for (outcome, expected) in cases {
+            let (reason, summary, _) = terminal(&outcome);
+            assert_eq!(reason, expected, "{outcome:?}");
+            assert!(!summary.is_empty());
+        }
+        let (_, _, empty) = terminal(&LoopOutcome::NoProgress {
+            last_error: None,
+            last_message: String::new(),
+        });
+        assert_eq!(empty, None);
+        let failures = [
+            (ModelFailure::Unreachable, TerminalReason::ModelUnreachable),
+            (ModelFailure::NotFound, TerminalReason::ModelNotFound),
+            (
+                ModelFailure::RequestTimeout,
+                TerminalReason::ModelRequestTimeout,
+            ),
+            (ModelFailure::Setup, TerminalReason::SetupError),
+            (ModelFailure::Other, TerminalReason::ModelError),
+        ];
+        for (failure, expected) in failures {
+            let outcome = LoopOutcome::ModelFailed {
+                failure,
+                detail: "boom".to_string(),
+            };
+            let (reason, summary, detail) = terminal(&outcome);
+            assert_eq!(reason, expected);
+            assert_eq!(summary, "boom");
+            assert_eq!(detail.as_deref(), Some("boom"));
+        }
+    }
+
+    #[test]
+    fn every_terminal_reason_has_a_distinct_name() {
+        let all = [
+            TerminalReason::Completed,
+            TerminalReason::Blocked,
+            TerminalReason::NoProgress,
+            TerminalReason::InactivityTimeout,
+            TerminalReason::WallClockExceeded,
+            TerminalReason::MaxIterations,
+            TerminalReason::Escalated,
+            TerminalReason::ModelUnreachable,
+            TerminalReason::ModelNotFound,
+            TerminalReason::ModelRequestTimeout,
+            TerminalReason::ModelError,
+            TerminalReason::SetupError,
+            TerminalReason::Interrupted,
+        ];
+        let names: std::collections::BTreeSet<&str> = all.iter().map(|r| r.as_str()).collect();
+        assert_eq!(names.len(), all.len());
+    }
+
+    #[test]
+    fn the_limits_json_names_every_limit_and_leaves_unset_ones_null() {
+        let limits = limits_json(7, None, Some(Duration::from_secs(60)), None, Some(9), 4);
+        assert_eq!(limits["max_iterations"], 7);
+        assert!(limits["max_wall_clock_secs"].is_null());
+        assert_eq!(limits["max_inactivity_secs"], 60);
+        assert!(limits["model_timeout_secs"].is_null());
+        assert_eq!(limits["model_retries"], MODEL_RETRIES);
+        assert_eq!(limits["model_connection_retries"], 4);
+        assert_eq!(limits["context_budget_chars"], 9);
+    }
+
+    #[test]
+    fn guidance_beyond_a_quarter_of_the_budget_is_cut_with_a_marker() {
+        assert_eq!(bounded_guidance("short", 400), "short");
+        let cut = bounded_guidance(&"é".repeat(300), 400);
+        assert!(cut.starts_with(&"é".repeat(100)));
+        assert!(cut.ends_with(GUIDANCE_CUT));
+        assert_eq!(cut.chars().count(), 100 + GUIDANCE_CUT.chars().count());
+    }
+
+    #[test]
+    fn the_top_level_listing_marks_directories_hides_git_and_is_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join("b.txt"), "").unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        assert_eq!(top_level(dir.path()), ["a.txt", "b.txt", "src/"]);
+        assert!(top_level(&dir.path().join("absent")).is_empty());
+    }
+
+    #[test]
+    fn a_setup_error_report_carries_the_detail_and_the_limits() {
+        let report = CliReport::setup_error("m", "no stack", json!({"max_iterations": 3}));
+        assert_eq!(report.reason, TerminalReason::SetupError);
+        assert_eq!(report.error_detail.as_deref(), Some("no stack"));
+        assert_eq!(report.to_json()["limits"]["max_iterations"], 3);
+        assert_eq!(report.to_json()["wall_time_ms"], 0);
+    }
 }

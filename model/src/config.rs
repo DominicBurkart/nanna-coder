@@ -445,4 +445,57 @@ mod tests {
             expected.map(|c| (c.num_ctx, c.timeout))
         );
     }
+
+    #[test]
+    fn the_environment_lookup_validates_the_window_and_the_request_timeout() {
+        let lookup = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+
+        assert_eq!(OllamaConfig::num_ctx_from_env(None), Ok(None));
+        assert_eq!(
+            OllamaConfig::num_ctx_from_env(Some(" 4096 ")),
+            Ok(Some(4096))
+        );
+        assert!(OllamaConfig::num_ctx_from_env(Some("many"))
+            .unwrap_err()
+            .contains("whole number"));
+        assert!(OllamaConfig::num_ctx_from_env(Some("10"))
+            .unwrap_err()
+            .contains("between"));
+
+        let set = OllamaConfig::from_lookup(lookup(&[
+            ("NANNA_NUM_CTX", "8192"),
+            ("NANNA_MODEL_TIMEOUT_SECS", "120"),
+        ]))
+        .unwrap();
+        assert_eq!(set.num_ctx, 8192);
+        assert_eq!(set.timeout, Duration::from_secs(120));
+        assert!(
+            OllamaConfig::from_lookup(lookup(&[("NANNA_MODEL_TIMEOUT_SECS", "soon")]))
+                .unwrap_err()
+                .contains("whole number of seconds")
+        );
+        assert!(
+            OllamaConfig::from_lookup(lookup(&[("NANNA_MODEL_TIMEOUT_SECS", "1")]))
+                .unwrap_err()
+                .contains("between")
+        );
+        assert!(OllamaConfig::from_lookup(lookup(&[("NANNA_NUM_CTX", "x")])).is_err());
+        let _ = OllamaConfig::from_env();
+    }
+
+    #[test]
+    fn a_zero_context_length_is_invalid() {
+        let config = OllamaConfig {
+            default_context_length: 0,
+            ..OllamaConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
 }
