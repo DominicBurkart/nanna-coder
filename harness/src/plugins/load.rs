@@ -910,4 +910,20 @@ max_concurrent = 1
 
         assert!(error.to_string().contains("not a regular file"), "{error}");
     }
+
+    #[test]
+    fn an_agent_naming_a_missing_role_is_an_error() {
+        let bad = GO_AGENT.replace("role = \"implementer\"", "role = \"nobody\"");
+        let repo = repo_with(&[
+            (".nanna/plugins/stacks/go.toml", GO_STACK),
+            (".nanna/plugins/agents/go-implementer.toml", bad.as_str()),
+        ]);
+
+        let err = catalog(repo.path(), None).unwrap_err();
+
+        assert!(
+            matches!(err, PluginError::Missing { kind: "role", .. }),
+            "{err}"
+        );
+    }
 }

@@ -1530,4 +1530,20 @@ mod tests {
             assert_eq!(resp.error.unwrap().message, expected, "{tool}");
         }
     }
+
+    #[tokio::test]
+    async fn a_task_lookup_needs_an_id_and_a_known_task() {
+        let manager = TaskManager::new(0);
+
+        let missing = find_task(&manager, &json!({})).await.unwrap_err();
+        let unknown = find_task(&manager, &json!({"task_id": "nope"}))
+            .await
+            .unwrap_err();
+
+        assert!(
+            missing.contains("Missing required argument: task_id"),
+            "{missing}"
+        );
+        assert!(unknown.contains("Task not found"), "{unknown}");
+    }
 }
