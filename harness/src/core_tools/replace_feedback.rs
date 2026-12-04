@@ -76,6 +76,9 @@ fn already_applied_line(content: &str, old: &str, new: &str) -> Option<usize> {
     }
     let normalised = content.replace("\r\n", "\n");
     let index = normalised.find(wanted)?;
+    if normalised[index + wanted.len()..].contains(wanted) {
+        return None;
+    }
     Some(normalised[..index].matches('\n').count() + 1)
 }
 
@@ -235,6 +238,25 @@ mod tests {
         let result = run(
             &tool(&dir),
             json!({"path": "a.rs", "old": "compute_total(a, b) + typo", "new": "compute_total(a, b)"}),
+        )
+        .await;
+
+        assert_eq!(result["error_code"], "no_match");
+        assert!(!result["hint"].as_str().unwrap_or("").contains("already"));
+    }
+
+    #[tokio::test]
+    async fn a_new_that_occurs_several_times_is_not_reported_as_already_applied() {
+        let dir = TempDir::new().unwrap();
+        put(
+            &dir,
+            "a.py",
+            "def f():\n    raise ValueError\ndef g():\n    raise ValueError\n    if x:\n        y()\n",
+        );
+
+        let result = run(
+            &tool(&dir),
+            json!({"path": "a.py", "old": "    if x:\n      y()", "new": "    raise ValueError"}),
         )
         .await;
 
