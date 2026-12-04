@@ -1,3 +1,4 @@
+use super::replace_feedback::{self, ReplaceMemory};
 use super::{error_outcome, io_outcome, read_text, too_large, MAX_FILE_BYTES};
 use crate::effects::EffectClass;
 use crate::protected::ProtectedPaths;
@@ -35,6 +36,7 @@ pub struct ReplaceTool {
     root: PathBuf,
     scope: Option<PathScope>,
     protected: ProtectedPaths,
+    memory: ReplaceMemory,
 }
 
 impl ReplaceTool {
@@ -43,6 +45,7 @@ impl ReplaceTool {
             root,
             scope,
             protected,
+            memory: ReplaceMemory::default(),
         }
     }
 }
@@ -197,12 +200,23 @@ impl TypedTool for ReplaceTool {
         } else {
             (args.old.clone(), args.new.clone())
         };
+        let repeated = self
+            .memory
+            .seen(&args.path, &args.old, &args.new, args.line);
         let positions: Vec<usize> = content
             .match_indices(old.as_str())
             .map(|(index, _)| index)
             .collect();
         if positions.is_empty() {
-            return no_match(&args.path, &content, &args.old);
+            let mut outcome = no_match(&args.path, &content, &args.old);
+            replace_feedback::annotate_no_match(
+                &mut outcome,
+                &content,
+                &args.old,
+                &args.new,
+                repeated,
+            );
+            return outcome;
         }
         let lines = start_lines(&content, &positions);
         let chosen = match args.line {
@@ -269,11 +283,18 @@ impl TypedTool for ReplaceTool {
         if let Err(error) = written {
             return io_outcome(&error, &args.path);
         }
-        ToolOutcome::success(json!({
+        self.memory
+            .record(&args.path, &args.old, &args.new, args.line);
+        let mut data = json!({
             "path": args.path,
             "replaced_at_line": lines[chosen],
             "new_total_lines": updated.lines().count(),
-        }))
+            "now_reads": replace_feedback::echo_of(&args.new),
+        });
+        if repeated {
+            data["warning"] = json!(replace_feedback::REPEAT_NOTE);
+        }
+        ToolOutcome::success(data)
     }
 }
 
