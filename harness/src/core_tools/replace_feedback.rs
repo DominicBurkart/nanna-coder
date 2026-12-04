@@ -1,4 +1,4 @@
-use crate::tool_contract::ToolOutcome;
+use crate::tool_contract::{ErrorCode, ToolOutcome};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -93,6 +93,25 @@ fn unique_first_line_hit(content: &str, old: &str) -> Option<usize> {
         .map(|(index, _)| index + 1);
     let only = hits.next()?;
     hits.next().is_none().then_some(only)
+}
+
+pub(super) fn repeat_at_unmatched_line(
+    repeated: bool,
+    line: Option<u32>,
+    starts: &[usize],
+    path: &str,
+) -> Option<ToolOutcome> {
+    let wanted = line? as usize;
+    if !repeated || starts.contains(&wanted) {
+        return None;
+    }
+    Some(
+        ToolOutcome::failure(
+            ErrorCode::NoMatch,
+            format!("no occurrence of old starts on line {wanted} of {path}"),
+        )
+        .with_hint(REPEAT_NOTE),
+    )
 }
 
 pub(super) fn annotate_no_match(
@@ -367,6 +386,25 @@ mod tests {
         assert_eq!(second["error_code"], "no_match");
         let hint = second["hint"].as_str().unwrap();
         assert!(hint.contains("identical to an earlier replace that succeeded"));
+    }
+
+    #[tokio::test]
+    async fn repeating_a_line_targeted_edit_whose_line_no_longer_matches_is_called_out() {
+        let dir = TempDir::new().unwrap();
+        put(&dir, "a.txt", "x = 1\nfoo\nx = 1\n");
+        let replace = tool(&dir);
+        let args = json!({"path": "a.txt", "old": "x = 1", "new": "x = 2", "line": 1});
+        let first = run(&replace, args.clone()).await;
+        assert_eq!(first["ok"], true);
+
+        let second = run(&replace, args).await;
+
+        assert_eq!(second["error_code"], "no_match");
+        assert!(second["hint"]
+            .as_str()
+            .unwrap()
+            .contains("identical to an earlier replace that succeeded"));
+        assert_eq!(get(&dir, "a.txt"), "x = 2\nfoo\nx = 1\n");
     }
 
     #[tokio::test]
