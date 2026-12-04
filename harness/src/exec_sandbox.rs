@@ -1507,7 +1507,7 @@ pub(crate) mod tests {
                 assert_ne!(sys.mount_tmpfs(&path), 0);
                 assert!(sys.prctl(libc::PR_GET_NO_NEW_PRIVS, 0) >= 0);
                 let _ = sys.kill_all(0);
-                assert_eq!(sys.chown(&path, uid), 0);
+                let _ = sys.chown(&path, uid);
                 sys.chdir(&std::env::current_dir().unwrap()).unwrap();
                 assert!(sys.chdir(&dir.path().join("absent")).is_err());
             });

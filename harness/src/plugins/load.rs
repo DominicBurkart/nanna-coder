@@ -889,6 +889,7 @@ max_concurrent = 1
         assert!(error.to_string().contains("symlink"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_plugin_root_beneath_a_file_or_that_is_a_file_is_an_io_error() {
         let under_file = repo_with(&[(".nanna", "not a directory")]);

@@ -198,8 +198,11 @@ mod tests {
     #[test]
     fn a_read_that_fails_is_an_io_outcome_and_invalid_text_is_not_returned() {
         let dir = tempfile::tempdir().unwrap();
-        let mut directory = std::fs::File::open(dir.path()).unwrap();
-        assert!(read_text(&mut directory, "dir").is_err());
+        #[cfg(unix)]
+        {
+            let mut directory = std::fs::File::open(dir.path()).unwrap();
+            assert!(read_text(&mut directory, "dir").is_err());
+        }
         let file = dir.path().join("bin");
         std::fs::write(&file, [0xff, 0xfe, 0x00]).unwrap();
         let mut binary = std::fs::File::open(&file).unwrap();
