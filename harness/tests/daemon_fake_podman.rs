@@ -46,6 +46,13 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
+fn find_in_path(program: &str) -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from(format!("/bin/{program}")))
+}
+
 fn ollama_is_listening() -> bool {
     std::net::TcpStream::connect_timeout(
         &"127.0.0.1:11434".parse().unwrap(),
@@ -68,7 +75,8 @@ impl Fake {
         let root = dir.path();
         let script = root.join("podman");
         let header = format!(
-            "#!/usr/bin/env bash\nexport FAKE_PODMAN_DIR='{}'\nexport NANNA_BIN='{}'\n",
+            "#!{}\nexport FAKE_PODMAN_DIR='{}'\nexport NANNA_BIN='{}'\n",
+            find_in_path("bash").display(),
             root.join("fake").display(),
             env!("CARGO_BIN_EXE_nanna")
         );
