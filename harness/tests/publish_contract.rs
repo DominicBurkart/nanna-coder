@@ -32,11 +32,8 @@ fn metadata() -> Value {
         .arg(workspace_root().join("Cargo.toml"))
         .output()
         .expect("cargo metadata runs");
-    assert!(
-        output.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
     serde_json::from_slice(&output.stdout).expect("cargo metadata emits json")
 }
 
@@ -52,7 +49,7 @@ fn named<'a>(meta: &'a Value, name: &str) -> &'a Value {
     packages(meta)
         .into_iter()
         .find(|p| p["name"] == name)
-        .unwrap_or_else(|| panic!("package {name} is not in the workspace"))
+        .expect("package is in the workspace")
 }
 
 fn workspace_version(meta: &Value) -> String {
