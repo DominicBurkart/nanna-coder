@@ -3,15 +3,15 @@ use crate::effects::EffectClass;
 use crate::protected::ProtectedPaths;
 use crate::scope::PathScope;
 use crate::tool_contract::{ErrorCode, ToolOutcome, TypedTool};
-use crate::tools::{line_list, reject_hardlinked, resolve_write_target, to_crlf, uses_crlf};
+use crate::tools::{
+    first_line_hint, line_list, reject_hardlinked, resolve_write_target, to_crlf, uses_crlf,
+};
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
-const NEAR_MATCH_LINE_CHARS: usize = 80;
-const NEAR_MATCH_MAX_LINES: usize = 5;
 const GUTTER_HINT: &str = "old looks like it was copied with line numbers; copy the text from read_file's content, without line numbers";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -96,30 +96,8 @@ fn no_match(path: &str, content: &str, old: &str) -> ToolOutcome {
     let mut message = format!(
         "old matched 0 times in {path}. Call read_file on this path and copy the text exactly, including indentation and blank lines."
     );
-    let first = old
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    if !first.is_empty() {
-        let shown: String = first.chars().take(NEAR_MATCH_LINE_CHARS).collect();
-        let hits: Vec<usize> = content
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| line.contains(first))
-            .map(|(index, _)| index + 1)
-            .take(NEAR_MATCH_MAX_LINES)
-            .collect();
-        if hits.is_empty() {
-            message.push_str(&format!(
-                " The first line of old `{shown}` does not appear in the file."
-            ));
-        } else {
-            message.push_str(&format!(
-                " The first line of old `{shown}` appears at {}; only the rest or the indentation differs.",
-                line_list(&hits)
-            ));
-        }
+    if let Some(hint) = first_line_hint(content, old, "old") {
+        message.push_str(&hint);
     }
     let outcome = ToolOutcome::failure(ErrorCode::NoMatch, message);
     if looks_like_gutter(old) {

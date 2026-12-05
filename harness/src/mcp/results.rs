@@ -34,7 +34,7 @@ pub fn extend_tool_list(tools: &mut Vec<Value>) {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_CLOSES_CHARS,
-                    "description": "Optional issue or pull request this change closes, for example `#462` or `DominicBurkart/marigold#462`. It only shapes the suggested_pr_body that get_task_result returns (`Closes <ref>`)."
+                    "description": "Optional issue or pull request this change closes, for example `#462` or `example/repo#462`. It only shapes the suggested_pr_body that get_task_result returns (`Closes <ref>`)."
                 });
             }
             Some("get_task_result") => {

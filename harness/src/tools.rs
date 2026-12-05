@@ -1261,6 +1261,20 @@ fn first_filled_line(text: &str) -> Option<&str> {
     text.lines().find(|line| !line.trim().is_empty())
 }
 
+pub(crate) fn first_line_hint(content: &str, old: &str, name: &str) -> Option<String> {
+    let first = old.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let shown: String = first.chars().take(EDIT_HINT_LINE_CHARS).collect();
+    let hits = lines_containing(content, first);
+    Some(if hits.is_empty() {
+        format!(" The first line of {name} `{shown}` does not appear in the file.")
+    } else {
+        format!(
+            " The first line of {name} `{shown}` appears at {}; only the rest or the indentation differs.",
+            line_list(&hits)
+        )
+    })
+}
+
 fn lines_containing(content: &str, needle: &str) -> Vec<usize> {
     content
         .lines()
@@ -1332,25 +1346,8 @@ fn no_match_message(path: &str, content: &str, old_string: &str) -> String {
         "old_string matched 0 times in {path}. Call read_file on this path and copy the text \
          exactly, including indentation and blank lines."
     );
-    let first = old_string
-        .lines()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    if first.is_empty() {
-        return message;
-    }
-    let shown: String = first.chars().take(EDIT_HINT_LINE_CHARS).collect();
-    let hits = lines_containing(content, first);
-    if hits.is_empty() {
-        message.push_str(&format!(
-            " The first line of old_string `{shown}` does not appear in the file."
-        ));
-    } else {
-        message.push_str(&format!(
-            " The first line of old_string `{shown}` appears at {}; only the rest or the indentation differs.",
-            line_list(&hits)
-        ));
+    if let Some(hint) = first_line_hint(content, old_string, "old_string") {
+        message.push_str(&hint);
     }
     message
 }
