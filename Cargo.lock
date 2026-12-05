@@ -1271,7 +1271,6 @@ dependencies = [
  "ollama-rs",
  "rand",
  "reqwest 0.11.27",
- "schemars",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

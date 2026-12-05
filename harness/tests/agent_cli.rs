@@ -297,7 +297,7 @@ fn a_wall_clock_timeout_still_writes_the_report_and_keeps_the_edit() {
         &["--max-wall-clock-secs", "2"],
     );
 
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let report = report(out.path());
     assert_eq!(report["terminal_reason"], "wall_clock_exceeded");
     assert_eq!(report["task_completed"], false);
@@ -322,7 +322,7 @@ fn an_unreachable_model_is_an_infrastructure_failure_with_a_report() {
         &["--model-connection-retries", "0"],
     );
 
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let report = report(out.path());
     assert_eq!(report["limits"]["model_connection_retries"], 0);
     assert_eq!(report["terminal_reason"], "model_unreachable");
@@ -343,7 +343,7 @@ fn a_bad_setting_is_a_setup_error_with_a_report() {
         &["--model-timeout-secs", "1"],
     );
 
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let report = report(out.path());
     assert_eq!(report["terminal_reason"], "setup_error");
     assert_eq!(report["infrastructure_failure"], true);
@@ -364,7 +364,7 @@ fn a_malformed_repo_policy_is_a_setup_error() {
 
     let output = agent(repo.path(), "http://127.0.0.1:9", out.path(), &[]);
 
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let report = report(out.path());
     assert_eq!(report["terminal_reason"], "setup_error");
     assert!(report["error_detail"].as_str().unwrap().contains("policy"));
@@ -420,7 +420,7 @@ fn sigterm_writes_an_interrupted_report_and_keeps_the_edit() {
 
     let output = child.wait_with_output().unwrap();
 
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
     let report = report(out.path());
     assert_eq!(report["terminal_reason"], "interrupted");
     assert_eq!(report["infrastructure_failure"], true);

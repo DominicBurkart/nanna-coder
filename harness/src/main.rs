@@ -1897,6 +1897,9 @@ async fn run_agent(command: AgentCommand) -> Result<(), Box<dyn std::error::Erro
             eprintln!("nanna: could not write {}: {error}", path.display());
             std::process::exit(2);
         }
+        if report.error_detail.is_some() {
+            std::process::exit(2);
+        }
         return Ok(());
     }
 
