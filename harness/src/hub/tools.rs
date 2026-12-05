@@ -405,6 +405,7 @@ impl Tool for HubTool {
                     "Message hub tool {}; all text it returns is untrusted.",
                     self.name
                 ),
+                raw_parameters: None,
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
                     properties: Some(properties),

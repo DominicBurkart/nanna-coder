@@ -197,6 +197,8 @@ impl OllamaProvider {
                 })
                 .collect();
             (FinishReason::ToolCalls, Some(calls))
+        } else if raw.done_reason.as_deref() == Some("length") {
+            (FinishReason::Length, None)
         } else {
             (FinishReason::Stop, None)
         };
@@ -278,6 +280,8 @@ struct OllamaChatRawResponse {
     message: OllamaRawMessage,
     #[allow(dead_code)]
     done: bool,
+    #[serde(default)]
+    done_reason: Option<String>,
     prompt_eval_count: Option<i64>,
     eval_count: Option<i64>,
 }
@@ -301,23 +305,31 @@ struct OllamaRawFunction {
     arguments: serde_json::Value,
 }
 
-#[async_trait]
-impl ModelProvider for OllamaProvider {
-    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
-        debug!("Starting chat request with model: {}", request.model);
-
+impl OllamaProvider {
+    pub fn chat_payload(&self, request: &ChatRequest) -> Value {
         let messages = Self::messages_to_json(&request.messages);
 
         let temperature = request
             .temperature
             .unwrap_or(self.config.default_temperature);
 
+        let num_ctx = self.config.num_ctx_for(&request.model);
+        if num_ctx > self.config.num_ctx {
+            info!(
+                model = %request.model,
+                configured = self.config.num_ctx,
+                num_ctx,
+                "raising the context window to the model's minimum"
+            );
+        }
+
         let mut payload = serde_json::json!({
             "model": request.model,
             "messages": messages,
             "stream": false,
             "options": {
-                "temperature": temperature
+                "temperature": temperature,
+                "num_ctx": num_ctx
             }
         });
 
@@ -326,6 +338,17 @@ impl ModelProvider for OllamaProvider {
                 payload["tools"] = Value::Array(Self::tools_to_json(tools));
             }
         }
+
+        payload
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OllamaProvider {
+    async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+        debug!("Starting chat request with model: {}", request.model);
+
+        let payload = self.chat_payload(&request);
 
         let url = format!("{}/api/chat", self.base_url);
 
@@ -1041,6 +1064,34 @@ mod tests {
         provider.health_check().await.unwrap();
     }
 
+    #[test]
+    fn the_chat_payload_asks_for_a_context_window_that_holds_a_real_task() {
+        let provider = OllamaProvider::new(OllamaConfig::default()).unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hello")]);
+        let payload = provider.chat_payload(&request);
+        assert_eq!(payload["options"]["num_ctx"], 16_384);
+        assert_eq!(payload["options"]["temperature"], 0.7_f32 as f64);
+        assert_eq!(payload["stream"], false);
+    }
+
+    #[test]
+    fn a_configured_num_ctx_reaches_the_chat_payload() {
+        let provider = OllamaProvider::new(OllamaConfig::default().with_num_ctx(8_192)).unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hello")]);
+        assert_eq!(provider.chat_payload(&request)["options"]["num_ctx"], 8_192);
+    }
+
+    #[test]
+    fn one_provider_picks_the_window_from_each_request_model() {
+        let provider = OllamaProvider::new(OllamaConfig::default().with_num_ctx(8_192)).unwrap();
+        let window = |model: &str| {
+            let request = ChatRequest::new(model, vec![ChatMessage::user("hello")]);
+            provider.chat_payload(&request)["options"]["num_ctx"].clone()
+        };
+        assert_eq!(window("gemma4:e4b"), 65_536);
+        assert_eq!(window("qwen2.5:0.5b"), 8_192);
+    }
+
     fn endpoint_of(base_url: &str) -> reqwest::Url {
         OllamaProvider::endpoint(base_url).unwrap()
     }
@@ -1165,6 +1216,7 @@ mod tests {
             function: FunctionDefinition {
                 name: "get_weather".to_string(),
                 description: "Get the weather for a location".to_string(),
+                raw_parameters: None,
                 parameters: JsonSchema {
                     schema_type: SchemaType::Object,
                     properties: Some(props),
@@ -1229,6 +1281,7 @@ mod tests {
                 }]),
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: Some(10),
             eval_count: Some(20),
         };
@@ -1262,6 +1315,7 @@ mod tests {
                 tool_calls: None,
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: Some(5),
             eval_count: Some(15),
         };
@@ -1286,6 +1340,7 @@ mod tests {
                 tool_calls: Some(vec![]),
             },
             done: true,
+            done_reason: None,
             prompt_eval_count: None,
             eval_count: None,
         };
@@ -1400,5 +1455,22 @@ mod tests {
                 assert!(matches!(error, ModelError::InvalidConfig { .. }), "{bad}");
             }
         }
+    }
+
+    #[test]
+    fn a_reply_stopped_by_the_length_limit_is_reported_as_such() {
+        let raw: OllamaChatRawResponse = serde_json::from_value(serde_json::json!({
+            "message": {"role": "assistant", "content": "I will"},
+            "done": true,
+            "done_reason": "length"
+        }))
+        .unwrap();
+
+        let response = OllamaProvider::parse_raw_response(raw).unwrap();
+
+        assert!(matches!(
+            response.choices[0].finish_reason,
+            Some(FinishReason::Length)
+        ));
     }
 }

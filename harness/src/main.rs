@@ -101,6 +101,17 @@ enum Commands {
         /// Skip the on-startup pod-ensure check
         #[arg(long)]
         no_ensure_pod: bool,
+        #[arg(
+            long,
+            help = "Stop the run after this many seconds; unlimited when absent"
+        )]
+        max_wall_clock_secs: Option<u64>,
+        #[arg(long, help = "Append one JSON line per run event to this file")]
+        transcript_jsonl: Option<std::path::PathBuf>,
+        #[arg(long, help = "Seconds one model request may take")]
+        model_timeout_secs: Option<u64>,
+        #[arg(long, default_value_t = harness::agent::cli::DEFAULT_CONNECTION_RETRIES, help = "Retries while the model server cannot be reached")]
+        model_connection_retries: u32,
     },
     /// Run as an MCP server over stdio
     McpServe {
@@ -120,9 +131,31 @@ enum Commands {
         planner_model: Option<String>,
         #[arg(
             long,
+            value_name = "SOCKET",
+            help = "Serve MCP over a unix socket instead of stdio"
+        )]
+        listen: Option<std::path::PathBuf>,
+        #[arg(
+            long,
             help = "Run audited tasks on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+    },
+    #[command(about = "Bridge stdin and stdout to a running mcp-serve --listen daemon")]
+    McpAttach {
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            help = "Unix socket of the daemon",
+            default_value = "/run/nanna/mcp.sock"
+        )]
+        socket: std::path::PathBuf,
+        #[arg(
+            long,
+            default_value = "unnamed",
+            help = "Unauthenticated client label for the daemon log"
+        )]
+        client: String,
     },
     /// Delegate a coding task through the MCP Tasks protocol.
     ///
@@ -391,6 +424,23 @@ enum AgentsAction {
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
     },
+    #[command(about = "Render a curated or repo-local agent")]
+    Render {
+        name: String,
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
+        #[arg(long = "scope-repo")]
+        scope_repo: Vec<String>,
+    },
+    #[command(about = "Validate curated, host and repo plugins under the host policy")]
+    Check {
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        #[arg(long)]
+        repo: Option<std::path::PathBuf>,
+        #[arg(long = "scope-repo")]
+        scope_repo: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -511,11 +561,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
-
     let cli = Cli::parse();
+
+    let logging = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env());
+    if matches!(
+        cli.command,
+        Commands::McpServe { .. } | Commands::McpAttach { .. }
+    ) {
+        logging.with_writer(std::io::stderr).init();
+    } else {
+        logging.init();
+    }
 
     match cli.command {
         Commands::Chat {
@@ -575,6 +632,46 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             print!("{}", catalog.map_err(|e| e.to_string())?.render_table());
         }
+        Commands::Agents {
+            action:
+                AgentsAction::Render {
+                    name,
+                    repo,
+                    scope_repo,
+                },
+        } => {
+            let text =
+                harness::plugins::load::describe_rendered(repo.as_deref(), &name, &scope_repo)
+                    .map_err(|e| e.to_string())?;
+            print!("{text}");
+        }
+        Commands::Agents {
+            action:
+                AgentsAction::Check {
+                    dir,
+                    repo,
+                    scope_repo,
+                },
+        } => {
+            let host = match dir.or_else(IdentityCatalog::default_global_dir) {
+                Some(dir) if dir.is_dir() => {
+                    Some(IdentityCatalog::load(dir).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let policy =
+                harness::plugins::policy::load_default_policy().map_err(|e| e.to_string())?;
+            let layered = harness::plugins::load::build_catalog(
+                host,
+                repo.as_deref(),
+                &scope_repo,
+                None,
+                &policy,
+            )
+            .map_err(|e| e.to_string())?;
+            print!("{}", layered.render_table());
+            println!("ok: {} agents", layered.len());
+        }
         Commands::DefaultModel { model, catalog } => {
             run_default_model(model, catalog).await?;
         }
@@ -593,22 +690,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             output_json,
             ollama_url,
             no_ensure_pod,
+            max_wall_clock_secs,
+            transcript_jsonl,
+            model_timeout_secs,
+            model_connection_retries,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
             let workspace_root = match work_dir {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
-            run_agent(
-                &prompt,
-                &model,
+            run_agent(AgentCommand {
+                prompt,
+                model,
                 max_iterations,
                 verbose,
                 tools,
-                &workspace_root,
-                output_json.as_deref(),
-                ollama_url.as_deref(),
-            )
+                workspace_root,
+                output_json,
+                ollama_url,
+                max_wall_clock_secs,
+                transcript_jsonl,
+                model_timeout_secs,
+                model_connection_retries,
+            })
             .await?;
         }
         Commands::McpServe {
@@ -616,13 +721,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             audit_model,
             max_iterations,
             planner_model,
+            listen,
             pi_route,
         } => {
             let from_env = std::env::var("NANNA_PLANNER_MODEL").ok();
             let planner = planner_model
                 .or(from_env)
                 .filter(|name| !name.trim().is_empty());
-            run_mcp_server(model, audit_model, max_iterations, planner, pi_route).await?;
+            run_mcp_server(
+                model,
+                audit_model,
+                max_iterations,
+                planner,
+                listen,
+                pi_route,
+            )
+            .await?;
+        }
+        Commands::McpAttach { socket, client } => {
+            run_mcp_attach(&socket, &client).await?;
         }
         Commands::Delegate {
             description,
@@ -1564,8 +1681,8 @@ async fn run_backlog_sync(
     use harness::scheduler::JsonlQueueStore;
     use std::sync::Arc;
 
-    let provider: Arc<dyn model::ModelProvider> =
-        Arc::new(OllamaProvider::new(OllamaConfig::default())?);
+    let ollama = OllamaConfig::from_env()?;
+    let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama)?);
     let path = resolve_queue_path(queue_path)?;
     let store = JsonlQueueStore::open(&path)?;
     let identities = load_identities()
@@ -1595,44 +1712,6 @@ async fn run_backlog_sync(
     Ok(())
 }
 
-/// Default system prompt used when an onboarded repo does not supply any
-/// repo-level guidance. Kept in a `const` so the `AGENTS.md` loader and the
-/// task-dispatch path (`harness/src/task.rs`) share a single source of truth.
-const DEFAULT_SESSION_SYSTEM_PROMPT: &str = "You are a helpful coding assistant. Use the available tools to accomplish tasks. When you have completed the task, respond with a summary.";
-
-/// Build the system prompt for a session, appending any repo-level guidance
-/// discovered under `workspace_root` (closes #231).
-///
-/// Precedence is enforced by [`harness::agent::agents_md::load`]: `AGENTS.md`
-/// wins over `CLAUDE.md`. Missing files produce no injection and no error.
-/// Read errors are logged and swallowed so a broken guidance file never blocks
-/// a session from starting.
-fn build_session_system_prompt(workspace_root: &std::path::Path) -> String {
-    match harness::agent::agents_md::load(workspace_root) {
-        Ok(Some(doc)) => {
-            info!(
-                path = %doc.path.display(),
-                source = doc.source.filename(),
-                truncated = doc.truncated,
-                "Loaded repo-level agent guidance into session system prompt"
-            );
-            format!(
-                "{}\n\n{}",
-                DEFAULT_SESSION_SYSTEM_PROMPT,
-                harness::agent::agents_md::format_system_prompt_fragment(&doc)
-            )
-        }
-        Ok(None) => DEFAULT_SESSION_SYSTEM_PROMPT.to_string(),
-        Err(e) => {
-            error!(
-                error = %e,
-                "Failed to read AGENTS.md / CLAUDE.md; continuing without repo guidance"
-            );
-            DEFAULT_SESSION_SYSTEM_PROMPT.to_string()
-        }
-    }
-}
-
 /// Run `pod::ensure_running`; on failure, print to stderr and exit with
 /// code 3 so the eval-side caller (or a CI step) can distinguish pod
 /// bring-up failures from agent-loop failures.
@@ -1652,95 +1731,192 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_agent(
-    prompt: &str,
-    model: &str,
+struct AgentCommand {
+    prompt: String,
+    model: String,
     max_iterations: usize,
     verbose: bool,
     tools: bool,
-    workspace_root: &std::path::Path,
-    output_json: Option<&std::path::Path>,
-    ollama_url: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use harness::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
+    workspace_root: std::path::PathBuf,
+    output_json: Option<std::path::PathBuf>,
+    ollama_url: Option<String>,
+    max_wall_clock_secs: Option<u64>,
+    transcript_jsonl: Option<std::path::PathBuf>,
+    model_timeout_secs: Option<u64>,
+    model_connection_retries: u32,
+}
+
+fn agent_model_config(command: &AgentCommand) -> Result<OllamaConfig, String> {
+    let mut config = OllamaConfig::from_lookup(|key| match command.model_timeout_secs {
+        Some(secs) if key == "NANNA_MODEL_TIMEOUT_SECS" => Some(secs.to_string()),
+        _ => std::env::var(key).ok(),
+    })?;
+    if let Some(url) = &command.ollama_url {
+        config = config.with_base_url(url.clone());
+    }
+    Ok(config)
+}
+
+async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport {
+    use harness::agent::cli::{limits_json, run_cli_agent, CliReport, CliSpec};
+    use harness::agent::swe_loop::{resolve_inactivity, TranscriptSink};
+    use harness::agent::transcript::JsonlTranscript;
+    use harness::agent::INACTIVITY_ENV;
     use std::sync::Arc;
 
-    let mut config = OllamaConfig::default();
-    if let Some(url) = ollama_url {
-        config = config.with_base_url(url.to_string());
+    let inactivity = resolve_inactivity(None, std::env::var(INACTIVITY_ENV).ok().as_deref(), None);
+    let wall_clock = command
+        .max_wall_clock_secs
+        .map(std::time::Duration::from_secs);
+    let transcript: Option<Arc<dyn TranscriptSink>> = match &command.transcript_jsonl {
+        None => None,
+        Some(path) => match JsonlTranscript::append_to(path) {
+            Ok(transcript) => Some(Arc::new(transcript)),
+            Err(error) => {
+                return CliReport::setup_error(
+                    &command.model,
+                    format!("transcript {}: {error}", path.display()),
+                    limits_json(
+                        command.max_iterations,
+                        wall_clock,
+                        inactivity,
+                        None,
+                        None,
+                        command.model_connection_retries,
+                    ),
+                )
+            }
+        },
+    };
+    let setup = |detail: String| {
+        let report = CliReport::setup_error(
+            &command.model,
+            detail,
+            limits_json(
+                command.max_iterations,
+                wall_clock,
+                inactivity,
+                None,
+                None,
+                command.model_connection_retries,
+            ),
+        );
+        if let Some(sink) = &transcript {
+            sink.record(
+                "run_end",
+                serde_json::json!({
+                    "terminal_reason": report.reason.as_str(),
+                    "error_detail": report.error_detail,
+                    "iterations": 0,
+                }),
+            );
+        }
+        report
+    };
+    let config = match agent_model_config(command) {
+        Ok(config) => config,
+        Err(detail) => return setup(detail),
+    };
+    let num_ctx = config.num_ctx;
+    let model_timeout_secs = config.timeout.as_secs();
+    let provider = match OllamaProvider::new(config) {
+        Ok(provider) => Arc::new(provider),
+        Err(error) => return setup(error.to_string()),
+    };
+    let interrupt = match watch_signals() {
+        Ok(interrupt) => interrupt,
+        Err(error) => return setup(format!("signal handlers: {error}")),
+    };
+    initialize_workspace(&command.workspace_root).await;
+    let spec = CliSpec {
+        prompt: command.prompt.clone(),
+        model: command.model.clone(),
+        work_dir: command.workspace_root.clone(),
+        tools: command.tools,
+        max_iterations: command.max_iterations,
+        num_ctx,
+        max_wall_clock: wall_clock,
+        max_inactivity: inactivity,
+        model_timeout_secs,
+        connection_retries: command.model_connection_retries,
+        guidance: repo_guidance(&command.workspace_root),
+        transcript,
+        interrupt: Some(interrupt),
+    };
+    run_cli_agent(spec, provider).await
+}
+
+fn repo_guidance(workspace_root: &std::path::Path) -> String {
+    match harness::agent::agents_md::load(workspace_root) {
+        Ok(Some(doc)) => harness::agent::agents_md::format_system_prompt_fragment(&doc),
+        Ok(None) => String::new(),
+        Err(error) => {
+            error!(%error, "Failed to read AGENTS.md / CLAUDE.md; continuing without it");
+            String::new()
+        }
     }
-    let provider = Arc::new(OllamaProvider::new(config)?);
-    let entity_store = initialize_workspace(workspace_root).await;
+}
 
-    let agent_config = AgentConfig {
-        max_iterations,
-        verbose,
-        system_prompt: build_session_system_prompt(workspace_root),
-        model_name: model.to_string(),
-    };
+fn watch_signals() -> std::io::Result<harness::agent::swe_loop::Interrupt> {
+    use tokio::signal::unix::{signal, SignalKind};
 
-    // Match the eval-runner shape: prompt enters via `user_prompt`, not via
-    // pre-seeded `conversation_history`. `run_tool_loop` builds the user
-    // message from `user_prompt` itself.
-    let context = AgentContext {
-        user_prompt: prompt.to_string(),
-        conversation_history: vec![],
-        app_state_id: "cli".to_string(),
-    };
+    let (send, receive) = tokio::sync::watch::channel(None);
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    tokio::spawn(async move {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+            _ = hangup.recv() => "SIGHUP",
+        };
+        let _ = send.send(Some(name.to_string()));
+        std::future::pending::<()>().await;
+    });
+    Ok(receive)
+}
 
-    if verbose {
-        eprintln!("Starting agent with model: {}", model);
-        eprintln!("Prompt: {}", prompt);
-        eprintln!("Max iterations: {}", max_iterations);
-        eprintln!("Tools enabled: {}", tools);
+async fn run_agent(command: AgentCommand) -> Result<(), Box<dyn std::error::Error>> {
+    if command.verbose {
+        eprintln!("Starting agent with model: {}", command.model);
+        eprintln!("Prompt: {}", command.prompt);
+        eprintln!("Max iterations: {}", command.max_iterations);
+        eprintln!("Tools enabled: {}", command.tools);
     }
 
-    let mut agent = if tools {
-        let tool_registry = registry_for_checkout(workspace_root)?;
-        AgentLoop::with_tools(agent_config, entity_store, provider, tool_registry)
-    } else {
-        AgentLoop::with_llm(agent_config, entity_store, provider)
-    };
+    let report = execute_agent(&command).await;
+    if let Some(detail) = &report.error_detail {
+        eprintln!("nanna: {}: {detail}", report.reason.as_str());
+    }
 
-    let result = match agent.run_tool_loop(context).await {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("nanna: agent error: {e}");
+    if let Some(path) = &command.output_json {
+        if let Err(error) = report.write_to_path(path) {
+            eprintln!("nanna: could not write {}: {error}", path.display());
             std::process::exit(2);
         }
-    };
-
-    if let Some(path) = output_json {
-        let report = AgentRunReport::from(&result);
-        report.write_to_path(path)?;
+        if report.error_detail.is_some() {
+            std::process::exit(2);
+        }
         return Ok(());
     }
 
     println!("\n--- Agent Result ---");
-    println!("Completed: {}", result.task_completed);
-    println!("Iterations: {}", result.iterations);
-    println!("Final state: {:?}", result.final_state);
+    println!("Completed: {}", report.base.task_completed);
+    println!("Iterations: {}", report.base.iterations);
+    println!("Final state: {}", report.base.final_state);
+    println!("Terminal reason: {}", report.reason.as_str());
 
-    if verbose {
-        println!("\n--- Conversation History ---");
-        for msg in agent.conversation_history() {
-            println!("[{:?}] {}", msg.role, msg.content.as_deref().unwrap_or(""));
-            if let Some(tool_calls) = &msg.tool_calls {
-                for tc in tool_calls {
-                    println!(
-                        "  Tool call: {} ({:?})",
-                        tc.function.name, tc.function.arguments
-                    );
-                }
-            }
-        }
-    } else if let Some(last) = agent.conversation_history().last() {
-        if let Some(content) = &last.content {
-            println!("\nAgent: {}", content);
+    if command.verbose {
+        println!("\n--- Tool Calls ---");
+        for call in &report.base.tool_calls {
+            println!("{} {}", call.tool_name, call.arguments);
         }
     }
+    println!("\nAgent: {}", report.base.result_summary);
 
+    if report.error_detail.is_some() {
+        std::process::exit(2);
+    }
     Ok(())
 }
 
@@ -1784,11 +1960,28 @@ fn resolve_escalation_plane_with(
     )?)
 }
 
+fn resolve_audit_timeout(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<std::time::Duration, Box<dyn std::error::Error>> {
+    Ok(harness::task::audit_timeout_from(lookup)?)
+}
+
 fn build_spawn_gate(
     catalog: &IdentityCatalog,
     log: harness::auditor::AuditLog,
     hook: Box<dyn harness::auditor::SpawnEscalationHook>,
     model: Option<(std::sync::Arc<dyn model::ModelProvider>, String)>,
+) -> Result<harness::auditor::SpawnGate, Box<dyn std::error::Error>> {
+    let timeout = resolve_audit_timeout(&|key| std::env::var_os(key))?;
+    build_spawn_gate_with(catalog, log, hook, model, timeout)
+}
+
+fn build_spawn_gate_with(
+    catalog: &IdentityCatalog,
+    log: harness::auditor::AuditLog,
+    hook: Box<dyn harness::auditor::SpawnEscalationHook>,
+    model: Option<(std::sync::Arc<dyn model::ModelProvider>, String)>,
+    timeout: std::time::Duration,
 ) -> Result<harness::auditor::SpawnGate, Box<dyn std::error::Error>> {
     use harness::auditor::{AuditContext, Auditor, FailClosedModelAuditor, RuleAuditor, SpawnGate};
     use harness::identity::AUDITOR_IDENTITY;
@@ -1798,7 +1991,9 @@ fn build_spawn_gate(
     })?;
     let context = AuditContext::new(catalog.clone(), auditor.clone())?;
     let spawn_auditor: Box<dyn Auditor> = match model {
-        Some((provider, name)) => Box::new(FailClosedModelAuditor::new(provider, name)),
+        Some((provider, name)) => {
+            Box::new(FailClosedModelAuditor::new(provider, name).with_timeout(timeout))
+        }
         None => Box::new(RuleAuditor::new()),
     };
     Ok(SpawnGate::with_hook(spawn_auditor, log, context, hook))
@@ -1999,7 +2194,24 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    Ok(hub
+    let results = std::sync::Arc::new(harness::result_store::ResultStore::open(
+        &harness::result_store::state_dir_from(
+            std::env::var_os(harness::result_store::STATE_DIR_ENV),
+            queue_path,
+        ),
+        harness::result_store::retention_from(std::env::var_os(
+            harness::result_store::RETENTION_DAYS_ENV,
+        )),
+    )?);
+    let interrupted =
+        harness::result_store::drop_interrupted(&JsonlQueueStore::open(queue_path)?, &results)?;
+    if !interrupted.is_empty() {
+        warn!(
+            count = interrupted.len(),
+            "Tasks that were running when the previous process ended will be marked failed (DaemonRestarted)"
+        );
+    }
+    let manager = hub
         .restore(harness::task::RestoreParts {
             max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
             policy: Box::new(HybridPolicy::default()),
@@ -2012,7 +2224,11 @@ async fn build_mcp_task_manager_with_budget(
             spawn_gate: &spawn_gate,
         })
         .await?
-        .with_durable_budget(budget_path))
+        .with_durable_budget(budget_path)
+        .with_inactivity_window(harness::agent::inactivity_window_from_env());
+    let loaded = manager.attach_result_store(results).await;
+    info!(loaded, "Loaded persisted task results");
+    Ok(manager)
 }
 
 fn build_delegate_task_manager(
@@ -2029,6 +2245,7 @@ fn build_delegate_task_manager(
         model.map(|name| (provider, name.to_string())),
         harness::action_auditor::ActionAuditLog::in_memory(),
     )
+    .with_inactivity_window(harness::agent::inactivity_window_from_env())
 }
 
 fn librarian_config(
@@ -2283,12 +2500,18 @@ async fn run_mcp_server(
     audit_model: Option<String>,
     max_iterations: usize,
     planner_model: Option<String>,
+    listen: Option<std::path::PathBuf>,
     pi_route: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use harness::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = OllamaConfig::from_env()?;
+    tracing::info!(
+        num_ctx = config.num_ctx,
+        timeout_secs = config.timeout.as_secs(),
+        "model settings"
+    );
     let provider = Arc::new(OllamaProvider::new(config)?);
     let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
@@ -2334,6 +2557,7 @@ async fn run_mcp_server(
     );
     export_budget(&task_manager.cost_accountant(), &telemetry);
     let flush = spawn_telemetry_flush(Arc::clone(&telemetry), TELEMETRY_FLUSH_EVERY);
+    let _pruning = harness::result_store::spawn_pruning(Arc::clone(&task_manager));
 
     info!(
         "Starting Nanna MCP server (auditor model: {}, max_iterations: {}, queue: {}, leases: {}, escalations: {})",
@@ -2353,22 +2577,74 @@ async fn run_mcp_server(
     )?;
     let mut server = NannaMcpServer::new(task_manager, provider, gate, max_iterations);
     server = server.with_manager_hub();
+    if listen.is_some() {
+        server = server.without_operator_send();
+    }
     if let Some(planner) = planner_model {
         info!("plan_task enabled (planner model: {})", planner);
         server = server.with_planner(planner);
     }
     let server = Arc::new(server);
 
-    let reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let writer = tokio::io::stdout();
     let serving = async {
-        tokio::select! {
-            served = server.serve(reader, writer) => served,
-            _ = shutdown_signal() => Ok(()),
+        match listen {
+            Some(socket) => {
+                tokio::select! {
+                    served = serve_on_socket(Arc::clone(&server), socket) => served,
+                    _ = shutdown_signal() => Ok(()),
+                }
+            }
+            None => {
+                let reader = tokio::io::BufReader::new(tokio::io::stdin());
+                let writer = tokio::io::stdout();
+                tokio::select! {
+                    served = server.serve(reader, writer) => served,
+                    _ = shutdown_signal() => Ok(()),
+                }
+            }
         }
     };
     finish_with_flush(&telemetry, Some(flush), serving).await?;
     Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_on_socket(
+    server: std::sync::Arc<harness::mcp::NannaMcpServer>,
+    socket: std::path::PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    harness::mcp::listen::serve_unix(server, &socket).await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn serve_on_socket(
+    _server: std::sync::Arc<harness::mcp::NannaMcpServer>,
+    _socket: std::path::PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("--listen needs unix sockets, which this platform lacks".into())
+}
+
+#[cfg(unix)]
+async fn run_mcp_attach(
+    socket: &std::path::Path,
+    client: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) =
+        harness::mcp::attach::attach(socket, client, tokio::io::stdin(), tokio::io::stdout()).await
+    {
+        eprintln!("nanna mcp-attach: {error}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_mcp_attach(
+    _socket: &std::path::Path,
+    _client: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err("mcp-attach needs unix sockets, which this platform lacks".into())
 }
 
 /// Delegate a coding task through the MCP Tasks protocol by driving an
@@ -2390,7 +2666,12 @@ async fn run_delegate(
     use harness::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = OllamaConfig::from_env()?;
+    tracing::info!(
+        num_ctx = config.num_ctx,
+        timeout_secs = config.timeout.as_secs(),
+        "model settings"
+    );
     let provider = Arc::new(OllamaProvider::new(config)?);
     let auditor_name = startup_auditor_model(
         audit_model.map(str::to_string),
@@ -3549,6 +3830,118 @@ mod tests {
         gate.check(request).await
     }
 
+    fn audit_env(value: Option<&'static str>) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |key| {
+            (key == "NANNA_AUDIT_TIMEOUT_SECS")
+                .then(|| value.map(std::ffi::OsString::from))
+                .flatten()
+        }
+    }
+
+    #[test]
+    fn the_audit_timeout_defaults_to_sixty_seconds() {
+        let timeout = resolve_audit_timeout(&audit_env(None)).unwrap();
+        assert_eq!(timeout, std::time::Duration::from_secs(60));
+        assert_eq!(timeout, harness::auditor::MODEL_AUDIT_TIMEOUT);
+    }
+
+    #[test]
+    fn the_audit_timeout_env_value_is_honoured_across_the_accepted_range() {
+        for (raw, secs) in [("1", 1), ("240", 240), (" 90 ", 90), ("3600", 3600)] {
+            let timeout = resolve_audit_timeout(&audit_env(Some(raw))).unwrap();
+            assert_eq!(timeout, std::time::Duration::from_secs(secs), "{raw}");
+        }
+    }
+
+    #[test]
+    fn invalid_audit_timeouts_are_startup_errors_naming_the_variable() {
+        for raw in [
+            "0",
+            "3601",
+            "-5",
+            "abc",
+            "",
+            "1.5",
+            "60s",
+            "99999999999999999999",
+        ] {
+            let err = resolve_audit_timeout(&audit_env(Some(raw)))
+                .err()
+                .unwrap_or_else(|| panic!("{raw:?} must be rejected"));
+            assert!(
+                err.to_string().contains("NANNA_AUDIT_TIMEOUT_SECS"),
+                "{raw}"
+            );
+        }
+    }
+
+    struct SlowProvider {
+        inner: std::sync::Arc<RecordingProvider>,
+        delay: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl model::ModelProvider for SlowProvider {
+        async fn chat(
+            &self,
+            request: model::types::ChatRequest,
+        ) -> model::ModelResult<model::types::ChatResponse> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.chat(request).await
+        }
+
+        async fn list_models(&self) -> model::ModelResult<Vec<model::types::ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> model::ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "slow"
+        }
+    }
+
+    fn slow_gate(
+        delay_secs: u64,
+        timeout: std::time::Duration,
+    ) -> (
+        harness::auditor::SpawnGate,
+        std::sync::Arc<RecordingProvider>,
+    ) {
+        let inner = RecordingProvider::replying(vec![Ok(ALLOW.to_string())]);
+        let provider = std::sync::Arc::new(SlowProvider {
+            inner: inner.clone(),
+            delay: std::time::Duration::from_secs(delay_secs),
+        });
+        let gate = build_spawn_gate_with(
+            &fixture_catalog(),
+            harness::auditor::AuditLog::in_memory(),
+            spawn_escalation_hook(&quiet_plane()),
+            Some((
+                provider as std::sync::Arc<dyn model::ModelProvider>,
+                "m".into(),
+            )),
+            timeout,
+        )
+        .unwrap();
+        (gate, inner)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_slower_than_the_default_is_refused_but_passes_under_the_configured_timeout() {
+        let default = resolve_audit_timeout(&audit_env(None)).unwrap();
+        let (gate, _) = slow_gate(90, default);
+        let refused = check(&gate, BENIGN).await.unwrap_err();
+        assert!(refused.to_string().contains("no reply within 60s"));
+
+        let configured = resolve_audit_timeout(&audit_env(Some("120"))).unwrap();
+        let (gate, inner) = slow_gate(90, configured);
+        assert!(check(&gate, BENIGN).await.is_ok());
+        assert_eq!(inner.auditor_calls(), 1);
+    }
+
     #[tokio::test]
     async fn the_wired_spawn_gate_consults_the_model_for_a_request_the_rules_allow() {
         let provider = RecordingProvider::replying(vec![Ok(ALLOW.to_string())]);
@@ -4297,7 +4690,10 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(production.matches("registry_for_checkout(").count(), 4);
+        assert_eq!(production.matches("registry_for_checkout(").count(), 3);
+        let agent = include_str!("agent/cli.rs");
+        assert_eq!(agent.matches("checkout_protection(root)").count(), 1);
+        assert!(!agent.contains("ProtectedPaths::"));
     }
 
     #[test]

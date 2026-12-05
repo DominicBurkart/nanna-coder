@@ -1,0 +1,5 @@
+[stack]
+language = "source"
+package_manager = "none"
+build_system = "none"
+source_globs = ["**"]

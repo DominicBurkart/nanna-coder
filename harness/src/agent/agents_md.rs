@@ -123,6 +123,11 @@ fn try_load_one(workspace_root: &Path, source: AgentsMdSource) -> io::Result<Opt
         );
         let mut buf = fs::read(&path)?;
         buf.truncate(MAX_AGENTS_MD_BYTES as usize);
+        if let Err(error) = std::str::from_utf8(&buf) {
+            if error.error_len().is_none() {
+                buf.truncate(error.valid_up_to());
+            }
+        }
         (buf, true)
     } else {
         (fs::read(&path)?, false)
@@ -325,5 +330,18 @@ mod tests {
         assert_eq!(doc.source, AgentsMdSource::ClaudeMd);
         assert!(doc.truncated);
         assert_eq!(doc.body.len(), MAX_AGENTS_MD_BYTES as usize);
+    }
+
+    #[test]
+    fn an_oversize_file_cut_inside_a_character_is_still_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = "a".repeat(MAX_AGENTS_MD_BYTES as usize - 1);
+        big.push_str(&"é".repeat(600));
+        std::fs::write(dir.path().join("AGENTS.md"), big).unwrap();
+
+        let doc = load(dir.path()).unwrap().unwrap();
+
+        assert!(doc.truncated);
+        assert_eq!(doc.body.len(), MAX_AGENTS_MD_BYTES as usize - 1);
     }
 }

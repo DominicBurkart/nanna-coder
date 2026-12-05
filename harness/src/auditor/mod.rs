@@ -116,6 +116,13 @@ pub(crate) mod test_support {
         dir
     }
 
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+
     pub(crate) fn shared_repo() -> &'static Path {
         static REPO: OnceLock<tempfile::TempDir> = OnceLock::new();
         REPO.get_or_init(|| repo_with_origin("https://github.com/example/repo.git"))

@@ -13,18 +13,30 @@
 //! 9. Decision → **Plan Entity Modification** (loop)
 
 pub mod agents_md;
+pub mod cli;
+pub mod context_window;
 pub mod eval;
 pub mod eval_case;
+mod history_fit;
 pub mod project_detect;
 pub mod project_prompt;
+pub mod prompt;
 pub mod prompts;
 pub mod rag;
+pub mod render;
 pub mod report;
+pub mod swe_loop;
+#[cfg(test)]
+pub(crate) mod test_support;
+mod tool_output;
+pub mod transcript;
+pub mod worktree_diff;
 
+pub use history_fit::{context_budget_chars_from, context_budget_chars_from_env, window_chars};
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};
 
 use crate::action_auditor::{ActionAuditLogEntry, ActionDenied};
-use crate::effects::EffectRecord;
+use crate::effects::{EffectClass, EffectRecord};
 use crate::entities::context::types::{ContextEntity, ToolCallRecord};
 use crate::entities::{EntityStore, InMemoryEntityStore};
 use crate::scope::ScopeDenial;
@@ -37,7 +49,8 @@ use thiserror::Error;
 
 use model::provider::ModelProvider;
 use model::types::{
-    ChatMessage, ChatRequest, ChatResponse, FinishReason, MessageRole, ToolCall, Usage,
+    ChatMessage, ChatRequest, ChatResponse, FinishReason, MessageRole, ToolCall, ToolDefinition,
+    Usage,
 };
 
 const MAX_LLM_RESPONSE_LENGTH: usize = 2000;
@@ -47,7 +60,65 @@ const PLANNING_TEMPERATURE: f32 = 0.7;
 const COMPLETION_TEMPERATURE: f32 = 0.2;
 const DECISION_TEMPERATURE: f32 = 0.3;
 const DEFAULT_MODEL: &str = "qwen2.5:0.5b";
-const MAX_TOOL_ITERATIONS: usize = 10;
+const MAX_TURNS_WITHOUT_EDIT: usize = 32;
+const FILE_EDIT_TOOLS: &[&str] = &["edit_file", "write_file", "replace"];
+const DEFAULT_MAX_NO_PROGRESS_NUDGES: usize = 2;
+const MAX_NO_PROGRESS_MESSAGE_CHARS: usize = 500;
+const MAX_NO_PROGRESS_TOOL_ERROR_CHARS: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressLimit {
+    Turns,
+    Window { secs: u64 },
+    Reminders,
+    EmptyResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoProgressDetail {
+    pub limit: ProgressLimit,
+    pub turns: usize,
+    pub failed_edits: usize,
+    pub last_tool_error: Option<String>,
+}
+
+impl std::fmt::Display for ProgressLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Turns => write!(
+                f,
+                "{MAX_TURNS_WITHOUT_EDIT} model turns passed without an edit"
+            ),
+            Self::Window { secs } => {
+                write!(f, "the {secs}s inactivity window passed without an edit")
+            }
+            Self::Reminders => f.write_str("the model stopped again after the last reminder"),
+            Self::EmptyResponse => f.write_str("the model returned an empty response"),
+        }
+    }
+}
+
+impl std::fmt::Display for NoProgressDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Ended by: {}. Model turns used: {}. Failed edits: {}.",
+            self.limit, self.turns, self.failed_edits
+        )?;
+        match &self.last_tool_error {
+            Some(error) => write!(f, " Last tool error: {error}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn last_message_suffix(message: &str) -> String {
+    if message.is_empty() {
+        String::new()
+    } else {
+        format!(" Last message: {message}")
+    }
+}
 
 /// Errors that can occur in the agent
 #[derive(Error, Debug)]
@@ -70,6 +141,24 @@ pub enum AgentError {
     },
     #[error("Maximum iterations exceeded after {iterations_completed} iterations")]
     MaxIterationsExceeded {
+        iterations_completed: usize,
+        tool_calls_made: Vec<ToolCallRecord>,
+        conversation_snapshot: Vec<ChatMessage>,
+        last_agent_state: AgentState,
+    },
+    #[error("Wall-clock limit of {limit_secs}s exceeded after {iterations_completed} iterations")]
+    WallClockExceeded {
+        limit_secs: u64,
+        iterations_completed: usize,
+        tool_calls_made: Vec<ToolCallRecord>,
+        conversation_snapshot: Vec<ChatMessage>,
+        last_agent_state: AgentState,
+    },
+    #[error("Agent made no progress: it changed no files before it gave up, after {nudges} reminder(s). {detail}{}", last_message_suffix(.last_message))]
+    NoProgress {
+        nudges: usize,
+        detail: Box<NoProgressDetail>,
+        last_message: String,
         iterations_completed: usize,
         tool_calls_made: Vec<ToolCallRecord>,
         conversation_snapshot: Vec<ChatMessage>,
@@ -109,6 +198,20 @@ impl AgentError {
                 conversation_snapshot,
                 iterations_completed,
                 last_agent_state,
+            }
+            | AgentError::WallClockExceeded {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::NoProgress {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
             } => (
                 tool_calls_made,
                 conversation_snapshot,
@@ -117,7 +220,65 @@ impl AgentError {
             ),
         }
     }
+
+    fn restamps_iterations(&self) -> bool {
+        matches!(
+            self,
+            AgentError::StateError { .. } | AgentError::TaskCheckFailed { .. }
+        )
+    }
+
+    fn diagnostics_mut(&mut self) -> DiagnosticsMut<'_> {
+        match self {
+            AgentError::StateError {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::TaskCheckFailed {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::MaxIterationsExceeded {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+            }
+            | AgentError::WallClockExceeded {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::NoProgress {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            } => (
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+            ),
+        }
+    }
 }
+
+type DiagnosticsMut<'a> = (
+    &'a mut Vec<ToolCallRecord>,
+    &'a mut Vec<ChatMessage>,
+    &'a mut usize,
+    &'a mut AgentState,
+);
 
 pub type AgentResult<T> = Result<T, AgentError>;
 
@@ -193,6 +354,9 @@ pub struct AgentConfig {
     pub verbose: bool,
     pub system_prompt: String,
     pub model_name: String,
+    pub max_no_progress_nudges: usize,
+    pub max_inactivity: Option<std::time::Duration>,
+    pub context_budget_chars: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -202,6 +366,45 @@ impl Default for AgentConfig {
             verbose: false,
             system_prompt: String::new(),
             model_name: DEFAULT_MODEL.to_string(),
+            max_no_progress_nudges: DEFAULT_MAX_NO_PROGRESS_NUDGES,
+            max_inactivity: None,
+            context_budget_chars: None,
+        }
+    }
+}
+
+pub const INACTIVITY_ENV: &str = "NANNA_MAX_INACTIVITY_SECS";
+pub const DEFAULT_INACTIVITY_SECS: u64 = 2700;
+const MAX_INACTIVITY_SECS: u64 = 86_400;
+
+pub fn inactivity_window_from(value: Option<&str>) -> Result<Option<std::time::Duration>, String> {
+    let Some(raw) = value else {
+        return Ok(Some(std::time::Duration::from_secs(
+            DEFAULT_INACTIVITY_SECS,
+        )));
+    };
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{INACTIVITY_ENV} must be a whole number of seconds, got `{raw}`"))?;
+    if secs > MAX_INACTIVITY_SECS {
+        return Err(format!(
+            "{INACTIVITY_ENV} must be between 0 and {MAX_INACTIVITY_SECS} seconds, got {secs}"
+        ));
+    }
+    Ok((secs > 0).then(|| std::time::Duration::from_secs(secs)))
+}
+
+pub fn inactivity_window_from_env() -> Option<std::time::Duration> {
+    inactivity_window_or_default(std::env::var(INACTIVITY_ENV).ok().as_deref())
+}
+
+fn inactivity_window_or_default(value: Option<&str>) -> Option<std::time::Duration> {
+    match inactivity_window_from(value) {
+        Ok(window) => window,
+        Err(e) => {
+            tracing::error!(error = %e, "ignoring invalid inactivity setting; using the default");
+            Some(std::time::Duration::from_secs(DEFAULT_INACTIVITY_SECS))
         }
     }
 }
@@ -255,45 +458,44 @@ fn extract_tool_calls_from_history(
     history: &[ChatMessage],
     registry: Option<&ToolRegistry>,
 ) -> Vec<ToolCallRecord> {
-    use std::collections::HashMap;
-
-    let mut call_args: HashMap<String, (String, serde_json::Value)> = HashMap::new();
-    let mut call_results: HashMap<String, String> = HashMap::new();
+    let mut records: Vec<ToolCallRecord> = Vec::new();
+    let mut unanswered: Vec<usize> = Vec::new();
 
     for msg in history {
         if msg.role == MessageRole::Assistant {
             if let Some(tool_calls) = &msg.tool_calls {
                 for tc in tool_calls {
-                    call_args.insert(
-                        tc.id.clone(),
-                        (tc.function.name.clone(), tc.function.arguments.clone()),
-                    );
+                    let tool_name = tc.function.name.clone();
+                    let effect = registry
+                        .and_then(|r| r.effect_class_of(&tool_name))
+                        .map(EffectRecord::new);
+                    unanswered.push(records.len());
+                    records.push(ToolCallRecord {
+                        tool_name,
+                        arguments: tc.function.arguments.clone(),
+                        call_id: tc.id.clone(),
+                        result: String::new(),
+                        effect,
+                        seq: records.len() as u64,
+                        outcome: None,
+                    });
                 }
             }
         }
         if msg.role == MessageRole::Tool {
             if let (Some(call_id), Some(content)) = (&msg.tool_call_id, &msg.content) {
-                call_results.insert(call_id.clone(), content.clone());
+                let pending = unanswered
+                    .iter()
+                    .position(|&i| records[i].call_id == *call_id);
+                if let Some(pos) = pending {
+                    let idx = unanswered.remove(pos);
+                    records[idx].result = content.clone();
+                }
             }
         }
     }
 
-    call_args
-        .into_iter()
-        .map(|(call_id, (tool_name, arguments))| {
-            let result = call_results.get(&call_id).cloned().unwrap_or_default();
-            let effect = registry
-                .and_then(|r| r.effect_class_of(&tool_name))
-                .map(EffectRecord::new);
-            ToolCallRecord {
-                tool_name,
-                arguments,
-                call_id,
-                result,
-                effect,
-            }
-        })
-        .collect()
+    records
 }
 
 fn extract_result_summary(history: &[ChatMessage]) -> String {
@@ -304,6 +506,15 @@ fn extract_result_summary(history: &[ChatMessage]) -> String {
         .and_then(|m| m.content.as_deref())
         .unwrap_or("")
         .to_string()
+}
+
+fn log_context_estimate(estimated_chars: usize, response: &ChatResponse) {
+    tracing::info!(
+        estimated_chars,
+        estimated_tokens = estimated_chars / history_fit::CHARS_PER_TOKEN,
+        prompt_tokens = response.usage.as_ref().map(|usage| usage.prompt_tokens),
+        "context estimate"
+    );
 }
 
 /// Agent control loop.
@@ -324,6 +535,60 @@ pub struct AgentLoop<S: EntityStore + Send = InMemoryEntityStore> {
     conversation_history: Vec<ChatMessage>,
     progress_counter: Option<Arc<AtomicUsize>>,
     state_history: Vec<AgentState>,
+    progress: ProgressGuard,
+    history_fit: history_fit::HistoryFit,
+}
+
+#[derive(Debug)]
+struct ProgressGuard {
+    write_calls: usize,
+    nudges: usize,
+    refused: bool,
+    last_progress: tokio::time::Instant,
+    turns_since_edit: usize,
+    cut_off: bool,
+    failed_edits: usize,
+    last_tool_error: Option<String>,
+    failed_calls: Vec<FailedCall>,
+}
+
+#[derive(Debug)]
+struct FailedCall {
+    name: String,
+    arguments: serde_json::Value,
+    error: String,
+}
+
+impl Default for ProgressGuard {
+    fn default() -> Self {
+        Self {
+            write_calls: 0,
+            nudges: 0,
+            refused: false,
+            last_progress: tokio::time::Instant::now(),
+            turns_since_edit: 0,
+            cut_off: false,
+            failed_edits: 0,
+            last_tool_error: None,
+            failed_calls: Vec::new(),
+        }
+    }
+}
+
+enum StopVerdict {
+    Accept,
+    Nudge,
+    GiveUp,
+}
+
+fn is_refusal(text: &str) -> bool {
+    let head = text.trim_start();
+    head.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("CANNOT:"))
+}
+
+fn bounded_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
 }
 
 impl AgentLoop<InMemoryEntityStore> {
@@ -348,6 +613,8 @@ impl<S: EntityStore + Send> AgentLoop<S> {
             conversation_history: Vec::new(),
             progress_counter: None,
             state_history: Vec::new(),
+            progress: ProgressGuard::default(),
+            history_fit: history_fit::HistoryFit::default(),
         }
     }
 
@@ -432,36 +699,201 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
     }
 
-    fn enrich_error(&self, error: AgentError) -> AgentError {
-        let tool_calls = self.tool_call_records(&self.conversation_history);
-        let conversation = self.conversation_history.clone();
-        let state = self.state.clone();
-        let iterations = self.iterations;
-        match error {
-            AgentError::StateError { message, .. } => AgentError::StateError {
-                message,
-                iterations_completed: iterations,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::TaskCheckFailed { message, .. } => AgentError::TaskCheckFailed {
-                message,
-                iterations_completed: iterations,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::MaxIterationsExceeded {
-                iterations_completed,
-                ..
-            } => AgentError::MaxIterationsExceeded {
-                iterations_completed,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
+    fn tool_names_where(&self, keep: impl Fn(crate::effects::EffectClass) -> bool) -> Vec<String> {
+        match &self.tool_registry {
+            Some(registry) => registry
+                .by_class()
+                .into_iter()
+                .filter(|(class, _)| keep(*class))
+                .flat_map(|(_, names)| names.into_iter().map(str::to_string))
+                .collect(),
+            None => Vec::new(),
         }
+    }
+
+    fn write_tool_names(&self) -> Vec<String> {
+        let mut names = self.tool_names_where(|class| class > crate::effects::EffectClass::None);
+        names.retain(|name| FILE_EDIT_TOOLS.contains(&name.as_str()));
+        names.sort_by_key(|name| FILE_EDIT_TOOLS.iter().position(|t| t == name));
+        names
+    }
+
+    fn is_guarded(&self) -> bool {
+        !self.progress.refused
+            && self.progress.write_calls == 0
+            && !self.write_tool_names().is_empty()
+            && !self.reaches_repository()
+    }
+
+    fn reaches_repository(&self) -> bool {
+        let names = self.tool_names_where(|class| class >= EffectClass::Repository);
+        !names.is_empty()
+    }
+
+    fn read_tool_names(&self) -> Vec<String> {
+        self.tool_names_where(|class| class == crate::effects::EffectClass::None)
+    }
+
+    fn reset_progress(&mut self) {
+        self.progress = ProgressGuard::default();
+    }
+
+    fn start_perform_pass(&mut self) {
+        if std::mem::take(&mut self.progress.cut_off) {
+            self.progress.turns_since_edit = 0;
+            self.progress.last_progress = tokio::time::Instant::now();
+        }
+    }
+
+    fn cutoff(&self) -> Option<ProgressLimit> {
+        if self.progress.turns_since_edit >= MAX_TURNS_WITHOUT_EDIT {
+            return Some(ProgressLimit::Turns);
+        }
+        let window = self.config.max_inactivity?;
+        if self.progress.last_progress.elapsed() < window {
+            return None;
+        }
+        Some(ProgressLimit::Window {
+            secs: window.as_secs(),
+        })
+    }
+
+    fn stop_limit(&self) -> ProgressLimit {
+        match self.config.max_inactivity {
+            Some(window) => ProgressLimit::Window {
+                secs: window.as_secs(),
+            },
+            None => ProgressLimit::Reminders,
+        }
+    }
+
+    fn require_an_edit(&self, limit: ProgressLimit) -> AgentResult<()> {
+        if self.is_guarded() {
+            let last = extract_result_summary(&self.conversation_history);
+            return Err(self.no_progress_error(limit, &last));
+        }
+        Ok(())
+    }
+
+    fn has_effect(&self, name: &str) -> bool {
+        self.effect_of(name).is_some_and(|c| c > EffectClass::None)
+    }
+
+    fn effect_of(&self, name: &str) -> Option<EffectClass> {
+        let registry = self.tool_registry.as_ref()?;
+        registry.effect_class_of(name)
+    }
+
+    fn note_tool_call(&mut self, name: &str, succeeded: bool) {
+        let writes = succeeded && FILE_EDIT_TOOLS.contains(&name) && self.has_effect(name);
+        if !succeeded && FILE_EDIT_TOOLS.contains(&name) {
+            self.progress.failed_edits += 1;
+        }
+        if writes {
+            self.progress.write_calls += 1;
+            self.progress.turns_since_edit = 0;
+            self.progress.last_progress = tokio::time::Instant::now();
+        }
+    }
+
+    fn answer_tool_call(
+        &mut self,
+        name: &str,
+        arguments: &serde_json::Value,
+        outcome: &crate::tools::ToolResult<serde_json::Value>,
+    ) -> String {
+        self.note_tool_call(name, outcome.is_ok());
+        let Err(error) = outcome else {
+            return tool_output::render(name, outcome);
+        };
+        let error = error.to_string();
+        self.progress.last_tool_error =
+            Some(bounded_chars(&error, MAX_NO_PROGRESS_TOOL_ERROR_CHARS));
+        let same_call = |call: &&mut FailedCall| call.name == name && call.arguments == *arguments;
+        let earlier = self.progress.failed_calls.iter_mut().find(same_call);
+        match earlier {
+            Some(call) if call.error == error => return tool_output::render_repeat(&error),
+            Some(call) => call.error = error,
+            None => self.progress.failed_calls.push(FailedCall {
+                name: name.to_string(),
+                arguments: arguments.clone(),
+                error,
+            }),
+        }
+        tool_output::render(name, outcome)
+    }
+
+    fn nudge_text(&self) -> String {
+        let writers = self.write_tool_names().join(", ");
+        let readers = self.read_tool_names().join(", ");
+        format!(
+            "You have not changed any files. Do not describe what you will do. \
+             Call a tool now. To change files use: {writers}. To inspect the code first use: {readers}. \
+             If the task truly cannot be done, answer with exactly one sentence starting with `CANNOT:` that says why."
+        )
+    }
+
+    fn judge_stop(&mut self, text: &str) -> StopVerdict {
+        if !self.is_guarded() {
+            return StopVerdict::Accept;
+        }
+        if is_refusal(text) {
+            self.progress.refused = true;
+            return StopVerdict::Accept;
+        }
+        let may_nudge = match self.config.max_inactivity {
+            Some(window) => self.progress.last_progress.elapsed() < window,
+            None => self.progress.nudges < self.config.max_no_progress_nudges,
+        };
+        if may_nudge {
+            self.progress.nudges += 1;
+            let nudge = self.nudge_text();
+            self.conversation_history.push(ChatMessage::user(nudge));
+            return StopVerdict::Nudge;
+        }
+        StopVerdict::GiveUp
+    }
+
+    #[rustfmt::skip]
+    fn progress_detail(&self, limit: ProgressLimit) -> NoProgressDetail {
+        let progress = &self.progress;
+        let (turns, failed_edits) = (progress.turns_since_edit, progress.failed_edits);
+        let last_tool_error = progress.last_tool_error.clone();
+        NoProgressDetail { limit, turns, failed_edits, last_tool_error }
+    }
+
+    fn no_progress_error(&self, limit: ProgressLimit, last_message: &str) -> AgentError {
+        self.enrich_error(AgentError::NoProgress {
+            nudges: self.progress.nudges,
+            detail: Box::new(self.progress_detail(limit)),
+            last_message: bounded_chars(last_message.trim(), MAX_NO_PROGRESS_MESSAGE_CHARS),
+            iterations_completed: self.iterations,
+            tool_calls_made: vec![],
+            conversation_snapshot: vec![],
+            last_agent_state: AgentState::PlanningEntityModification,
+        })
+    }
+
+    pub fn wall_clock_exceeded(&self, limit_secs: u64) -> AgentError {
+        AgentError::WallClockExceeded {
+            limit_secs,
+            iterations_completed: self.iterations,
+            tool_calls_made: self.tool_call_records(&self.conversation_history),
+            conversation_snapshot: self.conversation_history.clone(),
+            last_agent_state: self.state.clone(),
+        }
+    }
+
+    fn enrich_error(&self, mut error: AgentError) -> AgentError {
+        let restamps = error.restamps_iterations();
+        let (calls, conversation, iterations, state) = error.diagnostics_mut();
+        *calls = self.tool_call_records(&self.conversation_history);
+        *conversation = self.conversation_history.clone();
+        if restamps {
+            *iterations = self.iterations;
+        }
+        *state = self.state.clone();
+        error
     }
 
     fn extract_response_content(response: &ChatResponse) -> &str {
@@ -481,9 +913,11 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     pub async fn run(&mut self, context: AgentContext) -> AgentResult<AgentRunResult> {
         self.iterations = 0;
         self.state_history.clear();
+        self.reset_progress();
 
         // Initialize conversation history from context
         self.conversation_history.clear();
+        self.history_fit = history_fit::HistoryFit::default();
         if !self.config.system_prompt.is_empty() {
             let sp = self.config.system_prompt.clone();
             self.conversation_history.push(ChatMessage::system(&sp));
@@ -759,10 +1193,20 @@ impl<S: EntityStore + Send> AgentLoop<S> {
 
             let enrichment_summary = self.plan_cache.as_deref().unwrap_or("No enrichment data");
 
-            let prompt_text = prompts::PlanningPrompt::build(
+            let editors = self.write_tool_names();
+            let mut readers = self.read_tool_names();
+            readers.sort();
+            let mut others = self.tool_names_where(|class| class > EffectClass::None);
+            others.retain(|name| !editors.contains(name));
+            others.sort();
+
+            let prompt_text = prompts::PlanningPrompt::build_with_tools(
                 &context.user_prompt,
                 entity_count,
                 enrichment_summary,
+                &editors,
+                &readers,
+                &others,
             );
 
             let request = ChatRequest::new(
@@ -794,6 +1238,9 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     /// Task Complete? (ARCHITECTURE.md) — determine whether the user's
     /// request has been fully satisfied.
     async fn check_task_completion(&self, context: &AgentContext) -> AgentResult<bool> {
+        if self.progress.refused {
+            return Ok(true);
+        }
         if let Some(provider) = &self.llm_provider {
             use crate::entities::EntityQuery;
 
@@ -1003,6 +1450,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     /// counts and token usage without the planning/completion-check overhead.
     pub async fn run_tool_loop(&mut self, context: AgentContext) -> AgentResult<AgentRunResult> {
         self.conversation_history.clear();
+        self.history_fit = history_fit::HistoryFit::default();
 
         if !self.config.system_prompt.is_empty() {
             let sp = self.config.system_prompt.clone();
@@ -1019,6 +1467,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         };
 
         self.iterations = 0;
+        self.reset_progress();
         let mut total_usage = Usage {
             prompt_tokens: 0,
             completion_tokens: 0,
@@ -1027,7 +1476,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
 
         while self.iterations < self.config.max_iterations {
             let model_name = self.config.model_name.clone();
-            let messages = self.conversation_history.clone();
+            let (messages, estimated_chars) = self.history_for_request(&tool_defs);
             let request = ChatRequest::new(&model_name, messages).with_tools(tool_defs.clone());
 
             let provider = match self.llm_provider.clone() {
@@ -1038,6 +1487,8 @@ impl<S: EntityStore + Send> AgentLoop<S> {
             let response = provider.chat(request).await.map_err(|e| {
                 self.enrich_error(bare_state_error(format!("LLM call failed: {}", e)))
             })?;
+
+            log_context_estimate(estimated_chars, &response);
 
             if response.choices.is_empty() {
                 return Err(self.enrich_error(bare_state_error("Empty response from model")));
@@ -1052,23 +1503,32 @@ impl<S: EntityStore + Send> AgentLoop<S> {
             let choice = response.choices.into_iter().next().unwrap();
             let finish_reason = choice.finish_reason.clone();
             let tool_calls = choice.message.tool_calls.clone();
+            let stop_text = choice.message.content.clone().unwrap_or_default();
             self.conversation_history.push(choice.message);
 
             self.iterations += 1;
+            self.progress.turns_since_edit += 1;
             if let Some(ref counter) = self.progress_counter {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
 
-            let is_stop = matches!(finish_reason, Some(FinishReason::Stop) | None);
+            let is_stop = ends_the_turn(&finish_reason);
             let is_tool_calls = matches!(finish_reason, Some(FinishReason::ToolCalls));
 
             if is_stop {
-                return Ok(self.complete_tool_loop(&context, total_usage).await);
+                let verdict = self.judge_stop(&stop_text);
+                if let StopVerdict::Accept = verdict {
+                    return Ok(self.complete_tool_loop(&context, total_usage).await);
+                }
+                if let StopVerdict::GiveUp = verdict {
+                    return Err(self.no_progress_error(self.stop_limit(), &stop_text));
+                }
+            } else {
+                if !is_tool_calls {
+                    return Err(self.enrich_error(bare_state_error("Unexpected finish reason")));
+                }
+                self.dispatch_tool_calls(tool_calls).await?;
             }
-            if !is_tool_calls {
-                return Err(self.enrich_error(bare_state_error("Unexpected finish reason")));
-            }
-            self.dispatch_tool_calls(tool_calls).await?;
         }
 
         Err(self.enrich_error(bare_max_iterations(self.iterations)))
@@ -1111,6 +1571,17 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
     }
 
+    fn history_for_request(&mut self, tool_defs: &[ToolDefinition]) -> (Vec<ChatMessage>, usize) {
+        let schema_chars = serde_json::to_string(tool_defs).map_or(0, |text| text.chars().count());
+        if let Some(budget) = self.config.context_budget_chars {
+            let room = budget.saturating_sub(schema_chars);
+            let fitted = self.history_fit.fit(&self.conversation_history, room);
+            return (fitted.messages, fitted.chars + schema_chars);
+        }
+        let chars = history_chars(&self.conversation_history);
+        (self.conversation_history.clone(), chars + schema_chars)
+    }
+
     /// Dispatch every tool call in `tool_calls` in order. A `Block` is fed
     /// back to the model as a tool-response error so the agent can adapt;
     /// an `Escalate` (the action auditor's own verdict, or the registry's
@@ -1130,12 +1601,9 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 Some(r) => r,
                 None => return Err(self.enrich_error(bare_state_error("No tool registry"))),
             };
-            let outcome = registry.execute(&name, args).await;
+            let outcome = registry.execute(&name, args.clone()).await;
             let escalated = is_escalation(&outcome);
-            let response_content = match outcome {
-                Ok(v) => v.to_string(),
-                Err(e) => format!("Error: {}", e),
-            };
+            let response_content = self.answer_tool_call(&name, &args, &outcome);
             self.conversation_history
                 .push(ChatMessage::tool_response(call_id, response_content));
             if escalated {
@@ -1161,77 +1629,122 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         let tool_defs = self.tool_registry.as_ref().unwrap().get_definitions();
 
         // Add plan context if available, rather than resetting the conversation
+        self.history_fit.pin_plan(self.conversation_history.len());
         if let Some(plan) = &self.plan_cache {
-            self.conversation_history.push(ChatMessage::user(format!(
-                "Execute the following plan using the available tools: {}",
-                plan
-            )));
+            let message = format!("Execute the following plan using the available tools: {plan}");
+            self.conversation_history.push(ChatMessage::user(message));
         } else {
             self.conversation_history
                 .push(ChatMessage::user(&context.user_prompt));
         }
 
-        for _ in 0..MAX_TOOL_ITERATIONS {
-            let request =
-                ChatRequest::new(&self.config.model_name, self.conversation_history.clone())
-                    .with_tools(tool_defs.clone())
-                    .with_temperature(COMPLETION_TEMPERATURE);
-
-            let response = self
-                .call_llm_with_retry(provider, request, "perform")
-                .await?;
-
-            if response.choices.is_empty() {
-                break;
-            }
-
-            let choice = response.choices.into_iter().next().unwrap();
-
-            let has_tool_calls = choice
-                .message
-                .tool_calls
-                .as_ref()
-                .map(|tc| !tc.is_empty())
-                .unwrap_or(false);
-
-            if has_tool_calls {
-                let tool_calls = choice.message.tool_calls.clone().unwrap();
-                self.conversation_history.push(choice.message.clone());
-
-                for tc in &tool_calls {
-                    let result = self
-                        .tool_registry
-                        .as_ref()
-                        .unwrap()
-                        .execute(&tc.function.name, tc.function.arguments.clone())
-                        .await;
-                    let escalated = is_escalation(&result);
-
-                    let content = match result {
-                        Ok(val) => val.to_string(),
-                        Err(e) => format!("Error: {}", e),
-                    };
-
-                    self.conversation_history
-                        .push(ChatMessage::tool_response(tc.id.clone(), content));
-
-                    if escalated {
-                        let name = tc.function.name.clone();
-                        let message = format!(
-                            "action review escalated `{name}`; see action_audit in the task result"
-                        );
-                        return Err(self.enrich_error(bare_state_error(message)));
-                    }
-                }
-            } else {
-                self.conversation_history.push(choice.message);
-                break;
-            }
-        }
+        self.start_perform_pass();
+        while self.perform_turn(provider, &tool_defs).await? == Turn::Continue {}
 
         self.performed_actions += 1;
         Ok(())
     }
+
+    async fn perform_turn(
+        &mut self,
+        provider: &Arc<dyn ModelProvider>,
+        tool_defs: &[ToolDefinition],
+    ) -> AgentResult<Turn> {
+        if let Some(limit) = self.cutoff() {
+            self.require_an_edit(limit)?;
+            self.progress.cut_off = true;
+            return Ok(Turn::Done);
+        }
+
+        let (messages, estimated_chars) = self.history_for_request(tool_defs);
+        let temperature = COMPLETION_TEMPERATURE;
+        let tools = tool_defs.to_vec();
+        let request = ChatRequest::new(&self.config.model_name, messages);
+        let request = request.with_tools(tools).with_temperature(temperature);
+
+        let response = self.call_llm_with_retry(provider, request, "perform");
+        let response = response.await?;
+        log_context_estimate(estimated_chars, &response);
+
+        if response.choices.is_empty() {
+            self.require_an_edit(ProgressLimit::EmptyResponse)?;
+            return Ok(Turn::Done);
+        }
+        self.progress.turns_since_edit += 1;
+
+        let choice = response.choices.into_iter().next().unwrap();
+        let tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
+        if tool_calls.is_empty() {
+            return self.finish_or_nudge(choice.message);
+        }
+        self.conversation_history.push(choice.message);
+        for tc in &tool_calls {
+            self.run_tool_call(tc).await?;
+        }
+        Ok(Turn::Continue)
+    }
+
+    fn finish_or_nudge(&mut self, message: ChatMessage) -> AgentResult<Turn> {
+        let stop_text = message.content.clone().unwrap_or_default();
+        self.conversation_history.push(message);
+        let verdict = self.judge_stop(&stop_text);
+        let turn = match verdict {
+            StopVerdict::Accept => Turn::Done,
+            StopVerdict::Nudge => Turn::Continue,
+            StopVerdict::GiveUp => return Err(self.give_up_error(&stop_text)),
+        };
+        Ok(turn)
+    }
+
+    fn give_up_error(&self, stop_text: &str) -> AgentError {
+        self.no_progress_error(self.stop_limit(), stop_text)
+    }
+
+    async fn run_tool_call(&mut self, tc: &ToolCall) -> AgentResult<()> {
+        let name = tc.function.name.clone();
+        let arguments = tc.function.arguments.clone();
+        let result = self.execute_registered(&name, arguments).await;
+        let escalated = is_escalation(&result);
+        let content = self.answer_tool_call(&name, &tc.function.arguments, &result);
+        let reply = ChatMessage::tool_response(tc.id.clone(), content);
+        self.conversation_history.push(reply);
+        if escalated {
+            let message = escalation_message(&name);
+            return Err(self.enrich_error(bare_state_error(message)));
+        }
+        Ok(())
+    }
+
+    async fn execute_registered(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let registry = self.tool_registry.as_ref().unwrap();
+        registry.execute(name, arguments).await
+    }
+}
+
+fn ends_the_turn(reason: &Option<FinishReason>) -> bool {
+    reason.as_ref().is_none_or(is_stop_reason)
+}
+
+fn is_stop_reason(reason: &FinishReason) -> bool {
+    matches!(reason, FinishReason::Stop | FinishReason::Length)
+}
+
+fn escalation_message(name: &str) -> String {
+    format!("action review escalated `{name}`; see action_audit in the task result")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Continue,
+    Done,
+}
+
+fn history_chars(history: &[ChatMessage]) -> usize {
+    history.iter().map(history_fit::message_chars).sum()
 }
 
 /// Trait for components that can interact with the agent
@@ -1249,108 +1762,26 @@ pub trait AgentComponent: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::{
+        plain_response, scoped_write_registry, tool_call_response, MockProvider,
+    };
     use super::*;
     use crate::entities::git::types::GitRepository;
     use crate::entities::{EntityQuery, EntityStore, InMemoryEntityStore};
     use crate::tools::{EchoTool, ToolRegistry};
-    use model::provider::{ModelError, ModelResult};
+    use model::provider::ModelResult;
     use model::types::{
         ChatResponse, Choice, FinishReason, FunctionCall, MessageRole, ModelInfo, ToolCall, Usage,
     };
     use std::sync::Mutex;
 
-    struct MockProvider {
-        responses: Mutex<Vec<ChatResponse>>,
-    }
-
-    impl MockProvider {
-        fn new(responses: Vec<ChatResponse>) -> Arc<Self> {
-            Arc::new(Self {
-                responses: Mutex::new(responses),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for MockProvider {
-        async fn chat(&self, _request: ChatRequest) -> ModelResult<ChatResponse> {
-            let mut responses = self.responses.lock().unwrap();
-            if responses.is_empty() {
-                return Err(ModelError::Unknown {
-                    message: "No more responses".to_string(),
-                });
-            }
-            Ok(responses.remove(0))
-        }
-
-        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
-            Ok(vec![])
-        }
-
-        async fn health_check(&self) -> ModelResult<()> {
-            Ok(())
-        }
-
-        fn provider_name(&self) -> &'static str {
-            "mock"
-        }
-    }
-
-    fn plain_response(content: &str) -> ChatResponse {
-        ChatResponse {
-            choices: vec![Choice {
-                message: ChatMessage {
-                    role: MessageRole::Assistant,
-                    content: Some(content.to_string()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                },
-                finish_reason: Some(FinishReason::Stop),
-            }],
-            usage: None,
-        }
-    }
-
-    fn tool_call_response(tool_name: &str, args: serde_json::Value) -> ChatResponse {
-        ChatResponse {
-            choices: vec![Choice {
-                message: ChatMessage {
-                    role: MessageRole::Assistant,
-                    content: None,
-                    tool_calls: Some(vec![ToolCall {
-                        id: "call_0".to_string(),
-                        function: FunctionCall {
-                            name: tool_name.to_string(),
-                            arguments: args,
-                        },
-                    }]),
-                    tool_call_id: None,
-                },
-                finish_reason: Some(FinishReason::ToolCalls),
-            }],
-            usage: None,
-        }
-    }
-
-    /// Wrap tool-loop responses with the state machine responses needed for
-    /// EnrichingEntities → PlanningEntityModification → PerformingEntityModification →
-    /// UpdatingEntities → CheckingTaskCompletion flow.
     fn wrap_with_state_machine_responses(tool_responses: Vec<ChatResponse>) -> Vec<ChatResponse> {
-        // EnrichingEntities: no LLM call
         let mut responses = vec![
             plain_response("Plan: execute the task"), // PlanningEntityModification
         ];
         responses.extend(tool_responses); // PerformingEntityModification
-                                          // UpdatingEntities: no LLM call
         responses.push(plain_response("COMPLETE - task done")); // CheckingTaskCompletion
         responses
-    }
-
-    fn scoped_write_registry(root: &std::path::Path) -> ToolRegistry {
-        let mut identity = crate::identity::example();
-        identity.scope.max_effect = crate::effects::EffectClass::Workspace;
-        identity.scope.tools = vec!["write_file".parse().unwrap()];
-        crate::tools::create_tool_registry_for(root, &identity).unwrap()
     }
 
     #[tokio::test]
@@ -1362,7 +1793,7 @@ mod tests {
                 serde_json::json!({"path": "Cargo.toml", "content": "x"}),
             ),
             tool_call_response("github_pr_status", serde_json::json!({})),
-            plain_response("Gave up."),
+            plain_response("CANNOT: the manifest is outside my scope."),
         ]);
         let config = AgentConfig {
             max_iterations: 5,
@@ -1536,7 +1967,7 @@ mod tests {
                 "write_file",
                 serde_json::json!({"path": "docs/x.md", "content": "x"}),
             ),
-            plain_response("Done."),
+            plain_response("CANNOT: docs are outside my scope."),
         ]));
         let config = AgentConfig {
             max_iterations: 20,
@@ -1712,7 +2143,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_perform_entity_modification_with_tools_max_iterations() {
-        let responses: Vec<ChatResponse> = (0..MAX_TOOL_ITERATIONS + 5)
+        let responses: Vec<ChatResponse> = (0..40)
             .map(|_| tool_call_response("echo", serde_json::json!({"message": "loop"})))
             .collect();
 
@@ -1745,6 +2176,15 @@ mod tests {
             "Should stop after max iterations without error"
         );
         assert_eq!(agent.performed_actions, 1, "Should count as one action");
+        assert_eq!(tool_message_count(&agent), 32);
+    }
+
+    fn tool_message_count(agent: &AgentLoop) -> usize {
+        agent
+            .conversation_history()
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .count()
     }
 
     #[test]
@@ -2462,6 +2902,36 @@ mod tests {
         assert_eq!(records[1].result, "4");
     }
 
+    #[test]
+    fn extract_tool_calls_keeps_calls_that_reuse_an_id_across_turns() {
+        let history = vec![
+            ChatMessage::user("edit twice"),
+            assistant_tool_calls(vec![(
+                "call_0",
+                "read_file",
+                serde_json::json!({"path": "a"}),
+            )]),
+            ChatMessage::tool_response("call_0", "first result"),
+            assistant_tool_calls(vec![(
+                "call_0",
+                "write_file",
+                serde_json::json!({"path": "b"}),
+            )]),
+            ChatMessage::tool_response("call_0", "second result"),
+            assistant_tool_calls(vec![("call_0", "cargo_check", serde_json::json!({}))]),
+        ];
+
+        let records = extract_tool_calls_from_history(&history, None);
+
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].tool_name, "read_file");
+        assert_eq!(records[0].result, "first result");
+        assert_eq!(records[1].tool_name, "write_file");
+        assert_eq!(records[1].result, "second result");
+        assert_eq!(records[2].tool_name, "cargo_check");
+        assert_eq!(records[2].result, "");
+    }
+
     /// A tool call without a matching response (model crashed or response
     /// truncated) yields a record with an empty `result` rather than dropping
     /// the call. This preserves the diagnostic trail when surfacing errors.
@@ -2979,7 +3449,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                 },
-                finish_reason: Some(FinishReason::Length),
+                finish_reason: Some(FinishReason::ContentFilter),
             }],
             usage: None,
         };
@@ -3004,6 +3474,39 @@ mod tests {
             msg.contains("Unexpected finish reason"),
             "expected unexpected-finish-reason diagnostic, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tool_loop_treats_length_as_a_stop() {
+        let response = ChatResponse {
+            choices: vec![Choice {
+                message: ChatMessage {
+                    role: MessageRole::Assistant,
+                    content: Some("trimmed".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                finish_reason: Some(FinishReason::Length),
+            }],
+            usage: None,
+        };
+        let provider = MockProvider::new(vec![response]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool::new()));
+        let store = InMemoryEntityStore::new();
+        let mut agent = AgentLoop::with_tools(AgentConfig::default(), store, provider, registry);
+
+        let context = AgentContext {
+            user_prompt: "x".to_string(),
+            conversation_history: vec![],
+            app_state_id: "t".to_string(),
+        };
+
+        let result = agent
+            .run_tool_loop(context)
+            .await
+            .expect("a length-truncated reply is judged like a stop");
+        assert!(result.task_completed);
     }
 
     #[tokio::test]
@@ -3098,15 +3601,1209 @@ mod tests {
             "expected no-tool-registry diagnostic, got: {msg}"
         );
     }
+
+    fn write_capable_registry(root: &std::path::Path) -> ToolRegistry {
+        let mut identity = crate::identity::example();
+        identity.scope.max_effect = crate::effects::EffectClass::Workspace;
+        identity.scope.paths = vec!["**".to_string()];
+        identity.scope.tools = ["write_file", "read_file", "search", "list_directory"]
+            .iter()
+            .map(|t| t.parse().unwrap())
+            .collect();
+        crate::tools::create_tool_registry_for(root, &identity).unwrap()
+    }
+
+    fn read_only_registry(root: &std::path::Path) -> ToolRegistry {
+        crate::tools::create_tool_registry(root).read_only_unscoped()
+    }
+
+    fn nudge_messages(agent: &AgentLoop) -> Vec<String> {
+        agent
+            .conversation_history()
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .filter_map(|m| m.content.clone())
+            .filter(|c| c.contains("CANNOT:"))
+            .collect()
+    }
+
+    fn progress_context() -> AgentContext {
+        AgentContext {
+            user_prompt: "add a unit test".to_string(),
+            conversation_history: vec![ChatMessage::user("add a unit test")],
+            app_state_id: "np".to_string(),
+        }
+    }
+
+    fn progress_agent(
+        responses: Vec<ChatResponse>,
+        registry: ToolRegistry,
+        nudges: usize,
+    ) -> AgentLoop {
+        let config = AgentConfig {
+            max_iterations: 20,
+            max_no_progress_nudges: nudges,
+            ..Default::default()
+        };
+        AgentLoop::with_tools(
+            config,
+            InMemoryEntityStore::new(),
+            MockProvider::new(responses),
+            registry,
+        )
+    }
+
+    fn write_call() -> ChatResponse {
+        tool_call_response(
+            "write_file",
+            serde_json::json!({"path": "t.txt", "content": "work"}),
+        )
+    }
+
+    #[test]
+    fn default_allows_two_no_progress_nudges() {
+        assert_eq!(AgentConfig::default().max_no_progress_nudges, 2);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_nudges_a_write_capable_agent_that_only_announces_then_accepts_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![
+                plain_response("I will add a unit test."),
+                write_call(),
+                plain_response("done"),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.result_summary, "done");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "work"
+        );
+        let nudges = nudge_messages(&agent);
+        assert_eq!(nudges.len(), 1);
+        assert!(nudges[0].contains("write_file"), "{}", nudges[0]);
+        assert!(nudges[0].contains("read_file"), "{}", nudges[0]);
+    }
+
+    fn edit_call() -> ChatResponse {
+        tool_call_response(
+            "edit_file",
+            serde_json::json!({"path": "t.txt", "old_string": "alpha", "new_string": "beta"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn tool_loop_counts_an_edit_file_call_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut agent = progress_agent(
+            vec![edit_call(), plain_response("done")],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.result_summary, "done");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "beta\n"
+        );
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_loop_nudge_names_edit_file_before_write_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![plain_response("I will fix it."), plain_response("still no")],
+            write_capable_registry(dir.path()),
+            1,
+        );
+        agent.run_tool_loop(progress_context()).await.unwrap_err();
+        let nudges = nudge_messages(&agent);
+        assert_eq!(nudges.len(), 1);
+        let edit = nudges[0].find("edit_file").expect(&nudges[0]);
+        let write = nudges[0].find("write_file").expect(&nudges[0]);
+        assert!(edit < write, "{}", nudges[0]);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_does_not_nudge_for_edit_file_when_the_card_lacks_write_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut identity = crate::identity::example();
+        identity.scope.max_effect = crate::effects::EffectClass::Workspace;
+        identity.scope.paths = vec!["**".to_string()];
+        identity.scope.tools = vec!["read_file".parse().unwrap()];
+        let registry = crate::tools::create_tool_registry_for(dir.path(), &identity).unwrap();
+        assert!(registry.get_tool("edit_file").is_none());
+        let mut agent = progress_agent(vec![plain_response("Looks fine.")], registry, 2);
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_loop_fails_with_no_progress_after_exactly_the_configured_nudges() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "I will do it. ".repeat(200);
+        let mut agent = progress_agent(
+            vec![
+                plain_response("first"),
+                plain_response("second"),
+                plain_response(&long),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        assert_eq!(nudge_messages(&agent).len(), 2);
+        match &err {
+            AgentError::NoProgress {
+                nudges,
+                last_message,
+                conversation_snapshot,
+                ..
+            } => {
+                assert_eq!(*nudges, 2);
+                assert!(
+                    last_message.chars().count() <= 500,
+                    "{}",
+                    last_message.len()
+                );
+                assert!(last_message.starts_with("I will do it."));
+                assert!(!conversation_snapshot.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.to_string().chars().count() < 800);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_zero_nudges_fails_at_the_first_empty_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![plain_response("I will do it")],
+            write_capable_registry(dir.path()),
+            0,
+        );
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        assert!(
+            matches!(err, AgentError::NoProgress { nudges: 0, .. }),
+            "{err:?}"
+        );
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_loop_accepts_a_cannot_answer_without_nudging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![plain_response("  cannot: the file does not exist.")],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.result_summary, "  cannot: the file does not exist.");
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_loop_does_not_guard_a_read_only_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![plain_response("Looks fine to me.")],
+            read_only_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_response_from_an_unguarded_agent_ends_the_turn_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = ChatResponse {
+            choices: vec![],
+            usage: None,
+        };
+        let responses = planned(vec![vec![empty, plain_response("COMPLETE")]]);
+        let mut agent = progress_agent(responses, read_only_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_accepts_the_first_stop_after_a_write_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![write_call(), plain_response("done")],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tool_loop_a_read_only_tool_call_does_not_count_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut agent = progress_agent(
+            vec![
+                tool_call_response("read_file", serde_json::json!({"path": "a.txt"})),
+                plain_response("I will add a test"),
+                write_call(),
+                plain_response("done"),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(nudge_messages(&agent).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn state_machine_nudges_a_write_capable_agent_that_only_announces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            wrap_with_state_machine_responses(vec![
+                plain_response("I will add a unit test."),
+                write_call(),
+                plain_response("done"),
+            ]),
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "work"
+        );
+        let nudges = nudge_messages(&agent);
+        assert_eq!(nudges.len(), 1);
+        assert!(nudges[0].contains("write_file"), "{}", nudges[0]);
+    }
+
+    #[tokio::test]
+    async fn state_machine_fails_with_no_progress_after_exactly_the_configured_nudges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            wrap_with_state_machine_responses(vec![
+                plain_response("one"),
+                plain_response("two"),
+                plain_response("three"),
+            ]),
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let err = agent.run(progress_context()).await.unwrap_err();
+        assert_eq!(nudge_messages(&agent).len(), 2);
+        match &err {
+            AgentError::NoProgress {
+                nudges,
+                last_message,
+                conversation_snapshot,
+                ..
+            } => {
+                assert_eq!(*nudges, 2);
+                assert_eq!(last_message, "three");
+                assert!(!conversation_snapshot.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn state_machine_accepts_a_cannot_answer_as_completion_without_nudging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![
+                plain_response("Plan: execute the task"),
+                plain_response("CANNOT: the target file does not exist."),
+                plain_response("INCOMPLETE"),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(
+            result.result_summary,
+            "CANNOT: the target file does not exist."
+        );
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_machine_does_not_guard_a_read_only_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            wrap_with_state_machine_responses(vec![plain_response("Looks fine.")]),
+            read_only_registry(dir.path()),
+            2,
+        );
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_machine_accepts_the_first_stop_after_a_write_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            wrap_with_state_machine_responses(vec![write_call(), plain_response("done")]),
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    async fn tool_messages_after_a_large_read(state_machine: bool) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.txt"), "row\n".repeat(5_000)).unwrap();
+        let read = tool_call_response("read_file", serde_json::json!({"path": "big.txt"}));
+        let calls = vec![read, plain_response("Looks fine.")];
+        let responses = if state_machine {
+            wrap_with_state_machine_responses(calls)
+        } else {
+            calls
+        };
+        let mut agent = progress_agent(responses, read_only_registry(dir.path()), 2);
+        let result = if state_machine {
+            agent.run(progress_context()).await
+        } else {
+            agent.run_tool_loop(progress_context()).await
+        };
+        assert!(result.is_ok(), "{result:?}");
+        agent
+            .conversation_history
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .filter_map(|m| m.content.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn both_dispatch_paths_bound_tool_results() {
+        for state_machine in [false, true] {
+            let messages = tool_messages_after_a_large_read(state_machine).await;
+            assert_eq!(messages.len(), 1);
+            assert!(
+                messages[0].contains("call read_file with start_line=201"),
+                "state_machine={state_machine}: {} chars",
+                messages[0].len()
+            );
+        }
+    }
+
+    struct FirstRequest(Mutex<Option<ChatRequest>>);
+
+    #[async_trait]
+    impl ModelProvider for FirstRequest {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            self.0.lock().unwrap().get_or_insert(request);
+            Ok(plain_response("COMPLETE"))
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "first-request"
+        }
+    }
+
+    #[test]
+    fn every_error_kind_is_enriched_with_the_run_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = AgentLoop::with_tools(
+            AgentConfig::default(),
+            InMemoryEntityStore::new(),
+            MockProvider::new(vec![]),
+            crate::tools::create_tool_registry(dir.path()),
+        );
+        agent.iterations = 4;
+        agent.conversation_history.push(ChatMessage::user("hello"));
+
+        let errors = [
+            bare_state_error("state"),
+            bare_task_check_failed("check"),
+            bare_max_iterations(1),
+            agent.wall_clock_exceeded(9),
+            agent.no_progress_error(ProgressLimit::Reminders, "stuck"),
+        ];
+
+        for (error, expected) in errors.into_iter().zip([4, 4, 1, 4, 4]) {
+            let enriched = agent.enrich_error(error);
+            let message = enriched.to_string();
+            assert!(!message.is_empty());
+            let (iterations, snapshot) = match enriched {
+                AgentError::StateError {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::TaskCheckFailed {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::MaxIterationsExceeded {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::WallClockExceeded {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                }
+                | AgentError::NoProgress {
+                    iterations_completed,
+                    conversation_snapshot,
+                    ..
+                } => (iterations_completed, conversation_snapshot),
+            };
+            assert_eq!(iterations, expected, "{message}");
+            assert_eq!(snapshot.len(), 1, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_planning_request_names_the_registered_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(FirstRequest(Mutex::new(None)));
+        let mut agent = AgentLoop::with_tools(
+            AgentConfig::default(),
+            InMemoryEntityStore::new(),
+            provider.clone(),
+            crate::tools::create_tool_registry(dir.path()),
+        );
+        agent
+            .plan_entity_modification(&progress_context())
+            .await
+            .unwrap();
+        let request = provider.0.lock().unwrap().take().unwrap();
+        let prompt = request.messages[0].content.clone().unwrap();
+        assert!(
+            prompt.contains("FILE EDIT TOOLS: edit_file, write_file\n"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "READ TOOLS: calculate, echo, git_diff, git_status, list_directory, read_file, search\n"
+            ),
+            "{prompt}"
+        );
+        let others = prompt
+            .lines()
+            .find(|line| line.starts_with("OTHER TOOLS: "))
+            .unwrap();
+        assert!(others.contains("github_pr_status"), "{others}");
+        assert!(!others.contains("write_file"), "{others}");
+        assert!(prompt.ends_with("Use only these tool names."), "{prompt}");
+        assert!(!prompt.contains("file_write"), "{prompt}");
+    }
+
+    fn repo_tool_only_registry(root: &std::path::Path) -> ToolRegistry {
+        let mut identity = crate::identity::example();
+        identity.scope.max_effect = crate::effects::EffectClass::Repository;
+        identity.scope.tools = vec![
+            "read_file".parse().unwrap(),
+            "github_pr_status".parse().unwrap(),
+        ];
+        crate::tools::create_tool_registry_for(root, &identity).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tool_loop_does_not_guard_an_agent_without_a_file_editing_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = repo_tool_only_registry(dir.path());
+        assert!(registry.get_tool("github_pr_status").is_some());
+        assert!(registry.get_tool("write_file").is_none());
+        let mut agent = progress_agent(vec![plain_response("Looks fine.")], registry, 2);
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    fn windowed_agent(dir: &std::path::Path, window_secs: u64) -> AgentLoop {
+        let mut agent = progress_agent(vec![], write_capable_registry(dir), 2);
+        agent.config.max_inactivity = Some(std::time::Duration::from_secs(window_secs));
+        agent.reset_progress();
+        agent
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactivity_window_nudges_past_the_stop_count_while_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = windowed_agent(dir.path(), 2700);
+        for _ in 0..5 {
+            assert!(matches!(
+                agent.judge_stop("I will do it."),
+                StopVerdict::Nudge
+            ));
+            tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inactivity_window_gives_up_once_it_has_elapsed_without_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = windowed_agent(dir.path(), 2700);
+        assert!(matches!(agent.judge_stop("Working."), StopVerdict::Nudge));
+        tokio::time::advance(std::time::Duration::from_secs(2701)).await;
+        assert!(matches!(
+            agent.judge_stop("Still working."),
+            StopVerdict::GiveUp
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_successful_edit_restarts_the_inactivity_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = windowed_agent(dir.path(), 2700);
+        tokio::time::advance(std::time::Duration::from_secs(2000)).await;
+        agent.note_tool_call("write_file", true);
+        tokio::time::advance(std::time::Duration::from_secs(2000)).await;
+        assert!(!agent.is_guarded());
+        let mut unedited = windowed_agent(dir.path(), 2700);
+        tokio::time::advance(std::time::Duration::from_secs(2000)).await;
+        unedited.note_tool_call("write_file", false);
+        tokio::time::advance(std::time::Duration::from_secs(2000)).await;
+        assert!(matches!(unedited.judge_stop("Done."), StopVerdict::GiveUp));
+    }
+
+    #[tokio::test]
+    async fn enriching_a_wall_clock_error_keeps_its_limit_and_adds_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(vec![], write_capable_registry(dir.path()), 2);
+        let bare = agent.wall_clock_exceeded(7);
+        agent.iterations = 3;
+        agent.conversation_history.push(ChatMessage::user("later"));
+        let enriched = agent.enrich_error(bare);
+        assert!(
+            matches!(
+                &enriched,
+                AgentError::WallClockExceeded {
+                    limit_secs: 7,
+                    iterations_completed: 0,
+                    conversation_snapshot,
+                    ..
+                } if conversation_snapshot.len() == agent.conversation_history.len()
+            ),
+            "{enriched:?}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_inactivity_setting_falls_back_to_the_default_window() {
+        let default = std::time::Duration::from_secs(DEFAULT_INACTIVITY_SECS);
+        assert_eq!(inactivity_window_or_default(Some("soon")), Some(default));
+        assert_eq!(inactivity_window_or_default(Some("0")), None);
+        assert_eq!(
+            inactivity_window_or_default(Some("600")),
+            Some(std::time::Duration::from_secs(600))
+        );
+        assert_eq!(
+            inactivity_window_from_env(),
+            inactivity_window_or_default(std::env::var(INACTIVITY_ENV).ok().as_deref())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_accepted_inside_the_inactivity_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = windowed_agent(dir.path(), 2700);
+        assert!(matches!(
+            agent.judge_stop("CANNOT: the file does not exist."),
+            StopVerdict::Accept
+        ));
+    }
+
+    #[test]
+    fn inactivity_window_defaults_to_forty_five_minutes_and_zero_disables() {
+        assert_eq!(
+            inactivity_window_from(None),
+            Ok(Some(std::time::Duration::from_secs(2700)))
+        );
+        assert_eq!(inactivity_window_from(Some("0")), Ok(None));
+        assert_eq!(
+            inactivity_window_from(Some("600")),
+            Ok(Some(std::time::Duration::from_secs(600)))
+        );
+        let err = inactivity_window_from(Some("soon")).unwrap_err();
+        assert!(err.contains("NANNA_MAX_INACTIVITY_SECS"), "{err}");
+        let err = inactivity_window_from(Some("999999")).unwrap_err();
+        assert!(err.contains("NANNA_MAX_INACTIVITY_SECS"), "{err}");
+    }
+
+    fn failing_edit_call() -> ChatResponse {
+        tool_call_response(
+            "edit_file",
+            serde_json::json!({"path": "t.txt", "old_string": "missing", "new_string": "beta"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn tool_loop_a_failed_edit_does_not_count_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut agent = progress_agent(
+            vec![
+                failing_edit_call(),
+                plain_response("I have updated the file."),
+                edit_call(),
+                plain_response("done"),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(nudge_messages(&agent).len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("t.txt")).unwrap(),
+            "beta\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_loop_gives_up_when_every_edit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut agent = progress_agent(
+            vec![
+                failing_edit_call(),
+                plain_response("I have updated the file."),
+                failing_edit_call(),
+                plain_response("Updated."),
+                plain_response("Really updated."),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        assert!(matches!(err, AgentError::NoProgress { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn state_machine_a_failed_edit_does_not_count_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut agent = progress_agent(
+            vec![
+                plain_response("Plan: edit the file"),
+                failing_edit_call(),
+                plain_response("I have updated the file."),
+                plain_response("Updated."),
+                plain_response("Really updated."),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let err = agent.run(progress_context()).await.unwrap_err();
+        assert!(matches!(err, AgentError::NoProgress { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn tool_loop_a_build_tool_call_does_not_count_as_progress_and_the_nudge_names_only_editors(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = progress_agent(
+            vec![
+                tool_call_response("cargo_check", serde_json::json!({})),
+                plain_response("I will add a test"),
+                write_call(),
+                plain_response("done"),
+            ],
+            write_capable_registry(dir.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        let nudges = nudge_messages(&agent);
+        assert_eq!(nudges.len(), 1);
+        assert!(nudges[0].contains("write_file"), "{}", nudges[0]);
+        assert!(!nudges[0].contains("cargo_"), "{}", nudges[0]);
+        assert!(!nudges[0].contains("github_"), "{}", nudges[0]);
+    }
+
+    #[tokio::test]
+    async fn state_machine_fails_when_the_inner_budget_runs_out_without_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut responses = vec![plain_response("Plan: execute the task")];
+        responses.extend((0..40).map(|i| plain_response(&format!("I will do it {i}"))));
+        responses.push(plain_response("COMPLETE"));
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 50);
+        let err = agent.run(progress_context()).await.unwrap_err();
+        assert!(
+            matches!(err, AgentError::NoProgress { nudges: 32, .. }),
+            "{err:?}"
+        );
+    }
+
+    fn read_call() -> ChatResponse {
+        tool_call_response("read_file", serde_json::json!({"path": "a.txt"}))
+    }
+
+    fn reads(count: usize) -> Vec<ChatResponse> {
+        (0..count).map(|_| read_call()).collect()
+    }
+
+    fn cutoff_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        dir
+    }
+
+    fn planned(parts: Vec<Vec<ChatResponse>>) -> Vec<ChatResponse> {
+        let mut responses = vec![plain_response("Plan: execute the task")];
+        responses.extend(parts.into_iter().flatten());
+        responses
+    }
+
+    #[tokio::test]
+    async fn inner_loop_allows_32_turns_without_an_edit() {
+        let dir = cutoff_dir();
+        let responses = planned(vec![
+            reads(31),
+            vec![
+                write_call(),
+                plain_response("done"),
+                plain_response("COMPLETE"),
+            ],
+        ]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.tool_calls_made.len(), 32);
+        assert_eq!(result.result_summary, "done");
+    }
+
+    #[tokio::test]
+    async fn an_edit_resets_the_turn_count() {
+        let dir = cutoff_dir();
+        let responses = planned(vec![
+            reads(20),
+            vec![write_call()],
+            reads(20),
+            vec![plain_response("done"), plain_response("COMPLETE")],
+        ]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.tool_calls_made.len(), 41);
+        assert_eq!(result.result_summary, "done");
+    }
+
+    #[tokio::test]
+    async fn the_cutoff_after_an_edit_proceeds_to_completion() {
+        let dir = cutoff_dir();
+        let responses = planned(vec![
+            vec![write_call()],
+            reads(32),
+            vec![plain_response("COMPLETE")],
+        ]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.tool_calls_made.len(), 33);
+    }
+
+    #[tokio::test]
+    async fn the_cutoff_without_an_edit_is_no_progress() {
+        for window in [None, Some(std::time::Duration::from_secs(2700))] {
+            let dir = cutoff_dir();
+            let responses = planned(vec![reads(40), vec![plain_response("COMPLETE")]]);
+            let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+            agent.config.max_inactivity = window;
+            let err = agent.run(progress_context()).await.unwrap_err();
+            assert!(
+                matches!(err, AgentError::NoProgress { nudges: 0, .. }),
+                "{err:?}"
+            );
+            assert_eq!(err.diagnostics().0.len(), 32, "{window:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_after_a_cutoff_starts_with_a_fresh_count() {
+        let dir = cutoff_dir();
+        let responses = planned(vec![
+            vec![write_call()],
+            reads(32),
+            vec![
+                plain_response("INCOMPLETE"),
+                plain_response("PROCEED"),
+                plain_response("Plan: verify"),
+            ],
+            reads(3),
+            vec![plain_response("done"), plain_response("COMPLETE")],
+        ]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert_eq!(result.tool_calls_made.len(), 36);
+        assert_eq!(result.result_summary, "done");
+    }
+
+    struct SlowProvider(Arc<MockProvider>);
+
+    #[async_trait]
+    impl ModelProvider for SlowProvider {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            self.0.chat(request).await
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "slow"
+        }
+    }
+
+    fn slow_agent(root: &std::path::Path, responses: Vec<ChatResponse>) -> AgentLoop {
+        let config = AgentConfig {
+            max_inactivity: Some(std::time::Duration::from_secs(2700)),
+            ..Default::default()
+        };
+        AgentLoop::with_tools(
+            config,
+            InMemoryEntityStore::new(),
+            Arc::new(SlowProvider(MockProvider::new(responses))),
+            write_capable_registry(root),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_inactivity_window_ends_the_pass_before_32_turns() {
+        let dir = cutoff_dir();
+        let mut agent = slow_agent(dir.path(), planned(vec![reads(8)]));
+        let err = agent.run(progress_context()).await.unwrap_err();
+        assert!(matches!(err, AgentError::NoProgress { .. }), "{err:?}");
+        assert_eq!(err.diagnostics().0.len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_inactivity_window_runs_from_the_last_edit_and_then_completes() {
+        let dir = cutoff_dir();
+        let responses = planned(vec![
+            vec![write_call()],
+            reads(5),
+            vec![plain_response("COMPLETE")],
+        ]);
+        let mut agent = slow_agent(dir.path(), responses);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert_eq!(result.tool_calls_made.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_does_not_guard_a_card_that_can_reach_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::create_tool_registry(dir.path());
+        assert!(registry.get_tool("write_file").is_some());
+        assert!(registry.get_tool("github_pr_status").is_some());
+        let mut agent = progress_agent(vec![plain_response("PR is green.")], registry, 2);
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn state_machine_does_not_guard_a_card_that_can_reach_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::tools::create_tool_registry(dir.path());
+        let mut agent = progress_agent(
+            wrap_with_state_machine_responses(vec![plain_response("PR is green.")]),
+            registry,
+            2,
+        );
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
+        assert!(nudge_messages(&agent).is_empty());
+    }
+
+    const REPEATED: &str = "Error: identical to a call that failed; change the arguments.";
+
+    fn tool_messages(agent: &AgentLoop) -> Vec<String> {
+        agent
+            .conversation_history
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .filter_map(|m| m.content.clone())
+            .collect()
+    }
+
+    async fn replies_to(state_machine: bool, calls: Vec<ChatResponse>) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut calls = calls;
+        calls.push(plain_response("CANNOT: enough."));
+        let responses = if state_machine {
+            wrap_with_state_machine_responses(calls)
+        } else {
+            calls
+        };
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let result = if state_machine {
+            agent.run(progress_context()).await
+        } else {
+            agent.run_tool_loop(progress_context()).await
+        };
+        let result = result.unwrap();
+        let replies = tool_messages(&agent);
+        let recorded: Vec<String> = result
+            .tool_calls_made
+            .iter()
+            .map(|c| c.result.clone())
+            .collect();
+        assert_eq!(recorded, replies);
+        replies
+    }
+
+    #[tokio::test]
+    async fn a_repeated_failing_call_is_answered_as_identical_with_the_original_error() {
+        for state_machine in [false, true] {
+            let calls = vec![
+                failing_edit_call(),
+                failing_edit_call(),
+                failing_edit_call(),
+            ];
+            let replies = replies_to(state_machine, calls).await;
+            assert_eq!(replies.len(), 3);
+            let original = replies[0].strip_prefix("Error: ").unwrap();
+            assert!(original.contains("matched 0 times"), "{original}");
+            for repeat in &replies[1..] {
+                assert_eq!(
+                    repeat,
+                    &format!("{REPEATED} The original error: {original}"),
+                    "state_machine={state_machine}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_different_call_or_a_changed_error_is_shown_as_it_is() {
+        let other = tool_call_response(
+            "edit_file",
+            serde_json::json!({"path": "t.txt", "old_string": "absent", "new_string": "beta"}),
+        );
+        let rewrite = tool_call_response(
+            "write_file",
+            serde_json::json!({"path": "t.txt", "content": "missing missing\n"}),
+        );
+        let calls = vec![
+            failing_edit_call(),
+            other,
+            rewrite,
+            failing_edit_call(),
+            failing_edit_call(),
+        ];
+        let replies = replies_to(false, calls).await;
+        assert!(
+            !replies[1].contains("identical to a call"),
+            "{}",
+            replies[1]
+        );
+        assert!(
+            replies[3].starts_with("Error: Invalid arguments"),
+            "{}",
+            replies[3]
+        );
+        assert!(replies[3].contains("matched 2 times"), "{}", replies[3]);
+        assert!(replies[4].starts_with(REPEATED), "{}", replies[4]);
+        assert!(replies[4].contains("matched 2 times"), "{}", replies[4]);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_successful_call_is_not_marked() {
+        let read = || tool_call_response("read_file", serde_json::json!({"path": "t.txt"}));
+        let replies = replies_to(false, vec![read(), read()]).await;
+        assert_eq!(replies[0], replies[1]);
+        assert!(
+            replies[1].starts_with("t.txt, lines 1-1 of 1:"),
+            "{}",
+            replies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_denied_call_is_still_refused_by_the_registry_and_marked() {
+        let workspace = tempfile::tempdir().unwrap();
+        let denied = || {
+            tool_call_response(
+                "write_file",
+                serde_json::json!({"path": "Cargo.toml", "content": "x"}),
+            )
+        };
+        let mut agent = progress_agent(
+            vec![denied(), denied(), plain_response("CANNOT: refused.")],
+            scoped_write_registry(workspace.path()),
+            2,
+        );
+        let result = agent.run_tool_loop(progress_context()).await.unwrap();
+        assert_eq!(result.denials.len(), 2);
+        let replies = tool_messages(&agent);
+        let original = replies[0].strip_prefix("Error: ").expect(&replies[0]);
+        assert_eq!(
+            replies[1],
+            format!("{REPEATED} The original error: {original}")
+        );
+    }
+
+    fn no_progress(err: &AgentError) -> (&NoProgressDetail, String) {
+        match err {
+            AgentError::NoProgress { detail, .. } => (detail, err.to_string()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_turn_limit_is_reported_with_failed_edits_and_the_last_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let responses = planned(vec![(0..40).map(|_| failing_edit_call()).collect()]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let err = agent.run(progress_context()).await.unwrap_err();
+        let (detail, message) = no_progress(&err);
+        assert_eq!(detail.limit, ProgressLimit::Turns);
+        assert_eq!(detail.turns, 32);
+        assert_eq!(detail.failed_edits, 32);
+        let last = detail.last_tool_error.as_deref().unwrap();
+        assert!(
+            last.starts_with("Invalid arguments: old_string matched 0 times"),
+            "{last}"
+        );
+        for part in [
+            "Ended by: 32 model turns passed without an edit.",
+            "Model turns used: 32.",
+            "Failed edits: 32.",
+            "Last tool error: Invalid arguments: old_string matched 0 times",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(message.chars().count() < 1000, "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_window_is_reported_and_an_empty_last_message_is_left_out() {
+        let dir = cutoff_dir();
+        std::fs::write(dir.path().join("t.txt"), "alpha\n").unwrap();
+        let mut responses = vec![plain_response("")];
+        responses.extend((0..8).map(|_| failing_edit_call()));
+        let mut agent = slow_agent(dir.path(), responses);
+        let err = agent.run(progress_context()).await.unwrap_err();
+        let (detail, message) = no_progress(&err);
+        assert_eq!(detail.limit, ProgressLimit::Window { secs: 2700 });
+        assert_eq!(detail.turns, 4);
+        assert_eq!(detail.failed_edits, 4);
+        assert!(
+            message.contains("Ended by: the 2700s inactivity window passed without an edit."),
+            "{message}"
+        );
+        assert!(!message.contains("Last message"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_after_the_window_closed_reports_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = slow_agent(
+            dir.path(),
+            (0..6).map(|_| plain_response("Soon.")).collect(),
+        );
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        let (detail, message) = no_progress(&err);
+        assert_eq!(detail.limit, ProgressLimit::Window { secs: 2700 });
+        assert_eq!(detail.turns, 5);
+        assert_eq!(detail.failed_edits, 0);
+        assert_eq!(detail.last_tool_error, None);
+        assert!(!message.contains("Last tool error"), "{message}");
+        assert!(message.ends_with("Last message: Soon."), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_reminder_limit_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = tool_call_response("read_file", serde_json::json!({"path": "none.txt"}));
+        let mut responses = vec![missing];
+        responses.extend((0..3).map(|_| plain_response("Soon.")));
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        let (detail, message) = no_progress(&err);
+        assert_eq!(detail.limit, ProgressLimit::Reminders);
+        assert_eq!(detail.turns, 4);
+        assert_eq!(detail.failed_edits, 0);
+        assert!(detail.last_tool_error.is_some());
+        assert!(
+            message.contains("Ended by: the model stopped again after the last reminder."),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_response_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = ChatResponse {
+            choices: vec![],
+            usage: None,
+        };
+        let responses = planned(vec![vec![empty]]);
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 2);
+        let err = agent.run(progress_context()).await.unwrap_err();
+        let (detail, message) = no_progress(&err);
+        assert_eq!(detail.limit, ProgressLimit::EmptyResponse);
+        assert!(
+            message.contains("Ended by: the model returned an empty response."),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_tool_error_is_bounded_in_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = tool_call_response(
+            "read_file",
+            serde_json::json!({"path": format!("{}.txt", "n".repeat(3000))}),
+        );
+        let unknown = tool_call_response(&"u".repeat(3000), serde_json::json!({}));
+        let mut responses = vec![long, unknown];
+        responses.push(plain_response("Soon."));
+        let mut agent = progress_agent(responses, write_capable_registry(dir.path()), 0);
+        let err = agent.run_tool_loop(progress_context()).await.unwrap_err();
+        let (detail, _) = no_progress(&err);
+        let kept = detail.last_tool_error.as_deref().unwrap();
+        assert_eq!(kept.chars().count(), 500, "{kept}");
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    /// Encode the legal transitions from ARCHITECTURE.md as a numeric table
-    /// so kani can exhaustively verify that is_legal_transition accepts
-    /// exactly the correct pairs and rejects everything else.
     fn state_index(s: &AgentState) -> u8 {
         match s {
             AgentState::EnrichingEntities => 0,
@@ -3135,7 +4832,6 @@ mod kani_proofs {
         }
     }
 
-    /// The allowed non-error edges (from_index, to_index).
     const LEGAL_EDGES: [(u8, u8); 8] = [
         (0, 1), // EnrichingEntities → PlanningEntityModification
         (1, 2), // PlanningEntityModification → PerformingEntityModification
@@ -3147,8 +4843,6 @@ mod kani_proofs {
         (5, 1), // EntityModificationDecision → PlanningEntityModification
     ];
 
-    /// Verify that is_legal_transition is consistent with the architecture
-    /// diagram for all non-error state pairs.
     #[kani::proof]
     #[kani::unwind(2)]
     fn legal_transitions_match_architecture() {
@@ -3162,15 +4856,12 @@ mod kani_proofs {
 
         let result = AgentLoop::is_legal_transition(&from, &to);
 
-        // Any state can transition to Error
-        // For non-error targets, only LEGAL_EDGES are allowed
         let expected = LEGAL_EDGES
             .iter()
             .any(|&(f, t)| f == from_idx && t == to_idx);
         assert_eq!(result, expected, "Mismatch for ({from_idx} -> {to_idx})");
     }
 
-    /// Any state may transition to Error.
     #[kani::proof]
     #[kani::unwind(2)]
     fn any_state_can_error() {
@@ -3181,7 +4872,6 @@ mod kani_proofs {
         assert!(AgentLoop::is_legal_transition(&from, &to));
     }
 
-    /// Completed and Error are terminal: no legal non-error successor.
     #[kani::proof]
     #[kani::unwind(2)]
     fn completed_is_terminal() {
@@ -3195,7 +4885,6 @@ mod kani_proofs {
         );
     }
 
-    /// QueryingEntities can only go back to EntityModificationDecision.
     #[kani::proof]
     #[kani::unwind(2)]
     fn querying_only_returns_to_decision() {
@@ -3206,5 +4895,22 @@ mod kani_proofs {
         let result = AgentLoop::is_legal_transition(&from, &to);
         let expected = to_idx == 5; // EntityModificationDecision
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn an_agent_without_a_registry_has_no_effect_for_any_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = write_capable_registry(dir.path());
+        let with = AgentLoop::with_tools(
+            AgentConfig::default(),
+            InMemoryEntityStore::new(),
+            MockProvider::new(vec![]),
+            registry,
+        );
+        let without = AgentLoop::new(AgentConfig::default());
+
+        assert!(with.has_effect("write_file"));
+        assert!(!with.has_effect("read_file"));
+        assert!(!without.has_effect("write_file"));
     }
 }

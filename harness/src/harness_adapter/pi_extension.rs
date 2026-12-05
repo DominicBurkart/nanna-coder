@@ -67,3 +67,16 @@ export default function (pi: any) {
   }
 }
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCE;
+
+    #[test]
+    fn the_extension_source_carries_no_rust_tokens() {
+        for token in ["raw_parameters", ": None", "Some(", "vec!["] {
+            assert!(!SOURCE.contains(token), "{token}");
+        }
+        assert!(SOURCE.contains("parameters: capability.parameters,"));
+    }
+}

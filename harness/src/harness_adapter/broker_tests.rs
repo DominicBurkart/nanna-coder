@@ -1058,7 +1058,7 @@ async fn bound_to_a_real_workspace_an_out_of_path_write_is_refused_end_to_end() 
         task_e2e.as_str(),
         &real_card("[\"api/**\"]", "\"write_file\"", "workspace"),
     );
-    assert_eq!(r.agent.capability_names(), vec!["write_file"]);
+    assert_eq!(r.agent.capability_names(), vec!["edit_file", "write_file"]);
     let (armed, _) = armed_real(
         &r,
         task_e2e.as_str(),

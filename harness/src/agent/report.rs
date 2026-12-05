@@ -27,6 +27,8 @@ pub struct AgentRunReport {
     pub result_summary: String,
     pub token_usage: Option<TokenUsageDto>,
     pub tool_calls: Vec<ToolCallSummary>,
+    #[serde(default)]
+    pub error_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +80,7 @@ impl From<&AgentRunResult> for AgentRunReport {
                     effect: tc.effect.clone(),
                 })
                 .collect(),
+            error_detail: None,
         }
     }
 }
@@ -118,6 +121,8 @@ mod tests {
                 call_id: "call-1".to_string(),
                 result: "fn main(){}".to_string(),
                 effect: Some(EffectRecord::new(crate::effects::EffectClass::None)),
+                seq: 0,
+                outcome: None,
             }],
             conversation_snapshot: vec![ChatMessage::user("hi")],
             denials: vec![],

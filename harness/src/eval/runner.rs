@@ -311,7 +311,10 @@ pub async fn run_eval(
     };
 
     let (agent_result, mut failures) = match agent_attempt {
-        Ok(Ok(outcome)) => (Some(outcome), Vec::new()),
+        Ok(Ok(outcome)) => {
+            let failures = agent_failures(&outcome);
+            (Some(outcome), failures)
+        }
         Ok(Err(soft)) => {
             let f = vec![format!("Agent error: {soft}")];
             if let Some(task) = &swebench_task {
@@ -410,6 +413,7 @@ async fn run_agent_in_process(
         verbose: config.verbose,
         system_prompt: String::new(),
         model_name: config.model_name.clone(),
+        ..Default::default()
     };
 
     let tool_registry = create_tool_registry_in_checkout(work_dir)?;
@@ -502,6 +506,11 @@ async fn run_agent_subprocess(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         warn!(status = %output.status, stderr = %stderr, "nanna subprocess non-zero exit");
+        let report = AgentRunReport::read_from_path(&report_path).ok();
+        let _ = std::fs::remove_file(&report_path);
+        if let Some(report) = report {
+            return Ok(Ok(AgentOutcome::Subprocess(report)));
+        }
         return Ok(Err(format!(
             "nanna exited {}: {}",
             output.status,
@@ -527,6 +536,17 @@ async fn run_agent_subprocess(
     // SWE-bench patch. `let _` silently tolerates races / already-missing.
     let _ = std::fs::remove_file(&report_path);
     Ok(Ok(AgentOutcome::Subprocess(report)))
+}
+
+fn agent_failures(outcome: &AgentOutcome) -> Vec<String> {
+    match outcome {
+        AgentOutcome::Subprocess(r) => r
+            .error_detail
+            .iter()
+            .map(|detail| format!("Agent error: {detail}"))
+            .collect(),
+        AgentOutcome::InProcess(_) => Vec::new(),
+    }
 }
 
 fn locate_nanna_binary() -> Result<PathBuf, EvalRunnerError> {
@@ -1149,6 +1169,7 @@ mod tests {
                 total_tokens: 3,
             }),
             tool_calls: Vec::new(),
+            error_detail: None,
         };
         let outcome = AgentOutcome::Subprocess(report);
         assert_eq!(outcome.iterations(), 4);
@@ -1210,6 +1231,7 @@ mod tests {
             result_summary: String::new(),
             token_usage: None,
             tool_calls: vec![],
+            error_detail: None,
         };
         assert!(AgentOutcome::Subprocess(report).token_usage().is_none());
     }
@@ -1404,6 +1426,54 @@ JSON
 
         let msg = result.unwrap().unwrap_err();
         assert!(msg.contains("fake nanna error"), "got: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn a_failed_run_with_a_readable_report_keeps_its_metrics() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = format!("{}\nexit 2\n", fake_report_writer_script().trim_end()).replace(
+            "\"tool_calls\": []",
+            "\"tool_calls\": [], \"error_detail\": \"inactivity_timeout\"",
+        );
+        let bin = write_fake_nanna(dir.path(), &script);
+        let case = make_swebench_case("swebench-fake-007");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+
+        let outcome = result.unwrap().unwrap();
+        assert_eq!(outcome.iterations(), 4);
+        assert_eq!(
+            agent_failures(&outcome),
+            ["Agent error: inactivity_timeout"]
+        );
+        assert!(!dir.path().join("__nanna_agent_report.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn a_report_left_by_a_failed_run_is_removed_from_the_work_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = write_fake_nanna(
+            dir.path(),
+            "#!/usr/bin/env bash\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output-json\" ]; then echo '{}' > \"$2\"; fi\n  shift\ndone\nexit 2\n",
+        );
+        let case = make_swebench_case("swebench-fake-006");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+
+        assert!(result.unwrap().is_err());
+        assert!(!dir.path().join("__nanna_agent_report.json").exists());
     }
 
     #[cfg(unix)]
