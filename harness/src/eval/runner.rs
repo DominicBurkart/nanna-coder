@@ -503,6 +503,7 @@ async fn run_agent_subprocess(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         warn!(status = %output.status, stderr = %stderr, "nanna subprocess non-zero exit");
+        let _ = std::fs::remove_file(&report_path);
         return Ok(Err(format!(
             "nanna exited {}: {}",
             output.status,
@@ -1405,6 +1406,27 @@ JSON
 
         let msg = result.unwrap().unwrap_err();
         assert!(msg.contains("fake nanna error"), "got: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn a_report_left_by_a_failed_run_is_removed_from_the_work_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = write_fake_nanna(
+            dir.path(),
+            "#!/usr/bin/env bash\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output-json\" ]; then echo '{}' > \"$2\"; fi\n  shift\ndone\nexit 2\n",
+        );
+        let case = make_swebench_case("swebench-fake-006");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+
+        assert!(result.unwrap().is_err());
+        assert!(!dir.path().join("__nanna_agent_report.json").exists());
     }
 
     #[cfg(unix)]
