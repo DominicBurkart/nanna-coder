@@ -243,7 +243,6 @@ impl TaskRunner {
                     changes: None,
                     tools_unavailable: Vec::new(),
                     effects_audit: None,
-                    post_run: None,
                 };
                 TaskStatus::Completed {
                     finished_at: Utc::now(),

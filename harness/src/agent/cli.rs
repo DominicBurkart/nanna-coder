@@ -5,6 +5,7 @@ use crate::agent::swe_loop::{
     no_progress_classification, Interrupt, LoopLimits, LoopOutcome, ModelFailure, SweLoop, SweRun,
     TranscriptSink,
 };
+use crate::agent::window_chars;
 use crate::agent::worktree_diff::Snapshot;
 use crate::core_tools::build_core_tool;
 use crate::effects_audit::{audit_effects, EffectsAudit, EffectsInput};
@@ -22,8 +23,6 @@ use std::time::{Duration, Instant};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 2;
 const CLI_ROLE: &str = "implementer";
-const OUTPUT_RESERVE_TOKENS: u32 = 2_048;
-const CHARS_PER_TOKEN: usize = 3;
 const MIN_CONTEXT_CHARS: usize = 4_000;
 const MAX_LISTED_ENTRIES: usize = 100;
 const MODEL_RETRIES: u32 = 3;
@@ -224,8 +223,7 @@ fn base_report(
 }
 
 pub fn context_budget(num_ctx: u32, tool_definition_chars: usize) -> usize {
-    let window = num_ctx.saturating_sub(OUTPUT_RESERVE_TOKENS) as usize * CHARS_PER_TOKEN;
-    window
+    window_chars(num_ctx)
         .saturating_sub(tool_definition_chars)
         .max(MIN_CONTEXT_CHARS.min(DEFAULT_CONTEXT_CHARS))
 }

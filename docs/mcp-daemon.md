@@ -69,7 +69,7 @@ Residual risks:
 | `NANNA_STATE_DIR` | State directory (queue, leases, results); defaults to the queue file's directory |
 | `NANNA_RESULT_RETENTION_DAYS` | Result retention, default 14 |
 | `NANNA_AUDIT_TIMEOUT_SECS` | Spawn-audit timeout |
-| `NANNA_MODEL_TIMEOUT_SECS` | Seconds one model request may take (10 to 7200) |
+| `NANNA_MODEL_TIMEOUT_SECS` | Seconds one model request may take (10 to 86400) |
 | `NANNA_NUM_CTX` | Context window requested from Ollama (2048 to 131072), default 16384 |
 | `NANNA_MAX_INACTIVITY_SECS` | Inactivity window for the no-progress limit, default 2700; 0 removes it |
 | `NANNA_SANDBOX_HIDE` | Colon-separated paths hidden inside the cargo sandbox |

@@ -501,7 +501,6 @@ mod tests {
     fn sample_result() -> TaskResult {
         TaskResult {
             effects_audit: None,
-            post_run: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: "did the thing".to_string(),
@@ -770,7 +769,11 @@ mod tests {
     }
 
     fn worktree_count(repo: &Path) -> usize {
-        let out = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        for var in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+            command.env_remove(var);
+        }
+        let out = command
             .current_dir(repo)
             .args(["worktree", "list", "--porcelain"])
             .output()

@@ -17,9 +17,11 @@ pub fn context_budget_chars_from(model: &str, lookup: impl Fn(&str) -> Option<St
         tracing::error!(%error, "ignoring invalid model settings for the context budget");
         OllamaConfig::default()
     });
-    let window = config.num_ctx_for(model);
-    let tokens = window.saturating_sub(REPLY_RESERVE_TOKENS);
-    tokens as usize * CHARS_PER_TOKEN
+    window_chars(config.num_ctx_for(model))
+}
+
+pub fn window_chars(num_ctx: u32) -> usize {
+    num_ctx.saturating_sub(REPLY_RESERVE_TOKENS) as usize * CHARS_PER_TOKEN
 }
 
 pub fn context_budget_chars_from_env(model: &str) -> usize {

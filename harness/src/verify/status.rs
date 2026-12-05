@@ -195,7 +195,6 @@ pub fn status_from_outcomes(
             changes: None,
             tools_unavailable: Vec::new(),
             effects_audit: None,
-            post_run: None,
         },
     }
 }

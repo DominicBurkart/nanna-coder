@@ -742,7 +742,6 @@ mod tests {
         };
         TaskResult {
             effects_audit: None,
-            post_run: None,
             changes: None,
             tools_unavailable: vec![],
             result_summary: format!("{}\u{0001}", "summary \u{0001}\"".repeat(20_000)),

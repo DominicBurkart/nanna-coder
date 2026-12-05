@@ -32,7 +32,7 @@ mod tool_output;
 pub mod transcript;
 pub mod worktree_diff;
 
-pub use history_fit::{context_budget_chars_from, context_budget_chars_from_env};
+pub use history_fit::{context_budget_chars_from, context_budget_chars_from_env, window_chars};
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};
 
 use crate::action_auditor::{ActionAuditLogEntry, ActionDenied};
