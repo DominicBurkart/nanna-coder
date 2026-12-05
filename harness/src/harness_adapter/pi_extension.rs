@@ -54,7 +54,6 @@ export default function (pi: any) {
       name: capability.name,
       label: capability.name,
       description: capability.description,
-      raw_parameters: None,
       parameters: capability.parameters,
       async execute(_id: string, params: unknown) {
         const reply = await call(capability.name, params);
@@ -68,3 +67,16 @@ export default function (pi: any) {
   }
 }
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::SOURCE;
+
+    #[test]
+    fn the_extension_source_carries_no_rust_tokens() {
+        for token in ["raw_parameters", ": None", "Some(", "vec!["] {
+            assert!(!SOURCE.contains(token), "{token}");
+        }
+        assert!(SOURCE.contains("parameters: capability.parameters,"));
+    }
+}
