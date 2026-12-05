@@ -348,7 +348,7 @@
             nativeCheckInputs = [ pkgs.jq ];
             cargoBuildCommand = "cargo build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
-            cargoTestCommand = "cargo test --package harness";
+            cargoTestCommand = "cargo test --package nanna";
             installPhase = ''
               mkdir -p $out/bin
               cp target/release/nanna $out/bin/
