@@ -25,8 +25,3 @@ timeout_secs = 900
 argv = ["gofmt", "-l", "-w", "{{files}}"]
 effect = "workspace"
 timeout_secs = 120
-
-[stack.verbs.format.params.files]
-kind = "path_list"
-description = "Go files to format"
-required = true

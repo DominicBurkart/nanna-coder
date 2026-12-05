@@ -219,6 +219,7 @@ fn base_report(
         result_summary: summary,
         token_usage,
         tool_calls,
+        error_detail: None,
     }
 }
 

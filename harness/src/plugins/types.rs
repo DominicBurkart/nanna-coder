@@ -26,35 +26,10 @@ pub struct PluginManifest {
     pub kind: PluginKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParamKind {
-    #[default]
-    String,
-    Path,
-    PathList,
-    Enum,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParamSpec {
-    #[serde(default)]
-    pub kind: ParamKind,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub required: bool,
-    #[serde(default)]
-    pub values: Vec<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerbSpec {
     pub argv: Vec<String>,
-    #[serde(default)]
-    pub params: BTreeMap<String, ParamSpec>,
     pub effect: EffectClass,
     #[serde(default)]
     pub network: bool,
@@ -195,11 +170,6 @@ effect = "workspace"
 network = false
 timeout_secs = 300
 
-[stack.verbs.check.params.package]
-kind = "string"
-description = "Package to check"
-required = false
-
 [stack.verbs.format]
 argv = ["rustfmt", "--edition", "{{edition}}", "{{files}}"]
 effect = "workspace"
@@ -244,7 +214,6 @@ stack = "rust-cargo"
         assert_eq!(check.effect, EffectClass::Workspace);
         assert!(!check.network);
         assert_eq!(check.timeout_secs, 300);
-        assert!(!check.params["package"].required);
     }
 
     #[test]
@@ -254,7 +223,6 @@ stack = "rust-cargo"
 
         assert!(!format.network);
         assert_eq!(format.timeout_secs, 300);
-        assert!(format.params.is_empty());
     }
 
     #[test]
