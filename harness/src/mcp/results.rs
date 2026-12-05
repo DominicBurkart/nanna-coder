@@ -323,13 +323,16 @@ fn text_result(value: &Value, is_error: bool) -> Value {
 
 fn bounded(mut build: impl FnMut(usize) -> Value) -> String {
     let mut limit = SUMMARY_CHARS;
-    loop {
-        let text = serde_json::to_string(&build(limit)).unwrap_or_default();
-        if text.len() <= COMPACT_LIMIT_BYTES || limit <= 16 {
-            return text;
-        }
+    let mut text = compact_text(&build(limit));
+    while text.len() > COMPACT_LIMIT_BYTES && limit > 16 {
         limit /= 2;
+        text = compact_text(&build(limit));
     }
+    text
+}
+
+fn compact_text(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
 }
 
 pub struct ResultInputs<'a> {

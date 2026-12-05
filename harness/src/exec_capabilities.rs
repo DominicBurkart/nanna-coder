@@ -169,11 +169,16 @@ pub fn mount_is_read_only(path: &Path) -> bool {
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let mut stat = blank_statvfs();
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
         return false;
     }
     stat.f_flag & libc::ST_RDONLY != 0
+}
+
+#[cfg(unix)]
+fn blank_statvfs() -> libc::statvfs {
+    unsafe { std::mem::zeroed() }
 }
 
 #[cfg(not(unix))]

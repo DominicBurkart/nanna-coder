@@ -68,6 +68,21 @@ fn valid_name(origin: &str, name: &str) -> Result<(), PluginError> {
     }
 }
 
+fn duplicate(kind: &'static str, name: String, first: String) -> PluginError {
+    PluginError::Duplicate { kind, name, first }
+}
+
+fn repo_entry(identity: &AgentIdentity) -> CatalogEntry {
+    let identity = identity.clone();
+    let source = PluginSource::Repo;
+    let plugin_version = "repo".to_string();
+    CatalogEntry {
+        identity,
+        source,
+        plugin_version,
+    }
+}
+
 fn insert<T>(
     map: &mut BTreeMap<String, Entry<T>>,
     kind: &'static str,
@@ -75,11 +90,7 @@ fn insert<T>(
     entry: Entry<T>,
 ) -> Result<(), PluginError> {
     if let Some(first) = map.get(&name) {
-        return Err(PluginError::Duplicate {
-            kind,
-            name,
-            first: first.origin.clone(),
-        });
+        return Err(duplicate(kind, name, first.origin.clone()));
     }
     map.insert(name, entry);
     Ok(())
@@ -473,18 +484,15 @@ pub fn build_catalog(
     }
 
     let before = entries.clone();
-    let layered = IdentityCatalog::from_identities(entries.into_values().map(|e| e.identity))
-        .with_repo_overrides(root)?;
+    let identities = entries.into_values().map(|e| e.identity);
+    let catalog = IdentityCatalog::from_identities(identities);
+    let layered = catalog.with_repo_overrides(root)?;
     let mut entries = BTreeMap::new();
     for identity in layered.iter() {
         let name = identity.name().to_string();
         let entry = match before.get(&name) {
             Some(prior) if prior.identity == *identity => prior.clone(),
-            _ => CatalogEntry {
-                identity: identity.clone(),
-                source: PluginSource::Repo,
-                plugin_version: "repo".to_string(),
-            },
+            _ => repo_entry(identity),
         };
         entries.insert(name, entry);
     }

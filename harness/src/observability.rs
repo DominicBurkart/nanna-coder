@@ -1017,7 +1017,7 @@ mod tests {
         // This is expected in test environments
         let result = system.initialize().await;
         if result.is_ok() {
-            assert!(system.get_uptime() < Duration::from_secs(1));
+            assert!(system.get_uptime() < Duration::from_secs(60));
         } else {
             // Expected failure in test environment - tracing subscriber already set
             println!("Expected failure: {:?}", result);

@@ -36,6 +36,10 @@ impl Default for OllamaConfig {
     }
 }
 
+fn timeout_out_of_range(secs: u64) -> String {
+    format!("NANNA_MODEL_TIMEOUT_SECS must be between {MIN_MODEL_TIMEOUT_SECS} and {MAX_MODEL_TIMEOUT_SECS}, got {secs}")
+}
+
 impl OllamaConfig {
     pub fn with_num_ctx(mut self, num_ctx: u32) -> Self {
         self.num_ctx = num_ctx;
@@ -84,9 +88,7 @@ impl OllamaConfig {
                 format!("NANNA_MODEL_TIMEOUT_SECS must be a whole number of seconds, got {raw:?}")
             })?;
             if !(MIN_MODEL_TIMEOUT_SECS..=MAX_MODEL_TIMEOUT_SECS).contains(&secs) {
-                return Err(format!(
-                    "NANNA_MODEL_TIMEOUT_SECS must be between {MIN_MODEL_TIMEOUT_SECS} and {MAX_MODEL_TIMEOUT_SECS}, got {secs}"
-                ));
+                return Err(timeout_out_of_range(secs));
             }
             config = config.with_timeout(Duration::from_secs(secs));
         }

@@ -718,12 +718,12 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     }
 
     fn has_effect(&self, name: &str) -> bool {
-        let Some(registry) = self.tool_registry.as_ref() else {
-            return false;
-        };
-        registry
-            .effect_class_of(name)
-            .is_some_and(|c| c > EffectClass::None)
+        self.effect_of(name).is_some_and(|c| c > EffectClass::None)
+    }
+
+    fn effect_of(&self, name: &str) -> Option<EffectClass> {
+        let registry = self.tool_registry.as_ref()?;
+        registry.effect_class_of(name)
     }
 
     fn note_tool_call(&mut self, name: &str, succeeded: bool) {
@@ -1558,19 +1558,13 @@ impl<S: EntityStore + Send> AgentLoop<S> {
 
     fn history_for_request(&mut self, tool_defs: &[ToolDefinition]) -> (Vec<ChatMessage>, usize) {
         let schema_chars = serde_json::to_string(tool_defs).map_or(0, |text| text.chars().count());
-        match self.config.context_budget_chars {
-            Some(budget) => {
-                let fitted = self.history_fit.fit(
-                    &self.conversation_history,
-                    budget.saturating_sub(schema_chars),
-                );
-                (fitted.messages, fitted.chars + schema_chars)
-            }
-            None => {
-                let chars = history_chars(&self.conversation_history);
-                (self.conversation_history.clone(), chars + schema_chars)
-            }
+        if let Some(budget) = self.config.context_budget_chars {
+            let room = budget.saturating_sub(schema_chars);
+            let fitted = self.history_fit.fit(&self.conversation_history, room);
+            return (fitted.messages, fitted.chars + schema_chars);
         }
+        let chars = history_chars(&self.conversation_history);
+        (self.conversation_history.clone(), chars + schema_chars)
     }
 
     /// Dispatch every tool call in `tool_calls` in order. A `Block` is fed
@@ -1651,13 +1645,13 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
 
         let (messages, estimated_chars) = self.history_for_request(tool_defs);
-        let request = ChatRequest::new(&self.config.model_name, messages)
-            .with_tools(tool_defs.to_vec())
-            .with_temperature(COMPLETION_TEMPERATURE);
+        let temperature = COMPLETION_TEMPERATURE;
+        let tools = tool_defs.to_vec();
+        let request = ChatRequest::new(&self.config.model_name, messages);
+        let request = request.with_tools(tools).with_temperature(temperature);
 
-        let response = self
-            .call_llm_with_retry(provider, request, "perform")
-            .await?;
+        let response = self.call_llm_with_retry(provider, request, "perform");
+        let response = response.await?;
         log_context_estimate(estimated_chars, &response);
 
         if response.choices.is_empty() {
@@ -1667,54 +1661,60 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         self.progress.turns_since_edit += 1;
 
         let choice = response.choices.into_iter().next().unwrap();
-
-        let has_tool_calls = choice
-            .message
-            .tool_calls
-            .as_ref()
-            .map(|tc| !tc.is_empty())
-            .unwrap_or(false);
-
-        if has_tool_calls {
-            let tool_calls = choice.message.tool_calls.clone().unwrap();
-            self.conversation_history.push(choice.message.clone());
-
-            for tc in &tool_calls {
-                let result = self
-                    .tool_registry
-                    .as_ref()
-                    .unwrap()
-                    .execute(&tc.function.name, tc.function.arguments.clone())
-                    .await;
-                let escalated = is_escalation(&result);
-
-                let content =
-                    self.answer_tool_call(&tc.function.name, &tc.function.arguments, &result);
-
-                self.conversation_history
-                    .push(ChatMessage::tool_response(tc.id.clone(), content));
-
-                if escalated {
-                    let name = tc.function.name.clone();
-                    let message = format!(
-                        "action review escalated `{name}`; see action_audit in the task result"
-                    );
-                    return Err(self.enrich_error(bare_state_error(message)));
-                }
-            }
-        } else {
-            let stop_text = choice.message.content.clone().unwrap_or_default();
-            self.conversation_history.push(choice.message);
-            match self.judge_stop(&stop_text) {
-                StopVerdict::Accept => return Ok(Turn::Done),
-                StopVerdict::Nudge => return Ok(Turn::Continue),
-                StopVerdict::GiveUp => {
-                    return Err(self.no_progress_error(self.stop_limit(), &stop_text))
-                }
-            }
+        let tool_calls = choice.message.tool_calls.clone().unwrap_or_default();
+        if tool_calls.is_empty() {
+            return self.finish_or_nudge(choice.message);
+        }
+        self.conversation_history.push(choice.message);
+        for tc in &tool_calls {
+            self.run_tool_call(tc).await?;
         }
         Ok(Turn::Continue)
     }
+
+    fn finish_or_nudge(&mut self, message: ChatMessage) -> AgentResult<Turn> {
+        let stop_text = message.content.clone().unwrap_or_default();
+        self.conversation_history.push(message);
+        let verdict = self.judge_stop(&stop_text);
+        let turn = match verdict {
+            StopVerdict::Accept => Turn::Done,
+            StopVerdict::Nudge => Turn::Continue,
+            StopVerdict::GiveUp => return Err(self.give_up_error(&stop_text)),
+        };
+        Ok(turn)
+    }
+
+    fn give_up_error(&self, stop_text: &str) -> AgentError {
+        self.no_progress_error(self.stop_limit(), stop_text)
+    }
+
+    async fn run_tool_call(&mut self, tc: &ToolCall) -> AgentResult<()> {
+        let name = tc.function.name.clone();
+        let arguments = tc.function.arguments.clone();
+        let result = self.execute_registered(&name, arguments).await;
+        let escalated = is_escalation(&result);
+        let content = self.answer_tool_call(&name, &tc.function.arguments, &result);
+        let reply = ChatMessage::tool_response(tc.id.clone(), content);
+        self.conversation_history.push(reply);
+        if escalated {
+            let message = escalation_message(&name);
+            return Err(self.enrich_error(bare_state_error(message)));
+        }
+        Ok(())
+    }
+
+    async fn execute_registered(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let registry = self.tool_registry.as_ref().unwrap();
+        registry.execute(name, arguments).await
+    }
+}
+
+fn escalation_message(name: &str) -> String {
+    format!("action review escalated `{name}`; see action_audit in the task result")
 }
 
 enum Turn {

@@ -158,10 +158,8 @@ pub async fn handle_assign_task(
         caller_loop,
     );
     drop(repo_gate);
-    let layered = spawn_gate
-        .context()
-        .with_repo_overrides(&repo_path)
-        .map_err(overrides_rejected)?;
+    let layered = spawn_gate.context().with_repo_overrides(&repo_path);
+    let layered = layered.map_err(overrides_rejected)?;
     resolve::precheck(&layered, &request, &repo_path, ctx, spawn_gate.log())?;
     let submission = task_manager
         .submit_for_audit(

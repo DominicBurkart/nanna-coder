@@ -1145,8 +1145,8 @@ mod tests {
     }
 
     fn edit_sidecar(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         edit(&mut value);
         std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
     }

@@ -112,6 +112,15 @@ enum Resolved<'a> {
     List(&'a [String]),
 }
 
+impl Resolved<'_> {
+    fn into_items(self) -> Vec<String> {
+        match self {
+            Resolved::List(values) => values.to_vec(),
+            Resolved::Text(text) => vec![text],
+        }
+    }
+}
+
 fn parse(template: &str) -> Result<Vec<Piece>, PluginError> {
     let mut pieces = Vec::new();
     let mut rest = template;
@@ -145,16 +154,25 @@ fn resolve<'a>(stack: &'a Stack, name: &str) -> Result<Resolved<'a>, PluginError
         let spec = stack.verbs.get(verb).ok_or_else(unknown)?;
         return Ok(Resolved::Text(spec.argv.join(" ")));
     }
-    match field {
-        "language" => Ok(Resolved::Text(stack.language.clone())),
-        "build_system" => Ok(Resolved::Text(stack.build_system.clone())),
-        "package_manager" => Ok(Resolved::Text(stack.package_manager.clone())),
-        "source_globs" => Ok(Resolved::List(&stack.source_globs)),
-        "test_globs" => Ok(Resolved::List(&stack.test_globs)),
-        "protected" => Ok(Resolved::List(&stack.protected)),
-        "detect" => Ok(Resolved::List(&stack.detect)),
-        _ => Err(unknown()),
+    let texts = [
+        ("language", &stack.language),
+        ("build_system", &stack.build_system),
+        ("package_manager", &stack.package_manager),
+    ];
+    let lists = [
+        ("source_globs", &stack.source_globs),
+        ("test_globs", &stack.test_globs),
+        ("protected", &stack.protected),
+        ("detect", &stack.detect),
+    ];
+    if let Some((_, text)) = texts.iter().find(|(key, _)| *key == field) {
+        return Ok(Resolved::Text((*text).clone()));
     }
+    let (_, list) = lists
+        .iter()
+        .find(|(key, _)| *key == field)
+        .ok_or_else(unknown)?;
+    Ok(Resolved::List(list))
 }
 
 fn render_pieces(pieces: Vec<Piece>, stack: &Stack) -> Result<String, PluginError> {
@@ -184,10 +202,7 @@ fn push_unique(out: &mut Vec<String>, value: String) {
 fn expand_item(item: &str, stack: &Stack) -> Result<Vec<String>, PluginError> {
     let pieces = parse(item)?;
     if let [Piece::Var(name)] = pieces.as_slice() {
-        return Ok(match resolve(stack, name)? {
-            Resolved::List(values) => values.to_vec(),
-            Resolved::Text(text) => vec![text],
-        });
+        return Ok(resolve(stack, name)?.into_items());
     }
     Ok(vec![render_pieces(pieces, stack)?])
 }
@@ -437,31 +452,45 @@ impl RenderedAgent {
             [only] if only == "**" => None,
             other => Some(other.to_vec()),
         };
+        let identity = self.identity_section();
+        let scope = self.scope_section(read_paths, tools);
+        let limits = self.limits_section();
+        Ok(AgentIdentity::new(identity, scope, limits, file)?)
+    }
+
+    fn identity_section(&self) -> IdentitySection {
         let prompt = format!("{}\n\n{}", self.system_prompt, render_capabilities(self));
-        Ok(AgentIdentity::new(
-            IdentitySection {
-                name: self.name.clone(),
-                description: self.description.clone(),
-                dev_loop: self.dev_loop,
-                model: self.model.clone(),
-                system_prompt: SystemPrompt::Inline(prompt),
-            },
-            ScopeSection {
-                repos: self.repos.clone(),
-                paths: self.write_paths.clone(),
-                read_paths,
-                max_effect: self.max_effect,
-                message_reach: crate::hub::message::MessageReach::None,
-                tools,
-            },
-            LimitsSection {
-                max_iterations: self.limits.max_iterations as usize,
-                max_wall_clock_secs: self.limits.max_wall_clock_secs,
-                max_concurrent: self.limits.max_concurrent as usize,
-                ..LimitsSection::default()
-            },
-            file,
-        )?)
+        IdentitySection {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            dev_loop: self.dev_loop,
+            model: self.model.clone(),
+            system_prompt: SystemPrompt::Inline(prompt),
+        }
+    }
+
+    fn scope_section(
+        &self,
+        read_paths: Option<Vec<String>>,
+        tools: Vec<ToolPattern>,
+    ) -> ScopeSection {
+        ScopeSection {
+            repos: self.repos.clone(),
+            paths: self.write_paths.clone(),
+            read_paths,
+            max_effect: self.max_effect,
+            message_reach: crate::hub::message::MessageReach::None,
+            tools,
+        }
+    }
+
+    fn limits_section(&self) -> LimitsSection {
+        LimitsSection {
+            max_iterations: self.limits.max_iterations as usize,
+            max_wall_clock_secs: self.limits.max_wall_clock_secs,
+            max_concurrent: self.limits.max_concurrent as usize,
+            ..LimitsSection::default()
+        }
     }
 }
 
