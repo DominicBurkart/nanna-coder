@@ -1,4 +1,7 @@
-use super::{is_refusal, DEFAULT_MODEL, FILE_EDIT_TOOLS};
+use super::{
+    inactivity_window_from, is_refusal, DEFAULT_INACTIVITY_SECS, DEFAULT_MODEL, FILE_EDIT_TOOLS,
+    INACTIVITY_ENV,
+};
 use crate::action_auditor::ActionDenied;
 use crate::agent::context_window::{conversation_chars, fit_context, DEFAULT_CONTEXT_CHARS};
 use crate::agent::render::render_for_model;
@@ -16,8 +19,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-pub const DEFAULT_MAX_INACTIVITY_SECS: u64 = 2700;
-pub const MAX_INACTIVITY_ENV: &str = "NANNA_MAX_INACTIVITY_SECS";
 const DEFAULT_MAX_ITERATIONS: usize = 200;
 const FINISH_TOOL: &str = "finish";
 
@@ -26,10 +27,10 @@ pub fn resolve_inactivity(
     env: Option<&str>,
     task_override: Option<u64>,
 ) -> Option<Duration> {
-    let env_value = env.and_then(|raw| raw.trim().parse::<u64>().ok());
-    let base = card_limit
-        .or(env_value)
-        .unwrap_or(DEFAULT_MAX_INACTIVITY_SECS);
+    let env_value = env
+        .and_then(|raw| inactivity_window_from(Some(raw)).ok())
+        .map(|window| window.map_or(0, |d| d.as_secs()));
+    let base = card_limit.or(env_value).unwrap_or(DEFAULT_INACTIVITY_SECS);
     let base = (base > 0).then_some(base);
     let effective = match (base, task_override) {
         (Some(card), Some(task)) if task > 0 => Some(card.min(task)),
@@ -45,7 +46,7 @@ pub fn no_progress_classification(elapsed: Duration, window: Duration) -> String
     format!(
         "no file edit succeeded and the build state did not improve for {}s (inactivity window {}s). \
          Raise the window with the identity card field `max_inactivity_secs` under [limits], the \
-         daemon environment variable {MAX_INACTIVITY_ENV}, or lower it per task with the \
+         daemon environment variable {INACTIVITY_ENV}, or lower it per task with the \
          `max_inactivity_secs` argument of assign_task (a task may only lower the card limit). \
          Partial changes remain available through get_task_changes.",
         elapsed.as_secs(),
@@ -69,7 +70,7 @@ impl Default for LoopLimits {
             max_wall_clock: None,
             max_inactivity: resolve_inactivity(
                 None,
-                std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
+                std::env::var(INACTIVITY_ENV).ok().as_deref(),
                 None,
             ),
         }
@@ -1861,6 +1862,14 @@ mod tests {
         assert_eq!(
             resolve_inactivity(None, Some("900"), None),
             Some(Duration::from_secs(900))
+        );
+    }
+
+    #[test]
+    fn resolve_inactivity_ignores_an_out_of_range_env_value_like_the_daemon_does() {
+        assert_eq!(
+            resolve_inactivity(None, Some("999999"), None),
+            Some(Duration::from_secs(2700))
         );
     }
 

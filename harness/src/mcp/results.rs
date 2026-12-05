@@ -73,14 +73,14 @@ fn changes_tool_definition() -> Value {
 
 fn audit_fix(code: &str) -> Option<(bool, &'static str)> {
     match code {
-        "claimed_unverified" => Some((true, "State the exact file path and use replace.")),
+        "claimed_unverified" => Some((true, "State the exact file path and use edit_file.")),
         "no_changes" => Some((
             true,
-            "Name the file, the function and the exact change; the agent must edit with replace or write_file before finishing.",
+            "Name the file, the function and the exact change; the agent must edit with edit_file or write_file before finishing.",
         )),
         "destructive_rewrite" => Some((
             true,
-            "Use replace for targeted edits instead of overwriting a whole file with write_file.",
+            "Use edit_file for targeted edits instead of overwriting a whole file with write_file.",
         )),
         "build_regressed" => Some((
             true,
@@ -645,7 +645,7 @@ mod tests {
     fn blocking_audit_codes_map_to_reason_codes_with_fix_hints() {
         let (code, retryable, fix) = classify_failure("claimed_unverified", "no changes");
         assert_eq!((code.as_str(), retryable), ("claimed_unverified", true));
-        assert_eq!(fix, "State the exact file path and use replace.");
+        assert_eq!(fix, "State the exact file path and use edit_file.");
         for code in [
             "no_changes",
             "destructive_rewrite",

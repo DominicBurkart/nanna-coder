@@ -1759,15 +1759,12 @@ fn agent_model_config(command: &AgentCommand) -> Result<OllamaConfig, String> {
 
 async fn execute_agent(command: &AgentCommand) -> harness::agent::cli::CliReport {
     use harness::agent::cli::{limits_json, run_cli_agent, CliReport, CliSpec};
-    use harness::agent::swe_loop::{resolve_inactivity, TranscriptSink, MAX_INACTIVITY_ENV};
+    use harness::agent::swe_loop::{resolve_inactivity, TranscriptSink};
     use harness::agent::transcript::JsonlTranscript;
+    use harness::agent::INACTIVITY_ENV;
     use std::sync::Arc;
 
-    let inactivity = resolve_inactivity(
-        None,
-        std::env::var(MAX_INACTIVITY_ENV).ok().as_deref(),
-        None,
-    );
+    let inactivity = resolve_inactivity(None, std::env::var(INACTIVITY_ENV).ok().as_deref(), None);
     let wall_clock = command
         .max_wall_clock_secs
         .map(std::time::Duration::from_secs);
