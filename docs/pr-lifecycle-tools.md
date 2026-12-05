@@ -20,14 +20,14 @@ The credentials must not carry merge scope; no tool merges.
 
 ## The credential defines the capability (deferred decision)
 
-Nanna keeps no per-repository, per-branch or per-operation policy for these tools. The identity card limits which tools exist and the effect ceiling, and the credential limits what those tools can actually do on the forge. To limit a deployment, issue a narrowly scoped key: only the repositories involved, no merge scope.
+Apart from the solo-repository gate below, nanna keeps no per-repository, per-branch or per-operation policy for these tools. The identity card limits which tools exist and the effect ceiling, and the credential limits what those tools can actually do on the forge. To limit a deployment, issue a narrowly scoped key: only the repositories involved, no merge scope.
 
 Consequences operators should know:
 
 - Nanna cannot see what a key allows. A push or PR the key forbids fails when the forge refuses it, after the work is done, and the refusal comes from the forge, not from nanna.
 - `repository` is one effect class for branch push, PR open, comments and issue writes alike.
 - Separating two identities (for example one that drafts and one that publishes) requires giving them different keys.
-- Nanna does not protect branches itself; use the forge's branch protection.
+- Apart from the solo-repository push gate below, nanna does not protect branches itself; use the forge's branch protection.
 
 This is a deliberate deferral. Granular capabilities (operations, repositories, branch patterns, an intersection with what the key permits) are tracked in issue 1112; the opt-in PR capability for MCP-driven identities is tracked in issue 1107.
 

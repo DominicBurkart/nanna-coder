@@ -6,23 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::identity::AgentIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tier {
-    Light,
-    Heavy { sandbox_image: &'static str },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Isolation {
-    OfflinePrivateNamespaces,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapabilitySpec {
     pub name: &'static str,
     pub tools: &'static [&'static str],
     pub toolchain: &'static [&'static str],
-    pub isolation: Isolation,
-    pub tier: Tier,
     pub workspace_signal: Option<&'static str>,
     pub offline_cargo_home: bool,
 }
@@ -31,8 +18,6 @@ pub const BUILD: CapabilitySpec = CapabilitySpec {
     name: "build",
     tools: &["cargo_check", "cargo_test", "cargo_build"],
     toolchain: &["cargo", "rustc", "cc"],
-    isolation: Isolation::OfflinePrivateNamespaces,
-    tier: Tier::Light,
     workspace_signal: Some("Cargo.toml"),
     offline_cargo_home: true,
 };
@@ -47,10 +32,6 @@ pub fn wants_exec_tools(identity: &AgentIdentity) -> bool {
     CAPABILITIES
         .iter()
         .any(|spec| !requested_tools(spec, identity).is_empty())
-}
-
-pub fn is_exec_tool(tool: &str) -> bool {
-    capability_for_tool(tool).is_some()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,49 +167,19 @@ pub fn mount_is_read_only(_path: &Path) -> bool {
 }
 
 pub fn refusal(spec: &CapabilitySpec, workspace_root: &Path, env: &Environment) -> Option<String> {
-    refuse(
-        &Needs {
-            name: spec.name,
-            tier: spec.tier,
-            workspace_signal: spec.workspace_signal,
-            toolchain: spec.toolchain.to_vec(),
-            offline_cargo_home: spec.offline_cargo_home,
-            isolation: spec.isolation,
-        },
-        workspace_root,
-        env,
-    )
-}
-
-struct Needs<'a> {
-    name: &'a str,
-    tier: Tier,
-    workspace_signal: Option<&'a str>,
-    toolchain: Vec<&'a str>,
-    offline_cargo_home: bool,
-    isolation: Isolation,
-}
-
-fn refuse(needs: &Needs<'_>, workspace_root: &Path, env: &Environment) -> Option<String> {
-    if let Tier::Heavy { sandbox_image } = needs.tier {
-        return Some(format!(
-            "capability {} needs the dedicated sandbox image {sandbox_image}, which the default harness image does not carry",
-            needs.name
-        ));
-    }
-    if let Some(signal) = needs.workspace_signal {
+    if let Some(signal) = spec.workspace_signal {
         if !workspace_root.join(signal).exists() {
             return Some(format!("the workspace has no {signal}"));
         }
     }
-    for program in &needs.toolchain {
+    for program in spec.toolchain {
         if env.find_program(program).is_none() {
             return Some(format!(
                 "toolchain program {program} is not in the harness image"
             ));
         }
     }
-    if needs.offline_cargo_home {
+    if spec.offline_cargo_home {
         if !env.offline {
             return Some("CARGO_NET_OFFLINE=true is not set for the harness".to_string());
         }
@@ -246,18 +197,13 @@ fn refuse(needs: &Needs<'_>, workspace_root: &Path, env: &Environment) -> Option
             Some(_) => {}
         }
     }
-    match needs.isolation {
-        Isolation::OfflinePrivateNamespaces => {
-            if !env.is_root {
-                return Some(
-                    "the sandbox drops to an unprivileged uid and the harness is not root"
-                        .to_string(),
-                );
-            }
-            if let Err(why) = &env.isolation {
-                return Some(format!("sandbox isolation is unavailable: {why}"));
-            }
-        }
+    if !env.is_root {
+        return Some(
+            "the sandbox drops to an unprivileged uid and the harness is not root".to_string(),
+        );
+    }
+    if let Err(why) = &env.isolation {
+        return Some(format!("sandbox isolation is unavailable: {why}"));
     }
     None
 }
@@ -423,21 +369,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn heavy_tier_capabilities_are_refused_by_the_default_image() {
-        let f = fixture();
-        let env = ready_environment(f.bin.path(), f.home.path());
-        let heavy = CapabilitySpec {
-            name: "formal",
-            tier: Tier::Heavy {
-                sandbox_image: "nanna-sandbox-formal",
-            },
-            ..BUILD
-        };
-        let reason = refusal(&heavy, f.repo.path(), &env).unwrap();
-        assert!(reason.contains("nanna-sandbox-formal"));
-    }
-
-    #[test]
     fn the_catalog_maps_each_tool_to_exactly_one_capability() {
         let mut seen = std::collections::HashSet::new();
         for spec in CAPABILITIES {
@@ -446,7 +377,7 @@ pub(crate) mod tests {
                 assert_eq!(capability_for_tool(tool).unwrap().name, spec.name);
             }
         }
-        assert!(!is_exec_tool("read_file"));
+        assert!(capability_for_tool("read_file").is_none());
     }
 
     #[cfg(not(target_os = "linux"))]
