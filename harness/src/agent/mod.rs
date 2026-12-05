@@ -221,6 +221,13 @@ impl AgentError {
         }
     }
 
+    fn restamps_iterations(&self) -> bool {
+        matches!(
+            self,
+            AgentError::StateError { .. } | AgentError::TaskCheckFailed { .. }
+        )
+    }
+
     fn diagnostics_mut(&mut self) -> DiagnosticsMut<'_> {
         match self {
             AgentError::StateError {
@@ -878,10 +885,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
     }
 
     fn enrich_error(&self, mut error: AgentError) -> AgentError {
-        let restamps = matches!(
-            error,
-            AgentError::StateError { .. } | AgentError::TaskCheckFailed { .. }
-        );
+        let restamps = error.restamps_iterations();
         let (calls, conversation, iterations, state) = error.diagnostics_mut();
         *calls = self.tool_call_records(&self.conversation_history);
         *conversation = self.conversation_history.clone();
