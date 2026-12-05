@@ -12,6 +12,10 @@ name = "nanna"
 path = "src/main.rs"
 
 [[bin]]
+name = "nanna-sandbox"
+path = "src/bin/sandbox.rs"
+
+[[bin]]
 name = "harness-eval"
 path = "src/bin/eval.rs"
 required-features = ["eval-runner"]
@@ -55,6 +59,9 @@ toml = "0.8"
 reqwest = { version = "0.11", features = ["json", "blocking"] }
 which = "6"
 unicode-normalization = "0.1"
+schemars = "0.8"
+ast-grep-core = "=0.39.9"
+tree-sitter-rust = "0.24.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

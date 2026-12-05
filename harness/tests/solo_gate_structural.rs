@@ -48,12 +48,14 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("CargoCheckTool", Solo::Local),
     ("CargoDenyTool", Solo::Local),
     ("CargoRunTool", Solo::Local),
+    ("SandboxedCargoTool", Solo::Local),
     ("CargoTestTool", Solo::Local),
     ("CheckTool", Solo::Local),
     ("CiLogsTool", Solo::Read),
     ("CiStatusTool", Solo::Read),
     ("CiTriggerTool", Solo::CiWorkflow),
     ("EchoTool", Solo::Local),
+    ("EditFileTool", Solo::Local),
     ("GitCommitTool", Solo::Local),
     ("GitDiffTool", Solo::Local),
     ("GitHubPrStatusTool", Solo::Read),
@@ -78,6 +80,7 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("SqlxMigrateTool", Solo::Local),
     ("StubTool", Solo::Local),
     ("TrunkBuildTool", Solo::Local),
+    ("Typed", Solo::Local),
     ("WriteFileTool", Solo::Local),
 ];
 

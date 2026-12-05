@@ -604,6 +604,8 @@ impl Tracker {
             call_id: id.to_string(),
             result: clip_text(text_of(&event["result"]["content"]), MAX_CALL_RESULT_BYTES),
             effect: None,
+            seq: self.calls.len() as u64,
+            outcome: None,
         });
         Step::Continue
     }

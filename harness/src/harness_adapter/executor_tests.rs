@@ -175,7 +175,8 @@ start)
   printf '%s\n' "$prompt" > "$d/prompt.txt"
   [ -f "$d/hang" ] && exec sleep 30
   cat "$d/part1.jsonl"
-  while [ ! -f "$d/go" ]; do sleep 0.02; done
+  waited=0
+  while [ ! -f "$d/go" ] && [ "$waited" -lt 1500 ]; do sleep 0.02; waited=$((waited + 1)); done
   cat "$d/part2.jsonl";;
 esac
 "#;
@@ -1602,7 +1603,8 @@ start)
   [ -f "$d/hang" ] && exec sleep 30
   if [ -f "$d/closestdin" ]; then exec 0<&-; else exec 3<&0; cat <&3 >> "$d/stdin.jsonl" & fi
   for n in 1 2 3 4; do
-    while [ ! -f "$d/go$n" ]; do sleep 0.02; done
+    waited=0
+    while [ ! -f "$d/go$n" ] && [ "$waited" -lt 1500 ]; do sleep 0.02; waited=$((waited + 1)); done
     cat "$d/part$n.jsonl"
   done
   sleep 30;;

@@ -84,16 +84,24 @@ fn call(tool: &str, arguments: Value) -> ChatResponse {
 fn provider(calls: Vec<ChatResponse>) -> Arc<dyn ModelProvider> {
     let mut script = vec![message(Some("Plan: do it"), None, FinishReason::Stop)];
     script.extend(calls);
-    script.push(message(Some("performed"), None, FinishReason::Stop));
+    script.push(message(
+        Some("CANNOT: this scripted run has nothing more to change."),
+        None,
+        FinishReason::Stop,
+    ));
     script.push(message(Some("COMPLETE - done"), None, FinishReason::Stop));
     Arc::new(Script(Mutex::new(script)))
 }
 
-fn gate() -> SpawnGate {
+fn gate() -> Arc<SpawnGate> {
     let catalog = IdentityCatalog::load(CATALOG).unwrap();
     let auditor = catalog.get("auditor").unwrap().clone();
     let context = AuditContext::new(catalog, auditor).unwrap();
-    SpawnGate::new(Box::new(RuleAuditor::new()), AuditLog::in_memory(), context)
+    Arc::new(SpawnGate::new(
+        Box::new(RuleAuditor::new()),
+        AuditLog::in_memory(),
+        context,
+    ))
 }
 
 fn git(repo: &Path, args: &[&str]) {
@@ -145,9 +153,17 @@ async fn run(
         "repo_path": repo.to_str().unwrap(),
         "identity": identity,
     });
-    let wire = handle_assign_task(&params, &manager, &model, &gate(), 20, None)
-        .await
-        .unwrap();
+    let wire = handle_assign_task(
+        &params,
+        &manager,
+        &model,
+        &gate(),
+        &harness::mcp::resolve::AssignContext::new("/nonexistent/nanna/repos"),
+        20,
+        None,
+    )
+    .await
+    .unwrap();
     let id = TaskId(wire["taskId"].as_str().unwrap().to_string());
     let status = manager.wait_terminal(&id).await.unwrap();
     assert!(matches!(status, TaskStatus::Completed { .. }), "{status:?}");
@@ -244,9 +260,17 @@ async fn a_widened_sample_app_override_fails_the_assignment_closed() {
         "repo_path": repo.path().to_str().unwrap(),
         "identity": "sample-app-api",
     });
-    let err = handle_assign_task(&params, &manager, &model, &gate(), 20, None)
-        .await
-        .unwrap_err();
+    let err = handle_assign_task(
+        &params,
+        &manager,
+        &model,
+        &gate(),
+        &harness::mcp::resolve::AssignContext::new("/nonexistent/nanna/repos"),
+        20,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert!(err.message.contains("widens"), "{err}");
     assert!(manager.list().await.is_empty());
 }

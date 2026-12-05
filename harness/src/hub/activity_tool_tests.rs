@@ -68,6 +68,7 @@ impl Tool for StubTool {
             function: FunctionDefinition {
                 name: self.name.clone(),
                 description: String::new(),
+                raw_parameters: None,
                 parameters: schema,
             },
         }

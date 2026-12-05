@@ -167,6 +167,7 @@ fn only_the_pull_request_open_tool_binds_a_pull_request() {
             "pr_tools.rs: GithubPrOpenTool::execute",
             "apprun/ports.rs: port_is_free",
             "sandbox_tools.rs: FakeSandboxTarget::deploy",
+            "mcp/listen.rs: bind_private",
         ])
     );
     assert_eq!(
@@ -223,6 +224,9 @@ fn nothing_a_task_controls_gains_a_pull_request_or_window_field() {
             "identity_hint",
             "origin",
             "lineage",
+            "client_ref",
+            "requested_effect",
+            "dev_loop",
             "launch",
         ])
     );

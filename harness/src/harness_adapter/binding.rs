@@ -116,10 +116,10 @@ pub(super) fn agent_matches_identity(
     let prompt_matches = identity
         .system_prompt_text()
         .is_ok_and(|text| text == agent.system_prompt());
-    let capabilities_allowed = agent
-        .capabilities()
-        .iter()
-        .all(|c| identity.allows_tool(&c.name) && identity.allows_effect(c.effect));
+    let capabilities_allowed = agent.capabilities().iter().all(|c| {
+        crate::tool_grants::identity_grants_tool(identity, &c.name)
+            && identity.allows_effect(c.effect)
+    });
     agent.name() == identity.name()
         && scope.repos == identity.scope.repos
         && scope.paths == identity.scope.paths
