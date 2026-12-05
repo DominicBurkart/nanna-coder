@@ -363,10 +363,6 @@ impl LayeredCatalog {
         self.entries.is_empty()
     }
 
-    pub fn into_identity_catalog(self) -> IdentityCatalog {
-        IdentityCatalog::from_identities(self.entries.into_values().map(|e| e.identity))
-    }
-
     pub fn render_table(&self) -> String {
         let header = ["NAME", "SOURCE", "VERSION", "MAX_EFFECT"];
         let rows: Vec<[String; 4]> = self
@@ -837,15 +833,6 @@ max_concurrent = 1
         assert!(text.contains("## System prompt"));
         let err = describe_rendered(None, "nobody", &[]).unwrap_err();
         assert!(matches!(err, PluginError::Missing { kind: "agent", .. }));
-    }
-
-    #[test]
-    fn a_layered_catalog_converts_to_an_identity_catalog() {
-        let built = build_catalog(None, None, &[], None, &HostPolicy::default()).unwrap();
-        let len = built.len();
-        let plain = built.into_identity_catalog();
-        assert_eq!(plain.len(), len);
-        assert!(plain.get("rust-implementer").is_some());
     }
 
     #[test]
