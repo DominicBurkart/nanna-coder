@@ -46,12 +46,10 @@ pub mod qa;
 pub mod race;
 pub mod result_store;
 pub mod rollout;
-pub mod sandbox_lease;
 pub mod sandbox_tools;
 pub mod scheduler;
 pub mod scope;
 pub mod sidecar;
-pub mod stack_exec;
 pub mod task;
 pub mod telemetry;
 #[cfg(test)]
