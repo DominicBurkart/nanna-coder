@@ -721,6 +721,7 @@ impl ToolRegistry {
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let grouped = registry.by_class();
     /// assert_eq!(grouped.len(), EffectClass::ALL.len());
+    /// assert_eq!(grouped[&EffectClass::Workspace], vec!["edit_file", "write_file"]);
     /// assert!(grouped[&EffectClass::Ci].is_empty());
     /// ```
     pub fn by_class(&self) -> BTreeMap<EffectClass, Vec<&str>> {

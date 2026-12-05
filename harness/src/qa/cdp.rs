@@ -390,6 +390,7 @@ fn remote_object_text(arg: &Value) -> String {
 /// assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
 /// assert_eq!(decode_base64("").unwrap(), b"");
 /// assert!(decode_base64("a").is_err());
+/// assert!(decode_base64("AA==AAAA").is_err());
 /// ```
 pub fn decode_base64(text: &str) -> Result<Vec<u8>, BrowserError> {
     let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
@@ -399,6 +400,9 @@ pub fn decode_base64(text: &str) -> Result<Vec<u8>, BrowserError> {
             "length {} is not a multiple of 4 with at most two '=' characters",
             bytes.len()
         )));
+    }
+    if bytes[..bytes.len() - trimmed].contains(&b'=') {
+        return Err(BrowserError::Base64("'=' before the end".to_string()));
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
     for chunk in bytes.chunks(4) {

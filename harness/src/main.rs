@@ -1917,7 +1917,7 @@ async fn run_agent(command: AgentCommand) -> Result<(), Box<dyn std::error::Erro
     }
     println!("\nAgent: {}", report.base.result_summary);
 
-    if !report.base.task_completed {
+    if report.error_detail.is_some() {
         std::process::exit(2);
     }
     Ok(())
