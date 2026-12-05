@@ -101,18 +101,16 @@ enum Commands {
         /// Skip the on-startup pod-ensure check
         #[arg(long)]
         no_ensure_pod: bool,
-        /// Stop the run after this many seconds. Unlimited when absent.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Stop the run after this many seconds; unlimited when absent"
+        )]
         max_wall_clock_secs: Option<u64>,
-        /// Append one JSON line per run event to this file, flushed as it happens
-        #[arg(long)]
+        #[arg(long, help = "Append one JSON line per run event to this file")]
         transcript_jsonl: Option<std::path::PathBuf>,
-        /// Seconds one model request may take (overrides NANNA_MODEL_TIMEOUT_SECS)
-        #[arg(long)]
+        #[arg(long, help = "Seconds one model request may take")]
         model_timeout_secs: Option<u64>,
-        /// Retries while the model server cannot be reached, with waits of up
-        /// to two minutes between them
-        #[arg(long, default_value_t = harness::agent::cli::DEFAULT_CONNECTION_RETRIES)]
+        #[arg(long, default_value_t = harness::agent::cli::DEFAULT_CONNECTION_RETRIES, help = "Retries while the model server cannot be reached")]
         model_connection_retries: u32,
     },
     /// Run as an MCP server over stdio
@@ -131,11 +129,11 @@ enum Commands {
         /// (falls back to NANNA_PLANNER_MODEL; without either the tool is off)
         #[arg(long)]
         planner_model: Option<String>,
-        /// Serve MCP over a unix socket at this path instead of stdio. Many
-        /// clients may connect at once and share one task manager; a client
-        /// disconnecting never stops a running task. The socket is mode 0600
-        /// in a 0700 directory and there is no network listener.
-        #[arg(long, value_name = "SOCKET")]
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            help = "Serve MCP over a unix socket instead of stdio"
+        )]
         listen: Option<std::path::PathBuf>,
         #[arg(
             long,
@@ -143,20 +141,20 @@ enum Commands {
         )]
         pi_route: bool,
     },
-    /// Bridge stdin/stdout to a running `mcp-serve --listen` daemon.
-    ///
-    /// Copies newline-delimited JSON-RPC from stdin to the daemon's unix
-    /// socket and the daemon's replies to stdout; stdout carries protocol
-    /// bytes only. Exits 0 when stdin closes (after draining replies) and
-    /// non-zero when the daemon is unreachable or goes away.
+    #[command(about = "Bridge stdin and stdout to a running mcp-serve --listen daemon")]
     McpAttach {
-        /// Unix socket of the daemon
-        #[arg(long, value_name = "SOCKET", default_value = "/run/nanna/mcp.sock")]
+        #[arg(
+            long,
+            value_name = "SOCKET",
+            help = "Unix socket of the daemon",
+            default_value = "/run/nanna/mcp.sock"
+        )]
         socket: std::path::PathBuf,
-        /// A label for this client in the daemon's log. It is a tag only and
-        /// is not authenticated: anyone who can open the socket can claim any
-        /// name, and it grants no permissions.
-        #[arg(long, default_value = "unnamed")]
+        #[arg(
+            long,
+            default_value = "unnamed",
+            help = "Unauthenticated client label for the daemon log"
+        )]
         client: String,
     },
     /// Delegate a coding task through the MCP Tasks protocol.
@@ -426,26 +424,20 @@ enum AgentsAction {
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
     },
-    /// Render a curated or repo-local agent: capabilities and system prompt
+    #[command(about = "Render a curated or repo-local agent")]
     Render {
-        /// Agent name
         name: String,
-        /// Repository whose .nanna/plugins/ are layered on the curated plugins.
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
-        /// Repository identifier the rendered scope is limited to.
         #[arg(long = "scope-repo")]
         scope_repo: Vec<String>,
     },
-    /// Validate curated, host and repo plugins together under the host policy
+    #[command(about = "Validate curated, host and repo plugins under the host policy")]
     Check {
-        /// Catalog directory. Defaults to the host catalog directory.
         #[arg(long)]
         dir: Option<std::path::PathBuf>,
-        /// Repository whose .nanna/plugins/ and .nanna/agents/ are layered on top.
         #[arg(long)]
         repo: Option<std::path::PathBuf>,
-        /// Repository identifier curated agents are scoped to.
         #[arg(long = "scope-repo")]
         scope_repo: Vec<String>,
     },

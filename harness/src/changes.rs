@@ -55,7 +55,7 @@ pub struct ChangeCapture {
     pub patch_original_bytes: Option<usize>,
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(crate) fn git_with_index(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Option<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -70,8 +70,24 @@ fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
     ] {
         cmd.env_remove(var);
     }
-    let output = cmd.args(args).output().ok()?;
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let output = cmd
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .ok()?;
     output.status.success().then_some(output.stdout)
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    git_with_index(cwd, None, args)
 }
 
 pub fn parse_name_status(raw: &[u8]) -> Vec<(ChangeStatus, String, Option<String>)> {

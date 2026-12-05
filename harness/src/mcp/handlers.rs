@@ -26,7 +26,6 @@ pub const POLL_INTERVAL_MS: u64 = 2000;
 /// `ttl` values are clamped to this. 24 hours.
 pub const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Maximum length, in characters, of an `assign_task` `client_ref`.
 pub const MAX_CLIENT_REF_CHARS: usize = 128;
 
 fn parse_client_ref(params: &Value) -> Result<Option<String>, String> {
@@ -46,31 +45,7 @@ fn parse_client_ref(params: &Value) -> Result<Option<String>, String> {
 
 pub use super::resolve::Refusal as AssignError;
 
-/// Parse `assign_task` arguments, register and persist the task, record its
-/// TTL, and return the `CreateTaskResult` task object without waiting for
-/// the audit.
 ///
-/// `identity` names an assignable card in the gate's catalog; it may be
-/// omitted when exactly one identity is assignable. `repo_path` is resolved
-/// against `ctx.repos_root` (see [`resolve::resolve_repo`]). Before anything is
-/// registered, a rules-only pre-check refuses what needs no model to refuse:
-/// an unassignable identity, any non-`Allow` rule verdict and a repository
-/// outside `scope.repos`. It logs nothing and mints no proof.
-///
-/// The request is still reviewed by [`SpawnGate::check`] inside the spawned
-/// run: this function acknowledges with the task in the `Auditing` state
-/// and the run mints the [`Allowed`](crate::auditor::Allowed) proof before
-/// it creates a worktree, calls a tool or calls a model. A `Block`, an
-/// `Escalate` or an auditor failure ends the task as `Failed` with the
-/// refusal reason and executes nothing; the caller observes it through
-/// `get_task_status` / `get_task_result`. There is no unscoped and no
-/// unaudited MCP entry point: [`TaskManager::submit_for_audit`] cannot mint a
-/// proof, only register a request for one.
-///
-/// `client_ref` is an optional idempotency key (1 to
-/// [`MAX_CLIENT_REF_CHARS`] printable characters). A second call with the
-/// same `identity` and `client_ref` returns the existing task, with its
-/// current status, and registers nothing.
 ///
 /// `ttl_ms` is the client-requested lifetime (from the request's `task`
 /// field), clamped to [`MAX_TTL_MS`] here.
@@ -238,8 +213,6 @@ fn model_mismatch(audited: String, requested: &str) -> Refusal {
 }
 
 /// Build the MCP Tasks `Task` object returned inside a `CreateTaskResult` for a
-/// just-registered task, which is always still being audited and so reports
-/// `working`.
 pub fn initial_task_wire(task_id: &str, ttl_ms: Option<u64>) -> Value {
     let now = chrono::Utc::now().to_rfc3339();
     serde_json::json!({
@@ -310,7 +283,6 @@ pub(crate) fn wire_status(status: &TaskStatus) -> (&'static str, Option<String>)
     }
 }
 
-/// Wrap a JSON value as an ordinary, successful MCP tool result.
 pub fn text_tool_result(value: &Value) -> Value {
     serde_json::json!({
         "content": [{

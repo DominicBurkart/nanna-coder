@@ -411,9 +411,6 @@ impl NannaMcpServer {
         }
 
         match tool_name.as_str() {
-            // `assign_task` is `taskSupport: "optional"`: a task-augmented call
-            // gets a CreateTaskResult, a plain call gets the same task as an
-            // ordinary tool result that get_task_status / get_task_result read.
             "assign_task" => {
                 match handlers::handle_assign_task(
                     &tool_params,
@@ -791,8 +788,6 @@ mod tests {
         assert!(names.contains(&"get_task_status"));
         assert!(names.contains(&"get_task_result"));
         assert!(names.contains(&"get_task_changes"));
-        // assign_task accepts task augmentation but does not demand it, so
-        // clients without the Tasks extension can still submit work.
         let assign = arr
             .iter()
             .find(|t| t["name"] == "assign_task")

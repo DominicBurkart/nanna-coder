@@ -1512,7 +1512,10 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
 
-            let is_stop = matches!(finish_reason, Some(FinishReason::Stop) | None);
+            let is_stop = matches!(
+                finish_reason,
+                Some(FinishReason::Stop) | Some(FinishReason::Length) | None
+            );
             let is_tool_calls = matches!(finish_reason, Some(FinishReason::ToolCalls));
 
             if is_stop {
@@ -1767,16 +1770,11 @@ mod tests {
     };
     use std::sync::Mutex;
 
-    /// Wrap tool-loop responses with the state machine responses needed for
-    /// EnrichingEntities → PlanningEntityModification → PerformingEntityModification →
-    /// UpdatingEntities → CheckingTaskCompletion flow.
     fn wrap_with_state_machine_responses(tool_responses: Vec<ChatResponse>) -> Vec<ChatResponse> {
-        // EnrichingEntities: no LLM call
         let mut responses = vec![
             plain_response("Plan: execute the task"), // PlanningEntityModification
         ];
         responses.extend(tool_responses); // PerformingEntityModification
-                                          // UpdatingEntities: no LLM call
         responses.push(plain_response("COMPLETE - task done")); // CheckingTaskCompletion
         responses
     }
@@ -3446,7 +3444,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                 },
-                finish_reason: Some(FinishReason::Length),
+                finish_reason: Some(FinishReason::ContentFilter),
             }],
             usage: None,
         };
@@ -3471,6 +3469,39 @@ mod tests {
             msg.contains("Unexpected finish reason"),
             "expected unexpected-finish-reason diagnostic, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tool_loop_treats_length_as_a_stop() {
+        let response = ChatResponse {
+            choices: vec![Choice {
+                message: ChatMessage {
+                    role: MessageRole::Assistant,
+                    content: Some("trimmed".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                finish_reason: Some(FinishReason::Length),
+            }],
+            usage: None,
+        };
+        let provider = MockProvider::new(vec![response]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool::new()));
+        let store = InMemoryEntityStore::new();
+        let mut agent = AgentLoop::with_tools(AgentConfig::default(), store, provider, registry);
+
+        let context = AgentContext {
+            user_prompt: "x".to_string(),
+            conversation_history: vec![],
+            app_state_id: "t".to_string(),
+        };
+
+        let result = agent
+            .run_tool_loop(context)
+            .await
+            .expect("a length-truncated reply is judged like a stop");
+        assert!(result.task_completed);
     }
 
     #[tokio::test]
@@ -4768,9 +4799,6 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Encode the legal transitions from ARCHITECTURE.md as a numeric table
-    /// so kani can exhaustively verify that is_legal_transition accepts
-    /// exactly the correct pairs and rejects everything else.
     fn state_index(s: &AgentState) -> u8 {
         match s {
             AgentState::EnrichingEntities => 0,
@@ -4799,7 +4827,6 @@ mod kani_proofs {
         }
     }
 
-    /// The allowed non-error edges (from_index, to_index).
     const LEGAL_EDGES: [(u8, u8); 8] = [
         (0, 1), // EnrichingEntities → PlanningEntityModification
         (1, 2), // PlanningEntityModification → PerformingEntityModification
@@ -4811,8 +4838,6 @@ mod kani_proofs {
         (5, 1), // EntityModificationDecision → PlanningEntityModification
     ];
 
-    /// Verify that is_legal_transition is consistent with the architecture
-    /// diagram for all non-error state pairs.
     #[kani::proof]
     #[kani::unwind(2)]
     fn legal_transitions_match_architecture() {
@@ -4826,15 +4851,12 @@ mod kani_proofs {
 
         let result = AgentLoop::is_legal_transition(&from, &to);
 
-        // Any state can transition to Error
-        // For non-error targets, only LEGAL_EDGES are allowed
         let expected = LEGAL_EDGES
             .iter()
             .any(|&(f, t)| f == from_idx && t == to_idx);
         assert_eq!(result, expected, "Mismatch for ({from_idx} -> {to_idx})");
     }
 
-    /// Any state may transition to Error.
     #[kani::proof]
     #[kani::unwind(2)]
     fn any_state_can_error() {
@@ -4845,7 +4867,6 @@ mod kani_proofs {
         assert!(AgentLoop::is_legal_transition(&from, &to));
     }
 
-    /// Completed and Error are terminal: no legal non-error successor.
     #[kani::proof]
     #[kani::unwind(2)]
     fn completed_is_terminal() {
@@ -4859,7 +4880,6 @@ mod kani_proofs {
         );
     }
 
-    /// QueryingEntities can only go back to EntityModificationDecision.
     #[kani::proof]
     #[kani::unwind(2)]
     fn querying_only_returns_to_decision() {

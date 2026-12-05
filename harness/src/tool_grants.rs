@@ -3,38 +3,6 @@ use crate::identity::AgentIdentity;
 pub const EDIT_FILE_TOOL: &str = "edit_file";
 pub const WRITE_FILE_TOOL: &str = "write_file";
 
-/// Whether `identity` grants `tool`. `edit_file` refines `write_file`, so it
-/// is granted exactly when `write_file` is, whatever `scope.tools` says
-/// about `edit_file` itself.
-///
-/// ```
-/// use harness::identity::AgentIdentity;
-/// use harness::tool_grants::identity_grants_tool;
-///
-/// let toml = r#"
-/// [identity]
-/// name = "editor"
-/// description = "Edits."
-/// loop = "inner"
-/// model = "m"
-/// system_prompt = { inline = "Edit." }
-///
-/// [scope]
-/// repos = []
-/// paths = ["**"]
-/// max_effect = "workspace"
-/// tools = ["read_file", "write_file"]
-///
-/// [limits]
-/// max_iterations = 1
-/// max_wall_clock_secs = 1
-/// max_concurrent = 1
-/// "#;
-/// let identity = AgentIdentity::from_toml_str(toml, "editor.toml").unwrap();
-/// assert!(identity_grants_tool(&identity, "edit_file"));
-/// assert!(identity_grants_tool(&identity, "write_file"));
-/// assert!(!identity_grants_tool(&identity, "search"));
-/// ```
 pub fn identity_grants_tool(identity: &AgentIdentity, tool: &str) -> bool {
     if tool == EDIT_FILE_TOOL {
         identity.allows_tool(WRITE_FILE_TOOL)

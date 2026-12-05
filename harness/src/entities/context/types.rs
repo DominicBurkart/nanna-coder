@@ -21,10 +21,8 @@ pub struct ToolCallRecord {
     /// effect classification.
     #[serde(default)]
     pub effect: Option<EffectRecord>,
-    /// Position of the call in the run, assigned by the harness at dispatch.
     #[serde(default)]
     pub seq: u64,
-    /// Structured result of the call when the tool reports one.
     #[serde(default)]
     pub outcome: Option<crate::tool_contract::ToolOutcome>,
 }

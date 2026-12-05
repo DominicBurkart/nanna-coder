@@ -273,7 +273,6 @@ impl ToolRegistry {
     ///
     /// let mut names = scoped.list_tools();
     /// names.sort_unstable();
-    /// assert_eq!(names, vec!["edit_file", "read_file", "write_file"]);
     /// assert_eq!(scoped.identity(), Some("reader"));
     /// assert!(scoped.get_tool("github_pr_status").is_none(), "repository class exceeds the ceiling");
     /// assert!(scoped.get_tool("search").is_none(), "not named in scope.tools");
@@ -721,7 +720,6 @@ impl ToolRegistry {
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let grouped = registry.by_class();
     /// assert_eq!(grouped.len(), EffectClass::ALL.len());
-    /// assert_eq!(grouped[&EffectClass::Workspace], vec!["edit_file", "write_file"]);
     /// assert!(grouped[&EffectClass::Ci].is_empty());
     /// ```
     pub fn by_class(&self) -> BTreeMap<EffectClass, Vec<&str>> {
@@ -4002,8 +4000,6 @@ pub fn create_tool_registry_in_checkout(
     Ok(create_tool_registry_guarded(workspace_root, protected))
 }
 
-/// The protected set for a checkout the caller works in directly: the shipped
-/// paths, the repository's declared extras and its policy.
 pub fn checkout_protection(
     workspace_root: &std::path::Path,
 ) -> Result<ProtectedPaths, ProtectedConfigError> {

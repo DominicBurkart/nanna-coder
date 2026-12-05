@@ -225,7 +225,6 @@ mod tests {
     #[derive(Debug, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     struct EchoArgs {
-        /// Text to echo back.
         text: String,
         times: Option<u32>,
     }

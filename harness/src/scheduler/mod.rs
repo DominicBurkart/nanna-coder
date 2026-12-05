@@ -136,15 +136,10 @@ pub struct QueuedTask {
     /// before lineage existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<crate::hub::lineage::Lineage>,
-    /// Caller-chosen idempotency key, unique per identity. Absent for entries
-    /// written before the key existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ref: Option<String>,
-    /// Effect class the caller's request was audited at, so a restore audits
-    /// the same request. Absent for entries written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_effect: Option<crate::effects::EffectClass>,
-    /// Development loop the caller's request was audited at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_loop: Option<crate::identity::DevLoop>,
     /// What the entry launches. Entries written before the field existed are `Repo`.
@@ -182,7 +177,6 @@ impl QueuedTask {
         }
     }
 
-    /// Record the effect class and loop the request was audited at.
     pub fn with_audited_request(
         mut self,
         requested_effect: Option<crate::effects::EffectClass>,
@@ -193,7 +187,6 @@ impl QueuedTask {
         self
     }
 
-    /// Record the caller's idempotency key.
     pub fn with_client_ref(mut self, client_ref: Option<String>) -> Self {
         self.client_ref = client_ref;
         self

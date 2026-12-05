@@ -324,10 +324,6 @@ fn protected_failure(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum TaskStatus {
-    /// Accepted and persisted, with the spawn audit not yet settled. The run
-    /// reviews the request through the spawn gate before it creates a
-    /// worktree, calls a tool or calls a model; a refusal ends the task as
-    /// `Failed` without any of those having happened.
     Auditing,
     /// Accepted and queued (possibly parked) until the scheduler starts it.
     Pending,
@@ -451,12 +447,9 @@ struct TaskRunner {
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
 }
 
-/// What [`TaskManager::submit_for_audit`] did with a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Submission {
-    /// The registered task, or the earlier task the `client_ref` names.
     pub task_id: TaskId,
-    /// `false` when the `client_ref` matched an existing task.
     pub created: bool,
 }
 
@@ -1687,15 +1680,6 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         .map_err(|_| SpawnRefused::SessionRegistry)
     }
 
-    /// Accept a spawn request for asynchronous audit and return at once.
-    ///
-    /// The request is validated for lineage, registered as an
-    /// [`TaskStatus::Auditing`] task and persisted to the queue store; no
-    /// [`Allowed`] proof exists yet and none is needed to register. The proof
-    /// is minted inside the run (`TaskRunner::audit_pending`) before the
-    /// worktree, any tool or any model is touched, and a refusal ends the task
-    /// as `Failed`. A `client_ref` already used with the same identity
-    /// returns the existing task and registers nothing.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_for_audit(
         &self,

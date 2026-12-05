@@ -1,6 +1,6 @@
+use crate::changes::git_with_index;
 use crate::effects_audit::{DiffSummary, FileDelta};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub struct Snapshot {
     root: PathBuf,
@@ -8,32 +8,7 @@ pub struct Snapshot {
 }
 
 fn git(root: &Path, index: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_COMMON_DIR",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ] {
-        command.env_remove(var);
-    }
-    let output = command
-        .env("GIT_INDEX_FILE", index)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    git_with_index(root, Some(index), args)
 }
 
 struct ScratchIndex(PathBuf);
