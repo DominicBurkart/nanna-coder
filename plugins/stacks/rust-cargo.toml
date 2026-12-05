@@ -21,11 +21,6 @@ argv = ["cargo", "test", "--workspace"]
 effect = "workspace"
 timeout_secs = 1800
 
-[stack.verbs.format]
-argv = ["cargo", "fmt", "--all"]
-effect = "workspace"
-timeout_secs = 300
-
 [stack.verbs.build]
 argv = ["cargo", "build", "--workspace"]
 effect = "workspace"

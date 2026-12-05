@@ -85,11 +85,12 @@ fn the_same_implementer_role_renders_for_rust_cargo_unchanged() {
     assert_eq!(rust.source, PluginSource::Curated);
     assert!(rust
         .system_prompt
-        .contains("verify it with cargo_check, cargo_test, cargo_format"));
+        .contains("verify it with cargo_check, cargo_test"));
     let rust_names: Vec<&str> = rust.tools.iter().map(|t| t.name.as_str()).collect();
-    for tool in ["cargo_check", "cargo_test", "cargo_format"] {
+    for tool in ["cargo_check", "cargo_test"] {
         assert!(rust_names.contains(&tool), "{tool}");
     }
+    assert!(!rust_names.contains(&"cargo_format"));
     assert_eq!(rust.max_effect, go.max_effect);
     assert_eq!(rust.limits, go.limits);
     assert_eq!(set.roles["implementer"].source, PluginSource::Curated);

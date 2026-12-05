@@ -132,6 +132,9 @@ mod tests {
         for tool in ["run_command", "git_push_branch", "github_pr_open"] {
             assert!(!identity.allows_tool(tool), "{tool}");
         }
+        assert!(!identity.allows_tool("cargo_format"));
+        assert!(rendered.system_prompt.contains("cargo_check, cargo_test"));
+        assert!(!rendered.system_prompt.contains("cargo_format"));
         assert_eq!(identity.limits.max_iterations, 200);
         assert_eq!(identity.limits.max_wall_clock_secs, 43200);
         assert_eq!(identity.limits.max_concurrent, 4);
