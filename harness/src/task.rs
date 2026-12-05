@@ -3217,6 +3217,22 @@ fn log_persist_outcome(
 }
 
 #[cfg(test)]
+pub(crate) fn scrubbed_git() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    for var in [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_COMMON_DIR",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(var);
+    }
+    command
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::{AgentConfig, AgentContext, AgentLoop};
@@ -4298,19 +4314,19 @@ max_concurrent = 1
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
         ] {
-            std::process::Command::new("git")
+            crate::task::scrubbed_git()
                 .current_dir(dir)
                 .args(args)
                 .output()
                 .unwrap();
         }
         std::fs::write(dir.join("README.md"), "# Test").unwrap();
-        std::process::Command::new("git")
+        crate::task::scrubbed_git()
             .current_dir(dir)
             .args(["add", "."])
             .output()
             .unwrap();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(dir)
             .args(["commit", "-m", "init"])
             .output()
@@ -4511,12 +4527,12 @@ max_concurrent = 1
         let repo_dir = tempfile::tempdir().unwrap();
         init_test_git_repo(repo_dir.path());
         std::fs::write(repo_dir.path().join("AGENTS.md"), "# repo rules\n").unwrap();
-        std::process::Command::new("git")
+        crate::task::scrubbed_git()
             .current_dir(repo_dir.path())
             .args(["add", "AGENTS.md"])
             .output()
             .unwrap();
-        std::process::Command::new("git")
+        crate::task::scrubbed_git()
             .current_dir(repo_dir.path())
             .args(["commit", "-m", "add guidance"])
             .output()
@@ -5350,7 +5366,7 @@ mod identity_tests {
 
     fn repo_with_origin(url: &str) -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args(["remote", "add", "origin", url])
             .output()
@@ -6256,7 +6272,7 @@ mod identity_tests {
         )
         .unwrap();
         for args in [vec!["add", "."], vec!["commit", "-m", "add manifest"]] {
-            let mut command = std::process::Command::new("git");
+            let mut command = crate::task::scrubbed_git();
             for var in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
                 command.env_remove(var);
             }
@@ -6599,7 +6615,7 @@ mod identity_tests {
                 "refs/remotes/origin/main",
             ],
         ] {
-            let out = std::process::Command::new("git")
+            let out = crate::task::scrubbed_git()
                 .current_dir(repo_dir.path())
                 .args(&args)
                 .output()
@@ -6687,7 +6703,7 @@ mod identity_tests {
         )
         .unwrap();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = crate::task::scrubbed_git()
                 .current_dir(root)
                 .args([
                     "-c",
@@ -9022,7 +9038,7 @@ mod identity_tests {
     }
 
     fn plant_protected_file(source_repo: &std::path::Path) {
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(source_repo)
             .args(["worktree", "list", "--porcelain"])
             .output()
@@ -9362,7 +9378,7 @@ mod repo_override_tests {
 
     fn repo_with_origin() -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args([
                 "remote",
@@ -9739,7 +9755,7 @@ mod spawn_tests {
 
     fn repo_with_origin(url: &str) -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args(["remote", "add", "origin", url])
             .output()
@@ -10417,7 +10433,7 @@ mod impact_tests {
             std::fs::write(target, content).unwrap();
         }
         for args in [vec!["add", "-A"], vec!["commit", "-m", "fixture files"]] {
-            let out = std::process::Command::new("git")
+            let out = crate::task::scrubbed_git()
                 .current_dir(repo.path())
                 .args(args)
                 .output()
@@ -10451,7 +10467,7 @@ mod impact_tests {
         tool_responses.push(stop_response("done"));
         let provider: Arc<dyn ModelProvider> =
             MockProvider::new(wrap_with_state_machine_responses(tool_responses));
-        let remote = std::process::Command::new("git")
+        let remote = crate::task::scrubbed_git()
             .current_dir(repo)
             .args(["remote", "add", "origin", "git@github.com:example/repo.git"])
             .output()
@@ -10776,7 +10792,7 @@ mod identity_limit_tests {
 
     fn repo_with_limits(max_iterations: usize, max_wall_clock_secs: u64) -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args([
                 "remote",
@@ -11558,7 +11574,7 @@ mod pi_route_tests {
 
     fn repo_with_origin(url: &str) -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args(["remote", "add", "origin", url])
             .output()
@@ -11604,7 +11620,7 @@ mod pi_route_tests {
     }
 
     fn worktrees(repo: &Path) -> usize {
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo)
             .args(["worktree", "list", "--porcelain"])
             .output()
@@ -12351,7 +12367,7 @@ mod session_registry_tests {
 
     fn repo() -> tempfile::TempDir {
         let repo = git_repo();
-        let out = std::process::Command::new("git")
+        let out = crate::task::scrubbed_git()
             .current_dir(repo.path())
             .args([
                 "remote",
