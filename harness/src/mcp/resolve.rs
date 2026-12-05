@@ -717,7 +717,7 @@ mod tests {
 
     fn standard() -> Repos {
         repos(&[
-            ("marigold", "https://github.com/Example/Marigold.git"),
+            ("acme", "https://github.com/Example/Acme.git"),
             ("repo", "git@github.com:example/repo.git"),
             ("other", "https://github.com/example/other.git"),
         ])
@@ -765,7 +765,7 @@ mod tests {
         let body = body(&result);
         let listed = body["repos"].as_array().unwrap();
         let names: Vec<&str> = listed.iter().map(|r| r["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["marigold", "other", "repo"]);
+        assert_eq!(names, ["acme", "other", "repo"]);
         let repo = listed.iter().find(|r| r["name"] == "repo").unwrap();
         assert_eq!(repo["origin_slug"], "github.com/example/repo");
         assert_eq!(repo["path"], target(&repos, "repo").display().to_string());
@@ -777,8 +777,8 @@ mod tests {
             .collect();
         assert!(identities.contains(&"rust-implementer"));
         assert!(!identities.contains(&"auditor"));
-        let marigold = listed.iter().find(|r| r["name"] == "marigold").unwrap();
-        assert_eq!(marigold["identities"], json!([]));
+        let acme = listed.iter().find(|r| r["name"] == "acme").unwrap();
+        assert_eq!(acme["identities"], json!([]));
     }
 
     #[test]
@@ -803,16 +803,16 @@ mod tests {
     #[test]
     fn urls_and_slugs_resolve_by_origin_case_insensitively() {
         let repos = standard();
-        let expected = target(&repos, "marigold");
+        let expected = target(&repos, "acme");
         for input in [
-            "https://github.com/example/marigold",
-            "https://github.com/Example/Marigold.git",
-            "https://github.com/example/marigold/",
-            "git@github.com:example/marigold.git",
-            "github.com/example/marigold",
-            "GitHub.com/EXAMPLE/marigold",
-            "example/marigold",
-            "Example/Marigold.git",
+            "https://github.com/example/acme",
+            "https://github.com/Example/Acme.git",
+            "https://github.com/example/acme/",
+            "git@github.com:example/acme.git",
+            "github.com/example/acme",
+            "GitHub.com/EXAMPLE/acme",
+            "example/acme",
+            "Example/Acme.git",
         ] {
             assert_eq!(resolved(input, &repos).path, expected, "{input}");
         }
@@ -820,11 +820,8 @@ mod tests {
 
     #[test]
     fn a_bare_name_resolves_by_directory_name_or_origin_name() {
-        let repos = repos(&[("checkout-7", "https://github.com/example/widget.git")]);
-        assert_eq!(
-            resolved("widget", &repos).path,
-            target(&repos, "checkout-7")
-        );
+        let repos = repos(&[("checkout-7", "https://github.com/example/acme.git")]);
+        assert_eq!(resolved("acme", &repos).path, target(&repos, "checkout-7"));
         assert_eq!(
             resolved("CHECKOUT-7", &repos).path,
             target(&repos, "checkout-7")
@@ -834,38 +831,37 @@ mod tests {
     #[test]
     fn a_host_path_resolves_by_its_final_segment_and_says_so() {
         let repos = standard();
-        let found = resolved("/nonexistent-host/code/marigold", &repos);
-        assert_eq!(found.path, target(&repos, "marigold"));
+        let found = resolved("/nonexistent-host/code/acme", &repos);
+        assert_eq!(found.path, target(&repos, "acme"));
         let note = found.note.unwrap();
-        assert!(note.contains("/nonexistent-host/code/marigold"), "{note}");
+        assert!(note.contains("/nonexistent-host/code/acme"), "{note}");
         assert!(note.contains("final segment"), "{note}");
     }
 
     #[test]
     fn an_ambiguous_name_lists_every_candidate_and_picks_none() {
         let repos = repos(&[
-            ("widget-a", "https://github.com/one/widget.git"),
-            ("widget-b", "https://github.com/two/widget.git"),
+            ("acme-a", "https://github.com/one/acme.git"),
+            ("acme-b", "https://github.com/two/acme.git"),
         ]);
-        let refusal = resolve_repo("widget", repos.root.path()).unwrap_err();
+        let refusal = resolve_repo("acme", repos.root.path()).unwrap_err();
         assert_eq!(refusal.error(), "ambiguous_repo");
         assert_eq!(refusal.to_json()["candidates"].as_array().unwrap().len(), 2);
-        assert!(refusal.to_string().contains("widget-a"));
-        assert!(refusal.to_string().contains("widget-b"));
-        assert!(resolve_repo("one/widget", repos.root.path()).is_ok());
+        assert!(refusal.to_string().contains("acme-a"));
+        assert!(refusal.to_string().contains("acme-b"));
+        assert!(resolve_repo("one/acme", repos.root.path()).is_ok());
     }
 
     #[test]
     fn a_miss_lists_available_repos_and_suggests_a_near_name() {
         let repos = standard();
-        let refusal =
-            resolve_repo("/nonexistent-host/code/marigolds", repos.root.path()).unwrap_err();
+        let refusal = resolve_repo("/nonexistent-host/code/acmes", repos.root.path()).unwrap_err();
         assert_eq!(refusal.error(), "unknown_repo");
         let json = refusal.to_json();
         assert_eq!(json["available_repos"].as_array().unwrap().len(), 3);
         assert_eq!(
             json["did_you_mean"],
-            json!([target(&repos, "marigold").display().to_string()])
+            json!([target(&repos, "acme").display().to_string()])
         );
         assert!(refusal.fix().contains("Did you mean"));
         assert!(refusal.fix().contains("list_repos"));
@@ -876,10 +872,10 @@ mod tests {
         let repos = standard();
         for input in [
             "",
-            "~/code/marigold",
+            "~/code/acme",
             "some/relative/repo",
             "a/b/c/d",
-            "../marigold",
+            "../acme",
             "nosuch",
             "nosuch/owner",
             "https://github.com/example",
@@ -893,10 +889,10 @@ mod tests {
     #[test]
     fn a_resolution_never_widens_scope() {
         let repos = standard();
-        let found = resolved("marigold", &repos);
+        let found = resolved("acme", &repos);
         let gate = fixture_gate();
         let request = gate.request(
-            summary("github.com/example/marigold"),
+            summary("github.com/example/acme"),
             "rust-implementer",
             "Add a test.",
         );

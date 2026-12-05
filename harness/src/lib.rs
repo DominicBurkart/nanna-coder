@@ -14,7 +14,6 @@ pub mod ci_tools;
 pub mod container;
 pub mod core_tools;
 pub mod deploy;
-pub mod diagnostics;
 pub mod effects;
 pub mod effects_audit;
 pub mod entities;

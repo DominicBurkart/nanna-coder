@@ -15,7 +15,6 @@ CARGO_NET_OFFLINE = "true"
 argv = ["cargo", "check", "--workspace", "--all-targets", "--message-format=json"]
 effect = "workspace"
 timeout_secs = 900
-diagnostics = "cargo_json"
 
 [stack.verbs.test]
 argv = ["cargo", "test", "--workspace"]
@@ -31,4 +30,3 @@ timeout_secs = 300
 argv = ["cargo", "build", "--workspace"]
 effect = "workspace"
 timeout_secs = 1800
-diagnostics = "cargo_json"

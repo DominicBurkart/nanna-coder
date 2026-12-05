@@ -28,15 +28,6 @@ pub struct PluginManifest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DiagnosticsParser {
-    #[default]
-    None,
-    CargoJson,
-    Regex,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ParamKind {
     #[default]
     String,
@@ -69,10 +60,6 @@ pub struct VerbSpec {
     pub network: bool,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
-    #[serde(default)]
-    pub diagnostics: DiagnosticsParser,
-    #[serde(default)]
-    pub diagnostics_pattern: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +194,6 @@ argv = ["cargo", "check", "--message-format=json", "{{package}}"]
 effect = "workspace"
 network = false
 timeout_secs = 300
-diagnostics = "cargo_json"
 
 [stack.verbs.check.params.package]
 kind = "string"
@@ -258,18 +244,16 @@ stack = "rust-cargo"
         assert_eq!(check.effect, EffectClass::Workspace);
         assert!(!check.network);
         assert_eq!(check.timeout_secs, 300);
-        assert_eq!(check.diagnostics, DiagnosticsParser::CargoJson);
         assert!(!check.params["package"].required);
     }
 
     #[test]
-    fn a_verb_defaults_to_no_network_a_five_minute_cap_and_no_parser() {
+    fn a_verb_defaults_to_no_network_and_a_five_minute_cap() {
         let file: StackFile = toml::from_str(RUST_STACK).unwrap();
         let format = &file.stack.verbs["format"];
 
         assert!(!format.network);
         assert_eq!(format.timeout_secs, 300);
-        assert_eq!(format.diagnostics, DiagnosticsParser::None);
         assert!(format.params.is_empty());
     }
 
@@ -344,20 +328,5 @@ stack = "rust-cargo"
         assert_eq!(policy.max_effect, EffectClass::None);
         assert!(!policy.network);
         assert!(policy.allowed_verbs.is_empty());
-    }
-
-    #[test]
-    fn diagnostics_parsers_use_snake_case_names() {
-        let parsed: Vec<DiagnosticsParser> =
-            serde_json::from_str("[\"none\", \"cargo_json\", \"regex\"]").unwrap();
-
-        assert_eq!(
-            parsed,
-            [
-                DiagnosticsParser::None,
-                DiagnosticsParser::CargoJson,
-                DiagnosticsParser::Regex
-            ]
-        );
     }
 }

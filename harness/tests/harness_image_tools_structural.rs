@@ -92,7 +92,7 @@ fn both_harness_image_definitions_pin_the_same_minimal_toolchain_expression() {
         .unwrap_or_else(|| panic!("harnessToolchain version is not x.y.z: {version}"));
     assert!(
         version.starts_with("1.") && minor >= 88,
-        "marigold's vendored dependency set declares rust-version 1.88, so the bundled toolchain must be at least 1.88: {version}"
+        "the vendored dependency set declares rust-version 1.88, so the bundled toolchain must be at least 1.88: {version}"
     );
     assert!(
         toolchains[0].contains(".minimal"),

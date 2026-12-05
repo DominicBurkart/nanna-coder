@@ -273,6 +273,7 @@ impl ToolRegistry {
     ///
     /// let mut names = scoped.list_tools();
     /// names.sort_unstable();
+    /// assert_eq!(names, vec!["edit_file", "read_file", "write_file"]);
     /// assert_eq!(scoped.identity(), Some("reader"));
     /// assert!(scoped.get_tool("github_pr_status").is_none(), "repository class exceeds the ceiling");
     /// assert!(scoped.get_tool("search").is_none(), "not named in scope.tools");
@@ -7438,11 +7439,11 @@ mod tests {
         #[test]
         fn sandboxed_argv_is_offline_and_rejects_option_like_arguments() {
             let argv = CargoVerb::Check
-                .argv(&serde_json::json!({"package": "marigold-core"}))
+                .argv(&serde_json::json!({"package": "widget-core"}))
                 .unwrap();
             assert_eq!(
                 argv,
-                ["cargo", "check", "--offline", "--package", "marigold-core"]
+                ["cargo", "check", "--offline", "--package", "widget-core"]
             );
             let argv = CargoVerb::Test
                 .argv(&serde_json::json!({"test_filter": "parses"}))
