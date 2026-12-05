@@ -177,9 +177,6 @@ impl Sidecar {
                         return None;
                     }
                     let bytes = base64_decode(&text)?;
-                    if bytes.len() > MAX_FILE_CAPTURE_BYTES {
-                        return None;
-                    }
                     total += bytes.len();
                     if total > MAX_TOTAL_CAPTURE_BYTES {
                         return None;

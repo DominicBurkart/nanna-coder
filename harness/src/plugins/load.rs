@@ -534,6 +534,26 @@ role = "implementer"
 stack = "go"
 "#;
 
+    const HOST_GO_CARD: &str = r#"
+[identity]
+name = "go-implementer"
+description = "host card"
+loop = "inner"
+model = "gemma4:e4b"
+system_prompt = { inline = "host prompt" }
+
+[scope]
+repos = ["github.com/example/repo"]
+paths = ["**/*.go", "**/*_test.go"]
+max_effect = "workspace"
+tools = ["read_file", "write_file", "replace", "grep", "list_directory", "finish", "check", "test", "format"]
+
+[limits]
+max_iterations = 200
+max_wall_clock_secs = 43200
+max_concurrent = 4
+"#;
+
     fn permissive() -> HostPolicy {
         HostPolicy {
             max_effect: EffectClass::Workspace,
@@ -622,29 +642,7 @@ stack = "go"
     #[test]
     fn a_repo_agent_with_the_name_of_a_host_card_must_narrow_it() {
         let host = tempfile::tempdir().unwrap();
-        fs::write(
-            host.path().join("go-implementer.toml"),
-            r#"
-[identity]
-name = "go-implementer"
-description = "host card"
-loop = "inner"
-model = "gemma4:e4b"
-system_prompt = { inline = "host prompt" }
-
-[scope]
-repos = ["github.com/example/repo"]
-paths = ["**/*.go", "**/*_test.go"]
-max_effect = "workspace"
-tools = ["read_file", "write_file", "replace", "grep", "list_directory", "finish", "check", "test", "format"]
-
-[limits]
-max_iterations = 200
-max_wall_clock_secs = 43200
-max_concurrent = 4
-"#,
-        )
-        .unwrap();
+        fs::write(host.path().join("go-implementer.toml"), HOST_GO_CARD).unwrap();
         let host = IdentityCatalog::load(host.path()).unwrap();
         let repo = repo_with(&[
             (".nanna/plugins/stacks/go.toml", GO_STACK),
@@ -659,6 +657,23 @@ max_concurrent = 4
             .system_prompt_text()
             .unwrap()
             .contains("## Capabilities"));
+    }
+
+    #[test]
+    fn a_repo_identity_file_that_narrows_a_host_card_is_layered_as_a_repo_entry() {
+        let host = tempfile::tempdir().unwrap();
+        fs::write(host.path().join("go-implementer.toml"), HOST_GO_CARD).unwrap();
+        let host = IdentityCatalog::load(host.path()).unwrap();
+        let narrowed = HOST_GO_CARD.replace(
+            "tools = [\"read_file\", \"write_file\", \"replace\", \"grep\", \"list_directory\", \"finish\", \"check\", \"test\", \"format\"]",
+            "tools = [\"read_file\"]",
+        );
+        let repo = repo_with(&[(".nanna/agents/go-implementer.toml", &narrowed)]);
+        let built = catalog(repo.path(), Some(host)).unwrap();
+        let entry = built.get("go-implementer").unwrap();
+        assert_eq!(entry.source, PluginSource::Repo);
+        assert_eq!(entry.plugin_version, "repo");
+        assert!(!entry.identity.allows_tool("write_file"));
     }
 
     #[test]

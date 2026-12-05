@@ -220,7 +220,58 @@ impl AgentError {
             ),
         }
     }
+
+    fn diagnostics_mut(&mut self) -> DiagnosticsMut<'_> {
+        match self {
+            AgentError::StateError {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::TaskCheckFailed {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::MaxIterationsExceeded {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+            }
+            | AgentError::WallClockExceeded {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            }
+            | AgentError::NoProgress {
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+                ..
+            } => (
+                tool_calls_made,
+                conversation_snapshot,
+                iterations_completed,
+                last_agent_state,
+            ),
+        }
+    }
 }
+
+type DiagnosticsMut<'a> = (
+    &'a mut Vec<ToolCallRecord>,
+    &'a mut Vec<ChatMessage>,
+    &'a mut usize,
+    &'a mut AgentState,
+);
 
 pub type AgentResult<T> = Result<T, AgentError>;
 
@@ -796,15 +847,18 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         StopVerdict::GiveUp
     }
 
+    #[rustfmt::skip]
+    fn progress_detail(&self, limit: ProgressLimit) -> NoProgressDetail {
+        let progress = &self.progress;
+        let (turns, failed_edits) = (progress.turns_since_edit, progress.failed_edits);
+        let last_tool_error = progress.last_tool_error.clone();
+        NoProgressDetail { limit, turns, failed_edits, last_tool_error }
+    }
+
     fn no_progress_error(&self, limit: ProgressLimit, last_message: &str) -> AgentError {
         self.enrich_error(AgentError::NoProgress {
             nudges: self.progress.nudges,
-            detail: Box::new(NoProgressDetail {
-                limit,
-                turns: self.progress.turns_since_edit,
-                failed_edits: self.progress.failed_edits,
-                last_tool_error: self.progress.last_tool_error.clone(),
-            }),
+            detail: Box::new(self.progress_detail(limit)),
             last_message: bounded_chars(last_message.trim(), MAX_NO_PROGRESS_MESSAGE_CHARS),
             iterations_completed: self.iterations,
             tool_calls_made: vec![],
@@ -823,62 +877,19 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
     }
 
-    fn enrich_error(&self, error: AgentError) -> AgentError {
-        let tool_calls = self.tool_call_records(&self.conversation_history);
-        let conversation = self.conversation_history.clone();
-        let state = self.state.clone();
-        let iterations = self.iterations;
-        match error {
-            AgentError::StateError { message, .. } => AgentError::StateError {
-                message,
-                iterations_completed: iterations,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::TaskCheckFailed { message, .. } => AgentError::TaskCheckFailed {
-                message,
-                iterations_completed: iterations,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::MaxIterationsExceeded {
-                iterations_completed,
-                ..
-            } => AgentError::MaxIterationsExceeded {
-                iterations_completed,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::WallClockExceeded {
-                limit_secs,
-                iterations_completed,
-                ..
-            } => AgentError::WallClockExceeded {
-                limit_secs,
-                iterations_completed,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
-            AgentError::NoProgress {
-                nudges,
-                detail,
-                last_message,
-                iterations_completed,
-                ..
-            } => AgentError::NoProgress {
-                nudges,
-                detail,
-                last_message,
-                iterations_completed,
-                tool_calls_made: tool_calls,
-                conversation_snapshot: conversation,
-                last_agent_state: state,
-            },
+    fn enrich_error(&self, mut error: AgentError) -> AgentError {
+        let restamps = matches!(
+            error,
+            AgentError::StateError { .. } | AgentError::TaskCheckFailed { .. }
+        );
+        let (calls, conversation, iterations, state) = error.diagnostics_mut();
+        *calls = self.tool_call_records(&self.conversation_history);
+        *conversation = self.conversation_history.clone();
+        if restamps {
+            *iterations = self.iterations;
         }
+        *state = self.state.clone();
+        error
     }
 
     fn extract_response_content(response: &ChatResponse) -> &str {
@@ -1624,10 +1635,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
 
         self.start_perform_pass();
-        while matches!(
-            self.perform_turn(provider, &tool_defs).await?,
-            Turn::Continue
-        ) {}
+        while self.perform_turn(provider, &tool_defs).await? == Turn::Continue {}
 
         self.performed_actions += 1;
         Ok(())
@@ -1717,6 +1725,7 @@ fn escalation_message(name: &str) -> String {
     format!("action review escalated `{name}`; see action_audit in the task result")
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Turn {
     Continue,
     Done,
@@ -3775,6 +3784,19 @@ mod tests {
         let result = agent.run_tool_loop(progress_context()).await.unwrap();
         assert!(result.task_completed);
         assert!(nudge_messages(&agent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_response_from_an_unguarded_agent_ends_the_turn_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = ChatResponse {
+            choices: vec![],
+            usage: None,
+        };
+        let responses = planned(vec![vec![empty, plain_response("COMPLETE")]]);
+        let mut agent = progress_agent(responses, read_only_registry(dir.path()), 2);
+        let result = agent.run(progress_context()).await.unwrap();
+        assert!(result.task_completed);
     }
 
     #[tokio::test]

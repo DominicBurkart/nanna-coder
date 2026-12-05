@@ -596,6 +596,12 @@ stack = "rust-cargo"
     }
 
     #[test]
+    fn a_lone_string_variable_in_list_position_is_one_item() {
+        let out = render_list(&["{{stack.language}}".into()], &stack()).unwrap();
+        assert_eq!(out, [stack().language]);
+    }
+
+    #[test]
     fn a_string_variable_in_list_position_is_one_item() {
         let out = render_list(&["{{stack.language}}/**".into()], &stack()).unwrap();
         assert_eq!(out, ["rust/**"]);
