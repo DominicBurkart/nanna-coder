@@ -1512,10 +1512,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
 
-            let is_stop = matches!(
-                finish_reason,
-                Some(FinishReason::Stop) | Some(FinishReason::Length) | None
-            );
+            let is_stop = ends_the_turn(&finish_reason);
             let is_tool_calls = matches!(finish_reason, Some(FinishReason::ToolCalls));
 
             if is_stop {
@@ -1726,6 +1723,14 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         let registry = self.tool_registry.as_ref().unwrap();
         registry.execute(name, arguments).await
     }
+}
+
+fn ends_the_turn(reason: &Option<FinishReason>) -> bool {
+    reason.as_ref().is_none_or(is_stop_reason)
+}
+
+fn is_stop_reason(reason: &FinishReason) -> bool {
+    matches!(reason, FinishReason::Stop | FinishReason::Length)
 }
 
 fn escalation_message(name: &str) -> String {
