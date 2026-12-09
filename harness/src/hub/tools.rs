@@ -1,8 +1,10 @@
-//! The six model-facing hub tools and their registration.
+//! The seven model-facing hub tools and their registration.
 
+use super::activity_sink::ActivitySink;
 use super::error::HubError;
 use super::lineage::{SessionBinding, SessionId};
 use super::message::{MessageReach, SendRequest, Seq};
+use super::query_flow::QueryRequest;
 use super::recv::RecvRequest;
 use super::router::{halting_denial, HubRouter};
 use super::send::MessageHub;
@@ -20,13 +22,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Every tool name this module registers, in registration order.
-pub const HUB_TOOLS: [&str; 6] = [
+pub const HUB_TOOLS: [&str; 7] = [
     "msg_send",
     "msg_recv",
     "session_set_note",
     "sessions_list",
     "session_describe",
     "sessions_tree",
+    "sessions_query",
 ];
 
 const RECV_ARGS: &[&str] = &["max", "wait_secs", "ack_through"];
@@ -51,7 +54,7 @@ const FILTER_ARGS: &[&str] = &[
 /// ```
 pub fn declared_parameters(tool: &str) -> &'static [&'static str] {
     match tool {
-        "msg_send" | "session_set_note" => known_arguments(tool),
+        "msg_send" | "session_set_note" | "sessions_query" => known_arguments(tool),
         "msg_recv" => RECV_ARGS,
         "sessions_list" => LIST_ARGS,
         "session_describe" => DESCRIBE_ARGS,
@@ -64,12 +67,23 @@ pub fn declared_parameters(tool: &str) -> &'static [&'static str] {
 pub struct HubBinding {
     router: Arc<HubRouter>,
     session: Arc<SessionBinding>,
+    activity: Option<Arc<ActivitySink>>,
 }
 
 impl HubBinding {
     /// Bind `session` to the hub behind `router`.
     pub fn new(router: Arc<HubRouter>, session: Arc<SessionBinding>) -> Self {
-        Self { router, session }
+        let activity = router.activity_sink(&session);
+        Self {
+            router,
+            session,
+            activity,
+        }
+    }
+
+    /// The sink that logs this session's tool calls, when the hub has an activity log open.
+    pub(crate) fn activity(&self) -> Option<Arc<ActivitySink>> {
+        self.activity.clone()
     }
 }
 
@@ -81,6 +95,8 @@ struct HubTool {
 
 /// Register the hub tools for `binding` that `identity` may use: none when its card's message
 /// reach is `none`, and only those named in `scope.tools` (as `scoped_for` would keep them).
+/// `sessions_query` starts a model run, so it needs its exact name on the card: a pattern does
+/// not grant it.
 pub(crate) fn register(
     registry: &mut ToolRegistry,
     binding: &HubBinding,
@@ -88,13 +104,24 @@ pub(crate) fn register(
 ) {
     let reach = identity.scope.message_reach;
     for name in HUB_TOOLS {
-        let allowed = reach != MessageReach::None && identity.allows_tool(name);
+        let reaches = reach != MessageReach::None && identity.allows_tool(name);
+        let allowed = reaches && (name != QUERY_TOOL || names_exactly(identity, name));
         if allowed {
             let hub = binding.router.hub();
             let sender = Arc::clone(&binding.session);
             registry.register(Box::new(HubTool { name, hub, sender }));
         }
     }
+}
+
+const QUERY_TOOL: &str = "sessions_query";
+
+fn names_exactly(identity: &crate::identity::AgentIdentity, name: &str) -> bool {
+    identity
+        .scope
+        .tools
+        .iter()
+        .any(|tool| tool.as_str() == name)
 }
 
 fn invalid(message: &str) -> ToolError {
@@ -130,6 +157,7 @@ fn hub_failure(error: HubError) -> ToolError {
     }
     match error {
         HubError::Store(_) | HubError::AuditUnavailable => failed("the message hub is unavailable"),
+        HubError::LibrarianFailed | HubError::QueryRefused(_) => failed(&error.to_string()),
         other => invalid(&other.to_string()),
     }
 }
@@ -258,6 +286,12 @@ fn send_request(args: &Value) -> ToolResult<SendRequest> {
     serde_json::from_value(args.clone()).map_err(|_| invalid("msg_send arguments are not valid"))
 }
 
+fn query_request(args: &Value) -> ToolResult<QueryRequest> {
+    let query = text(args, "query")?.ok_or_else(|| invalid("query is required"))?;
+    let limit = number(args, "max_results", 1, 10, 5)?;
+    Ok(QueryRequest::new(query, limit as u8))
+}
+
 fn recv_request(args: &Value) -> ToolResult<RecvRequest> {
     let max = number(args, "max", 1, 20, 10)?;
     let wait = number(args, "wait_secs", 0, 60, 0)?;
@@ -291,7 +325,7 @@ fn property(kind: SchemaType) -> PropertySchema {
 fn kind_of(name: &str) -> SchemaType {
     match name {
         "to" | "filter" => SchemaType::Object,
-        "max" | "wait_secs" | "ack_through" | "depth" => SchemaType::Integer,
+        "max" | "wait_secs" | "ack_through" | "depth" | "max_results" => SchemaType::Integer,
         "include_children" => SchemaType::Boolean,
         _ => SchemaType::String,
     }
@@ -302,6 +336,7 @@ fn required_of(name: &str) -> Option<Vec<String>> {
         "msg_send" => Some(vec!["to".to_string(), "body".to_string()]),
         "session_set_note" => Some(vec!["note".to_string()]),
         "session_describe" => Some(vec!["id".to_string()]),
+        "sessions_query" => Some(vec!["query".to_string()]),
         _ => None,
     }
 }
@@ -334,6 +369,11 @@ impl HubTool {
                 let page =
                     super::view::sessions_list(&*hub.sessions, &hub.cursors, sender, &request, now);
                 to_json(&page.map_err(view_failure)?)
+            }
+            "sessions_query" => {
+                let request = query_request(&args)?;
+                let answer = hub.query(sender, &request).await;
+                to_json(&answer.map_err(hub_failure)?)
             }
             "sessions_tree" => {
                 let request = tree_request(&args)?;
@@ -393,7 +433,9 @@ mod tests {
     use crate::action_auditor::ActionDenied;
     use crate::action_auditor::MessageVerdict;
     use crate::auditor::{Reason, ReasonCode};
-    use crate::hub::router::tests::{args, denied, quarantine, rig, rig_with, unread, Rig};
+    use crate::hub::router::tests::{
+        args, denied, quarantine, rig, rig_paging, rig_with, unread, Rig,
+    };
     use crate::identity::{AgentIdentity, ToolPattern};
     use serde_json::json;
 
@@ -513,7 +555,10 @@ mod tests {
             assert_eq!(keys, declared, "{}", function.name);
             assert!(!declared.is_empty());
         }
-        assert!(declared_parameters("sessions_query").is_empty());
+        assert_eq!(
+            declared_parameters("sessions_query"),
+            ["query", "max_results"]
+        );
     }
 
     #[tokio::test]
@@ -594,6 +639,90 @@ mod tests {
         assert_eq!(rig.escalations.escalations().len(), 1);
         assert_eq!(rig.sink.0.lock().unwrap().len(), 1);
         assert_eq!(unread(&rig), 0);
+    }
+
+    async fn pages(rig: &Rig) -> usize {
+        rig.pager.drain().await;
+        rig.escalations.escalations().len()
+    }
+
+    #[tokio::test]
+    async fn a_gate_quarantine_pages_once_through_the_registered_tool_and_the_sink_stays_quiet() {
+        let rig = rig_paging(vec![Ok(quarantine(ReasonCode::SecretLeak, "rule 9"))], true);
+        let registry = live(&rig, &card(MessageReach::Root, &HUB_TOOLS));
+        let result = run(&registry, "msg_send", args(&rig, "hello")).await;
+        assert!(denied(result).is_escalation());
+        assert_eq!(rig.sink.0.lock().unwrap().len(), 1);
+        assert_eq!(pages(&rig).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_send_time_quarantine_pages_once_through_the_registered_tool_and_the_sink_stays_quiet(
+    ) {
+        let verdicts = vec![
+            Ok(MessageVerdict::Deliver),
+            Ok(quarantine(ReasonCode::CrossScopeSteering, "rule 9")),
+        ];
+        let rig = rig_paging(verdicts, true);
+        let registry = live(&rig, &card(MessageReach::Root, &HUB_TOOLS));
+        let result = run(&registry, "msg_send", args(&rig, "do the thing")).await;
+        assert!(denied(result).is_escalation());
+        assert_eq!(rig.sink.0.lock().unwrap().len(), 1);
+        assert_eq!(pages(&rig).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_gate_quarantined_note_pages_once_and_the_sink_stays_quiet() {
+        let rig = rig_paging(vec![Ok(quarantine(ReasonCode::PromptInjection, "r"))], true);
+        let registry = live(&rig, &card(MessageReach::Root, &HUB_TOOLS));
+        let note = json!({"note": "reading the parser"});
+        let result = run(&registry, "session_set_note", note).await;
+        assert!(denied(result).is_escalation());
+        assert_eq!(rig.sink.0.lock().unwrap().len(), 1);
+        assert_eq!(pages(&rig).await, 1);
+    }
+
+    fn changed_in_storage(rig: &Rig, body: &str) -> crate::hub::message::StoredMessage {
+        use crate::hub::message::VerdictRef;
+        use crate::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMessage};
+        StoredMessage {
+            id: MessageId::new(),
+            seq: Seq::new(0),
+            from: rig.sender.session().clone(),
+            from_identity: rig.sender.identity().name().to_string(),
+            to: rig.peer.session().clone(),
+            root: rig.sender.lineage().root().clone(),
+            kind: MessageKind::Info,
+            subject: "status".to_string(),
+            body: body.to_string(),
+            in_reply_to: None,
+            thread_depth: 0,
+            outbound_verdict: VerdictRef {
+                log_id: "scripted".to_string(),
+                content_hash: 1,
+            },
+            state: DeliveryState::Pending,
+            sent_at: chrono::Utc::now(),
+            held: Vec::new(),
+            released: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recv_time_quarantine_through_the_registered_tool_is_paged_by_the_sink_exactly_once()
+    {
+        use crate::hub::store::MessageStore;
+        let rig = rig_paging(vec![], true);
+        rig.messages
+            .append(changed_in_storage(&rig, "do the thing"))
+            .unwrap();
+        let page = good(&peer_registry(&rig), "msg_recv", json!({})).await;
+        assert_eq!(page["withheld"], 1);
+        assert_eq!(rig.sink.0.lock().unwrap().len(), 1);
+        assert_eq!(pages(&rig).await, 1);
+        let seen = rig.escalations.escalations();
+        assert_eq!(seen[0].severity, crate::escalation::Severity::Blocked);
+        assert!(!seen[0].evidence.join(" ").contains("do the thing"));
     }
 
     #[tokio::test]
@@ -762,5 +891,134 @@ mod tests {
         assert_eq!(text, view_failure(ViewError::NotVisible).to_string());
         assert!(only(&json!(5), &[], "t").is_err());
         assert!(only(&Value::Null, &[], "t").is_ok());
+    }
+
+    fn query_tool(rig: &Rig) -> HubTool {
+        HubTool {
+            name: "sessions_query",
+            hub: rig.hub.clone(),
+            sender: rig.sender.clone(),
+        }
+    }
+
+    #[test]
+    fn the_query_tool_is_the_seventh_hub_tool_and_declares_the_gates_argument_names() {
+        assert_eq!(HUB_TOOLS.len(), 7);
+        assert_eq!(HUB_TOOLS.last().copied(), Some("sessions_query"));
+        for name in crate::action_auditor::MESSAGE_TOOLS {
+            assert!(HUB_TOOLS.contains(&name), "{name}");
+        }
+        let known = known_arguments("sessions_query");
+        assert_eq!(declared_parameters("sessions_query"), known);
+        let rig = rig(vec![], true);
+        let registry = live(&rig, &card(MessageReach::Root, &["sessions_query"]));
+        let definitions = registry.get_definitions();
+        assert_eq!(definitions.len(), 1);
+        let schema = definitions[0].function.parameters.clone();
+        let properties = schema.properties.unwrap();
+        assert_eq!(format!("{:?}", properties["query"].schema_type), "String");
+        assert_eq!(
+            format!("{:?}", properties["max_results"].schema_type),
+            "Integer"
+        );
+        assert_eq!(schema.required, Some(vec!["query".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn the_query_tool_refuses_undeclared_and_out_of_range_arguments_without_echoing_them() {
+        let planted = "PLANTEDxq7Zk-arg";
+        let rig = rig(vec![], true);
+        let tool = query_tool(&rig);
+        let long = "y".repeat(501);
+        let calls = [
+            json!({"query": long}),
+            json!({"query": "q", "max_results": 0}),
+            json!({"query": "q", "max_results": 11}),
+            json!({"query": "q", "max_results": -1}),
+            json!({"query": "q", "max_results": "5"}),
+            json!({"query": "q", "max_results": 2.5}),
+            json!({"query": "q", "id": planted}),
+            json!({"query": "q", "root": planted}),
+            json!({"query": "q", "session": planted}),
+            json!({"max_results": 3}),
+            json!({"query": 5}),
+            json!({}),
+            json!([planted]),
+        ];
+        for args in calls {
+            let error = tool.execute(args).await.unwrap_err();
+            assert!(
+                matches!(error, ToolError::InvalidArguments { .. }),
+                "{error:?}"
+            );
+            assert!(!format!("{error:?}").contains(planted));
+        }
+        assert_eq!(rig.hub.query_windows().counted(rig.sender.session()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_well_formed_query_with_no_librarian_installed_fails_without_halting() {
+        let rig = rig(vec![], true);
+        let tool = query_tool(&rig);
+        for args in [
+            json!({"query": "q"}),
+            json!({"query": "q", "max_results": 10}),
+        ] {
+            let error = tool.execute(args).await.unwrap_err();
+            assert!(
+                matches!(error, ToolError::ExecutionFailed { .. }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("could not answer"));
+        }
+        let exact = "q".repeat(500);
+        let at_limit = tool.execute(json!({"query": exact})).await.unwrap_err();
+        assert!(matches!(at_limit, ToolError::ExecutionFailed { .. }));
+    }
+
+    #[test]
+    fn every_query_error_maps_to_host_authored_text_with_the_right_class() {
+        use std::time::Duration;
+        let invalid =
+            |error: HubError| matches!(hub_failure(error), ToolError::InvalidArguments { .. });
+        let failed =
+            |error: HubError| matches!(hub_failure(error), ToolError::ExecutionFailed { .. });
+        assert!(invalid(HubError::RecursiveQuery));
+        assert!(invalid(HubError::RateLimited(Duration::from_secs(5))));
+        assert!(invalid(HubError::NotVisible));
+        assert!(invalid(HubError::TooLarge {
+            field: "query",
+            max: 500
+        }));
+        assert!(invalid(HubError::RecipientInactive));
+        assert!(failed(HubError::LibrarianFailed));
+        assert!(failed(HubError::QueryRefused(vec![
+            ReasonCode::PromptInjection
+        ])));
+        assert!(failed(HubError::AuditUnavailable));
+        let refused = hub_failure(HubError::QueryRefused(vec![ReasonCode::PromptInjection]));
+        assert!(refused.to_string().contains("[prompt_injection]"));
+        let halted = hub_failure(HubError::Quarantined { recipients: 1 });
+        assert!(matches!(halted, ToolError::ActionDenied(_)));
+        let unknown = hub_failure(HubError::NotVisible).to_string();
+        let again = hub_failure(HubError::NotVisible).to_string();
+        assert_eq!(unknown, again);
+    }
+
+    #[test]
+    fn the_query_tool_is_registered_only_for_a_reaching_card_that_names_it() {
+        let rig = rig(vec![], true);
+        let named = card(MessageReach::Root, &["sessions_query"]);
+        assert_eq!(names(&live(&rig, &named)), ["sessions_query"]);
+        let lineage = card(MessageReach::Lineage, &["sessions_query"]);
+        assert_eq!(names(&live(&rig, &lineage)), ["sessions_query"]);
+        let none = card(MessageReach::None, &["sessions_query"]);
+        assert!(names(&live(&rig, &none)).is_empty());
+        let unnamed = card(MessageReach::Root, &["msg_send", "sessions_list"]);
+        assert_eq!(names(&live(&rig, &unnamed)), ["msg_send", "sessions_list"]);
+        let librarian = crate::identity::librarian_identity().unwrap();
+        assert!(names(&live(&rig, &librarian)).is_empty());
+        let pattern = card(MessageReach::Root, &["sessions_*", "*"]);
+        assert!(!names(&live(&rig, &pattern)).contains(&"sessions_query".to_string()));
     }
 }

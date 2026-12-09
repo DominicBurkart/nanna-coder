@@ -9,7 +9,8 @@ pub const SENDER_WINDOW_SECS: i64 = 600;
 /// The longest span the per-root rate limit counts over.
 pub const ROOT_WINDOW_SECS: i64 = 3600;
 
-/// The hub's size, rate and fan-out limits.
+/// The hub's size, rate and fan-out limits. `session_idle_secs` caps the time one session may spend
+/// blocked inside `msg_recv`, summed over every call since the hub started.
 ///
 /// ```
 /// use harness::hub::limits::HubLimits;
@@ -18,6 +19,7 @@ pub const ROOT_WINDOW_SECS: i64 = 3600;
 /// assert_eq!(limits.body_max, 8192);
 /// assert_eq!(limits.per_sender_per_10m, 30);
 /// assert_eq!(limits.per_root_per_hour, 2000);
+/// assert_eq!(limits.session_idle_secs, 1800);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HubLimits {
@@ -28,6 +30,7 @@ pub struct HubLimits {
     pub per_root_per_hour: u32,
     pub fanout_max: usize,
     pub thread_depth_max: u8,
+    pub session_idle_secs: u32,
 }
 
 impl Default for HubLimits {
@@ -40,6 +43,7 @@ impl Default for HubLimits {
             per_root_per_hour: 2000,
             fanout_max: 20,
             thread_depth_max: 32,
+            session_idle_secs: 1800,
         }
     }
 }
@@ -174,6 +178,106 @@ impl Windows {
     }
 }
 
+/// The limits of `MessageHub::query`, separate from [`HubLimits`] so that a query flood cannot
+/// starve messaging and a message flood cannot starve queries.
+///
+/// ```
+/// use harness::hub::limits::QueryLimits;
+///
+/// let limits = QueryLimits::default();
+/// assert_eq!(limits.per_caller_per_10m, 6);
+/// assert_eq!(limits.concurrent_per_root, 2);
+/// assert_eq!(limits.deadline_secs, 60);
+/// assert_eq!(limits.query_max_chars, 500);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryLimits {
+    pub per_caller_per_10m: u32,
+    pub concurrent_per_root: u32,
+    pub deadline_secs: u64,
+    pub query_max_chars: usize,
+}
+
+impl Default for QueryLimits {
+    fn default() -> Self {
+        Self {
+            per_caller_per_10m: 6,
+            concurrent_per_root: 2,
+            deadline_secs: 60,
+            query_max_chars: 500,
+        }
+    }
+}
+
+const CONCURRENT_RETRY_SECS: u64 = 5;
+
+#[derive(Default)]
+pub(crate) struct QueryWindows {
+    callers: HashMap<SessionId, VecDeque<DateTime<Utc>>>,
+    running: HashMap<RootId, u32>,
+}
+
+impl QueryWindows {
+    #[cfg(test)]
+    pub(crate) fn running(&self, root: &RootId) -> u32 {
+        self.running.get(root).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counted(&self, caller: &SessionId) -> usize {
+        self.callers.get(caller).map_or(0, VecDeque::len)
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        now: DateTime<Utc>,
+        caller: &SessionId,
+        root: &RootId,
+        limits: &QueryLimits,
+    ) -> Result<(), HubError> {
+        self.callers.retain(|_, times| {
+            prune(times, now, SENDER_WINDOW_SECS);
+            !times.is_empty()
+        });
+        self.check(now, caller, root, limits)?;
+        self.callers
+            .entry(caller.clone())
+            .or_default()
+            .push_back(now);
+        *self.running.entry(root.clone()).or_default() += 1;
+        Ok(())
+    }
+
+    pub(crate) fn check(
+        &self,
+        now: DateTime<Utc>,
+        caller: &SessionId,
+        root: &RootId,
+        limits: &QueryLimits,
+    ) -> Result<(), HubError> {
+        let running = self.running.get(root).copied().unwrap_or(0);
+        let busy = std::time::Duration::from_secs(CONCURRENT_RETRY_SECS);
+        if running >= limits.concurrent_per_root {
+            return Err(HubError::RateLimited(busy));
+        }
+        let own = live(self.callers.get(caller), now, SENDER_WINDOW_SECS);
+        if own.len() >= limits.per_caller_per_10m as usize {
+            let wait = retry_after(&own, now, SENDER_WINDOW_SECS);
+            return Err(HubError::RateLimited(wait));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, root: &RootId) {
+        if let Some(count) = self.running.get_mut(root) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.running.remove(root);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +334,93 @@ mod tests {
         assert_eq!(windows.sender_slots(&a), 1);
     }
 
+    fn query_limits(per_caller: u32, concurrent: u32) -> QueryLimits {
+        QueryLimits {
+            per_caller_per_10m: per_caller,
+            concurrent_per_root: concurrent,
+            ..QueryLimits::default()
+        }
+    }
+
+    #[test]
+    fn a_query_window_counts_per_caller_and_slides_strictly() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(2, 9);
+        let mut windows = QueryWindows::default();
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        windows.admit(at(100), &id("a"), &root, &limits).unwrap();
+        let refused = windows.admit(at(599), &id("a"), &root, &limits);
+        assert!(
+            matches!(refused, Err(HubError::RateLimited(wait)) if wait == std::time::Duration::from_secs(1))
+        );
+        windows.admit(at(0), &id("b"), &root, &limits).unwrap();
+        windows.admit(at(600), &id("a"), &root, &limits).unwrap();
+    }
+
+    #[test]
+    fn a_refused_query_consumes_neither_a_window_slot_nor_a_running_slot() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(5, 1);
+        let mut windows = QueryWindows::default();
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        let busy = windows.admit(at(1), &id("b"), &root, &limits);
+        assert!(matches!(busy, Err(HubError::RateLimited(_))));
+        assert_eq!(windows.counted(&id("b")), 0);
+        assert_eq!(windows.running(&root), 1);
+        windows.release(&root);
+        assert_eq!(windows.running(&root), 0);
+        windows.admit(at(2), &id("b"), &root, &limits).unwrap();
+        windows.release(&root);
+        windows.release(&root);
+        assert_eq!(windows.running(&root), 0);
+    }
+
+    #[test]
+    fn a_query_check_never_consumes_and_agrees_with_admit_at_every_step() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(2, 1);
+        let mut windows = QueryWindows::default();
+        for _ in 0..5 {
+            assert!(windows.check(at(0), &id("a"), &root, &limits).is_ok());
+        }
+        assert_eq!((windows.counted(&id("a")), windows.running(&root)), (0, 0));
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        let busy = windows.check(at(1), &id("b"), &root, &limits);
+        assert!(matches!(busy, Err(HubError::RateLimited(_))));
+        assert!(windows.admit(at(1), &id("b"), &root, &limits).is_err());
+        windows.release(&root);
+        windows.admit(at(2), &id("a"), &root, &limits).unwrap();
+        windows.release(&root);
+        let full = windows.check(at(3), &id("a"), &root, &limits);
+        assert!(matches!(full, Err(HubError::RateLimited(_))));
+        assert!(windows.admit(at(3), &id("a"), &root, &limits).is_err());
+        assert_eq!((windows.counted(&id("a")), windows.running(&root)), (2, 0));
+    }
+
+    #[test]
+    fn a_query_check_counts_only_the_live_window_and_reports_the_wait() {
+        let root = RootId::mcp(uuid::Uuid::nil());
+        let limits = query_limits(1, 9);
+        let mut windows = QueryWindows::default();
+        windows.admit(at(0), &id("a"), &root, &limits).unwrap();
+        let wait = std::time::Duration::from_secs(1);
+        let held = windows.check(at(599), &id("a"), &root, &limits);
+        assert!(matches!(held, Err(HubError::RateLimited(found)) if found == wait));
+        assert!(windows.check(at(600), &id("a"), &root, &limits).is_ok());
+    }
+
+    #[test]
+    fn running_slots_are_per_root() {
+        let (one, two) = (
+            RootId::mcp(uuid::Uuid::nil()),
+            RootId::mcp(uuid::Uuid::max()),
+        );
+        let limits = query_limits(5, 1);
+        let mut windows = QueryWindows::default();
+        windows.admit(at(0), &id("a"), &one, &limits).unwrap();
+        windows.admit(at(0), &id("b"), &two, &limits).unwrap();
+    }
+
     #[test]
     fn the_defaults_are_the_documented_limits() {
         let limits = HubLimits::default();
@@ -243,6 +434,7 @@ mod tests {
             ),
             (8192, 120, 256, 20, 32)
         );
+        assert_eq!(limits.session_idle_secs, 1800);
     }
 
     #[test]

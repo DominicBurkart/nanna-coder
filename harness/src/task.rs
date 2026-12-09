@@ -20,8 +20,8 @@ use crate::leases::{InMemoryLeaseStore, LeaseError, LeaseSnapshot, LeaseStore, S
 use crate::protected::{AuditHook, ProtectedPathViolation};
 use crate::qa::QaSummary;
 use crate::scheduler::{
-    BoxFuture, Dispatcher, HybridPolicy, InMemoryQueueStore, Launcher, QueueMetrics, QueueStore,
-    QueueStoreError, QueuedTask, SchedulingPolicy, Side, TaskOrigin,
+    BoxFuture, Dispatcher, HybridPolicy, InMemoryQueueStore, LaunchTarget, Launcher, QueueMetrics,
+    QueueStore, QueueStoreError, QueuedTask, SchedulingPolicy, Side, TaskOrigin,
 };
 use crate::scope::ScopeDenial;
 use crate::workspace::TaskWorkspace;
@@ -36,6 +36,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
+
+mod librarian;
+pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
 const MAX_DIFF_BYTES: usize = 1_000_000;
 pub const DEFAULT_MAX_CONCURRENT_TASKS: usize = 8;
@@ -379,6 +382,7 @@ struct TaskRunner {
     check_runner: std::sync::RwLock<Option<Arc<dyn crate::verify::CheckRunner>>>,
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
+    librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
 }
 
 const DEFAULT_ACTION_LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
@@ -1099,6 +1103,7 @@ impl TaskManager {
             check_runner: std::sync::RwLock::new(None),
             sessions: std::sync::RwLock::new(None),
             hub: std::sync::RwLock::new(None),
+            librarian_tools: std::sync::Mutex::new(HashMap::new()),
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
@@ -1767,6 +1772,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
         };
         self.runner.release_leases(task_id);
         self.runner.mirror_session(task_id, &cancelled.status);
+        self.runner.take_tools(task_id);
         if dequeued {
             self.runner.bound.write().await.remove(task_id);
         }
@@ -1922,6 +1928,7 @@ impl TaskRunner {
         if status.is_terminal() {
             self.release_leases(task_id);
             self.bound.write().await.remove(task_id);
+            self.take_tools(task_id);
         }
         self.mirror_session(task_id, &status);
         let senders = self.status_senders.read().await;
@@ -1956,8 +1963,12 @@ impl TaskRunner {
         };
         let binding = audited.binding(queued.id.clone(), final_lineage(queued));
         let now = Utc::now();
+        let librarian = queued.launch == LaunchTarget::Librarian;
+        let query_chars = queued.description.chars().count();
         let result = if restored {
             registry.reregister(&binding, &queued.description, now)
+        } else if librarian {
+            registry.register_librarian_session(&binding, query_chars, now)
         } else {
             registry.register(&binding, &queued.description, now)
         };
@@ -2129,6 +2140,9 @@ impl TaskRunner {
     }
 
     async fn run(self: Arc<Self>, queued: QueuedTask, side: Side) {
+        if queued.launch == LaunchTarget::Librarian {
+            return self.run_librarian(queued, side).await;
+        }
         let task_id = queued.id.clone();
         let provider = {
             let mut providers = self.providers.write().await;
@@ -2310,14 +2324,8 @@ impl TaskRunner {
             Some((route, audited, audited_ref)) => {
                 let layers = self.model_facing_layers(&task_id, &queued, Some(audited.identity()));
                 workspace.bind_sandbox_pr(&layers.subject);
-                registry_for(&workspace, Some(audited.identity()))
+                pi_grant(&workspace, audited.identity(), layers.hub.as_ref())
                     .map_err(pi_bind_failed("ScopeError"))
-                    .map(|registry| {
-                        crate::harness_adapter::ScopedCapabilities::scope(
-                            registry,
-                            audited.identity(),
-                        )
-                    })
                     .and_then(|scoped| {
                         crate::harness_adapter::ResolvedAgent::resolve(
                             audited.allowed(),
@@ -2538,14 +2546,42 @@ fn network_policy_for(identity: Option<&AgentIdentity>) -> NetworkPolicy {
     }
 }
 
-fn registry_for(
-    workspace: &TaskWorkspace,
-    identity: Option<&AgentIdentity>,
-) -> Result<crate::tools::ToolRegistry, crate::scope::ScopeError> {
-    match identity {
-        Some(identity) => workspace.build_tool_registry_for(identity),
-        None => Ok(workspace.build_tool_registry().read_only_unscoped()),
+/// The one place that decides which tools a task is offered. The pi grant and
+/// the registry the broker serves are both built here, from the same inputs, so
+/// the two cannot drift apart.
+///
+/// Hub tools are included only when the task carries a hub binding (a live hub
+/// and a binding-table entry, which only an audited task has) and the identity
+/// has a message reach above none and names the tools.
+pub(crate) struct ServedTools;
+
+impl ServedTools {
+    pub(crate) fn registry(
+        workspace: &TaskWorkspace,
+        identity: Option<&AgentIdentity>,
+        hub: Option<&crate::hub::tools::HubBinding>,
+    ) -> Result<crate::tools::ToolRegistry, crate::scope::ScopeError> {
+        let mut registry = match identity {
+            Some(identity) => workspace.build_tool_registry_for(identity)?,
+            None => workspace.build_tool_registry().read_only_unscoped(),
+        };
+        if let (Some(hub), Some(identity)) = (hub, identity) {
+            crate::hub::tools::register(&mut registry, hub, identity);
+        }
+        Ok(registry)
     }
+}
+
+use crate::harness_adapter::ScopedCapabilities;
+
+fn pi_grant(
+    workspace: &TaskWorkspace,
+    identity: &AgentIdentity,
+    hub: Option<&crate::hub::tools::HubBinding>,
+) -> Result<ScopedCapabilities, crate::scope::ScopeError> {
+    let registry = ServedTools::registry(workspace, Some(identity), hub)?;
+    let scoped = ScopedCapabilities::scope(registry, identity);
+    Ok(scoped)
 }
 
 pub(crate) struct ModelFacingLayers {
@@ -2561,11 +2597,21 @@ pub(crate) fn model_facing_registry(
     identity: Option<&AgentIdentity>,
     layers: ModelFacingLayers,
 ) -> Result<crate::tools::ToolRegistry, crate::scope::ScopeError> {
-    let mut registry = registry_for(workspace, identity)?;
-    if let (Some(hub), Some(identity)) = (&layers.hub, identity) {
-        crate::hub::tools::register(&mut registry, hub, identity);
+    let registry = ServedTools::registry(workspace, identity, layers.hub.as_ref())?;
+    let hub = identity.and(layers.hub.as_ref());
+    let sink = hub.and_then(|hub| hub.activity());
+    let registry = with_model_facing_layers(registry, layers);
+    Ok(attach_activity(registry, sink))
+}
+
+fn attach_activity(
+    registry: crate::tools::ToolRegistry,
+    sink: Option<Arc<crate::hub::activity_sink::ActivitySink>>,
+) -> crate::tools::ToolRegistry {
+    match sink {
+        Some(sink) => registry.with_activity_sink(sink),
+        None => registry,
     }
-    Ok(with_model_facing_layers(registry, layers))
 }
 
 pub(crate) fn with_model_facing_layers(
@@ -4773,7 +4819,7 @@ mod identity_tests {
         found
     }
 
-    fn hub_runtime() -> crate::hub::runtime::HubRuntime {
+    pub(super) fn hub_runtime() -> crate::hub::runtime::HubRuntime {
         let auditor = crate::action_auditor::FailClosedMessageAuditor::new(
             crate::action_auditor::ModelMessageAuditor::new(MockProvider::new(vec![]), "m"),
         );
@@ -4828,6 +4874,71 @@ mod identity_tests {
         assert!(hub_names(&build(&manager, Some(&card))).is_empty());
     }
 
+    fn logging_runtime(
+        store: Arc<dyn crate::hub::store::ActivityStore>,
+    ) -> crate::hub::runtime::HubRuntime {
+        let auditor = crate::action_auditor::FailClosedMessageAuditor::new(
+            crate::action_auditor::ModelMessageAuditor::new(MockProvider::new(vec![]), "m"),
+        );
+        let shared: Arc<dyn crate::action_auditor::MessageAuditor> = Arc::new(auditor);
+        let mut runtime = crate::hub::runtime::HubRuntime::assemble(
+            Arc::new(crate::hub::store::InMemorySessionStore::new()),
+            Arc::new(crate::hub::store::InMemoryMessageStore::new()),
+            crate::hub::runtime::tests::constant_auditors(shared),
+            Arc::new(crate::leases::SystemClock),
+        );
+        runtime.log_activity_to(Some(store));
+        runtime
+    }
+
+    #[tokio::test]
+    async fn test_the_shared_constructor_logs_tool_calls_only_for_a_live_bound_session() {
+        use crate::hub::message::MessageReach;
+        let _path = crate::test_support::hold_path_async().await;
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let task_id = TaskId::new();
+        let workspace = TaskWorkspace::create(repo.path(), &task_id.0, "HEAD").unwrap();
+        let queued = queued(repo.path());
+        let card = hub_card(MessageReach::Root);
+        let store = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        let runtime = logging_runtime(store.clone());
+        let manager = runtime.attach(TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS));
+        let table = runtime.router_weak().upgrade().unwrap().table();
+        let session = SessionId::from_task(task_id.clone());
+        let count =
+            || crate::hub::store::ActivityStore::for_session(&*store, session.clone(), usize::MAX);
+        let logged = || count().unwrap().len();
+        let build = |manager: &TaskManager, card: Option<&AgentIdentity>| {
+            let layers = manager.runner.model_facing_layers(&task_id, &queued, card);
+            let mut registry = model_facing_registry(&workspace, card, layers).unwrap();
+            registry.register(Box::new(crate::tools::EchoTool));
+            registry
+        };
+        let args = serde_json::json!({"message": "hi", "session": "forged"});
+        let registry = build(&manager, Some(&card));
+        registry.execute("echo", args.clone()).await.unwrap();
+        assert_eq!(logged(), 0);
+        let proof = SessionBinding::from_audited(
+            &card,
+            task_id.clone(),
+            Lineage::root_child(RootId::legacy(task_id.clone())),
+        );
+        let guard = table.enter(proof);
+        let registry = build(&manager, Some(&card));
+        registry.execute("echo", args.clone()).await.unwrap();
+        assert_eq!(logged(), 1);
+        let bare = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        let registry = build(&bare, Some(&card));
+        registry.execute("echo", args.clone()).await.unwrap();
+        let registry = build(&manager, None);
+        registry.execute("echo", args.clone()).await.unwrap();
+        assert_eq!(logged(), 1);
+        drop(guard);
+        let registry = build(&manager, Some(&card));
+        registry.execute("echo", args).await.unwrap();
+        assert_eq!(logged(), 1);
+    }
+
     fn shipped_card(name: &str) -> AgentIdentity {
         let path = format!(
             "{}/../.nanna/catalog/{name}.toml",
@@ -4843,7 +4954,7 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn test_every_shipped_card_but_the_auditor_is_offered_the_six_hub_tools_on_a_live_audited_hub(
+    async fn test_every_shipped_card_but_the_auditor_is_offered_the_seven_hub_tools_on_a_live_audited_hub(
     ) {
         let _path = crate::test_support::hold_path_async().await;
         let repo = repo_with_origin("git@github.com:example/repo.git");
@@ -9438,6 +9549,7 @@ mod pi_route_tests {
     use crate::agent::AgentState;
     use crate::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
     use crate::harness_adapter::{PiExecutor, PiLaunch, PiLimits, PiRoute, PiRunOutcome};
+    use crate::hub::message::MessageReach;
     use crate::identity::{DevLoop, IdentityCatalog};
     use crate::test_support::FakePodman;
 
@@ -10101,6 +10213,186 @@ mod pi_route_tests {
         let bound = BoundIdentity::Audited(audited);
         assert_eq!(bound.identity(), &identity);
         assert_eq!(bound.into_identity(), identity);
+    }
+
+    #[tokio::test]
+    async fn test_only_an_audited_identity_gets_a_session_binding() {
+        let allowed = allowed_for(LABEL).await;
+        let identity = allowed.identity().clone();
+        let task = TaskId::new();
+        let lineage = || Lineage::root_child(RootId::legacy(task.clone()));
+        let audited = BoundIdentity::Audited(AuditedIdentity::split(allowed, &|_| None).1);
+        assert!(session_binding(&Some(audited), &task, lineage()).is_some());
+        let unaudited = Some(BoundIdentity::Unaudited(identity));
+        assert!(session_binding(&unaudited, &task, lineage()).is_none());
+        assert!(session_binding(&None, &task, lineage()).is_none());
+    }
+
+    async fn allowed_hub_card(reach: MessageReach, named: bool) -> Allowed {
+        let mut context = context_with(false, None);
+        let mut card = context.catalog().get("rust-implementer").unwrap().clone();
+        card.scope.message_reach = reach;
+        if named {
+            for name in crate::hub::tools::HUB_TOOLS {
+                card.scope.tools.push(name.parse().unwrap());
+            }
+        }
+        context = context_with_card(card);
+        let request = SpawnRequest {
+            parent_task: TaskSummary::new("parent-1", "Fix bug X", LABEL),
+            identity: "rust-implementer".to_string(),
+            subtask: "Add a regression test.".to_string(),
+            dev_loop: DevLoop::Inner,
+            requested_effect: EffectClass::Workspace,
+        };
+        let gate = Gate::new(RuleAuditor::new(), AuditLog::in_memory());
+        gate.check(request, &context).await.unwrap()
+    }
+
+    fn context_with_card(card: AgentIdentity) -> AuditContext {
+        const FIXTURES: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/identities/global"
+        );
+        let base = IdentityCatalog::load(FIXTURES).unwrap();
+        let auditor = base.get("auditor").unwrap().clone();
+        let mut cards: Vec<AgentIdentity> = Vec::new();
+        for identity in base.iter() {
+            if identity.name() != "rust-implementer" {
+                cards.push(identity.clone());
+            }
+        }
+        cards.push(card);
+        let catalog = IdentityCatalog::from_identities(cards);
+        AuditContext::new(catalog, auditor).unwrap()
+    }
+
+    async fn hub_granted(reach: MessageReach, named: bool, live: bool) -> Vec<String> {
+        let _fake = FakePodman::install_async(None).await;
+        let stub = Stub::new(Mode::Complete);
+        let mut manager = manager_with(&stub);
+        if live {
+            manager = super::identity_tests::hub_runtime().attach(manager);
+        }
+        let repo = repo_with_origin("https://github.com/example/repo.git");
+        let allowed = allowed_hub_card(reach, named).await;
+        let path = repo.path().to_path_buf();
+        let branch = "HEAD".to_string();
+        let model = "gemma4:e4b".to_string();
+        let spawned = manager.submit_spawn(allowed, path, branch, model, 20, provider());
+        let id = spawned.await.unwrap();
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let completed = matches!(task.status, TaskStatus::Completed { .. });
+        assert!(completed);
+        let mut granted = stub.launches().remove(0).capability_names;
+        granted.retain(|name| crate::hub::tools::HUB_TOOLS.contains(&name.as_str()));
+        granted.sort();
+        granted
+    }
+
+    fn all_hub_tools() -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        for name in crate::hub::tools::HUB_TOOLS {
+            all.push(name.to_string());
+        }
+        all.sort();
+        all
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_on_a_live_hub_with_a_root_card_is_granted_the_hub_tools() {
+        let granted = hub_granted(MessageReach::Root, true, true).await;
+        assert_eq!(granted, all_hub_tools());
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_is_granted_no_hub_tool_without_reach_names_or_a_live_hub() {
+        let none: Vec<String> = Vec::new();
+        let no_reach = hub_granted(MessageReach::None, true, true).await;
+        let no_names = hub_granted(MessageReach::Root, false, true).await;
+        let no_hub = hub_granted(MessageReach::Root, true, false).await;
+        assert_eq!(no_reach, none);
+        assert_eq!(no_names, none);
+        assert_eq!(no_hub, none);
+    }
+
+    struct Hubbed {
+        _fake: FakePodman,
+        _repo: tempfile::TempDir,
+        stub: Arc<Stub>,
+        manager: TaskManager,
+        table: Arc<crate::hub::router::BindingTable>,
+        id: TaskId,
+    }
+
+    async fn hubbed(mode: Mode) -> Hubbed {
+        let fake = FakePodman::install_async(None).await;
+        let stub = Stub::new(mode);
+        let runtime = super::identity_tests::hub_runtime();
+        let table = runtime.router_weak().upgrade().unwrap().table();
+        let manager = runtime.attach(manager_with(&stub));
+        let repo = repo_with_origin("https://github.com/example/repo.git");
+        let allowed = allowed_hub_card(MessageReach::Root, true).await;
+        let path = repo.path().to_path_buf();
+        let model = "gemma4:e4b".to_string();
+        let spawned =
+            manager.submit_spawn(allowed, path, "HEAD".to_string(), model, 20, provider());
+        let id = spawned.await.unwrap();
+        Hubbed {
+            _fake: fake,
+            _repo: repo,
+            stub,
+            manager,
+            table,
+            id,
+        }
+    }
+
+    async fn drained(table: &crate::hub::router::BindingTable) -> bool {
+        for _ in 0..500 {
+            if table.is_empty() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        table.is_empty()
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_is_bound_while_it_runs_and_unbound_when_it_is_cancelled() {
+        let run = hubbed(Mode::Hang).await;
+        let wait = std::time::Duration::from_secs(10);
+        tokio::time::timeout(wait, run.stub.started.notified())
+            .await
+            .expect("the pi executor never started");
+        assert_eq!(run.table.len(), 1);
+        run.manager.cancel(&run.id).await.unwrap();
+        assert!(drained(&run.table).await);
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_is_unbound_when_the_executor_fails() {
+        let run = hubbed(Mode::Fail).await;
+        let task = wait_for(&run.manager, &run.id, |status| status.is_terminal()).await;
+        assert!(matches!(task.status, TaskStatus::Failed { .. }));
+        assert!(drained(&run.table).await);
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_is_unbound_when_the_executor_completes() {
+        let run = hubbed(Mode::Complete).await;
+        let task = wait_for(&run.manager, &run.id, |status| status.is_terminal()).await;
+        assert!(matches!(task.status, TaskStatus::Completed { .. }));
+        assert!(drained(&run.table).await);
+    }
+
+    #[tokio::test]
+    async fn test_a_pi_task_is_unbound_when_the_executor_panics() {
+        let run = hubbed(Mode::Panic).await;
+        let removed = format!("rm -f nanna-pi-{}", run.id.0);
+        assert!(calls_until(&run._fake, &removed).await.contains(&removed));
+        assert!(drained(&run.table).await);
+        assert_eq!(run.stub.launches().len(), 1);
     }
 }
 
@@ -10911,7 +11203,7 @@ mod session_registry_tests {
                 sessions: dir.path().join("sessions.jsonl"),
                 messages: dir.path().join("messages.jsonl"),
             };
-            let opened = HubRuntime::open(&paths, provider(), "m");
+            let opened = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
             assert!(opened.is_available());
             let repo = repo();
             let manager = opened.attach(TaskManager::new(0));
@@ -11159,10 +11451,7 @@ mod session_registry_tests {
             let (rq, cx) = (review("sessions_query"), context_at());
             let q = gate.run_gate(&rq, &cx).await;
             let B { reasons } = q else { unreachable!() };
-            assert_eq!(
-                reasons[0].detail,
-                "message router does not handle this message tool"
-            );
+            assert_eq!(reasons[0].detail, "no session is bound to this call");
         }
 
         fn reaching_card() -> AgentIdentity {
@@ -11278,8 +11567,8 @@ mod session_registry_tests {
                 sessions: dir.path().join("sessions.jsonl"),
                 messages: dir.path().join("messages.jsonl"),
             };
-            let first = HubRuntime::open(&paths, provider(), "m");
-            let second = HubRuntime::open(&paths, provider(), "m");
+            let first = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
+            let second = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
             assert!(first.is_available() && !second.is_available());
             let manager = second.attach(TaskManager::new(2));
             assert!(offered(&manager, &reaching_card(), true).await.is_empty());
@@ -11317,3 +11606,6 @@ mod session_registry_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod librarian_e2e_tests;

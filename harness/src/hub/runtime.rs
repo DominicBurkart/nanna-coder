@@ -1,13 +1,21 @@
 //! The production assembly of the message hub: the stores, the one session registry and the hub.
 
+use super::doorbell::{Doorbell, NoopDoorbell};
+use super::librarian::{librarian_gate_with_hook, Librarian, LibrarianSetupError, QueryGate};
 use super::oracle::SystemGit;
+use super::quarantine_sink::EscalationQuarantineSink;
 use super::registry::SessionRegistry;
 use super::router::{BindingTable, HubRouter, ProductionAuditors};
-use super::send::{AuditorProvider, MessageHub};
+use super::send::{AuditorProvider, MessageHub, QuarantineEvent, QuarantineSink};
 use super::store::{
-    messages_path_from, sessions_path_from, HubLock, JsonlMessageStore, JsonlSessionStore,
-    MessageStore, SessionStore, StoreError,
+    activity_path_from, messages_path_from, sessions_path_from, ActivityStore, HubLock,
+    JsonlActivityStore, JsonlMessageStore, JsonlSessionStore, MessageStore, SessionStore,
+    StoreError,
 };
+use crate::action_auditor::{MessageAuditor, RuleMessageAuditor};
+use crate::auditor::{AuditLog, Auditor, FailClosedModelAuditor};
+use crate::escalation::EscalationPlane;
+use crate::identity::AgentIdentity;
 use crate::leases::{Clock, SystemClock};
 use crate::scheduler::QueueStoreError;
 use crate::task::{RestoreParts, TaskManager, RESTORE_AUDIT_DEADLINE};
@@ -40,6 +48,23 @@ impl HubPaths {
         Self::beside(queue, sessions.as_deref(), messages.as_deref())
     }
 
+    /// The activity journal: `activity_env` when it is a non-empty path, else `activity.jsonl`
+    /// beside the sessions journal. `HubPaths` itself does not carry it.
+    ///
+    /// ```
+    /// use harness::hub::runtime::HubPaths;
+    /// use std::path::Path;
+    ///
+    /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, None);
+    /// assert_eq!(paths.activity(None), Path::new("/s/activity.jsonl"));
+    /// assert_eq!(paths.activity(Some("")), Path::new("/s/activity.jsonl"));
+    /// assert_eq!(paths.activity(Some("/a/log.jsonl")), Path::new("/a/log.jsonl"));
+    /// ```
+    pub fn activity(&self, activity_env: Option<&str>) -> PathBuf {
+        let beside = self.sessions.with_file_name("activity.jsonl");
+        activity_path_from(activity_env, None).unwrap_or(beside)
+    }
+
     /// The journals named by the two environment values, each defaulting to a file next to `queue`.
     pub fn beside(queue: &Path, sessions_env: Option<&str>, messages_env: Option<&str>) -> Self {
         let beside = |file: &str| queue.with_file_name(file);
@@ -49,6 +74,149 @@ impl HubPaths {
             messages: messages_path_from(messages_env, None)
                 .unwrap_or_else(|| beside("messages.jsonl")),
         }
+    }
+}
+
+/// What the host gives [`HubRuntime::open`]: the model that audits messages and the escalation
+/// plane that reaches a human.
+///
+/// ```
+/// use harness::escalation::{EscalationLog, EscalationPlane};
+/// use harness::hub::runtime::HubOpen;
+/// use model::{OllamaConfig, OllamaProvider};
+/// use std::sync::Arc;
+///
+/// let provider = Arc::new(OllamaProvider::new(OllamaConfig::default()).unwrap());
+/// let log = Arc::new(EscalationLog::in_memory());
+/// let plane = EscalationPlane::from_lookup(log, &std::env::temp_dir(), &|_| None).unwrap();
+/// let open = HubOpen::new(provider, "m", plane);
+/// assert_eq!(open.model, "m");
+/// ```
+pub struct HubOpen {
+    pub provider: Arc<dyn ModelProvider>,
+    pub model: String,
+    pub plane: EscalationPlane,
+    pub doorbell: Arc<dyn Doorbell>,
+    pub librarian: Option<LibrarianConfig>,
+}
+
+fn named(name: Option<&str>) -> Option<&str> {
+    name.map(str::trim).filter(|name| !name.is_empty())
+}
+
+/// The first of `configured` (the `--model` flag or `NANNA_MODEL`) and `resolved` (the resolved
+/// default model) that is not blank, else `auditor`, the name of the message auditor's model.
+/// This is the model the session librarian runs on; the built-in card's own model is only a
+/// placeholder and is never sent to a provider.
+///
+/// ```
+/// use harness::hub::runtime::librarian_model;
+///
+/// assert_eq!(librarian_model(Some("flag"), Some("default"), "auditor"), "flag");
+/// assert_eq!(librarian_model(None, Some("default"), "auditor"), "default");
+/// assert_eq!(librarian_model(Some(" "), None, "auditor"), "auditor");
+/// ```
+pub fn librarian_model(configured: Option<&str>, resolved: Option<&str>, auditor: &str) -> String {
+    let first = named(configured);
+    let second = named(resolved);
+    let chosen = first.or(second).unwrap_or(auditor);
+    chosen.to_string()
+}
+
+/// What the host gives the hub to run a session librarian: the model it runs on, the auditor
+/// card its spawn gate is built over, the file of the gate's own `0600` audit log, and the seam
+/// that runs it. The hub builds the dedicated spawn gate from this; the host never holds a gate
+/// that could audit another identity.
+///
+/// ```
+/// use harness::hub::runtime::LibrarianConfig;
+/// use harness::identity::AgentIdentity;
+/// use harness::task::UnavailableLibrarian;
+/// use std::sync::Arc;
+///
+/// let card = AgentIdentity::from_toml_str(
+///     "[identity]\nname = \"auditor\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = []\npaths = []\nmax_effect = \"none\"\ntools = []\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
+///     "doc",
+/// ).unwrap();
+/// let config = LibrarianConfig::new("m", card, "/tmp/librarian_audit.jsonl", Arc::new(UnavailableLibrarian));
+/// assert_eq!(config.model(), "m");
+/// ```
+pub struct LibrarianConfig {
+    model: String,
+    auditor_card: AgentIdentity,
+    audit_log: PathBuf,
+    seam: Arc<dyn Librarian>,
+}
+
+impl std::fmt::Debug for LibrarianConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibrarianConfig")
+            .field("model", &self.model)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LibrarianConfig {
+    /// A configuration for one host process.
+    pub fn new(
+        model: &str,
+        auditor_card: AgentIdentity,
+        audit_log: impl Into<PathBuf>,
+        seam: Arc<dyn Librarian>,
+    ) -> Self {
+        Self {
+            model: model.to_string(),
+            auditor_card,
+            audit_log: audit_log.into(),
+            seam,
+        }
+    }
+
+    /// The model the librarian is audited and run with.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn build(
+        &self,
+        provider: Arc<dyn ModelProvider>,
+        auditor_model: &str,
+        plane: &EscalationPlane,
+    ) -> Result<(QueryGate, Arc<dyn Librarian>), LibrarianSetupError> {
+        let log = AuditLog::private_file(&self.audit_log);
+        let auditor: Box<dyn Auditor> =
+            Box::new(FailClosedModelAuditor::new(provider, auditor_model));
+        let hook = Box::new(plane.spawn_hook());
+        let card = self.auditor_card.clone();
+        let gate = librarian_gate_with_hook(auditor, log, card, &self.model, hook)?;
+        Ok((gate, Arc::clone(&self.seam)))
+    }
+}
+
+impl HubOpen {
+    /// The parameters for one host process.
+    pub fn new(provider: Arc<dyn ModelProvider>, model: &str, plane: EscalationPlane) -> Self {
+        Self {
+            provider,
+            model: model.to_string(),
+            plane,
+            doorbell: Arc::new(NoopDoorbell),
+            librarian: None,
+        }
+    }
+
+    /// Run `MessageHub::query` through the librarian `config` describes. Without this the hub has
+    /// no librarian and a query fails closed.
+    pub fn with_session_librarian(mut self, config: LibrarianConfig) -> Self {
+        self.librarian = Some(config);
+        self
+    }
+
+    /// Ring `doorbell` after every delivered message; without this the hub rings a
+    /// [`NoopDoorbell`].
+    pub fn with_doorbell(mut self, doorbell: Arc<dyn Doorbell>) -> Self {
+        self.doorbell = doorbell;
+        self
     }
 }
 
@@ -65,8 +233,12 @@ struct Parts {
     clock: Arc<dyn Clock>,
     started: DateTime<Utc>,
     router: Arc<HubRouter>,
+    activity: Option<Arc<dyn ActivityStore>>,
     _locks: Vec<Arc<HubLock>>,
 }
+
+const LIBRARIAN_UNAVAILABLE: &str =
+    "session librarian unavailable: its spawn gate could not be built; queries fail closed";
 
 const SWEEP_DONE: &str = "message hub closed orphaned sessions";
 const SWEEP_FAILED: &str =
@@ -130,18 +302,86 @@ fn open_stores(paths: &HubPaths) -> Result<Opened, StoreError> {
     Ok((sessions, messages, locks))
 }
 
+fn lock_for(
+    dir: &Path,
+    paths: &HubPaths,
+    locks: &[Arc<HubLock>],
+) -> Result<Arc<HubLock>, StoreError> {
+    let beside_sessions = lock_dir(&paths.sessions) == dir;
+    let beside_messages = lock_dir(&paths.messages) == dir;
+    let held = if beside_sessions {
+        locks.first()
+    } else if beside_messages {
+        locks.last()
+    } else {
+        None
+    };
+    match held {
+        Some(lock) => Ok(Arc::clone(lock)),
+        None => HubLock::acquire(dir),
+    }
+}
+
+fn activity_store(
+    path: &Path,
+    paths: &HubPaths,
+    locks: &mut Vec<Arc<HubLock>>,
+) -> Result<Arc<dyn ActivityStore>, StoreError> {
+    let lock = lock_for(lock_dir(path), paths, locks)?;
+    let store = JsonlActivityStore::open(path, &lock)?;
+    locks.push(lock);
+    Ok(Arc::new(store))
+}
+
+fn open_activity(
+    paths: &HubPaths,
+    env: Option<&str>,
+    locks: &mut Vec<Arc<HubLock>>,
+) -> Option<Arc<dyn ActivityStore>> {
+    match activity_store(&paths.activity(env), paths, locks) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            tracing::error!(%error, "{ACTIVITY_UNAVAILABLE}");
+            None
+        }
+    }
+}
+
+const ACTIVITY_UNAVAILABLE: &str =
+    "activity log unavailable: tool calls are not logged and the librarian has no activity; the hub is otherwise up";
+
+const OFFLINE_SINK: &str = "offline hub has no escalation plane";
+
+struct OfflineQuarantineSink;
+
+impl QuarantineSink for OfflineQuarantineSink {
+    fn quarantined(&self, _event: &QuarantineEvent) -> Result<(), String> {
+        Err(OFFLINE_SINK.to_string())
+    }
+}
+
 impl HubRuntime {
     /// A runtime with no hub: no registry, no tools, and the gate blocks message tools.
     pub fn unavailable() -> Self {
         Self { parts: None }
     }
 
-    /// Open the journals at `paths` and build the hub, auditing messages with `model`.
+    /// Open the journals at `paths` and build the hub, auditing messages with the model in
+    /// `open` and reporting inbound quarantines to its escalation plane.
     ///
     /// Locked or unreadable stores give an unavailable runtime and a loud error log, so the
     /// host still starts without a hub.
-    pub fn open(paths: &HubPaths, provider: Arc<dyn ModelProvider>, model: &str) -> Self {
-        let model = model.to_string();
+    pub fn open(paths: &HubPaths, open: HubOpen) -> Self {
+        let HubOpen {
+            provider,
+            model,
+            plane,
+            doorbell,
+            librarian,
+        } = open;
+        let sink: Arc<dyn QuarantineSink> = Arc::new(EscalationQuarantineSink::from_plane(&plane));
+        let gate_provider = Arc::clone(&provider);
+        let auditor_model = model.clone();
         let factory: AuditorFactory = Box::new(move |sessions, messages, table| {
             let (sessions, messages) = (Arc::clone(sessions), Arc::clone(messages));
             let table = Arc::clone(table);
@@ -155,20 +395,46 @@ impl HubRuntime {
             );
             Arc::new(auditors)
         });
-        HubRuntime::open_with(paths, factory, Arc::new(SystemClock))
+        let runtime = HubRuntime::open_with(paths, factory, Arc::new(SystemClock), sink, doorbell);
+        runtime.install_librarian(librarian, gate_provider, &auditor_model, &plane);
+        runtime
+    }
+
+    fn install_librarian(
+        &self,
+        config: Option<LibrarianConfig>,
+        provider: Arc<dyn ModelProvider>,
+        auditor_model: &str,
+        plane: &EscalationPlane,
+    ) {
+        if let (Some(hub), Some(config)) = (self.hub(), config) {
+            match config.build(provider, auditor_model, plane) {
+                Ok((gate, seam)) => {
+                    hub.install_librarian(gate, seam);
+                }
+                Err(error) => tracing::error!(%error, "{LIBRARIAN_UNAVAILABLE}"),
+            }
+        }
     }
 
     pub(crate) fn open_with(
         paths: &HubPaths,
         auditors: AuditorFactory,
         clock: Arc<dyn Clock>,
+        sink: Arc<dyn QuarantineSink>,
+        doorbell: Arc<dyn Doorbell>,
     ) -> Self {
         match open_stores(paths) {
-            Ok((sessions, messages, locks)) => {
-                let mut runtime = HubRuntime::assemble(sessions, messages, auditors, clock);
+            Ok((sessions, messages, mut locks)) => {
+                let env = std::env::var(super::store::ACTIVITY_PATH_ENV).ok();
+                let activity = open_activity(paths, env.as_deref(), &mut locks);
+                let bell = doorbell;
+                let mut runtime =
+                    HubRuntime::assemble_with_sink(sessions, messages, auditors, clock, sink, bell);
                 if let Some(parts) = runtime.parts.as_mut() {
                     parts._locks = locks;
                 }
+                runtime.log_activity_to(activity);
                 runtime
             }
             Err(error) => {
@@ -178,32 +444,86 @@ impl HubRuntime {
         }
     }
 
+    /// Take the exclusive hub lock and build a hub over the journals at `paths` for one short
+    /// offline operator command. It audits with the rules layer only, pages nobody and rings no
+    /// doorbell. A hub held by another process gives [`StoreError::Locked`].
+    pub(crate) fn open_offline(paths: &HubPaths) -> Result<Self, StoreError> {
+        let (sessions, messages, locks) = open_stores(paths)?;
+        let rules: Arc<dyn MessageAuditor> = Arc::new(RuleMessageAuditor::new());
+        let factory: AuditorFactory = Box::new(move |_, _, _| Arc::new(rules));
+        let sink: Arc<dyn QuarantineSink> = Arc::new(OfflineQuarantineSink);
+        let bell: Arc<dyn Doorbell> = Arc::new(NoopDoorbell);
+        let clock = Arc::new(SystemClock);
+        let mut runtime =
+            HubRuntime::assemble_with_sink(sessions, messages, factory, clock, sink, bell);
+        if let Some(parts) = runtime.parts.as_mut() {
+            parts._locks = locks;
+        }
+        Ok(runtime)
+    }
+
+    #[cfg(test)]
     pub(crate) fn assemble(
         sessions: Arc<dyn SessionStore>,
         messages: Arc<dyn MessageStore>,
         auditors: AuditorFactory,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        let sink: Arc<dyn QuarantineSink> = Arc::new(super::send::NoopQuarantineSink);
+        let bell: Arc<dyn Doorbell> = Arc::new(NoopDoorbell);
+        Self::assemble_with_sink(sessions, messages, auditors, clock, sink, bell)
+    }
+
+    pub(crate) fn assemble_with_sink(
+        sessions: Arc<dyn SessionStore>,
+        messages: Arc<dyn MessageStore>,
+        auditors: AuditorFactory,
+        clock: Arc<dyn Clock>,
+        sink: Arc<dyn QuarantineSink>,
+        doorbell: Arc<dyn Doorbell>,
+    ) -> Self {
         let table = BindingTable::new();
         let auditors = auditors(&sessions, &messages, &table);
         let registry = Arc::new(SessionRegistry::new(Arc::clone(&sessions)));
         let started = clock.now();
-        let hub = MessageHub::new(
+        let hub = MessageHub::with_sink(
             sessions,
             messages,
             auditors,
             Arc::clone(&clock),
             Default::default(),
             Arc::clone(&registry),
+            sink,
         );
+        let hub = hub.with_doorbell(doorbell);
         Self {
             parts: Some(Parts {
                 registry,
                 clock,
                 started,
                 router: Arc::new(HubRouter::new(Arc::new(hub), table)),
+                activity: None,
                 _locks: Vec::new(),
             }),
+        }
+    }
+
+    /// The activity log, when the hub and the log both opened.
+    ///
+    /// ```
+    /// use harness::hub::runtime::HubRuntime;
+    ///
+    /// assert!(HubRuntime::unavailable().activity().is_none());
+    /// ```
+    pub fn activity(&self) -> Option<Arc<dyn ActivityStore>> {
+        self.parts.as_ref().and_then(|parts| parts.activity.clone())
+    }
+
+    pub(crate) fn log_activity_to(&mut self, store: Option<Arc<dyn ActivityStore>>) {
+        if let (Some(parts), Some(store)) = (self.parts.as_mut(), store) {
+            parts.router.set_activity(Arc::clone(&store));
+            parts.router.hub().install_activity(Arc::clone(&store));
+            parts.activity = Some(store);
         }
     }
 
@@ -261,6 +581,8 @@ impl HubRuntime {
 pub(crate) mod tests {
     use super::*;
     use crate::action_auditor::{FailClosedMessageAuditor, MessageAuditor, ModelMessageAuditor};
+    use crate::hub::activity_sink::tests::{capture, serial, text};
+    use crate::hub::lineage::{Lineage, RootId, SessionBinding};
     use crate::hub::store::{InMemoryMessageStore, InMemorySessionStore};
     use std::fs;
 
@@ -268,11 +590,32 @@ pub(crate) mod tests {
         Arc::new(model::OllamaProvider::new(model::OllamaConfig::default()).unwrap())
     }
 
+    pub(crate) fn opening() -> HubOpen {
+        let sink = crate::test_support::escalation::CapturingSink::new(false);
+        HubOpen::new(
+            provider(),
+            "m",
+            crate::test_support::escalation::plane(&sink),
+        )
+    }
+
     pub(crate) fn constant_auditors(auditor: Arc<dyn MessageAuditor>) -> AuditorFactory {
         Box::new(move |_, _, _| Arc::new(auditor))
     }
 
-    fn paths(dir: &Path) -> HubPaths {
+    pub(crate) fn bound(
+        card: &crate::identity::AgentIdentity,
+        task: crate::task::TaskId,
+        lineage: Lineage,
+    ) -> SessionBinding {
+        SessionBinding::from_audited(card, task, lineage)
+    }
+
+    pub(crate) fn open_runtime(paths: &HubPaths, open: HubOpen) -> HubRuntime {
+        HubRuntime::open(paths, open)
+    }
+
+    pub(crate) fn paths(dir: &Path) -> HubPaths {
         HubPaths {
             sessions: dir.join("sessions.jsonl"),
             messages: dir.join("messages.jsonl"),
@@ -306,7 +649,7 @@ pub(crate) mod tests {
     #[test]
     fn an_opened_runtime_has_one_registry_shared_with_the_hub() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = HubRuntime::open(&paths(dir.path()), provider(), "m");
+        let runtime = HubRuntime::open(&paths(dir.path()), opening());
         assert!(runtime.is_available());
         let (hub, registry) = (runtime.hub().unwrap(), runtime.registry().unwrap());
         assert!(Arc::ptr_eq(hub.registry(), &registry));
@@ -317,15 +660,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_offline_sink_refuses_every_event_and_names_no_text() {
+        let event = QuarantineEvent {
+            origin: super::super::send::QuarantineOrigin::Send,
+            ids: Vec::new(),
+            from: super::super::lineage::SessionId::from_task(crate::task::TaskId("t".into())),
+            codes: Vec::new(),
+            content_hash: String::new(),
+            body_len: 0,
+        };
+        let refused = OfflineQuarantineSink.quarantined(&event);
+        assert_eq!(refused, Err(OFFLINE_SINK.to_string()));
+    }
+
+    #[test]
     fn stores_that_are_locked_give_a_runtime_without_a_hub() {
         let dir = tempfile::tempdir().unwrap();
-        let first = HubRuntime::open(&paths(dir.path()), provider(), "m");
+        let first = HubRuntime::open(&paths(dir.path()), opening());
         assert!(first.is_available());
-        let second = HubRuntime::open(&paths(dir.path()), provider(), "m");
+        let second = HubRuntime::open(&paths(dir.path()), opening());
         assert!(!second.is_available());
         assert!(second.hub().is_none() && second.registry().is_none());
         drop(first);
-        let third = HubRuntime::open(&paths(dir.path()), provider(), "m");
+        let third = HubRuntime::open(&paths(dir.path()), opening());
         assert!(third.is_available());
     }
 
@@ -336,18 +693,166 @@ pub(crate) mod tests {
             sessions: a.path().join("sessions.jsonl"),
             messages: b.path().join("messages.jsonl"),
         };
-        let first = HubRuntime::open(&split, provider(), "m");
+        let first = HubRuntime::open(&split, opening());
         assert!(first.is_available());
         let sessions_taken = HubPaths {
             sessions: a.path().join("sessions.jsonl"),
             messages: tempfile::tempdir().unwrap().path().join("m.jsonl"),
         };
-        assert!(!HubRuntime::open(&sessions_taken, provider(), "m").is_available());
+        assert!(!HubRuntime::open(&sessions_taken, opening()).is_available());
         let messages_taken = HubPaths {
             sessions: tempfile::tempdir().unwrap().path().join("s.jsonl"),
             messages: b.path().join("messages.jsonl"),
         };
-        assert!(!HubRuntime::open(&messages_taken, provider(), "m").is_available());
+        assert!(!HubRuntime::open(&messages_taken, opening()).is_available());
+    }
+
+    fn quiet_auditors() -> AuditorFactory {
+        let auditor = FailClosedMessageAuditor::new(ModelMessageAuditor::new(provider(), "m"));
+        constant_auditors(Arc::new(auditor))
+    }
+
+    fn stores(paths: &HubPaths) -> Vec<Arc<HubLock>> {
+        open_stores(paths).unwrap().2
+    }
+
+    #[test]
+    fn the_activity_journal_is_the_override_when_non_empty_else_beside_the_sessions_journal() {
+        let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), Some("/a/x.jsonl"), None);
+        assert_eq!(paths.activity(None), Path::new("/a/activity.jsonl"));
+        assert_eq!(paths.activity(Some("")), Path::new("/a/activity.jsonl"));
+        assert_eq!(paths.activity(Some("/b/y.jsonl")), Path::new("/b/y.jsonl"));
+        assert_eq!(paths.activity(Some("")), paths.activity(None));
+    }
+
+    #[test]
+    fn an_opened_runtime_opens_the_activity_log_beside_the_sessions_under_the_same_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HubRuntime::open(&paths(dir.path()), opening());
+        assert!(runtime.is_available());
+        assert!(runtime.activity().is_some());
+        assert!(dir.path().join("activity.jsonl").exists());
+        let again = HubRuntime::open(&paths(dir.path()), opening());
+        assert!(!again.is_available() && again.activity().is_none());
+    }
+
+    #[test]
+    fn an_activity_log_in_the_messages_directory_shares_that_directorys_lock() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let split = HubPaths {
+            sessions: a.path().join("sessions.jsonl"),
+            messages: b.path().join("messages.jsonl"),
+        };
+        let in_b = b.path().join("activity.jsonl");
+        let mut locks = stores(&split);
+        assert_eq!(locks.len(), 2);
+        assert!(open_activity(&split, in_b.to_str(), &mut locks).is_some());
+        assert!(in_b.exists());
+    }
+
+    #[test]
+    fn an_activity_log_beside_the_sessions_shares_the_sessions_lock_even_when_the_messages_differ()
+    {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let split = HubPaths {
+            sessions: a.path().join("sessions.jsonl"),
+            messages: b.path().join("messages.jsonl"),
+        };
+        let mut locks = stores(&split);
+        assert!(open_activity(&split, None, &mut locks).is_some());
+        assert!(a.path().join("activity.jsonl").exists());
+    }
+
+    #[test]
+    fn an_activity_log_in_a_third_directory_takes_its_own_lock() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = elsewhere.path().join("log.jsonl");
+        let mut locks = stores(&paths(dir.path()));
+        let store = open_activity(&paths(dir.path()), target.to_str(), &mut locks);
+        assert!(store.is_some() && target.exists());
+        assert!(!dir.path().join("activity.jsonl").exists());
+        assert!(matches!(
+            HubLock::acquire(elsewhere.path()),
+            Err(StoreError::Locked)
+        ));
+        drop((store, locks));
+        assert!(HubLock::acquire(elsewhere.path()).is_ok());
+    }
+
+    #[test]
+    fn an_activity_log_that_cannot_open_gives_no_store_and_a_loud_log() {
+        let (buf, _guard) = capture();
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        fs::write(&blocker, "x").unwrap();
+        let unopenable = blocker.join("activity.jsonl");
+        let mut locks = stores(&paths(dir.path()));
+        assert!(open_activity(&paths(dir.path()), unopenable.to_str(), &mut locks).is_none());
+        let log = text(&buf);
+        assert!(log.contains("activity log unavailable"), "{log}");
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(!log.contains("file/activity.jsonl"), "{log}");
+    }
+
+    #[test]
+    fn an_activity_log_locked_by_another_process_gives_no_store() {
+        let _serial = serial();
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let held = HubLock::acquire(elsewhere.path()).unwrap();
+        let target = elsewhere.path().join("log.jsonl");
+        let mut locks = stores(&paths(dir.path()));
+        assert!(open_activity(&paths(dir.path()), target.to_str(), &mut locks).is_none());
+        drop(held);
+    }
+
+    #[test]
+    fn a_runtime_whose_activity_log_cannot_open_still_has_its_hub_and_no_sink() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("activity.jsonl")).unwrap();
+        let runtime = HubRuntime::open(&paths(dir.path()), opening());
+        assert!(runtime.is_available());
+        assert!(runtime.activity().is_none());
+        let router = runtime.router_weak().upgrade().unwrap();
+        assert!(router.activity_sink(&sender()).is_none());
+    }
+
+    fn sender() -> SessionBinding {
+        let lineage = Lineage::root_child(RootId::mcp(uuid::Uuid::from_u128(7)));
+        let card = crate::identity::example();
+        SessionBinding::from_audited(&card, crate::task::TaskId("s-1".to_string()), lineage)
+    }
+
+    #[test]
+    fn an_opened_runtime_builds_a_sink_that_writes_to_the_log_it_exposes() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HubRuntime::open(&paths(dir.path()), opening());
+        let router = runtime.router_weak().upgrade().unwrap();
+        let session = sender();
+        let sink = router.activity_sink(&session).unwrap();
+        assert!(sink.record(
+            "write_file",
+            &serde_json::json!({"path": "a"}),
+            &["path"],
+            true
+        ));
+        let kept = runtime.activity().unwrap();
+        let entries = kept.for_session(session.session().clone(), 4096).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session(), session.session());
+    }
+
+    #[test]
+    fn an_assembled_runtime_without_a_log_builds_no_sink() {
+        let runtime = HubRuntime::assemble(
+            Arc::new(InMemorySessionStore::new()),
+            Arc::new(InMemoryMessageStore::new()),
+            quiet_auditors(),
+            Arc::new(SystemClock),
+        );
+        assert!(runtime.activity().is_none());
+        let router = runtime.router_weak().upgrade().unwrap();
+        assert!(router.activity_sink(&sender()).is_none());
     }
 
     #[test]
@@ -359,7 +864,7 @@ pub(crate) mod tests {
             sessions: blocker.join("sessions.jsonl"),
             messages: blocker.join("messages.jsonl"),
         };
-        assert!(!HubRuntime::open(&under_a_file, provider(), "m").is_available());
+        assert!(!HubRuntime::open(&under_a_file, opening()).is_available());
         let bare = HubPaths {
             sessions: PathBuf::from("sessions.jsonl"),
             messages: PathBuf::from("messages.jsonl"),
@@ -389,6 +894,98 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&router.hub(), &runtime.hub().unwrap()));
     }
 
+    #[derive(Default)]
+    struct Tally(std::sync::Mutex<Vec<usize>>);
+
+    impl Doorbell for Tally {
+        fn ring(&self, _to: &super::super::lineage::SessionId, unread: usize) {
+            self.0.lock().unwrap().push(unread);
+        }
+    }
+
+    pub(crate) fn seat(runtime: &HubRuntime, name: &str) -> SessionBinding {
+        let lineage = Lineage::root_child(RootId::mcp(uuid::Uuid::from_u128(5)));
+        let mut card = crate::identity::example();
+        card.scope.message_reach = crate::hub::message::MessageReach::Root;
+        let task = crate::task::TaskId(name.to_string());
+        let binding = SessionBinding::from_audited(&card, task, lineage);
+        let registry = runtime.registry().unwrap();
+        registry.register(&binding, "subtask", Utc::now()).unwrap();
+        binding
+    }
+
+    pub(crate) fn mail(to: &SessionBinding) -> crate::hub::message::SendRequest {
+        crate::hub::message::SendRequest {
+            to: crate::hub::message::Recipient::Session {
+                id: to.session().clone(),
+            },
+            kind: crate::hub::message::MessageKind::Info,
+            subject: "status".to_string(),
+            body: "hello".to_string(),
+            in_reply_to: None,
+        }
+    }
+
+    pub(crate) async fn post(
+        runtime: &HubRuntime,
+        from: &SessionBinding,
+        request: crate::hub::message::SendRequest,
+    ) {
+        runtime.hub().unwrap().send(from, request).await.unwrap();
+    }
+
+    pub(crate) fn rules() -> AuditorFactory {
+        constant_auditors(Arc::new(crate::action_auditor::RuleMessageAuditor::new()))
+    }
+
+    pub(crate) fn assembled_with(bell: Arc<dyn Doorbell>) -> HubRuntime {
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let messages = Arc::new(InMemoryMessageStore::new());
+        let sink: Arc<dyn QuarantineSink> = Arc::new(super::super::send::NoopQuarantineSink);
+        let clock = Arc::new(SystemClock);
+        HubRuntime::assemble_with_sink(sessions, messages, rules(), clock, sink, bell)
+    }
+
+    fn assembled(tally: &Arc<Tally>) -> HubRuntime {
+        assembled_with(tally.clone())
+    }
+
+    #[tokio::test]
+    async fn an_assembled_runtime_rings_the_doorbell_it_was_given_after_a_delivery() {
+        let tally = Arc::new(Tally::default());
+        let runtime = assembled(&tally);
+        let (a, b) = (seat(&runtime, "a"), seat(&runtime, "b"));
+        runtime.hub().unwrap().send(&a, mail(&b)).await.unwrap();
+        assert_eq!(*tally.0.lock().unwrap(), [1]);
+    }
+
+    #[tokio::test]
+    async fn an_opened_runtime_rings_the_doorbell_it_was_given_and_the_default_rings_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let tally = Arc::new(Tally::default());
+        let (clock, bell) = (Arc::new(SystemClock), tally.clone());
+        let sink: Arc<dyn QuarantineSink> = Arc::new(super::super::send::NoopQuarantineSink);
+        let runtime = HubRuntime::open_with(&paths(dir.path()), rules(), clock, sink, bell);
+        let (a, b) = (seat(&runtime, "a"), seat(&runtime, "b"));
+        runtime.hub().unwrap().send(&a, mail(&b)).await.unwrap();
+        assert_eq!(*tally.0.lock().unwrap(), [1]);
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let messages = Arc::new(InMemoryMessageStore::new());
+        let clock = Arc::new(SystemClock);
+        let quiet = HubRuntime::assemble(sessions, messages, rules(), clock);
+        let (c, d) = (seat(&quiet, "c"), seat(&quiet, "d"));
+        quiet.hub().unwrap().send(&c, mail(&d)).await.unwrap();
+        assert_eq!(*tally.0.lock().unwrap(), [1]);
+    }
+
+    #[test]
+    fn a_doorbell_given_through_hub_open_builds_an_available_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let tally = Arc::new(Tally::default());
+        let opened = HubRuntime::open(&paths(dir.path()), opening().with_doorbell(tally));
+        assert!(opened.is_available());
+    }
+
     #[test]
     fn an_unavailable_runtime_has_a_dangling_router() {
         assert!(HubRuntime::unavailable().router_weak().upgrade().is_none());
@@ -414,6 +1011,153 @@ pub(crate) mod tests {
             &manager.hub().unwrap(),
             &runtime.hub().unwrap()
         ));
+    }
+
+    mod inbound_quarantine {
+        use super::*;
+        use crate::escalation::{EscalationLog, EscalationPlane, RECORD_FILE_NAME};
+        use crate::hub::lineage::{Lineage, RootId, SessionBinding};
+        use crate::hub::message::VerdictRef;
+        use crate::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMessage};
+        use crate::hub::recv::RecvRequest;
+        use crate::hub::session::SessionStatus;
+        use crate::test_support::escalation::{plane, CapturingSink};
+
+        const PLANTED: &str = "PLANTED-QUARANTINE-TOKEN-74";
+
+        struct World {
+            _dir: tempfile::TempDir,
+            runtime: HubRuntime,
+            recipient: SessionBinding,
+            id: MessageId,
+        }
+
+        fn binding(name: &str) -> SessionBinding {
+            let mut card = crate::identity::example();
+            card.scope.message_reach = crate::hub::message::MessageReach::Root;
+            let lineage = Lineage::root_child(RootId::mcp(uuid::Uuid::from_u128(7)));
+            SessionBinding::from_audited(&card, crate::task::TaskId(name.to_string()), lineage)
+        }
+
+        fn world(plane: EscalationPlane) -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let open = HubOpen::new(provider(), "m", plane);
+            let runtime = HubRuntime::open(&paths(dir.path()), open);
+            let registry = runtime.registry().unwrap();
+            let (sender, recipient) = (binding("sender"), binding("recipient"));
+            for who in [&sender, &recipient] {
+                registry.register(who, "subtask", Utc::now()).unwrap();
+                let running = SessionStatus::Running;
+                registry
+                    .set_status(who.session(), running, Utc::now())
+                    .unwrap();
+            }
+            let message = StoredMessage {
+                id: MessageId::new(),
+                seq: Seq::new(0),
+                from: sender.session().clone(),
+                from_identity: sender.identity().name().to_string(),
+                to: recipient.session().clone(),
+                root: sender.lineage().root().clone(),
+                kind: MessageKind::Info,
+                subject: PLANTED.to_string(),
+                body: PLANTED.to_string(),
+                in_reply_to: None,
+                thread_depth: 0,
+                outbound_verdict: VerdictRef {
+                    log_id: "scripted".to_string(),
+                    content_hash: 1,
+                },
+                state: DeliveryState::Pending,
+                sent_at: Utc::now(),
+                held: Vec::new(),
+                released: None,
+            };
+            let id = message.id;
+            runtime.hub().unwrap().messages.append(message).unwrap();
+            World {
+                _dir: dir,
+                runtime,
+                recipient,
+                id,
+            }
+        }
+
+        async fn recv(world: &World) -> crate::hub::recv::RecvPage {
+            let hub = world.runtime.hub().unwrap();
+            let page = hub.recv(&world.recipient, RecvRequest::default()).await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            page.unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_inbound_quarantine_through_the_real_open_is_one_content_free_escalation() {
+            let (log, _guard) = crate::test_support::logs::capture();
+            let captured = CapturingSink::new(false);
+            let world = world(plane(&captured));
+            let page = recv(&world).await;
+            assert_eq!((page.withheld, page.messages.len()), (1, 0));
+            let seen = captured.escalations();
+            assert_eq!(seen.len(), 1);
+            let page = &seen[0];
+            assert_eq!(page.severity, crate::escalation::Severity::Blocked);
+            assert_eq!(page.source, crate::escalation::EscalationSource::Auditor);
+            let held = world.runtime.hub().unwrap().messages.quarantined().unwrap();
+            assert_eq!(held.len(), 1);
+            let held_id = held[0].id.as_uuid().to_string();
+            assert!(page.summary.contains(&held_id));
+            assert_ne!(held[0].id, world.id);
+            let shown = [
+                serde_json::to_string(page).unwrap(),
+                format!("{page:?}"),
+                page.title(),
+                page.body(),
+                log.text(),
+            ];
+            for text in shown {
+                assert!(!text.contains(PLANTED), "{text}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_local_record_of_an_inbound_quarantine_names_ids_and_no_text() {
+            let records = tempfile::tempdir().unwrap();
+            let log = Arc::new(EscalationLog::in_memory());
+            let plane = EscalationPlane::from_lookup(log, records.path(), &|_| None).unwrap();
+            let world = world(plane);
+            recv(&world).await;
+            let file = records.path().join(RECORD_FILE_NAME);
+            let record = std::fs::read_to_string(file).unwrap();
+            let held = world.runtime.hub().unwrap().messages.quarantined().unwrap();
+            assert!(
+                record.contains(&held[0].id.as_uuid().to_string()),
+                "{record}"
+            );
+            assert!(!record.contains(PLANTED), "{record}");
+        }
+
+        #[tokio::test]
+        async fn a_failing_escalation_leaves_the_recv_verdict_and_the_stored_state_unchanged() {
+            let working = world(plane(&CapturingSink::new(false)));
+            let broken = CapturingSink::new(true);
+            let failing = world(plane(&broken));
+            let (good, bad) = (recv(&working).await, recv(&failing).await);
+            assert_eq!(broken.escalations().len(), 1);
+            assert_eq!(good.withheld, bad.withheld);
+            assert_eq!(good.messages.len(), bad.messages.len());
+            assert_eq!(good.remaining, bad.remaining);
+            let states = |world: &World| {
+                let held = world.runtime.hub().unwrap().messages.quarantined();
+                held.unwrap()
+                    .iter()
+                    .map(|message| message.state)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(states(&working), states(&failing));
+            assert_eq!(states(&failing), vec![DeliveryState::Quarantined]);
+        }
     }
 
     mod orphan_sweep {

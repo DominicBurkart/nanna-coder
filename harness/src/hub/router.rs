@@ -1,22 +1,23 @@
 //! The action gate's view of the hub: who is calling, what the gate reviews, and what halts.
 
+use super::activity_sink::ActivitySink;
 use super::error::HubError;
 use super::lineage::{SessionBinding, SessionId};
 use super::message::SendRequest;
 use super::oracle::{ComposedOracle, GitObjectOracle, GitRunner, HubIdOracle};
 use super::send::{AuditorProvider, MessageHub};
-use super::store::{MessageStore, SessionStore};
+use super::store::{ActivityStore, MessageStore, SessionStore};
 use crate::action_auditor::{
-    known_arguments, ActionAuditError, ActionContext, ActionDenied, ActionReview, ActionVerdict,
-    FailClosedMessageAuditor, MessageAuditor, MessageVerdict, ModelMessageAuditor, NullOracle,
-    OutboundRouter, SharedOracle,
+    is_message_tool, known_arguments, ActionAuditError, ActionContext, ActionDenied, ActionReview,
+    ActionVerdict, FailClosedMessageAuditor, MessageAuditor, MessageVerdict, ModelMessageAuditor,
+    NullOracle, OutboundRouter, SharedOracle,
 };
 use crate::auditor::{Reason, ReasonCode};
 use async_trait::async_trait;
 use model::ModelProvider;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 struct Entry {
     binding: Arc<SessionBinding>,
@@ -170,7 +171,7 @@ impl ProductionAuditors {
     }
 }
 
-impl ProductionAuditors {
+impl AuditorProvider for ProductionAuditors {
     fn oracle_for(&self, sender: &SessionBinding) -> SharedOracle {
         let git: SharedOracle = match self.table.workspace(sender.session()) {
             Some(dir) => Arc::new(GitObjectOracle::new(dir, Arc::clone(&self.git))),
@@ -183,9 +184,7 @@ impl ProductionAuditors {
         );
         Arc::new(ComposedOracle::new(git, Arc::new(ids)))
     }
-}
 
-impl AuditorProvider for ProductionAuditors {
     fn for_sender(&self, sender: &SessionBinding) -> Arc<dyn MessageAuditor> {
         let oracle = self.oracle_for(sender);
         let model = ModelMessageAuditor::new(Arc::clone(&self.provider), self.model.clone());
@@ -237,12 +236,46 @@ pub fn halting_denial(error: &HubError) -> Option<ActionDenied> {
 pub struct HubRouter {
     hub: Arc<MessageHub>,
     table: Arc<BindingTable>,
+    activity: OnceLock<Arc<dyn ActivityStore>>,
 }
 
+const DEFAULT_RESULTS: u8 = 5;
+const MAX_RESULTS_ARG: u64 = 10;
+
 impl HubRouter {
+    async fn query_verdict(&self, sender: &SessionBinding, review: &ActionReview) -> ActionVerdict {
+        let (Some(query), Some(limit)) = (query_of(review), results_of(review)) else {
+            return refuse("the query arguments are not valid");
+        };
+        match self.hub.review_query(sender, query, limit).await {
+            Ok(verdict) => mapped(&verdict),
+            Err(error) => hub_refusal(&error),
+        }
+    }
+
     /// A router over `hub` and the `table` the task runner fills.
     pub fn new(hub: Arc<MessageHub>, table: Arc<BindingTable>) -> Self {
-        Self { hub, table }
+        let activity = OnceLock::new();
+        Self {
+            hub,
+            table,
+            activity,
+        }
+    }
+
+    /// Log the tool calls of every session this router binds to `store`; the first store wins.
+    pub(crate) fn set_activity(&self, store: Arc<dyn ActivityStore>) -> bool {
+        self.activity.set(store).is_ok()
+    }
+
+    /// The sink that logs `session`'s tool calls, built from the host's binding: the session
+    /// id, the sender's oracle and the hub's clock. `None` when no activity log is open.
+    pub(crate) fn activity_sink(&self, session: &SessionBinding) -> Option<Arc<ActivitySink>> {
+        let store = Arc::clone(self.activity.get()?);
+        let oracle = self.hub.oracle_for(session);
+        let id = session.session().clone();
+        let clock = self.hub.clock();
+        Some(Arc::new(ActivitySink::new(store, id, oracle, clock)))
     }
 
     /// The hub behind this router.
@@ -273,6 +306,18 @@ fn note_of(review: &ActionReview) -> Option<&str> {
     review.args.get("note").and_then(serde_json::Value::as_str)
 }
 
+fn query_of(review: &ActionReview) -> Option<&str> {
+    review.args.get("query").and_then(serde_json::Value::as_str)
+}
+
+fn results_of(review: &ActionReview) -> Option<u8> {
+    let Some(raw) = review.args.get("max_results") else {
+        return Some(DEFAULT_RESULTS);
+    };
+    let found = raw.as_u64().filter(|n| (1..=MAX_RESULTS_ARG).contains(n));
+    found.map(|n| n as u8)
+}
+
 fn request_of(review: &ActionReview) -> Option<SendRequest> {
     serde_json::from_value(review.args.clone()).ok()
 }
@@ -295,7 +340,7 @@ fn mapped(verdict: &MessageVerdict) -> ActionVerdict {
 #[async_trait]
 impl OutboundRouter for HubRouter {
     fn handles(&self, tool: &str) -> bool {
-        tool == "msg_send" || tool == "session_set_note"
+        is_message_tool(tool)
     }
 
     async fn review(
@@ -310,6 +355,9 @@ impl OutboundRouter for HubRouter {
             return Ok(refuse(
                 "the arguments are not the tool's declared arguments",
             ));
+        }
+        if review.tool == "sessions_query" {
+            return Ok(self.query_verdict(&sender, review).await);
         }
         let outcome = if review.tool == "msg_send" {
             match request_of(review) {
@@ -340,6 +388,10 @@ impl OutboundRouter for HubRouter {
             let req = request_of(review).ok_or_else(unrecorded)?;
             let stored = self.hub.quarantine_send(&sender, &req, codes);
             stored.map(drop).map_err(|_| unrecorded())
+        } else if review.tool == "sessions_query" {
+            let query = query_of(review).ok_or_else(unrecorded)?;
+            self.hub.quarantine_query(&sender, query, codes);
+            Ok(())
         } else {
             let note = note_of(review).ok_or_else(unrecorded)?;
             self.hub.quarantine_note(&sender, note, codes);
@@ -533,6 +585,7 @@ pub(crate) mod tests {
         pub(crate) router: Arc<HubRouter>,
         pub(crate) auditor: Arc<Scripted>,
         pub(crate) sink: Arc<Recording>,
+        pub(crate) pager: Arc<crate::hub::quarantine_sink::EscalationQuarantineSink>,
         pub(crate) sender: Arc<SessionBinding>,
         pub(crate) peer: SessionBinding,
         pub(crate) default: Arc<Counting>,
@@ -542,6 +595,7 @@ pub(crate) mod tests {
         pub(crate) gate: Arc<ActionGate>,
         pub(crate) subject: ActionSubject,
         pub(crate) escalator: Arc<crate::escalation::Escalator>,
+        pub(crate) clock: Arc<SimulatedClock>,
         pub(crate) _guard: Option<BindingGuard>,
     }
 
@@ -563,6 +617,49 @@ pub(crate) mod tests {
         bound: bool,
         limits: crate::hub::limits::HubLimits,
     ) -> Rig {
+        rig_built(replies, bound, limits, false, None)
+    }
+
+    pub(crate) fn rig_paging(replies: Vec<Result<MessageVerdict, ()>>, bound: bool) -> Rig {
+        rig_built(replies, bound, Default::default(), true, None)
+    }
+
+    struct Both(
+        Arc<Recording>,
+        Arc<crate::hub::quarantine_sink::EscalationQuarantineSink>,
+    );
+
+    impl QuarantineSink for Both {
+        fn quarantined(&self, event: &QuarantineEvent) -> Result<(), String> {
+            self.0.quarantined(event)?;
+            self.1.quarantined(event)
+        }
+    }
+
+    pub(crate) struct QueryParts {
+        pub(crate) auditor: Arc<dyn MessageAuditor>,
+        pub(crate) gate: crate::hub::librarian::QueryGate,
+        pub(crate) librarian: Arc<dyn crate::hub::librarian::Librarian>,
+        pub(crate) limits: crate::hub::limits::QueryLimits,
+    }
+
+    pub(crate) fn rig_query(parts: QueryParts, bound: bool) -> Rig {
+        rig_built(vec![], bound, Default::default(), false, Some(parts))
+    }
+
+    fn rig_built(
+        replies: Vec<Result<MessageVerdict, ()>>,
+        bound: bool,
+        limits: crate::hub::limits::HubLimits,
+        paging: bool,
+        query: Option<QueryParts>,
+    ) -> Rig {
+        let escalations = crate::test_support::escalation::CapturingSink::new(false);
+        let (escalator, _) = crate::test_support::escalation::escalator(&escalations);
+        let pager = crate::hub::quarantine_sink::EscalationQuarantineSink::new(
+            crate::test_support::escalation::plane(&escalations),
+        );
+        let pager = Arc::new(pager);
         let sessions = Arc::new(InMemorySessionStore::new());
         let messages = Arc::new(InMemoryMessageStore::new());
         let session_registry = Arc::new(SessionRegistry::new(sessions.clone()));
@@ -570,17 +667,33 @@ pub(crate) mod tests {
         let sender = Arc::new(binding(&session_registry, "sender", &root));
         let peer = binding(&session_registry, "peer", &root);
         let auditor = Scripted::new(replies);
-        let shared: Arc<dyn MessageAuditor> = auditor.clone();
+        let scripted: Arc<dyn MessageAuditor> = auditor.clone();
+        let shared = match &query {
+            Some(parts) => parts.auditor.clone(),
+            None => scripted,
+        };
+        if query.is_some() {
+            session_registry.register_test_librarian(&sender);
+        }
         let sink = Arc::new(Recording::default());
+        let hub_sink: Arc<dyn QuarantineSink> = match paging {
+            true => Arc::new(Both(sink.clone(), pager.clone())),
+            false => sink.clone(),
+        };
+        let clock = Arc::new(SimulatedClock::new(at()));
         let hub = MessageHub::new(
             sessions,
             messages.clone(),
             Arc::new(shared),
-            Arc::new(SimulatedClock::new(at())),
+            clock.clone(),
             limits,
             session_registry,
         )
-        .with_quarantine_sink(sink.clone());
+        .with_quarantine_sink(hub_sink);
+        let hub = match query {
+            Some(parts) => hub.with_query_parts(parts.gate, parts.librarian, parts.limits),
+            None => hub,
+        };
         let hub = Arc::new(hub);
         let table = BindingTable::new();
         let router = Arc::new(HubRouter::new(hub.clone(), table.clone()));
@@ -596,8 +709,6 @@ pub(crate) mod tests {
         let log_dir = tempfile::tempdir().unwrap();
         let log = ActionAuditLog::file(log_dir.path().join("action_audit.jsonl"));
         let gate = Arc::new(ActionGate::new(Arc::new(routing), log));
-        let escalations = crate::test_support::escalation::CapturingSink::new(false);
-        let (escalator, _) = crate::test_support::escalation::escalator(&escalations);
         let subject = ActionSubject {
             task_id: TaskId("sender".to_string()),
             max_effect: EffectClass::None,
@@ -624,6 +735,7 @@ pub(crate) mod tests {
             router,
             auditor,
             sink,
+            pager,
             sender,
             peer,
             default,
@@ -633,8 +745,22 @@ pub(crate) mod tests {
             gate,
             subject,
             escalator,
+            clock,
             _guard: guard,
         }
+    }
+
+    pub(crate) fn hub_tools_registry(
+        rig: &Rig,
+        identity: &crate::identity::AgentIdentity,
+    ) -> ToolRegistry {
+        let (gate, subject) = (rig.gate.clone(), rig.subject.clone());
+        let mut real = ToolRegistry::new()
+            .with_action_gate(gate, subject)
+            .with_action_escalator(rig.escalator.clone());
+        let binding = crate::hub::tools::HubBinding::new(rig.router.clone(), rig.sender.clone());
+        crate::hub::tools::register(&mut real, &binding, identity);
+        real.scoped_for(identity)
     }
 
     async fn call(rig: &Rig, tool: &str, args: Value) -> ToolResult<Value> {
@@ -1021,11 +1147,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_router_handles_exactly_the_two_tools_it_reviews() {
+    fn the_router_handles_exactly_the_three_message_tools_it_reviews() {
         let rig = rig(vec![], true);
-        assert!(rig.router.handles("msg_send"));
-        assert!(rig.router.handles("session_set_note"));
-        for other in ["sessions_query", "msg_recv", "write_file", ""] {
+        for handled in crate::action_auditor::MESSAGE_TOOLS {
+            assert!(rig.router.handles(handled), "{handled}");
+        }
+        assert!(rig.router.handles("sessions_query"));
+        for other in ["msg_recv", "sessions_list", "write_file", ""] {
             assert!(!rig.router.handles(other), "{other}");
         }
         assert!(Arc::ptr_eq(&rig.router.hub(), &rig.hub));
@@ -1192,5 +1320,64 @@ pub(crate) mod tests {
         assert_eq!(*runner.0.lock().unwrap(), vec![PathBuf::from("/work/mine")]);
         assert!(auditors.oracle_for(&mine).is_known_hub_id("mine"));
         assert!(!auditors.oracle_for(&mine).is_known_hub_id("ghost"));
+    }
+
+    #[test]
+    fn the_activity_sink_vouches_with_the_senders_workspace_oracle_and_logs_under_its_session() {
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let messages = Arc::new(InMemoryMessageStore::new());
+        let registry = Arc::new(SessionRegistry::new(sessions.clone()));
+        let mine = binding(&registry, "mine", &RootId::mcp(Uuid::from_u128(3)));
+        let table = BindingTable::new();
+        let provider =
+            Arc::new(model::OllamaProvider::new(model::OllamaConfig::default()).unwrap());
+        let git = Arc::new(Runner(Mutex::new(Vec::new())));
+        let auditors = ProductionAuditors::new(
+            provider,
+            "m",
+            sessions.clone(),
+            messages.clone(),
+            table.clone(),
+            git,
+        );
+        let clock = Arc::new(SimulatedClock::new(at()));
+        let hub = MessageHub::new(
+            sessions,
+            messages,
+            Arc::new(auditors),
+            clock,
+            Default::default(),
+            registry,
+        );
+        let store = Arc::new(crate::hub::store::InMemoryActivityStore::new());
+        let router = HubRouter::new(Arc::new(hub), table.clone());
+        assert!(router.activity_sink(&mine).is_none());
+        assert!(router.set_activity(store.clone()));
+        assert!(!router.set_activity(Arc::new(crate::hub::store::InMemoryActivityStore::new())));
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let guard = table.enter(SessionBinding::from_audited(
+            mine.identity(),
+            TaskId("mine".into()),
+            mine.lineage().clone(),
+        ));
+        let before = router.activity_sink(&mine).unwrap();
+        before.record("t", &json!({sha: 1}), &[sha], true);
+        guard.set_workspace(PathBuf::from("/work/mine"));
+        let after = router.activity_sink(&mine).unwrap();
+        after.record("t", &json!({sha: 1}), &[sha], true);
+        let kept = store.for_session(mine.session().clone(), 4096).unwrap();
+        let texts: Vec<String> = kept.iter().map(summary_of).collect();
+        assert_eq!(
+            texts,
+            [format!("{sha}=num"), "[withheld: secret_leak]".into()]
+        );
+        assert_eq!(kept[0].at(), at());
+    }
+
+    fn summary_of(entry: &crate::hub::store::ActivityEntry) -> String {
+        serde_json::to_value(entry).unwrap()["args_summary"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 }
