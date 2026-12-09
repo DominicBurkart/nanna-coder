@@ -7,7 +7,7 @@ flowchart TB
     A["Frontier agent<br/>interaction & orchestration"]
     subgraph N["Nanna · self-hosted"]
         direction TB
-        C["Harness<br/>scoped tools · role-based access · audit"]
+        C["Harness"]
         E["Isolated containers"]
         F["Specialized local models"]
         C --> E --> F
