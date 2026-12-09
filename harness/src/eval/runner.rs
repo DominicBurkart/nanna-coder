@@ -25,14 +25,21 @@
 
 use crate::agent::eval_case::{EvalCase, EvalCaseError};
 use crate::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport, AgentRunResult};
-use crate::eval::swebench::{load_swebench_dataset, materialize, SWEBenchError, SWEBenchTask};
+use crate::eval::report_contract;
+#[cfg(unix)]
+use crate::eval::supervisor::{SPAWN_FAILED_EXIT, SUPERVISE_ARG};
+use crate::eval::swebench::{
+    isolated_git, load_swebench_dataset, materialize, SWEBenchError, SWEBenchTask,
+};
 use crate::eval::swebench_verify::{
     verify_predictions, InstanceVerdict, Prediction, VerifyConfig, VerifyError,
 };
 use crate::tools::create_tool_registry_in_checkout;
 use model::config::OllamaConfig;
 use model::ollama::OllamaProvider;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -40,6 +47,41 @@ use tracing::{info, warn};
 
 const SWEBENCH_TAG: &str = "swebench-verified";
 const DEFAULT_SWEBENCH_DATASET_REL: &str = "datasets/swebench-verified-sample.jsonl";
+const AGENT_STDERR_REASON_CHARS: usize = 4096;
+const SUPERVISOR_STOP_LIMIT: Duration = Duration::from_secs(30);
+const AGENT_HELP_LIMIT: Duration = Duration::from_secs(60);
+const AGENT_MODEL_TIMEOUT_SECS: &str = "86400";
+pub const AGENT_DEFAULT_NUM_CTX: &str = "65536";
+const AGENT_CONTRACT_FLAGS: &[&str] = &["--model-timeout-secs", "--transcript-jsonl"];
+const AGENT_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSL_CERT_FILE",
+    "NIX_SSL_CERT_FILE",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "PATHEXT",
+    "COMSPEC",
+    "NANNA_CONFIG_DIR",
+    "NANNA_POD_CONFIG",
+    "NANNA_AGENT_SESSION",
+    "NANNA_NUM_CTX",
+    "container",
+];
 
 /// Errors that can occur when running an eval case.
 #[derive(Debug, Error)]
@@ -76,6 +118,45 @@ pub enum EvalRunnerError {
     SubprocessSpawn(String),
     #[error("nanna subprocess wrote no output JSON to {0}: {1}")]
     SubprocessNoOutput(PathBuf, String),
+    #[error("Agent error: {0}")]
+    AgentExit(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStop {
+    Finished,
+    IterationLimit,
+    ActionEscalated,
+    TimedOut,
+    Failed,
+    Blocked,
+    NoProgress,
+    InactivityTimeout,
+    WallClockExceeded,
+    Interrupted,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentProbe {
+    pub binary: PathBuf,
+    pub report_contract: bool,
+}
+
+#[derive(Debug)]
+struct SubprocessRun {
+    outcome: Option<AgentOutcome>,
+    stop: AgentStop,
+    failure: Option<String>,
+}
+
+impl SubprocessRun {
+    fn failed(message: String) -> Self {
+        Self {
+            outcome: None,
+            stop: AgentStop::Failed,
+            failure: Some(message),
+        }
+    }
 }
 
 /// The agent execution outcome — either captured in-process (fixture
@@ -146,6 +227,9 @@ pub struct EvalRunnerConfig {
     /// where verification happens once across all instances after every
     /// agent has run, rather than per-instance.
     pub swebench_skip_verify: bool,
+    pub supervisor: Option<PathBuf>,
+    pub agent_transcript: Option<PathBuf>,
+    pub swebench_workspace: Option<PathBuf>,
 }
 
 fn default_run_id_from(now: std::time::SystemTime) -> String {
@@ -163,9 +247,12 @@ impl Default for EvalRunnerConfig {
             verbose: false,
             max_iterations: 100,
             swebench_dataset_path: None,
-            swebench_hf_dataset: "princeton-nlp/SWE-bench_Verified".to_string(),
+            swebench_hf_dataset: "SWE-bench/SWE-bench_Verified".to_string(),
             swebench_run_id: run_id,
             swebench_skip_verify: false,
+            supervisor: None,
+            agent_transcript: None,
+            swebench_workspace: None,
         }
     }
 }
@@ -262,6 +349,7 @@ pub struct EvalRunResult {
     /// for happy-path fixtures. Set whether or not `swebench_skip_verify`
     /// is enabled, so callers can persist or batch-verify the patch later.
     pub swebench_patch: Option<String>,
+    pub agent_stop: Option<AgentStop>,
 }
 
 /// Run a single eval case end-to-end.
@@ -282,8 +370,17 @@ pub async fn run_eval(
     let is_swebench = is_swebench_case(eval_case);
 
     // --- 1. Isolate: copy fixture repo (or materialize swebench repo) into a temp dir ---
-    let tmp_dir = tempfile::TempDir::new()?;
-    let work_dir = tmp_dir.path();
+    let tmp_dir;
+    let work_dir = match &config.swebench_workspace {
+        Some(workspace) if is_swebench => {
+            std::fs::create_dir_all(workspace)?;
+            workspace.as_path()
+        }
+        _ => {
+            tmp_dir = tempfile::TempDir::new()?;
+            tmp_dir.path()
+        }
+    };
     let swebench_task: Option<SWEBenchTask> = if is_swebench {
         let task = load_swebench_task(eval_case, case_dir, config)?;
         materialize(&task, work_dir)?;
@@ -304,19 +401,42 @@ pub async fn run_eval(
     // excised from it. Fixture cases keep the in-process path so existing
     // happy-path tests stay fast and don't require an installed binary.
     let timeout = Duration::from_secs(eval_case.metadata.timeout_secs);
-    let agent_attempt = if is_swebench {
-        run_agent_subprocess(work_dir, eval_case, config, timeout).await
-    } else {
-        run_agent_in_process(work_dir, eval_case, config, timeout).await
-    };
+    if let Some(task) = &swebench_task {
+        let run = match run_agent_subprocess(work_dir, eval_case, config, timeout).await {
+            Ok(run) => run,
+            Err(EvalRunnerError::AgentExit(message)) if config.swebench_skip_verify => {
+                SubprocessRun::failed(message)
+            }
+            Err(e @ EvalRunnerError::SubprocessNoOutput(..)) if config.swebench_skip_verify => {
+                SubprocessRun::failed(e.to_string())
+            }
+            Err(e) => return Err(e),
+        };
+        let failures = run
+            .failure
+            .into_iter()
+            .map(|f| format!("Agent error: {f}"))
+            .collect();
+        let mut result = finish_swebench(
+            eval_case,
+            task,
+            work_dir,
+            config,
+            start,
+            run.outcome,
+            failures,
+        )
+        .await?;
+        result.agent_stop = Some(run.stop);
+        return Ok(result);
+    }
+
+    let agent_attempt = run_agent_in_process(work_dir, eval_case, config, timeout).await;
 
     let (agent_result, mut failures) = match agent_attempt {
         Ok(Ok(outcome)) => (Some(outcome), Vec::new()),
         Ok(Err(soft)) => {
             let f = vec![format!("Agent error: {soft}")];
-            if let Some(task) = &swebench_task {
-                return finish_swebench(eval_case, task, work_dir, config, start, None, f).await;
-            }
             let verification =
                 run_verification(work_dir, &eval_case.expected, &eval_case.task.language).await;
             let execution_time = start.elapsed();
@@ -335,23 +455,11 @@ pub async fn run_eval(
                 failures: f,
                 agent_result: None,
                 swebench_patch: None,
+                agent_stop: None,
             });
         }
         Err(hard) => return Err(hard),
     };
-
-    if let Some(task) = &swebench_task {
-        return finish_swebench(
-            eval_case,
-            task,
-            work_dir,
-            config,
-            start,
-            agent_result,
-            failures,
-        )
-        .await;
-    }
 
     // --- 3. Verification ---
     let verification =
@@ -388,6 +496,7 @@ pub async fn run_eval(
         failures,
         agent_result,
         swebench_patch: None,
+        agent_stop: None,
     })
 }
 
@@ -443,24 +552,25 @@ async fn run_agent_in_process(
 
 /// Drive the installed `nanna` binary as a subprocess for SWE-bench cases.
 ///
-/// Same return shape as [`run_agent_in_process`]: hard infrastructure
-/// errors (binary missing, timeout, JSON shape unexpected) propagate as
-/// `Err(EvalRunnerError)`; binary-side soft failures (agent loop error
-/// surfaced as exit-non-zero with `Agent error: ...` on stderr) come back
-/// as `Ok(Err(msg))` so the caller can record them in `failures` without
-/// failing the whole run.
+/// A run that counts as an attempt (finished, iteration limit, action
+/// escalation or timeout) returns `Ok`, so the caller captures its patch.
+/// Everything else (binary missing, unrecognised non-zero exit, missing or
+/// invalid report) is an infrastructure failure and returns `Err`.
 async fn run_agent_subprocess(
     work_dir: &Path,
     eval_case: &EvalCase,
     config: &EvalRunnerConfig,
     timeout: Duration,
-) -> Result<Result<AgentOutcome, String>, EvalRunnerError> {
+) -> Result<SubprocessRun, EvalRunnerError> {
     let bin = locate_nanna_binary()?;
-    let report_path = work_dir.join("__nanna_agent_report.json");
+    let report_dir = tempfile::TempDir::new()?;
+    let report_path = report_dir.path().join("__nanna_agent_report.json");
     let max_iter = config.max_iterations.to_string();
 
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.arg("agent")
+    let mut cmd = agent_command(&bin, config.supervisor.as_deref());
+    cmd.env_clear()
+        .envs(agent_environment(std::env::vars_os()))
+        .arg("agent")
         .arg("--prompt")
         .arg(&eval_case.task.prompt)
         .arg("--model")
@@ -480,7 +590,22 @@ async fn run_agent_subprocess(
     if let Some(url) = &config.model_base_url {
         cmd.arg("--ollama-url").arg(url);
     }
-    cmd.kill_on_drop(true);
+    if config.supervisor.is_some() {
+        cmd.arg("--no-ensure-pod");
+    }
+    if let Some(transcript) = &config.agent_transcript {
+        cmd.env("NANNA_MAX_INACTIVITY_SECS", "0")
+            .arg("--model-timeout-secs")
+            .arg(AGENT_MODEL_TIMEOUT_SECS)
+            .arg("--transcript-jsonl")
+            .arg(transcript);
+        if std::env::var_os("NANNA_NUM_CTX").is_none() {
+            cmd.env("NANNA_NUM_CTX", AGENT_DEFAULT_NUM_CTX);
+        }
+    }
+    let stderr_path = report_dir.path().join("__nanna_agent_stderr.log");
+    cmd.stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path)?);
 
     info!(
         binary = %bin.display(),
@@ -488,29 +613,62 @@ async fn run_agent_subprocess(
         "spawning nanna agent subprocess"
     );
 
-    let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return Err(EvalRunnerError::SubprocessSpawn(format!(
-                "could not spawn `{}`: {e}",
-                bin.display()
-            )));
+    let mut child = cmd.spawn().map_err(|e| {
+        EvalRunnerError::SubprocessSpawn(format!("could not spawn `{}`: {e}", bin.display()))
+    })?;
+    let lifeline = child.stdin.take();
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status?,
+        Err(_elapsed) => {
+            stop_agent(&mut child, lifeline).await?;
+            return Ok(SubprocessRun {
+                outcome: None,
+                stop: AgentStop::TimedOut,
+                failure: Some(EvalRunnerError::Timeout(timeout).to_string()),
+            });
         }
-        Err(_elapsed) => return Err(EvalRunnerError::Timeout(timeout)),
     };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        warn!(status = %output.status, stderr = %stderr, "nanna subprocess non-zero exit");
-        return Ok(Err(format!(
-            "nanna exited {}: {}",
-            output.status,
-            if stderr.is_empty() {
+    #[cfg(unix)]
+    if config.supervisor.is_some() && status.code() == Some(SPAWN_FAILED_EXIT) {
+        return Err(EvalRunnerError::SubprocessSpawn(format!(
+            "could not spawn `{}`: {}",
+            bin.display(),
+            String::from_utf8_lossy(&std::fs::read(&stderr_path)?).trim()
+        )));
+    }
+
+    if !status.success() {
+        let bytes = std::fs::read(&stderr_path)?;
+        let stderr = String::from_utf8_lossy(&bytes);
+        let stderr = stderr.trim();
+        warn!(status = %status, stderr = %stderr, "nanna subprocess non-zero exit");
+        let skipped = stderr
+            .chars()
+            .count()
+            .saturating_sub(AGENT_STDERR_REASON_CHARS);
+        let tail: String = stderr.chars().skip(skipped).collect();
+        let message = format!(
+            "nanna exited {status}: {}",
+            if tail.is_empty() {
                 "(no stderr)"
             } else {
-                &stderr
+                &tail
             }
-        )));
+        );
+        let stop = config
+            .agent_transcript
+            .is_none()
+            .then(|| classify_agent_exit(status.code(), stderr))
+            .flatten();
+        return match stop {
+            Some(stop) => Ok(SubprocessRun {
+                outcome: None,
+                stop,
+                failure: Some(message),
+            }),
+            None => Err(EvalRunnerError::AgentExit(message)),
+        };
     }
 
     if !report_path.exists() {
@@ -520,13 +678,110 @@ async fn run_agent_subprocess(
         ));
     }
 
-    let report = AgentRunReport::read_from_path(&report_path)
-        .map_err(|e| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e.to_string()))?;
-    // Remove the report from work_dir before capture_swebench_patch runs
-    // `git add -A`; leaving it would include this harness artefact in the
-    // SWE-bench patch. `let _` silently tolerates races / already-missing.
-    let _ = std::fs::remove_file(&report_path);
-    Ok(Ok(AgentOutcome::Subprocess(report)))
+    let unreadable = |e: String| EvalRunnerError::SubprocessNoOutput(report_path.clone(), e);
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&report_path)?)
+        .map_err(|e| unreadable(e.to_string()))?;
+    let report = report_contract::summary(&raw).map_err(|e| unreadable(e.to_string()))?;
+    let (stop, failure) = report_contract::assess(&raw);
+    Ok(SubprocessRun {
+        outcome: Some(AgentOutcome::Subprocess(report)),
+        stop,
+        failure,
+    })
+}
+
+pub async fn probe_agent() -> Result<Option<AgentProbe>, EvalRunnerError> {
+    let Ok(bin) = locate_nanna_binary() else {
+        return Ok(None);
+    };
+    let help = tokio::process::Command::new(&bin)
+        .args(["agent", "--help"])
+        .env_clear()
+        .envs(agent_environment(std::env::vars_os()))
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(AGENT_HELP_LIMIT, help).await {
+        Ok(Ok(output)) => {
+            let listed = String::from_utf8_lossy(&output.stdout);
+            let report_contract = AGENT_CONTRACT_FLAGS
+                .iter()
+                .all(|flag| listed.contains(flag));
+            Ok(Some(AgentProbe {
+                binary: bin,
+                report_contract,
+            }))
+        }
+        Ok(Err(_)) => Ok(None),
+        Err(_) => Err(EvalRunnerError::SubprocessSpawn(format!(
+            "`{} agent --help` did not finish within {AGENT_HELP_LIMIT:?}",
+            bin.display()
+        ))),
+    }
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn agent_command(bin: &Path, supervisor: Option<&Path>) -> tokio::process::Command {
+    #[cfg(unix)]
+    if let Some(supervisor) = supervisor {
+        let mut cmd = tokio::process::Command::new(supervisor);
+        cmd.arg(SUPERVISE_ARG)
+            .arg(bin)
+            .stdin(Stdio::piped())
+            .process_group(0);
+        return cmd;
+    }
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd
+}
+
+async fn stop_agent(
+    child: &mut tokio::process::Child,
+    lifeline: Option<tokio::process::ChildStdin>,
+) -> std::io::Result<()> {
+    if let Some(lifeline) = lifeline {
+        drop(lifeline);
+        if let Ok(status) = tokio::time::timeout(SUPERVISOR_STOP_LIMIT, child.wait()).await {
+            return status.map(drop);
+        }
+    }
+    child.kill().await
+}
+
+fn classify_agent_exit(code: Option<i32>, stderr: &str) -> Option<AgentStop> {
+    if code != Some(2) {
+        return None;
+    }
+    let error = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("nanna: agent error: "))?;
+    if error.starts_with("Maximum iterations exceeded after ") {
+        Some(AgentStop::IterationLimit)
+    } else if error.starts_with("Agent state error: action review escalated ") {
+        Some(AgentStop::ActionEscalated)
+    } else {
+        None
+    }
+}
+
+fn agent_environment(
+    parent: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    parent
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                AGENT_ENV_ALLOWLIST.iter().any(|allowed| {
+                    if cfg!(windows) {
+                        allowed.eq_ignore_ascii_case(key)
+                    } else {
+                        *allowed == key
+                    }
+                })
+            })
+        })
+        .collect()
 }
 
 fn locate_nanna_binary() -> Result<PathBuf, EvalRunnerError> {
@@ -606,35 +861,181 @@ fn load_swebench_task(
         .ok_or_else(|| EvalRunnerError::SwebenchInstanceMissing(needle.to_string()))
 }
 
-async fn capture_swebench_patch(
+pub async fn capture_swebench_patch(
     work_dir: &Path,
     base_commit: &str,
 ) -> Result<String, EvalRunnerError> {
-    let add = tokio::process::Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(work_dir)
+    let git = CaptureGit::new(work_dir).await?;
+    git.run(&["read-tree", base_commit]).await?;
+    let index = git.run(&["ls-files", "--stage", "-z"]).await?;
+    let submodules: Vec<String> = String::from_utf8_lossy(&index)
+        .split_terminator('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, path)| format!(":(exclude,literal){path}"))
+        .collect();
+    let mut add = vec!["add", "-A", "--", "."];
+    add.extend(submodules.iter().map(String::as_str));
+    git.run(&add).await?;
+    let listing = git
+        .run(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "--no-renames",
+            "-z",
+            base_commit,
+        ])
+        .await?;
+    let listing = String::from_utf8_lossy(&listing);
+    let mut fields = listing.split_terminator('\0');
+    let mut artifacts = Vec::new();
+    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        if is_run_artifact(path, status == "A") {
+            artifacts.push(path);
+        }
+    }
+    if !artifacts.is_empty() {
+        let mut args = vec!["--literal-pathspecs", "reset", "-q", base_commit, "--"];
+        args.extend(artifacts);
+        git.run(&args).await?;
+    }
+    let diff = git
+        .run(&[
+            "diff",
+            "--cached",
+            "--binary",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--unified=3",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base_commit,
+        ])
+        .await?;
+    Ok(String::from_utf8_lossy(&diff).into_owned())
+}
+
+struct CaptureGit<'a> {
+    work_dir: &'a Path,
+    repository: tempfile::TempDir,
+}
+
+impl<'a> CaptureGit<'a> {
+    async fn new(work_dir: &'a Path) -> Result<Self, EvalRunnerError> {
+        let objects =
+            std::fs::canonicalize(work_dir.join(".git").join("objects")).map_err(|e| {
+                EvalRunnerError::GitDiff(format!(
+                    "no git object store in {}: {e}",
+                    work_dir.display()
+                ))
+            })?;
+        let git = Self {
+            work_dir,
+            repository: tempfile::TempDir::new()?,
+        };
+        let mut init = capture_git_command();
+        init.args(["init", "--quiet", "--template="])
+            .arg(git.repository.path());
+        run_capture_git(init, &["init"]).await?;
+        let info = git.repository.path().join(".git/objects/info");
+        std::fs::create_dir_all(&info)?;
+        std::fs::write(info.join("alternates"), format!("{}\n", objects.display()))?;
+        Ok(git)
+    }
+
+    async fn run(&self, args: &[&str]) -> Result<Vec<u8>, EvalRunnerError> {
+        let mut command = capture_git_command();
+        command
+            .arg("--git-dir")
+            .arg(self.repository.path().join(".git"))
+            .arg("--work-tree")
+            .arg(self.work_dir)
+            .args(args)
+            .current_dir(self.work_dir);
+        run_capture_git(command, args).await
+    }
+}
+
+fn capture_git_command() -> std::process::Command {
+    let mut command = isolated_git();
+    for (key, _) in std::env::vars_os() {
+        let kept = key.to_str().is_some_and(|key| {
+            key.starts_with("GIT_")
+                || ["PATH", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT"]
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(key))
+        });
+        if !kept {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
+async fn run_capture_git(
+    command: std::process::Command,
+    args: &[&str],
+) -> Result<Vec<u8>, EvalRunnerError> {
+    let output = tokio::process::Command::from(command)
         .output()
         .await
-        .map_err(|e| EvalRunnerError::GitDiff(format!("spawn git add: {e}")))?;
-    if !add.status.success() {
+        .map_err(|e| EvalRunnerError::GitDiff(format!("spawn git {args:?}: {e}")))?;
+    if !output.status.success() {
         return Err(EvalRunnerError::GitDiff(format!(
-            "git add -A failed: {}",
-            String::from_utf8_lossy(&add.stderr)
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let diff = tokio::process::Command::new("git")
-        .args(["diff", base_commit, "--binary"])
-        .current_dir(work_dir)
-        .output()
-        .await
-        .map_err(|e| EvalRunnerError::GitDiff(format!("spawn git diff: {e}")))?;
-    if !diff.status.success() {
-        return Err(EvalRunnerError::GitDiff(format!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&diff.stderr)
-        )));
+    Ok(output.stdout)
+}
+
+fn is_run_artifact(path: &str, added: bool) -> bool {
+    let parts: Vec<&str> = path.split('/').collect();
+    let name = parts.last().copied().unwrap_or_default();
+    let extension = name.rsplit_once('.').map_or("", |(_, e)| e);
+    if parts.contains(&"__pycache__") || matches!(extension, "pyc" | "pyo" | "pyd") {
+        return true;
     }
-    Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
+    if !added {
+        return false;
+    }
+    let in_tool_directory = parts.iter().any(|part| {
+        part.ends_with(".egg-info")
+            || matches!(
+                *part,
+                ".eggs"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".ruff_cache"
+                    | ".hypothesis"
+                    | ".tox"
+                    | ".nox"
+                    | "node_modules"
+                    | "htmlcov"
+            )
+    });
+    let in_build_output = match parts.as_slice() {
+        ["build", kind, _, ..] => {
+            kind.starts_with("lib") || kind.starts_with("temp.") || kind.starts_with("bdist.")
+        }
+        ["dist", _] => [".whl", ".tar.gz", ".egg"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix)),
+        _ => false,
+    };
+    in_tool_directory
+        || in_build_output
+        || matches!(
+            extension,
+            "so" | "o" | "a" | "dll" | "dylib" | "class" | "orig" | "rej" | "swp"
+        )
+        || matches!(name, ".coverage" | "coverage.xml" | ".DS_Store")
+        || name.starts_with(".coverage.")
+        || name.ends_with('~')
+        || path.starts_with("__nanna_")
 }
 
 async fn finish_swebench(
@@ -753,6 +1154,7 @@ where
         failures,
         agent_result,
         swebench_patch: Some(model_patch),
+        agent_stop: None,
     })
 }
 
@@ -1378,7 +1780,9 @@ JSON
         })
         .await;
 
-        let outcome = result.unwrap().unwrap();
+        let run = result.unwrap();
+        assert_eq!(run.stop, AgentStop::Finished);
+        let outcome = run.outcome.unwrap();
         assert_eq!(outcome.iterations(), 4);
         assert!(outcome.task_completed());
         assert_eq!(outcome.token_usage().unwrap().total_tokens, 3);
@@ -1402,14 +1806,14 @@ JSON
         })
         .await;
 
-        let msg = result.unwrap().unwrap_err();
+        let msg = result.unwrap_err().to_string();
         assert!(msg.contains("fake nanna error"), "got: {msg}");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env)]
-    async fn run_agent_subprocess_soft_error_with_empty_stderr() {
+    async fn run_agent_subprocess_error_with_empty_stderr() {
         // Cover the (no stderr) branch where the binary exits non-zero
         // without writing anything to stderr.
         let dir = tempfile::TempDir::new().unwrap();
@@ -1422,7 +1826,7 @@ JSON
         })
         .await;
 
-        let msg = result.unwrap().unwrap_err();
+        let msg = result.unwrap_err().to_string();
         assert!(msg.contains("(no stderr)"), "got: {msg}");
     }
 
@@ -1498,7 +1902,158 @@ echo "this is not json" > "$out"
         })
         .await;
 
-        assert!(matches!(result.unwrap_err(), EvalRunnerError::Timeout(_)));
+        let run = result.unwrap();
+        assert_eq!(run.stop, AgentStop::TimedOut);
+        assert!(run.outcome.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn run_agent_subprocess_counts_an_iteration_limit_as_an_attempt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = write_fake_nanna(
+            dir.path(),
+            "#!/usr/bin/env bash\necho 'nanna: agent error: Maximum iterations exceeded after 3 iterations' >&2\nexit 2\n",
+        );
+        let case = make_swebench_case("swebench-fake-limit");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+
+        assert_eq!(result.unwrap().stop, AgentStop::IterationLimit);
+    }
+
+    #[test]
+    fn classify_agent_exit_matches_the_agent_error_text() {
+        let printed = |error: crate::agent::AgentError| format!("nanna: agent error: {error}");
+        let limit = printed(crate::agent::AgentError::MaxIterationsExceeded {
+            iterations_completed: 3,
+            tool_calls_made: vec![],
+            conversation_snapshot: vec![],
+            last_agent_state: crate::agent::AgentState::Completed,
+        });
+        let state_error = |message: &str| {
+            printed(crate::agent::AgentError::StateError {
+                message: message.to_string(),
+                iterations_completed: 1,
+                tool_calls_made: vec![],
+                conversation_snapshot: vec![],
+                last_agent_state: crate::agent::AgentState::Completed,
+            })
+        };
+        let escalated = state_error(
+            "action review escalated `write_file`; see action_audit in the task result",
+        );
+        let unreachable = state_error("LLM call failed: connection refused");
+
+        assert_eq!(
+            classify_agent_exit(Some(2), &limit),
+            Some(AgentStop::IterationLimit)
+        );
+        assert_eq!(
+            classify_agent_exit(Some(2), &escalated),
+            Some(AgentStop::ActionEscalated)
+        );
+        assert_eq!(classify_agent_exit(Some(2), &unreachable), None);
+        assert_eq!(classify_agent_exit(Some(3), &limit), None);
+        assert_eq!(classify_agent_exit(None, &limit), None);
+        assert_eq!(
+            classify_agent_exit(Some(2), "nanna: pod ensure failed: x"),
+            None
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn only_exit_code_two_can_count_as_an_attempt(
+            code in proptest::option::of(-300i32..300),
+            stderr in ".*",
+        ) {
+            proptest::prop_assume!(code != Some(2));
+            let limit = format!(
+                "{stderr}\nnanna: agent error: Maximum iterations exceeded after 1 iterations"
+            );
+            proptest::prop_assert_eq!(classify_agent_exit(code, &limit), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn run_agent_subprocess_withholds_unlisted_environment_variables() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let seen = dir.path().join("seen-env");
+        let args = dir.path().join("seen-args");
+        let script = format!(
+            "#!/usr/bin/env bash\nenv > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            seen.display(),
+            args.display()
+        );
+        let bin = write_fake_nanna(dir.path(), &script);
+        let case = make_swebench_case("swebench-fake-env");
+        let config = EvalRunnerConfig::default();
+
+        std::env::set_var("NANNA_DRIVER_TEST_SECRET", "must-not-leak");
+        let _ = with_nanna_bin(&bin, || {
+            run_agent_subprocess(dir.path(), &case, &config, Duration::from_secs(10))
+        })
+        .await;
+        std::env::remove_var("NANNA_DRIVER_TEST_SECRET");
+
+        let seen = std::fs::read_to_string(seen).unwrap();
+        assert!(!seen.contains("must-not-leak"), "secret reached the agent");
+        assert!(seen.lines().any(|l| l.starts_with("PATH=")));
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(!args.lines().any(|a| a == "--no-ensure-pod"));
+    }
+
+    #[test]
+    fn agent_environment_keeps_only_allowlisted_variables() {
+        let parent = [
+            "PATH",
+            "HOME",
+            "container",
+            "NANNA_POD_CONFIG",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
+            "HTTPS_PROXY",
+            "NANNA_NO_ENSURE_POD",
+            "GIT_DIR",
+        ]
+        .map(|k| (OsString::from(k), OsString::from("v")));
+        let kept: Vec<OsString> = agent_environment(parent)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kept, ["PATH", "HOME", "container", "NANNA_POD_CONFIG"]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn agent_environment_never_passes_a_credential_like_name(
+            prefix in "[A-Z_]{0,12}",
+            suffix in "(TOKEN|SECRET|PASSWORD|API_KEY)",
+        ) {
+            let name = OsString::from(format!("{prefix}{suffix}"));
+            proptest::prop_assert!(agent_environment([(name, OsString::from("v"))]).is_empty());
+        }
+    }
+
+    fn scrubbed_git() -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(key);
+            }
+        }
+        cmd
     }
 
     /// Build a tiny local bare git repo + return (bare_path, head_oid).
@@ -1511,7 +2066,7 @@ echo "this is not json" > "$out"
             I: IntoIterator<Item = S>,
             S: AsRef<std::ffi::OsStr>,
         {
-            let mut cmd = std::process::Command::new("git");
+            let mut cmd = scrubbed_git();
             cmd.args(args)
                 .current_dir(cwd)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1530,7 +2085,7 @@ echo "this is not json" > "$out"
         git_must(["config", "commit.gpgsign", "false"], seed);
         std::fs::write(seed.join("hello.py"), "print('hi')\n").unwrap();
         git_must(["add", "hello.py"], seed);
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = scrubbed_git();
         cmd.args(["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"])
             .current_dir(seed)
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1542,7 +2097,7 @@ echo "this is not json" > "$out"
             .env("GIT_COMMITTER_EMAIL", "t@t");
         assert!(cmd.output().unwrap().status.success());
         let oid = String::from_utf8(
-            std::process::Command::new("git")
+            scrubbed_git()
                 .args(["rev-parse", "HEAD"])
                 .current_dir(seed)
                 .output()
@@ -1625,7 +2180,7 @@ JSON
             "repo": "fake-owner/fake-repo",
             "base_commit": oid,
             "patch": "",
-            "test_patch": "",
+            "test_patch": "diff --git a/test_new.py b/test_new.py\nnew file mode 100644\n--- /dev/null\n+++ b/test_new.py\n@@ -0,0 +1,1 @@\n+def test_stub(): assert False\n",
             "problem_statement": "irrelevant for this test",
             "FAIL_TO_PASS": [],
             "PASS_TO_PASS": [],
@@ -1706,10 +2261,324 @@ tags = ["{tag}"]
             !patch.contains("__nanna_agent_report"),
             "swebench_patch leaked the report JSON file:\n{patch}"
         );
+        assert!(
+            !patch.contains("test_new.py"),
+            "test_patch content reached the model patch:\n{patch}"
+        );
         // Iteration count from the fake report.
         assert_eq!(result.iterations, 2);
         // Token usage flowed through.
         assert_eq!(result.token_usage.total_tokens, 12);
+    }
+
+    #[cfg(unix)]
+    fn git_ok(cwd: &std::path::Path, args: &[&str]) -> String {
+        let out = scrubbed_git()
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[cfg(unix)]
+    fn write_file_at(root: &std::path::Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn patch_fixture(root: &std::path::Path) -> String {
+        git_ok(root, &["init", "--quiet"]);
+        write_file_at(root, "hello.py", b"print('hi')\n");
+        write_file_at(root, "obsolete.py", b"old = 1\n");
+        write_file_at(root, "build/tracked.cfg", b"a=1\n");
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        git_ok(root, &["rev-parse", "HEAD"])
+    }
+
+    #[cfg(unix)]
+    const RUN_ARTIFACTS: &[&str] = &[
+        "pkg/__pycache__/mod.cpython-311.pyc",
+        "pkg/__pycache__/notes.txt",
+        "stray.pyc",
+        "stray.pyo",
+        ".pytest_cache/v/cache/lastfailed",
+        ".mypy_cache/meta.json",
+        ".ruff_cache/entry",
+        ".hypothesis/examples/e",
+        ".tox/log",
+        "foo.egg-info/PKG-INFO",
+        "src/bar.egg-info/SOURCES.txt",
+        ".eggs/x",
+        "build/lib/pkg/mod.py",
+        "build/temp.linux-x86_64/mod.txt",
+        "dist/foo-1.0.tar.gz",
+        "pkg/ext.so",
+        "pkg/ext.o",
+        ".coverage",
+        ".coverage.host.1",
+        "coverage.xml",
+        "hello.py.orig",
+        "hello.py.rej",
+        "__nanna_agent_report.json",
+    ];
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_swebench_patch_keeps_agent_changes_and_drops_run_artifacts() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = patch_fixture(repo.path());
+        let fresh_parent = tempfile::tempdir().unwrap();
+        let fresh = fresh_parent.path().join("fresh");
+        git_ok(
+            fresh_parent.path(),
+            &[
+                "clone",
+                "--quiet",
+                repo.path().to_str().unwrap(),
+                fresh.to_str().unwrap(),
+            ],
+        );
+
+        let kept: &[(&str, &[u8])] = &[
+            ("hello.py", b"print('fixed')\n"),
+            ("pkg/new module.py", b"value = 2\n"),
+            ("pkg/data.bin", &[0, 159, 146, 150, 0, 1]),
+            ("docs/build/index.rst", b"title\n"),
+            ("build/tracked.cfg", b"a=2\n"),
+            ("dist/README.md", b"notes\n"),
+        ];
+        for (path, bytes) in kept {
+            write_file_at(repo.path(), path, bytes);
+        }
+        std::fs::remove_file(repo.path().join("obsolete.py")).unwrap();
+        for path in RUN_ARTIFACTS {
+            write_file_at(repo.path(), path, &[0, 1, 2, 3]);
+        }
+
+        let patch = capture_swebench_patch(repo.path(), &base).await.unwrap();
+
+        for path in RUN_ARTIFACTS {
+            assert!(
+                !patch.contains(&format!(" b/{path}\n")),
+                "run artifact {path} is in the patch:\n{patch}"
+            );
+        }
+        let patch_file = fresh_parent.path().join("model.patch");
+        std::fs::write(&patch_file, &patch).unwrap();
+        git_ok(&fresh, &["apply", patch_file.to_str().unwrap()]);
+        for (path, bytes) in kept {
+            assert_eq!(&std::fs::read(fresh.join(path)).unwrap(), bytes, "{path}");
+        }
+        assert!(!fresh.join("obsolete.py").exists());
+        let status = git_ok(&fresh, &["status", "--porcelain", "--untracked-files=all"]);
+        assert_eq!(status.lines().count(), kept.len() + 1, "{status}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_swebench_patch_is_empty_when_only_run_artifacts_changed() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = patch_fixture(repo.path());
+        for path in RUN_ARTIFACTS {
+            write_file_at(repo.path(), path, b"junk\n");
+        }
+        let patch = capture_swebench_patch(repo.path(), &base).await.unwrap();
+        assert_eq!(patch, "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_swebench_patch_ignores_diff_and_exclude_configuration() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = patch_fixture(repo.path());
+        let excludes = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(excludes.path(), "new.py\n").unwrap();
+        for (key, value) in [
+            ("diff.noprefix", "true"),
+            ("diff.context", "0"),
+            ("diff.external", "false"),
+            ("color.diff", "always"),
+            ("core.excludesFile", excludes.path().to_str().unwrap()),
+        ] {
+            git_ok(repo.path(), &["config", key, value]);
+        }
+        write_file_at(repo.path(), "hello.py", b"print('fixed')\n");
+        write_file_at(repo.path(), "new.py", b"value = 2\n");
+
+        let patch = capture_swebench_patch(repo.path(), &base).await.unwrap();
+
+        assert!(
+            patch.contains("diff --git a/hello.py b/hello.py\n"),
+            "{patch}"
+        );
+        assert!(patch.contains("diff --git a/new.py b/new.py\n"), "{patch}");
+        assert!(!patch.contains('\u{1b}'), "{patch}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn materialize_and_capture_agree_under_host_autocrlf() {
+        const HOST_HOME: &str = "NANNA_TEST_AUTOCRLF_HOME";
+        if std::env::var_os(HOST_HOME).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(
+                home.path().join(".gitconfig"),
+                "[core]\n\tautocrlf = true\n",
+            )
+            .unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "eval::runner::tests::materialize_and_capture_agree_under_host_autocrlf",
+                ])
+                .env(HOST_HOME, home.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let seed = tempfile::tempdir().unwrap();
+        let base = patch_fixture(seed.path());
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("repo");
+        crate::eval::swebench::materialize_from_url(
+            seed.path().to_str().unwrap(),
+            &base,
+            &checkout,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(checkout.join("hello.py")).unwrap(),
+            b"print('hi')\n"
+        );
+        write_file_at(&checkout, "new.py", b"value = 2\n");
+
+        let patch = capture_swebench_patch(&checkout, &base).await.unwrap();
+
+        assert_eq!(patch.matches("diff --git ").count(), 1, "{patch}");
+        assert!(patch.contains("diff --git a/new.py b/new.py\n"), "{patch}");
+    }
+
+    #[cfg(unix)]
+    fn files_outside_the_object_store(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().unwrap() != "objects" {
+                    files.extend(files_outside_the_object_store(&path));
+                }
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn materialize_leaves_no_history_after_base_commit() {
+        let seed = tempfile::tempdir().unwrap();
+        let root = seed.path();
+        git_ok(root, &["init", "--quiet"]);
+        write_file_at(root, "src/mod.py", b"return 'initial'\n");
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-q", "-m", "initial"]);
+        write_file_at(root, "src/mod.py", b"return 'bug'\n");
+        git_ok(root, &["commit", "-q", "-a", "-m", "base"]);
+        let base = git_ok(root, &["rev-parse", "HEAD"]);
+        write_file_at(root, "src/mod.py", b"return 'GOLD_FIX'\n");
+        write_file_at(root, "src/gold_helper.py", b"gold = 1\n");
+        write_file_at(root, "tests/test_gold.py", b"def test_gold(): pass\n");
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-q", "-m", "fix"]);
+        let fix = git_ok(root, &["rev-parse", "HEAD"]);
+        git_ok(root, &["branch", "old-release"]);
+        git_ok(root, &["tag", "-a", "v9", "-m", "v9"]);
+        let parent = tempfile::tempdir().unwrap();
+        let checkout = parent.path().join("repo");
+
+        crate::eval::swebench::materialize_from_url(root.to_str().unwrap(), &base, &checkout)
+            .unwrap();
+
+        let registry = crate::tools::create_tool_registry_in_checkout(&checkout).unwrap();
+        let status = registry
+            .get_tool("github_pr_status")
+            .unwrap()
+            .execute(serde_json::json!({"level": "l1", "field": "diff"}))
+            .await
+            .map(|v| v.to_string())
+            .unwrap();
+        assert!(!status.contains("gold"), "{status}");
+        assert!(!status.contains("src/mod.py"), "{status}");
+        assert_eq!(git_ok(&checkout, &["for-each-ref"]), "");
+        assert_eq!(git_ok(&checkout, &["remote"]), "");
+        assert_eq!(git_ok(&checkout, &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_ok(&checkout, &["log", "--format=%s"]), "base\ninitial");
+        let objects = git_ok(
+            &checkout,
+            &["cat-file", "--batch-all-objects", "--batch-check"],
+        );
+        assert!(!objects.contains(&fix), "{objects}");
+        assert_eq!(objects.lines().count(), 8, "{objects}");
+        for file in files_outside_the_object_store(&checkout.join(".git")) {
+            let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+            for leak in [fix.as_str(), "old-release", "v9"] {
+                assert!(!text.contains(leak), "{} names {leak}", file.display());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(nanna_harness_bin_env)]
+    async fn run_agent_subprocess_keeps_its_report_outside_the_checkout() {
+        let bin_dir = tempfile::tempdir().unwrap();
+        let script = fake_nanna_that_writes_changes().replace(
+            "echo \"fake-nanna-was-here\" > \"$work_dir/__fake_marker\"",
+            "echo \"$out\" > \"$work_dir/report_path\"",
+        );
+        let bin = write_fake_nanna(bin_dir.path(), &script);
+        let work_dir = tempfile::tempdir().unwrap();
+        let case = make_swebench_case("swebench-report-location");
+        let config = EvalRunnerConfig::default();
+
+        let result = with_nanna_bin(&bin, || {
+            run_agent_subprocess(work_dir.path(), &case, &config, Duration::from_secs(30))
+        })
+        .await;
+
+        result.unwrap();
+        let reported = std::fs::read_to_string(work_dir.path().join("report_path")).unwrap();
+        assert!(
+            !std::path::Path::new(reported.trim()).starts_with(work_dir.path()),
+            "report was written inside the checkout: {reported}"
+        );
     }
 
     #[test]
@@ -1777,6 +2646,48 @@ tags = ["{}"]
         ));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_swebench_patch_runs_nothing_a_tracked_submodule_configures() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = isolated_git()
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.fsmonitor=false"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let sub = repo.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for dir in [repo.path(), sub.as_path()] {
+            git(dir, &["init", "--quiet"]);
+            std::fs::write(dir.join("f.py"), "f = 1\n").unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "--quiet", "-m", "base"]);
+        }
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "sub"]);
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        let marker = outside.path().join("ran");
+        let hook = outside.path().join("hook");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(&sub, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        std::fs::write(repo.path().join("f.py"), "f = 2\n").unwrap();
+
+        let patch = capture_swebench_patch(repo.path(), &base).await.unwrap();
+
+        assert!(!marker.exists());
+        assert!(patch.contains("+f = 2"), "{patch}");
+        assert!(!patch.contains("Subproject"), "{patch}");
+    }
+
     #[tokio::test]
     async fn capture_swebench_patch_errors_when_work_dir_is_not_a_git_repo() {
         let dir = tempfile::tempdir().unwrap();
@@ -1784,10 +2695,52 @@ tags = ["{}"]
         assert!(matches!(result, Err(EvalRunnerError::GitDiff(_))));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn git_fixtures_ignore_an_inherited_git_dir() {
+        let victim = tempfile::tempdir().unwrap();
+        let main = victim.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        patch_fixture(&main);
+        let linked = victim.path().join("linked");
+        git_ok(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        let git_dir = main.join(".git/worktrees/linked");
+        let config = std::fs::read(main.join(".git/config")).unwrap();
+        let index = std::fs::read(git_dir.join("index")).unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "eval::runner::tests::capture_swebench_patch_errors_when_base_commit_is_invalid",
+            ])
+            .env("GIT_DIR", &git_dir)
+            .env("GIT_INDEX_FILE", git_dir.join("index"))
+            .output()
+            .unwrap();
+
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(
+            String::from_utf8_lossy(&std::fs::read(main.join(".git/config")).unwrap()),
+            String::from_utf8_lossy(&config)
+        );
+        assert_eq!(std::fs::read(git_dir.join("index")).unwrap(), index);
+    }
+
     #[tokio::test]
     async fn capture_swebench_patch_errors_when_base_commit_is_invalid() {
         let dir = tempfile::tempdir().unwrap();
-        std::process::Command::new("git")
+        scrubbed_git()
             .args(["init", "-q"])
             .current_dir(dir.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -1875,13 +2828,8 @@ tags = ["{}"]
         let oid = init_local_bare_repo(seed.path(), bare.path());
         let work_dir = tempfile::tempdir().unwrap();
         let repo_dir = work_dir.path().join("repo");
-        crate::eval::swebench::materialize_from_url(
-            bare.path().to_str().unwrap(),
-            &oid,
-            "",
-            &repo_dir,
-        )
-        .unwrap();
+        crate::eval::swebench::materialize_from_url(bare.path().to_str().unwrap(), &oid, &repo_dir)
+            .unwrap();
 
         let task = SWEBenchTask {
             instance_id: "wrapper-001".to_string(),
@@ -1926,13 +2874,8 @@ tags = ["{}"]
 
         let work_dir = tempfile::tempdir().unwrap();
         let repo_dir = work_dir.path().join("repo");
-        crate::eval::swebench::materialize_from_url(
-            bare.path().to_str().unwrap(),
-            &oid,
-            "",
-            &repo_dir,
-        )
-        .unwrap();
+        crate::eval::swebench::materialize_from_url(bare.path().to_str().unwrap(), &oid, &repo_dir)
+            .unwrap();
 
         let task = SWEBenchTask {
             instance_id: "verifier-fake-001".to_string(),
@@ -1982,13 +2925,8 @@ tags = ["{}"]
         let oid = init_local_bare_repo(seed.path(), bare.path());
         let work_dir = tempfile::tempdir().unwrap();
         let repo_dir = work_dir.path().join("repo");
-        crate::eval::swebench::materialize_from_url(
-            bare.path().to_str().unwrap(),
-            &oid,
-            "",
-            &repo_dir,
-        )
-        .unwrap();
+        crate::eval::swebench::materialize_from_url(bare.path().to_str().unwrap(), &oid, &repo_dir)
+            .unwrap();
 
         let task = SWEBenchTask {
             instance_id: "verifier-fake-002".to_string(),
@@ -2027,11 +2965,7 @@ tags = ["{}"]
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env, nanna_swebench_dataset_env)]
-    async fn run_eval_swebench_handles_subprocess_soft_error() {
-        // Same harness as above, but the fake nanna exits non-zero. The
-        // run_eval body should fall through to finish_swebench(None, ...)
-        // and still produce an EvalRunResult with the agent error in
-        // `failures`. Covers the Ok(Err(soft)) → swebench-task branch.
+    async fn run_eval_swebench_reports_a_failing_agent_as_an_error() {
         let seed = tempfile::tempdir().unwrap();
         let bare = tempfile::tempdir().unwrap();
         let oid = init_local_bare_repo(seed.path(), bare.path());
@@ -2092,9 +3026,13 @@ tags = ["{tag}"]
         }
 
         let case_dir = tempfile::tempdir().unwrap();
-        let config = EvalRunnerConfig::default()
-            .with_max_iterations(2)
-            .with_swebench_skip_verify(true);
+        let config = EvalRunnerConfig::default().with_max_iterations(2);
+        let scored = run_eval(
+            &case,
+            case_dir.path(),
+            &config.clone().with_swebench_skip_verify(true),
+        )
+        .await;
         let result = run_eval(&case, case_dir.path(), &config).await;
 
         for (k, v) in saved {
@@ -2104,16 +3042,16 @@ tags = ["{tag}"]
             }
         }
 
-        let result = result.expect("run_eval should still produce a structured result");
-        assert!(!result.success);
-        assert!(
-            result
-                .failures
-                .iter()
-                .any(|f| f.contains("Agent error") && f.contains("fake error")),
-            "expected an Agent error failure, got {:?}",
-            result.failures
-        );
+        let scored = scored.expect("score mode keeps the failed attempt's patch");
+        assert_eq!(scored.agent_stop, Some(AgentStop::Failed));
+        assert_eq!(scored.swebench_patch.as_deref(), Some(""));
+        assert!(scored.failures[0].contains("fake error"), "{scored:?}");
+        match result.expect_err("a failing agent is not verified") {
+            EvalRunnerError::AgentExit(message) => {
+                assert!(message.contains("fake error"), "{message}")
+            }
+            other => panic!("expected AgentExit, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2621,8 +3559,8 @@ timeout_secs = 5
     #[tokio::test]
     #[serial_test::serial(nanna_harness_bin_env)]
     async fn run_agent_subprocess_returns_subprocess_spawn_error() {
-        // Cover the `Ok(Err(e))` branch of run_agent_subprocess where
-        // `Command::output()` itself fails — typically a non-executable
+        // Cover the spawn-failure branch of run_agent_subprocess where
+        // `Command::spawn()` itself fails — typically a non-executable
         // file that passed the locate_nanna_binary `is_file()` gate.
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("not-executable");
@@ -2646,10 +3584,10 @@ timeout_secs = 5
             }
             // Some platforms return a non-zero exit instead of a spawn
             // error; accept either as long as we didn't crash.
-            Ok(Err(msg)) => {
-                eprintln!("non-spawn-error path; got soft error: {msg}");
+            Err(EvalRunnerError::AgentExit(msg)) => {
+                eprintln!("non-spawn-error path; got agent exit: {msg}");
             }
-            other => panic!("expected SubprocessSpawn or soft error, got {:?}", other),
+            other => panic!("expected SubprocessSpawn or AgentExit, got {:?}", other),
         }
     }
 
@@ -3097,6 +4035,7 @@ timeout_secs = 5
             failures: vec![],
             agent_result: None,
             swebench_patch: None,
+            agent_stop: None,
         };
         assert_eq!(result.case_id, "test-001");
         assert!(result.success);

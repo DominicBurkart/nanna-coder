@@ -1,0 +1,27 @@
+{
+ "agent_base": "registry.fedoraproject.org/fedora-minimal@sha256:a310b353c8a76ec031797c94d61ed94b07e547219a2bc57e971cc5317d530e7d",
+ "builder": {
+  "image": "docker.io/library/rust@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97",
+  "tag": "1.97-bookworm"
+ },
+ "dataset": {
+  "id": "SWE-bench/SWE-bench_Lite",
+  "revision": "b0dde1093fe417d83b7184254edf8199c1f0dff5"
+ },
+ "model": {
+  "digest": "sha256:dc35e8d9c6061baa6f0fa870975ab6932e2542b579b13ea0f199fa4bb7300c9c",
+  "name": "gemma4:e4b"
+ },
+ "ollama": {
+  "cpu": {
+   "image": "docker.io/ollama/ollama@sha256:a6149234667efc71d37766d61c1a16f24c33e4cd7a0bf4125c44a7e47e2419c4",
+   "tag": "0.24.0"
+  },
+  "rocm": {
+   "image": "docker.io/ollama/ollama@sha256:e87f7608374a9f4a3f103032b895910bf501ea248a91b12c83f34f41673176f6",
+   "tag": "0.24.0-rocm"
+  }
+ },
+ "python": "3.12.8",
+ "scorer": "swebench==5.0.2"
+}
