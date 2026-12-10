@@ -146,7 +146,7 @@ dev-test integration  # Container-based integration tests
 ### 5. Monitor System Health
 ```bash
 # In Rust code:
-use harness::observability::ObservabilitySystem;
+use nanna::observability::ObservabilitySystem;
 
 let mut obs = ObservabilitySystem::new()
     .with_service_name("nanna-coder")
@@ -538,7 +538,7 @@ pub trait ModelJudge: ModelProvider {
 
 ```rust
 // Comprehensive observability
-use harness::observability::ObservabilitySystem;
+use nanna::observability::ObservabilitySystem;
 
 let mut obs = ObservabilitySystem::new()
     .with_service_name("my-service")
@@ -558,7 +558,7 @@ println!("Performance score: {:.1}", status.performance_trends.performance_score
 
 ```rust
 // Container orchestration
-use harness::container::{ContainerConfig, start_container_with_fallback};
+use nanna::container::{ContainerConfig, start_container_with_fallback};
 
 let config = ContainerConfig {
     base_image: "ollama/ollama:latest".to_string(),
