@@ -200,7 +200,8 @@ mod tests {
             &Scripted(true),
         );
         assert_eq!(code, 1);
-        assert!(text.contains("releases/9.9.9/state.toml"));
+        let expected = state_path(dir.path(), Version::new(9, 9, 9));
+        assert!(text.contains(&expected.display().to_string()));
     }
 
     #[test]
