@@ -11,7 +11,7 @@
     # cadence is too much churn for a server we just need a recent
     # version of. This input is consumed via an overlay that replaces
     # `pkgs.ollama` only; everything else stays on the main pin.
-    nixpkgs-ollama.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs-ollama.url = "github:NixOS/nixpkgs/ea7ecb9ae7f766b19041ab0a366144949796907c";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -352,7 +352,7 @@
             cargoBuildCommand = "cargo build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
             cargoTestCommand = "cargo test --package harness";
-            installPhase = ''
+            installPhaseCommand = ''
               mkdir -p $out/bin
               cp target/release/nanna $out/bin/
             '';
@@ -372,7 +372,7 @@
                     nativeBuildInputs = commonNativeBuildInputs;
                     nativeCheckInputs = [ pkgs.jq ];
                     cargoBuildCommand = "cargo build --release --bin nanna";
-                    installPhase = ''
+                    installPhaseCommand = ''
                       mkdir -p $out/bin
                       cp target/release/nanna $out/bin/
                     '';
@@ -429,7 +429,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -445,7 +445,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -461,7 +461,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
