@@ -622,43 +622,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "harness"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "chrono-tz",
- "clap",
- "criterion",
- "fs4",
- "futures",
- "git2",
- "glob",
- "image-builder",
- "libc",
- "model",
- "nanna-effects",
- "proc-macro2",
- "proptest",
- "rand",
- "regex",
- "reqwest 0.11.27",
- "serde",
- "serde_json",
- "serial_test",
- "syn",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization",
- "uuid",
- "which",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -989,14 +952,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "image-builder"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "indexmap"
 version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1233,7 +1188,59 @@ dependencies = [
 ]
 
 [[package]]
-name = "model"
+name = "nanna"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "criterion",
+ "fs4",
+ "futures",
+ "git2",
+ "glob",
+ "libc",
+ "nanna-effects",
+ "nanna-image-builder",
+ "nanna-model",
+ "proc-macro2",
+ "proptest",
+ "rand",
+ "regex",
+ "reqwest 0.11.27",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "syn",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "uuid",
+ "which",
+]
+
+[[package]]
+name = "nanna-effects"
+version = "0.1.0"
+dependencies = [
+ "inventory",
+]
+
+[[package]]
+name = "nanna-image-builder"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "nanna-model"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -1247,13 +1254,6 @@ dependencies = [
  "tokio",
  "tokio-test",
  "tracing",
-]
-
-[[package]]
-name = "nanna-effects"
-version = "0.1.0"
-dependencies = [
- "inventory",
 ]
 
 [[package]]
