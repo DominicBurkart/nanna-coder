@@ -14,7 +14,7 @@
 //!
 //! ```
 //! use chrono::Utc;
-//! use harness::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState, TaskQueue};
+//! use nanna::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState, TaskQueue};
 //! use std::path::PathBuf;
 //!
 //! let policy = HybridPolicy::new(0.5).unwrap();
@@ -81,7 +81,7 @@ impl fmt::Display for TaskOrigin {
 /// and its entry is never persisted, so a restart cannot restore and re-audit it.
 ///
 /// ```
-/// use harness::scheduler::LaunchTarget;
+/// use nanna::scheduler::LaunchTarget;
 ///
 /// assert_eq!(LaunchTarget::default(), LaunchTarget::Repo);
 /// assert!(LaunchTarget::Repo.persisted());

@@ -9,7 +9,7 @@ use std::str::FromStr;
 /// onto it by name via [`FromStr`].
 ///
 /// ```
-/// use harness::leases::Effect;
+/// use nanna::leases::Effect;
 ///
 /// let effect: Effect = "Production".parse().unwrap();
 /// assert_eq!(effect, Effect::Production);
@@ -92,7 +92,7 @@ pub struct LeaseContext<'a> {
 /// missing field is an error rather than a silently shorter list.
 ///
 /// ```
-/// use harness::leases::{required_leases, Effect, LeaseContext, LeaseError, LeaseName};
+/// use nanna::leases::{required_leases, Effect, LeaseContext, LeaseError, LeaseName};
 ///
 /// let paths = vec!["src/**".to_string()];
 /// let ctx = LeaseContext { repo: "example/repo", branch: Some("main"), pr: Some(7), environment: Some("prod"), image: None, paths: &paths };

@@ -21,7 +21,7 @@
 //! option may appear at most once.
 //!
 //! ```
-//! use harness::qa::manifest::{Check, Manifest};
+//! use nanna::qa::manifest::{Check, Manifest};
 //!
 //! let manifest = Manifest::parse(
 //!     "# smoke checks\n/\n/health/v1 contains={\"status\":\"ok\"}\n/missing expect=404\n",
@@ -190,7 +190,7 @@ impl Manifest {
     /// write a `CHECKS` manifest naming actual files instead.
     ///
     /// ```
-    /// use harness::qa::manifest::Manifest;
+    /// use nanna::qa::manifest::Manifest;
     ///
     /// let derived = Manifest::derived("/health/v1", &["/assets/".to_string(), "/".to_string()]);
     /// let paths: Vec<&str> = derived.checks.iter().map(|c| c.path.as_str()).collect();
@@ -395,7 +395,7 @@ pub fn snippet(body: &str) -> String {
 /// empty list when `frontend_dir` has no `index.html`.
 ///
 /// ```
-/// use harness::qa::manifest::trunk_asset_roots;
+/// use nanna::qa::manifest::trunk_asset_roots;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// std::fs::write(

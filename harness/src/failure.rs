@@ -26,7 +26,7 @@ macro_rules! failure_kinds {
 failure_kinds! {
     #[doc = r#"
 ```
-use harness::failure::FailureKind;
+use nanna::failure::FailureKind;
 
 assert_eq!(FailureKind::from_error_type("MaxIterationsExceeded"), FailureKind::MaxIterations);
 assert_eq!(FailureKind::from_error_type("ProtectedPathViolation").as_str(), "protected_path_violation");

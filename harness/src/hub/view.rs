@@ -57,7 +57,7 @@ const ROLE_CHARS: usize = 1000;
 /// so none can be used to probe what exists elsewhere.
 ///
 /// ```
-/// use harness::hub::view::ViewError;
+/// use nanna::hub::view::ViewError;
 ///
 /// assert_eq!(ViewError::NotVisible.to_string(), "session not visible");
 /// assert_eq!(ViewError::CursorInvalid.to_string(), "cursor invalid or expired");
@@ -81,7 +81,7 @@ fn store_failed(error: StoreError) -> ViewError {
 /// How a session relates to the caller.
 ///
 /// ```
-/// use harness::hub::view::Relation;
+/// use nanna::hub::view::Relation;
 ///
 /// assert_eq!(serde_json::to_string(&Relation::SelfNode).unwrap(), "\"self_node\"");
 /// assert!(Relation::SelfNode < Relation::Parent && Relation::Child < Relation::Peer);
@@ -100,7 +100,7 @@ pub enum Relation {
 /// The order a list is ranked in.
 ///
 /// ```
-/// use harness::hub::view::ListOrder;
+/// use nanna::hub::view::ListOrder;
 ///
 /// assert_eq!(ListOrder::default(), ListOrder::Proximity);
 /// ```
@@ -116,7 +116,7 @@ pub enum ListOrder {
 /// is set. Librarians are hidden unless `include_librarians` is set.
 ///
 /// ```
-/// use harness::hub::view::SessionFilter;
+/// use nanna::hub::view::SessionFilter;
 ///
 /// let filter = SessionFilter::default();
 /// assert!(filter.status.is_empty() && !filter.include_completed && !filter.include_librarians);
@@ -147,7 +147,7 @@ impl fmt::Debug for SessionFilter {
 /// offset and no information about the data, and `Debug` never prints it.
 ///
 /// ```
-/// use harness::hub::view::{CursorToken, ViewError};
+/// use nanna::hub::view::{CursorToken, ViewError};
 ///
 /// assert_eq!(CursorToken::parse("not-a-token"), Err(ViewError::CursorInvalid));
 /// let parsed = CursorToken::parse("00000000-0000-0000-0000-000000000001").unwrap();
@@ -191,7 +191,7 @@ impl Serialize for CursorToken {
 /// snapshot it names apply and `filter` and `order` are ignored.
 ///
 /// ```
-/// use harness::hub::view::{ListOrder, ListRequest};
+/// use nanna::hub::view::{ListOrder, ListRequest};
 ///
 /// let request = ListRequest::default();
 /// assert!(request.cursor.is_none() && request.filter.status.is_empty());
@@ -208,7 +208,7 @@ pub struct ListRequest {
 /// `failed` includes cancelled sessions; `Debug` prints the number of identities, not their names.
 ///
 /// ```
-/// use harness::hub::view::Counts;
+/// use nanna::hub::view::Counts;
 ///
 /// fn total(counts: &Counts) -> usize {
 ///     counts.total
@@ -298,7 +298,7 @@ impl fmt::Debug for Group {
 /// One page of `sessions_list`. Serializable; the summaries in `items` are fenced when serialized.
 ///
 /// ```
-/// use harness::hub::view::{SessionPage, TreeView, SessionDetail};
+/// use nanna::hub::view::{SessionPage, TreeView, SessionDetail};
 ///
 /// fn serializable<T: serde::Serialize>() {}
 /// serializable::<SessionPage>();
@@ -318,7 +318,7 @@ pub struct SessionPage {
 /// A request for `sessions_tree`. `depth` is clamped to `1..=3`.
 ///
 /// ```
-/// use harness::hub::view::TreeRequest;
+/// use nanna::hub::view::TreeRequest;
 ///
 /// let request = TreeRequest::default();
 /// assert!(request.of.is_none() && !request.include_children && request.siblings_cursor.is_none());
@@ -388,7 +388,7 @@ impl fmt::Debug for SessionDetail {
 /// never indexes past `len`.
 ///
 /// ```
-/// use harness::hub::view::page_bounds;
+/// use nanna::hub::view::page_bounds;
 ///
 /// assert_eq!(page_bounds(45, 0), (0, 20, Some(20)));
 /// assert_eq!(page_bounds(45, 40), (40, 45, None));
@@ -429,11 +429,11 @@ struct Entry {
 /// session holds at most `MAX_CURSORS_PER_OWNER`.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::view::CursorTable;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::view::CursorTable;
 ///
 /// let table = CursorTable::new();
-/// let owner = SessionId::from_task(harness::task::TaskId("a".into()));
+/// let owner = SessionId::from_task(nanna::task::TaskId("a".into()));
 /// assert_eq!(table.live_for(&owner, chrono::Utc::now()), 0);
 /// ```
 pub struct CursorTable {
@@ -1064,9 +1064,9 @@ fn describe_for(
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::hub::lineage::SessionBinding;
-/// use harness::hub::store::SessionStore;
-/// use harness::hub::view::{sessions_list, CursorTable, ListRequest, SessionPage, ViewError};
+/// use nanna::hub::lineage::SessionBinding;
+/// use nanna::hub::store::SessionStore;
+/// use nanna::hub::view::{sessions_list, CursorTable, ListRequest, SessionPage, ViewError};
 ///
 /// fn first_page(
 ///     store: &dyn SessionStore,
@@ -1093,9 +1093,9 @@ pub fn sessions_list(
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::hub::lineage::SessionBinding;
-/// use harness::hub::store::SessionStore;
-/// use harness::hub::view::{sessions_tree, CursorTable, TreeRequest, TreeView, ViewError};
+/// use nanna::hub::lineage::SessionBinding;
+/// use nanna::hub::store::SessionStore;
+/// use nanna::hub::view::{sessions_tree, CursorTable, TreeRequest, TreeView, ViewError};
 ///
 /// fn my_tree(
 ///     store: &dyn SessionStore,
@@ -1122,9 +1122,9 @@ pub fn sessions_tree(
 /// the result.
 ///
 /// ```
-/// use harness::hub::lineage::{SessionBinding, SessionId};
-/// use harness::hub::store::{MessageStore, SessionStore};
-/// use harness::hub::view::{session_describe, SessionDetail, ViewError};
+/// use nanna::hub::lineage::{SessionBinding, SessionId};
+/// use nanna::hub::store::{MessageStore, SessionStore};
+/// use nanna::hub::view::{session_describe, SessionDetail, ViewError};
 ///
 /// fn describe(
 ///     sessions: &dyn SessionStore,

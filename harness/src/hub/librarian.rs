@@ -57,7 +57,7 @@ pub struct LibrarianReply {
 /// Why a librarian run produced no reply. Neither variant carries any text.
 ///
 /// ```
-/// use harness::hub::librarian::LibrarianFailure;
+/// use nanna::hub::librarian::LibrarianFailure;
 ///
 /// assert_eq!(LibrarianFailure::Unavailable.to_string(), "no librarian is available");
 /// ```
@@ -84,7 +84,7 @@ pub trait Librarian: Send + Sync {
 /// Why the librarian's dedicated spawn gate could not be built.
 ///
 /// ```
-/// use harness::hub::librarian::LibrarianSetupError;
+/// use nanna::hub::librarian::LibrarianSetupError;
 ///
 /// assert_eq!(LibrarianSetupError::NotDedicated.to_string(), "the gate's catalog is not the librarian alone");
 /// ```
@@ -110,9 +110,9 @@ pub struct QueryGate {
 /// gate appends to `log`, which should be a file of its own.
 ///
 /// ```
-/// use harness::auditor::{AuditLog, RuleAuditor};
-/// use harness::hub::librarian::librarian_gate;
-/// use harness::identity::AgentIdentity;
+/// use nanna::auditor::{AuditLog, RuleAuditor};
+/// use nanna::hub::librarian::librarian_gate;
+/// use nanna::identity::AgentIdentity;
 ///
 /// let card = AgentIdentity::from_toml_str(
 ///     "[identity]\nname = \"auditor\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = []\npaths = []\nmax_effect = \"none\"\ntools = []\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
@@ -139,8 +139,8 @@ const WITHHELD_RATIONALE: &str = "[rationale withheld]";
 /// code but not its detail, because a detail can quote the query. The rationale is replaced too.
 ///
 /// ```
-/// use harness::hub::librarian::WithheldQueryHook;
-/// use harness::auditor::NoopEscalationHook;
+/// use nanna::hub::librarian::WithheldQueryHook;
+/// use nanna::auditor::NoopEscalationHook;
 ///
 /// let _hook = WithheldQueryHook::new(Box::new(NoopEscalationHook));
 /// ```
@@ -181,9 +181,9 @@ impl SpawnEscalationHook for WithheldQueryHook {
 /// [`WithheldQueryHook`]).
 ///
 /// ```
-/// use harness::auditor::{AuditLog, NoopEscalationHook, RuleAuditor};
-/// use harness::hub::librarian::librarian_gate_with_hook;
-/// use harness::identity::AgentIdentity;
+/// use nanna::auditor::{AuditLog, NoopEscalationHook, RuleAuditor};
+/// use nanna::hub::librarian::librarian_gate_with_hook;
+/// use nanna::identity::AgentIdentity;
 ///
 /// let card = AgentIdentity::from_toml_str(
 ///     "[identity]\nname = \"auditor\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = []\npaths = []\nmax_effect = \"none\"\ntools = []\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",

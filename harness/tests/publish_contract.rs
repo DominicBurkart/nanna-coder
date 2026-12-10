@@ -188,6 +188,24 @@ fn nanna_package_provides_the_nanna_executable() {
 }
 
 #[test]
+fn nanna_package_exposes_the_nanna_library() {
+    let meta = metadata();
+    let package = named(&meta, "nanna");
+    let libs: Vec<&str> = package["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .filter(|t| {
+            t["kind"]
+                .as_array()
+                .is_some_and(|k| k.iter().any(|k| k == "lib"))
+        })
+        .map(|t| t["name"].as_str().expect("target name"))
+        .collect();
+    assert_eq!(libs, ["nanna"]);
+}
+
+#[test]
 fn eval_binaries_stay_behind_the_eval_runner_feature() {
     let meta = metadata();
     let package = named(&meta, "nanna");

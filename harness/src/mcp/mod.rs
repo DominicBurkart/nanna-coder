@@ -47,10 +47,10 @@ impl NannaMcpServer {
     }
 
     /// ```
-    /// use harness::mcp::NannaMcpServer;
-    /// # use harness::task::TaskManager;
+    /// use nanna::mcp::NannaMcpServer;
+    /// # use nanna::task::TaskManager;
     /// # use std::sync::Arc;
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let server = NannaMcpServer::new(Arc::new(TaskManager::default()), provider, gate, 10)
     ///     .with_planner("planner-model");
     /// # let _ = server;
@@ -74,14 +74,14 @@ impl NannaMcpServer {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
-    /// use harness::mcp::NannaMcpServer;
-    /// use harness::task::TaskManager;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
+    /// use nanna::mcp::NannaMcpServer;
+    /// use nanna::task::TaskManager;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {
@@ -90,7 +90,7 @@ impl NannaMcpServer {
     ///     }
     /// }
     ///
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let sessions = Arc::new(InMemorySessionStore::new());
     /// let registry = Arc::new(SessionRegistry::new(sessions.clone()));
     /// let auditor: Arc<dyn MessageAuditor> = Arc::new(RuleMessageAuditor::new());
@@ -117,10 +117,10 @@ impl NannaMcpServer {
     /// without one (locked stores, no hub runtime) leaves the server exactly as it was.
     ///
     /// ```
-    /// use harness::mcp::NannaMcpServer;
-    /// use harness::task::TaskManager;
+    /// use nanna::mcp::NannaMcpServer;
+    /// use nanna::task::TaskManager;
     /// use std::sync::Arc;
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let server = NannaMcpServer::new(Arc::new(TaskManager::default()), provider, gate, 10)
     ///     .with_manager_hub();
     /// # let _ = server;

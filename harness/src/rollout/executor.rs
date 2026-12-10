@@ -51,9 +51,9 @@ impl Default for RolloutConfig {
 /// the last one stopped.
 ///
 /// ```
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{fake_executor, RolloutLog, RolloutState};
-/// use harness::windows::WindowSet;
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{fake_executor, RolloutLog, RolloutState};
+/// use nanna::windows::WindowSet;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();
@@ -132,9 +132,9 @@ pub fn fake_executor(
 /// clock to exactly `until` before running again.
 ///
 /// ```
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{fake_executor, run_simulated, RolloutLog, RolloutState};
-/// use harness::windows::WindowSet;
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{fake_executor, run_simulated, RolloutLog, RolloutState};
+/// use nanna::windows::WindowSet;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();
@@ -174,7 +174,7 @@ pub async fn run_simulated(
 /// `nanna escalation resolve` demands, so no agent can free a held split.
 ///
 /// ```
-/// use harness::escalation::ResolveGrant;
+/// use nanna::escalation::ResolveGrant;
 ///
 /// assert!(ResolveGrant::check(true, Some("task-1")).is_err());
 /// assert!(ResolveGrant::check(true, None).is_ok());
@@ -213,7 +213,7 @@ pub fn release_halted_lease_cli(
 /// what plan output may claim is enforced on the run path.
 ///
 /// ```
-/// assert!(harness::rollout::enforcement().is_complete());
+/// assert!(nanna::rollout::enforcement().is_complete());
 /// ```
 pub fn enforcement() -> Enforcement {
     Enforcement::of(RolloutExecutor::evaluates)

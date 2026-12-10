@@ -35,7 +35,7 @@ fn patterns() -> &'static [(Regex, &'static str)] {
 /// helper addresses for escalations only). Redaction is idempotent.
 ///
 /// ```
-/// use harness::escalation::redact;
+/// use nanna::escalation::redact;
 ///
 /// assert_eq!(redact("push failed with ghp_abcdefghijklmnopqrstuvwxyz0123456789"), "push failed with <redacted:github-token>");
 /// assert_eq!(redact("Authorization: Bearer eyJhbGci.payload.sig"), "Authorization: Bearer <redacted:bearer>");
@@ -56,7 +56,7 @@ pub fn redact(text: &str) -> String {
 /// object keys' values nested at any depth.
 ///
 /// ```
-/// use harness::escalation::redact_value;
+/// use nanna::escalation::redact_value;
 ///
 /// let mut value = serde_json::json!({"summary": "secret=abc", "evidence": ["sk-abcdefghijklmnopqrstuvwxyz"], "n": 1});
 /// redact_value(&mut value);

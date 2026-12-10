@@ -49,7 +49,7 @@ impl Limits {
 /// target each without knowing the profile.
 ///
 /// ```
-/// use harness::apprun::AppInstance;
+/// use nanna::apprun::AppInstance;
 ///
 /// let app = AppInstance::local("task-7", 18001, 512, "/tmp/nanna-app-task-7.log");
 /// assert_eq!(app.base_url, "http://127.0.0.1:18001");

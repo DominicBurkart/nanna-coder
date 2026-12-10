@@ -121,7 +121,7 @@ impl From<serde_json::Error> for LeaseError {
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
+/// use nanna::leases::{InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
 /// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
@@ -312,7 +312,7 @@ fn held(lease: &Lease) -> LeaseError {
 ///
 /// ```
 /// use chrono::{Duration, Utc};
-/// use harness::leases::{InMemoryLeaseStore, LeaseName, LeaseStore};
+/// use nanna::leases::{InMemoryLeaseStore, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
 /// let now = Utc::now();

@@ -1,4 +1,4 @@
-use harness::auditor::eval::{AuditorScorecardRow, RULE_AUDITOR_LABEL};
+use nanna::auditor::eval::{AuditorScorecardRow, RULE_AUDITOR_LABEL};
 use std::process::Command;
 
 #[test]

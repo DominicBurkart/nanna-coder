@@ -92,7 +92,7 @@ struct Inner {
 }
 
 /// ```
-/// use harness::mcp::plan::{PlanRegistry, PlanStatus};
+/// use nanna::mcp::plan::{PlanRegistry, PlanStatus};
 ///
 /// let registry = PlanRegistry::default();
 /// let id = PlanRegistry::new_id();
@@ -298,7 +298,7 @@ pub fn is_plan_id(id: &str) -> bool {
 }
 
 /// ```
-/// use harness::mcp::plan::{view_to_wire, PlanRegistry};
+/// use nanna::mcp::plan::{view_to_wire, PlanRegistry};
 ///
 /// let registry = PlanRegistry::default();
 /// let id = PlanRegistry::new_id();
@@ -319,7 +319,7 @@ pub fn view_to_wire(id: &str, view: &PlanView) -> Value {
 }
 
 /// ```
-/// use harness::mcp::plan::{result_to_call_tool_result, PlanStatus};
+/// use nanna::mcp::plan::{result_to_call_tool_result, PlanStatus};
 ///
 /// let result = serde_json::json!({ "end": "finished" });
 /// let wire = result_to_call_tool_result("plan-1", PlanStatus::Failed, &result);
@@ -337,7 +337,7 @@ pub fn result_to_call_tool_result(id: &str, status: PlanStatus, result: &Value) 
 }
 
 /// ```
-/// let definition = harness::mcp::plan::tool_definition();
+/// let definition = nanna::mcp::plan::tool_definition();
 /// assert_eq!(definition["name"], "plan_task");
 /// assert_eq!(definition["execution"]["taskSupport"], "required");
 /// ```
@@ -538,9 +538,9 @@ fn end_name(end: RunEnd) -> &'static str {
 }
 
 /// ```
-/// use harness::mcp::plan::run_status;
-/// use harness::mcp::plan::PlanStatus;
-/// use harness::plan_dispatch::RunEnd;
+/// use nanna::mcp::plan::run_status;
+/// use nanna::mcp::plan::PlanStatus;
+/// use nanna::plan_dispatch::RunEnd;
 ///
 /// assert_eq!(run_status(RunEnd::Cancelled, true), PlanStatus::Cancelled);
 /// assert_eq!(run_status(RunEnd::Finished, true), PlanStatus::Completed);

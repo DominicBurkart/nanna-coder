@@ -37,15 +37,15 @@ fn ids_of(event: &QuarantineEvent) -> String {
 /// The escalation for one event: ids, sender, codes, content hash and body length, never text.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::message::MessageId;
-/// use harness::hub::quarantine_sink::escalation_of;
-/// use harness::hub::send::{QuarantineEvent, QuarantineOrigin};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::message::MessageId;
+/// use nanna::hub::quarantine_sink::escalation_of;
+/// use nanna::hub::send::{QuarantineEvent, QuarantineOrigin};
 ///
 /// let event = QuarantineEvent {
 ///     origin: QuarantineOrigin::Recv,
 ///     ids: vec![MessageId::new()],
-///     from: SessionId::from_task(harness::task::TaskId("a".to_string())),
+///     from: SessionId::from_task(nanna::task::TaskId("a".to_string())),
 ///     codes: vec![],
 ///     content_hash: "abc".to_string(),
 ///     body_len: 3,
@@ -96,8 +96,8 @@ async fn deliver(
 /// a constant string, and the caller's verdict is untouched.
 ///
 /// ```
-/// use harness::escalation::{EscalationLog, EscalationPlane};
-/// use harness::hub::quarantine_sink::EscalationQuarantineSink;
+/// use nanna::escalation::{EscalationLog, EscalationPlane};
+/// use nanna::hub::quarantine_sink::EscalationQuarantineSink;
 /// use std::sync::Arc;
 ///
 /// let log = Arc::new(EscalationLog::in_memory());

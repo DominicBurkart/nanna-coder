@@ -1,16 +1,16 @@
-use harness::agent::{AgentConfig, AgentContext, AgentLoop};
-use harness::container::{
-    detect_runtime, exec_in_container, load_image_from_path, start_container_with_fallback,
-    ContainerConfig, ContainerRuntime,
-};
-use harness::entities::InMemoryEntityStore;
-use harness::tools::{
-    create_container_tool_registry, ListDirTool, ReadFileTool, RunCommandTool, SearchTool,
-    ToolRegistry, WriteFileTool, CONTAINER_WORKSPACE_DIR,
-};
 use image_builder::build_dev_container;
 use model::prelude::*;
 use model::provider::ModelProvider;
+use nanna::agent::{AgentConfig, AgentContext, AgentLoop};
+use nanna::container::{
+    detect_runtime, exec_in_container, load_image_from_path, start_container_with_fallback,
+    ContainerConfig, ContainerRuntime,
+};
+use nanna::entities::InMemoryEntityStore;
+use nanna::tools::{
+    create_container_tool_registry, ListDirTool, ReadFileTool, RunCommandTool, SearchTool,
+    ToolRegistry, WriteFileTool, CONTAINER_WORKSPACE_DIR,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,8 +107,8 @@ async fn run_single_attempt(image_ref: &str) -> Result<(), String> {
         health_check_timeout: Duration::from_secs(5),
         env_vars: vec![],
         additional_args,
-        network: harness::container::NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        network: nanna::container::NetworkPolicy::Enabled,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
 
     let handle = start_container_with_fallback(&config)
@@ -240,8 +240,8 @@ async fn cargo_deny_tool_registered_for_nanna_workspace() {
         health_check_timeout: Duration::from_secs(5),
         env_vars: vec![],
         additional_args,
-        network: harness::container::NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        network: nanna::container::NetworkPolicy::Enabled,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
 
     let handle = Arc::new(
@@ -287,8 +287,8 @@ async fn cargo_deny_tool_output_has_command_field() {
         health_check_timeout: Duration::from_secs(5),
         env_vars: vec![],
         additional_args,
-        network: harness::container::NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        network: nanna::container::NetworkPolicy::Enabled,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
 
     let handle = Arc::new(
@@ -338,7 +338,7 @@ async fn cargo_check_tool_succeeds_in_nanna_container() {
     let image_ref = load_image_from_path(&runtime, &image_path).expect("failed to load image");
 
     let container_name = format!("nanna-cargo-check-test-{}", uuid::Uuid::new_v4());
-    let tmp_dir = harness::workspace::dev_container_paths()
+    let tmp_dir = nanna::workspace::dev_container_paths()
         .expect("dev-container.toml parses")
         .tmp_dir;
     let additional_args = vec![
@@ -356,8 +356,8 @@ async fn cargo_check_tool_succeeds_in_nanna_container() {
         health_check_timeout: Duration::from_secs(5),
         env_vars: vec![],
         additional_args,
-        network: harness::container::NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        network: nanna::container::NetworkPolicy::Enabled,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
 
     let handle = Arc::new(

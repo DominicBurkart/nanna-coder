@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 /// Why a string was refused as a [`Summary`].
 ///
 /// ```
-/// use harness::hub::summary::{Summary, SummaryError};
+/// use nanna::hub::summary::{Summary, SummaryError};
 ///
 /// assert_eq!(Summary::try_from("a  b".to_string()), Err(SummaryError::NotCollapsed));
 /// assert_eq!(Summary::try_from("x".repeat(180)), Err(SummaryError::TooLong(180)));
@@ -25,7 +25,7 @@ pub enum SummaryError {
 /// [`Summary::compose`] or validated by `TryFrom<String>` and deserialization.
 ///
 /// ```
-/// use harness::hub::summary::Summary;
+/// use nanna::hub::summary::Summary;
 ///
 /// let from_json: Summary = serde_json::from_str("\"coder [running] fix the parser\"").unwrap();
 /// assert_eq!(from_json, Summary::compose("coder", "running", "fix the parser"));
@@ -112,7 +112,7 @@ impl Summary {
     /// an ellipsis when cut. The result never contains text that redaction would change.
     ///
     /// ```
-    /// use harness::hub::summary::Summary;
+    /// use nanna::hub::summary::Summary;
     ///
     /// let s = Summary::compose("coder", "running", "fix\n  the\tparser");
     /// assert_eq!(s.as_str(), "coder [running] fix the parser");

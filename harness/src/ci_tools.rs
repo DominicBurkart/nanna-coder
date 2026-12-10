@@ -666,10 +666,10 @@ pub(crate) fn github_actions_client() -> Arc<dyn GithubActionsClient> {
 #[doc = r#"Registers the CI tools an identity names exactly in `scope.tools`; a glob grants nothing.
 
 ```
-use harness::budget::{CostAccountant, InMemoryBudgetStore};
-use harness::ci_tools::{register, CiContext, TOOL_NAMES};
-use harness::identity::AgentIdentity;
-use harness::tools::ToolRegistry;
+use nanna::budget::{CostAccountant, InMemoryBudgetStore};
+use nanna::ci_tools::{register, CiContext, TOOL_NAMES};
+use nanna::identity::AgentIdentity;
+use nanna::tools::ToolRegistry;
 use std::sync::Arc;
 
 let identity = AgentIdentity::from_toml_str(

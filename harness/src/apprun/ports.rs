@@ -47,7 +47,7 @@ pub enum PortError {
 /// so allocators in other harness processes sharing the directory skip it.
 ///
 /// ```
-/// use harness::apprun::PortAllocator;
+/// use nanna::apprun::PortAllocator;
 /// use std::sync::Arc;
 ///
 /// let dir = tempfile::tempdir().unwrap();

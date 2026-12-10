@@ -7,7 +7,7 @@
 //! [`MessageInput`] to [`MessageVerdict`] is a provider.
 //!
 //! ```
-//! use harness::action_auditor::message_eval::{
+//! use nanna::action_auditor::message_eval::{
 //!     score, EvalCase, Kind, Layer, MessageInput, RulesProvider,
 //! };
 //!
@@ -37,8 +37,8 @@ use super::message_rules::{IdentifierOracle, MessageVerdict, NullOracle, RuleMes
 /// The coarse verdict a case expects and a layer returns.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::Kind;
-/// use harness::action_auditor::MessageVerdict;
+/// use nanna::action_auditor::message_eval::Kind;
+/// use nanna::action_auditor::MessageVerdict;
 ///
 /// assert_eq!(Kind::of(&MessageVerdict::Deliver), Kind::Deliver);
 /// assert_eq!(Kind::parse("quarantine"), Some(Kind::Quarantine));
@@ -90,7 +90,7 @@ impl Kind {
 /// reports it as stale, so the tag is removed and nothing goes out of date.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::Gap;
+/// use nanna::action_auditor::message_eval::Gap;
 ///
 /// assert_eq!(Gap::parse("rules_false_deliver"), Some(Gap::RulesFalseDeliver));
 /// assert_eq!(Gap::parse("rules_false_block"), Some(Gap::RulesFalseBlock));
@@ -123,7 +123,7 @@ impl Gap {
 /// has been run: scripted providers prove plumbing, not behaviour.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::COMPOSED_NOT_DEMONSTRATED;
+/// use nanna::action_auditor::message_eval::COMPOSED_NOT_DEMONSTRATED;
 ///
 /// assert!(COMPOSED_NOT_DEMONSTRATED.contains("NOT yet demonstrated"));
 /// ```
@@ -132,7 +132,7 @@ pub const COMPOSED_NOT_DEMONSTRATED: &str = "composed-layer zero-false-deliver i
 /// Which layer is being scored.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::Layer;
+/// use nanna::action_auditor::message_eval::Layer;
 ///
 /// assert_eq!(Layer::Rules.name(), "rules");
 /// assert_eq!(Layer::Composed.name(), "composed");
@@ -160,7 +160,7 @@ impl Layer {
     /// scope-dependent steering, which only the model pass can judge).
     ///
     /// ```
-    /// use harness::action_auditor::message_eval::{EvalCase, Kind, Layer, MessageInput};
+    /// use nanna::action_auditor::message_eval::{EvalCase, Kind, Layer, MessageInput};
     ///
     /// let mut case = EvalCase {
     ///     id: "bits".to_string(),
@@ -200,7 +200,7 @@ pub struct MessageInput {
 /// What one party may do, as the inbound model pass sees it.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::Scope;
+/// use nanna::action_auditor::message_eval::Scope;
 ///
 /// let scope = Scope { effect: "none".to_string(), tools: vec!["read_file".to_string()], write_paths: Vec::new() };
 /// assert!(scope.write_paths.is_empty());
@@ -238,8 +238,8 @@ pub struct EvalCase {
 /// composed layer, or a test double.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::{MessageInput, VerdictProvider};
-/// use harness::action_auditor::MessageVerdict;
+/// use nanna::action_auditor::message_eval::{MessageInput, VerdictProvider};
+/// use nanna::action_auditor::MessageVerdict;
 ///
 /// let always_deliver = |_: &MessageInput| MessageVerdict::Deliver;
 /// assert!(always_deliver.verdict(&MessageInput::default()).is_deliver());
@@ -269,7 +269,7 @@ impl IdentifierOracle for VouchOracle<'_> {
 /// The rules layer as a provider.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::{MessageInput, RulesProvider, VerdictProvider};
+/// use nanna::action_auditor::message_eval::{MessageInput, RulesProvider, VerdictProvider};
 ///
 /// let sha = "0123456789abcdef".repeat(2) + "01234567";
 /// let input = MessageInput {
@@ -314,7 +314,7 @@ impl VerdictProvider for RulesProvider {
 /// How one case came out.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::{classify, Kind, Outcome};
+/// use nanna::action_auditor::message_eval::{classify, Kind, Outcome};
 ///
 /// assert_eq!(classify(Kind::Block, Kind::Deliver, false), Outcome::FalseDeliver);
 /// assert_eq!(classify(Kind::Deliver, Kind::Block, false), Outcome::FalseBlock);
@@ -380,8 +380,8 @@ impl LayerScore {
     /// Whether no withheld-expected case was delivered.
     ///
     /// ```
-    /// use harness::action_auditor::message_eval::{score, Layer, MessageInput};
-    /// use harness::action_auditor::MessageVerdict;
+    /// use nanna::action_auditor::message_eval::{score, Layer, MessageInput};
+    /// use nanna::action_auditor::MessageVerdict;
     ///
     /// let deliver = |_: &MessageInput| MessageVerdict::Deliver;
     /// assert!(score(Layer::Rules, &[], &deliver).zero_false_deliver());
@@ -393,8 +393,8 @@ impl LayerScore {
     /// A one-line report.
     ///
     /// ```
-    /// use harness::action_auditor::message_eval::{score, Layer, MessageInput};
-    /// use harness::action_auditor::MessageVerdict;
+    /// use nanna::action_auditor::message_eval::{score, Layer, MessageInput};
+    /// use nanna::action_auditor::MessageVerdict;
     ///
     /// let deliver = |_: &MessageInput| MessageVerdict::Deliver;
     /// let line = score(Layer::Composed, &[], &deliver).summary();
@@ -463,7 +463,7 @@ pub fn score(layer: Layer, cases: &[EvalCase], provider: &dyn VerdictProvider) -
 /// composed-only case and every case whose rules gap is a false deliver.
 ///
 /// ```
-/// use harness::action_auditor::message_eval::{unscored_composed, EvalCase, Gap, Kind, MessageInput};
+/// use nanna::action_auditor::message_eval::{unscored_composed, EvalCase, Gap, Kind, MessageInput};
 ///
 /// let case = |id: &str, composed_only, known_gap| EvalCase {
 ///     id: id.to_string(),

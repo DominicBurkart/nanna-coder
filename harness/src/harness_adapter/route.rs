@@ -180,7 +180,7 @@ impl PiRoute {
 and the broker directory must be a normalised absolute path.
 
 ```
-use harness::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
+use nanna::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
 use std::sync::Arc;
 
 let digest = "a".repeat(64);

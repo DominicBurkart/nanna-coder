@@ -333,8 +333,8 @@ macro_rules! message_store_impl {
 /// Volatile [`MessageStore`] for tests and for hubs that do not persist.
 ///
 /// ```
-/// use harness::hub::message::MessageId;
-/// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+/// use nanna::hub::message::MessageId;
+/// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
 ///
 /// let store = InMemoryMessageStore::new();
 /// assert!(store.get(MessageId::new()).unwrap().is_none());
@@ -347,8 +347,8 @@ impl InMemoryMessageStore {
     /// An empty store.
     ///
     /// ```
-    /// let _store = harness::hub::store::InMemoryMessageStore::new();
-    /// let _same = harness::hub::store::InMemoryMessageStore::default();
+    /// let _store = nanna::hub::store::InMemoryMessageStore::new();
+    /// let _same = nanna::hub::store::InMemoryMessageStore::default();
     /// ```
     pub fn new() -> Self {
         Self {
@@ -373,10 +373,10 @@ message_store_impl!(InMemoryMessageStore);
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::message::*;
-/// use harness::hub::store::{HubLock, JsonlMessageStore, MessageStore};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::message::*;
+/// use nanna::hub::store::{HubLock, JsonlMessageStore, MessageStore};
+/// use nanna::task::TaskId;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let lock = HubLock::acquire(dir.path()).unwrap();
@@ -416,7 +416,7 @@ impl JsonlMessageStore {
     /// `lock` must protect the directory that holds `path`.
     ///
     /// ```
-    /// use harness::hub::store::{HubLock, JsonlMessageStore};
+    /// use nanna::hub::store::{HubLock, JsonlMessageStore};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let lock = HubLock::acquire(dir.path()).unwrap();

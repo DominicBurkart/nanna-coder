@@ -265,8 +265,8 @@ impl Escalation {
     /// downstream assets and concerns.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
-    /// use harness::impact::BlastRadius;
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::impact::BlastRadius;
     ///
     /// let radius = BlastRadius {
     ///     touched: vec!["db.orders".into()],
@@ -307,7 +307,7 @@ impl Escalation {
     /// is FNV-1a over source, repo and summary, so it survives restarts.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
     ///
     /// let a = Escalation::new(Severity::Blocked, EscalationSource::Auditor, "example/repo", "no card fits");
     /// let b = Escalation::new(Severity::Info, EscalationSource::Auditor, "example/repo", "no card fits");
@@ -344,7 +344,7 @@ impl Escalation {
     /// is redacted like every other outgoing text.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
     ///
     /// let first = Escalation::new(Severity::Blocked, EscalationSource::Rollout, "example/repo", "health breach at step 3\ndetails");
     /// let repeat = Escalation::new(Severity::Incident, EscalationSource::Rollout, "example/repo", "health breach at step 3\ndetails");

@@ -49,7 +49,7 @@ pub struct DatabaseUsage {
 /// Topology of a detected full-stack Rust workspace.
 ///
 /// ```
-/// use harness::onboarding::fullstack::FullStackRust;
+/// use nanna::onboarding::fullstack::FullStackRust;
 /// use std::path::Path;
 ///
 /// let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/fullstack");

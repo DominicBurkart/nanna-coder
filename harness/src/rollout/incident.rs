@@ -107,7 +107,7 @@ impl IncidentIdentity {
     /// Parse `toml`'s `[scope].tools` into an identity.
     ///
     /// ```
-    /// use harness::rollout::IncidentIdentity;
+    /// use nanna::rollout::IncidentIdentity;
     ///
     /// let identity = IncidentIdentity::from_toml_str(
     ///     "[identity]\nname = \"x\"\n[scope]\nrepos = []\npaths = []\nmax_effect = \"production\"\ntools = [\"rollout_rollback\"]\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
@@ -180,8 +180,8 @@ impl IncidentResponder {
     /// good image.
     ///
     /// ```
-    /// use harness::deploy::ShadowCompare;
-    /// use harness::rollout::{
+    /// use nanna::deploy::ShadowCompare;
+    /// use nanna::rollout::{
     ///     HealthBreach, HealthObservation, HealthThreshold, IncidentIdentity, IncidentResponder,
     ///     ProposedAction,
     /// };
@@ -243,7 +243,7 @@ impl Incident {
     /// (oldest first), summarising the remediation as `verdict`.
     ///
     /// ```
-    /// use harness::rollout::{
+    /// use nanna::rollout::{
     ///     HealthBreach, HealthObservation, HealthThreshold, Incident, ProposedAction,
     /// };
     ///

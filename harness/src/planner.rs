@@ -146,8 +146,8 @@ pub struct Plan {
 
 impl Plan {
     /// ```
-    /// use harness::identity::DevLoop;
-    /// use harness::planner::{Plan, PlanRejection, Spawn};
+    /// use nanna::identity::DevLoop;
+    /// use nanna::planner::{Plan, PlanRejection, Spawn};
     ///
     /// let spawn = |id: &str, deps: &[&str]| Spawn {
     ///     id: id.to_string(),
@@ -231,7 +231,7 @@ impl Plan {
     }
 
     /// ```
-    /// # use harness::identity::{DevLoop, IdentityCatalog};
+    /// # use nanna::identity::{DevLoop, IdentityCatalog};
     /// # let dir = tempfile::tempdir().unwrap();
     /// # let card = |name: &str, dev_loop: &str, effect: &str, tools: &str| format!(
     /// #     "[identity]\nname = \"{name}\"\ndescription = \"d\"\nloop = \"{dev_loop}\"\nmodel = \"m\"\n\
@@ -242,7 +242,7 @@ impl Plan {
     /// # std::fs::write(dir.path().join("rust-implementer.toml"), card("rust-implementer", "inner", "repository", "\"read_file\"")).unwrap();
     /// # std::fs::write(dir.path().join("deployer.toml"), card("deployer", "outer", "sandbox", "\"read_file\"")).unwrap();
     /// # let catalog = IdentityCatalog::load(dir.path()).unwrap();
-    /// use harness::planner::{Plan, PlanRejection, Spawn};
+    /// use nanna::planner::{Plan, PlanRejection, Spawn};
     ///
     /// let spawn = |identity: &str, dev_loop: DevLoop| Spawn {
     ///     id: "a".to_string(),
@@ -450,7 +450,7 @@ impl Planner {
     }
 
     /// ```
-    /// # use harness::identity::{DevLoop, IdentityCatalog};
+    /// # use nanna::identity::{DevLoop, IdentityCatalog};
     /// # let dir = tempfile::tempdir().unwrap();
     /// # let card = |name: &str, dev_loop: &str, effect: &str, tools: &str| format!(
     /// #     "[identity]\nname = \"{name}\"\ndescription = \"d\"\nloop = \"{dev_loop}\"\nmodel = \"m\"\n\
@@ -461,7 +461,7 @@ impl Planner {
     /// # std::fs::write(dir.path().join("rust-implementer.toml"), card("rust-implementer", "inner", "repository", "\"read_file\"")).unwrap();
     /// # std::fs::write(dir.path().join("deployer.toml"), card("deployer", "outer", "sandbox", "\"read_file\"")).unwrap();
     /// # let catalog = IdentityCatalog::load(dir.path()).unwrap();
-    /// use harness::planner::{PlanError, PlanRejection, Planner};
+    /// use nanna::planner::{PlanError, PlanRejection, Planner};
     ///
     /// let reply = r#"{"nodes":[{"id":"fix","identity":"rust-implementer","subtask":"Fix it.","loop":"inner"}]}"#;
     /// let plan = Planner::parse_reply(reply, &catalog).unwrap();
@@ -606,9 +606,9 @@ impl PlanAudit {
     /// ```
     /// # #[tokio::main]
     /// # async fn main() {
-    /// use harness::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
-    /// use harness::identity::{DevLoop, IdentityCatalog};
-    /// use harness::planner::{audit_plan, Plan, Spawn};
+    /// use nanna::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
+    /// use nanna::identity::{DevLoop, IdentityCatalog};
+    /// use nanna::planner::{audit_plan, Plan, Spawn};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let card = |name: &str, effect: &str, tools: &str| format!(
@@ -671,9 +671,9 @@ impl PlanAudit {
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// use harness::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
-/// use harness::identity::{DevLoop, IdentityCatalog};
-/// use harness::planner::{audit_plan, NodeOutcome, Plan, Spawn};
+/// use nanna::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
+/// use nanna::identity::{DevLoop, IdentityCatalog};
+/// use nanna::planner::{audit_plan, NodeOutcome, Plan, Spawn};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let card = |name: &str, effect: &str, tools: &str| format!(

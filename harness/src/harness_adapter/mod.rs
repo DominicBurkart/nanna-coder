@@ -20,11 +20,11 @@
 //! ```
 //! # #[tokio::main]
 //! # async fn main() {
-//! use harness::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
-//! use harness::effects::EffectClass;
-//! use harness::harness_adapter::{launch_plan, Endpoint, PiAdapter, ResolvedAgent, ScopedCapabilities};
-//! use harness::identity::{DevLoop, IdentityCatalog};
-//! use harness::tools::create_tool_registry;
+//! use nanna::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
+//! use nanna::effects::EffectClass;
+//! use nanna::harness_adapter::{launch_plan, Endpoint, PiAdapter, ResolvedAgent, ScopedCapabilities};
+//! use nanna::identity::{DevLoop, IdentityCatalog};
+//! use nanna::tools::create_tool_registry;
 //!
 //! let dir = tempfile::tempdir().unwrap();
 //! let card = |name: &str, max_effect: &str, tools: &str| format!(
@@ -127,7 +127,7 @@ use thiserror::Error;
 /// through [`Endpoint::new`].
 ///
 /// ```compile_fail
-/// use harness::harness_adapter::Endpoint;
+/// use nanna::harness_adapter::Endpoint;
 ///
 /// let _: Endpoint = serde_json::from_str(r#"{"host":"gw:80/@evil.com#","port":80}"#).unwrap();
 /// ```
@@ -146,7 +146,7 @@ impl Endpoint {
     /// cannot name a loopback address.
     ///
     /// ```
-    /// use harness::harness_adapter::Endpoint;
+    /// use nanna::harness_adapter::Endpoint;
     ///
     /// assert!(Endpoint::new("model-gateway", 11434).is_ok());
     /// assert!(Endpoint::new("10.0.0.5", 11434).is_ok());
@@ -235,8 +235,8 @@ impl CapabilitySpec {
     /// Build a capability.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::harness_adapter::CapabilitySpec;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::harness_adapter::CapabilitySpec;
     ///
     /// let spec = CapabilitySpec::new("search", "Search files.", serde_json::json!({}), EffectClass::None);
     /// assert_eq!(spec.name, "search");

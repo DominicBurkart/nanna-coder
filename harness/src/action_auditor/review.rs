@@ -12,9 +12,9 @@ use serde_json::Value;
 /// must treat it as untrusted data rather than as instructions.
 ///
 /// ```
-/// use harness::action_auditor::ActionReview;
-/// use harness::effects::EffectClass;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::ActionReview;
+/// use nanna::effects::EffectClass;
+/// use nanna::task::TaskId;
 ///
 /// let review = ActionReview {
 ///     identity: "rust-implementer".to_string(),

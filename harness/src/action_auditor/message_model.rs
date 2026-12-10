@@ -326,7 +326,7 @@ pub(super) fn quarantine_for(problem: ReplyProblem) -> MessageVerdict {
 /// elsewhere (`docs/message-hub.md` section 8.5).
 ///
 /// ```
-/// use harness::action_auditor::{MessageAuditor, ModelMessageAuditor};
+/// use nanna::action_auditor::{MessageAuditor, ModelMessageAuditor};
 /// use model::ModelProvider;
 /// use std::sync::Arc;
 ///
@@ -367,7 +367,7 @@ impl ModelMessageAuditor {
     /// Use `oracle` to vouch for exact identifiers in the rules layer.
     ///
     /// ```
-    /// use harness::action_auditor::{ModelMessageAuditor, NullOracle};
+    /// use nanna::action_auditor::{ModelMessageAuditor, NullOracle};
     /// use model::ModelProvider;
     /// use std::sync::Arc;
     ///

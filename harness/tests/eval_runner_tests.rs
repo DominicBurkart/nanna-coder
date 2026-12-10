@@ -3,8 +3,8 @@
 //! These tests require an Ollama instance to run the agent end-to-end.
 //! Run with: `cargo test --test eval_runner_tests -- --ignored`
 
-use harness::agent::eval_case::EvalCase;
-use harness::eval::runner::{run_eval, EvalRunnerConfig, EvalRunnerError};
+use nanna::agent::eval_case::EvalCase;
+use nanna::eval::runner::{run_eval, EvalRunnerConfig, EvalRunnerError};
 use std::path::PathBuf;
 
 /// Locate the evals/cases directory relative to the workspace root.

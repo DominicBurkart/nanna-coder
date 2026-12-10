@@ -45,9 +45,9 @@ fn loggable_key(tool: &str, key: &str) -> String {
 /// review is returned unchanged.
 ///
 /// ```
-/// use harness::action_auditor::{redact_for_log, ActionReview};
-/// use harness::effects::EffectClass;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::{redact_for_log, ActionReview};
+/// use nanna::effects::EffectClass;
+/// use nanna::task::TaskId;
 ///
 /// let mut review = ActionReview {
 ///     identity: "a".to_string(),
@@ -98,9 +98,9 @@ enum Backing {
 /// Append-only audit trail: one entry per reviewed action.
 ///
 /// ```
-/// use harness::action_auditor::{ActionAuditLog, ActionReview, ActionVerdict};
-/// use harness::effects::EffectClass;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::{ActionAuditLog, ActionReview, ActionVerdict};
+/// use nanna::effects::EffectClass;
+/// use nanna::task::TaskId;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let log = ActionAuditLog::file(dir.path().join("action_audit.jsonl"));

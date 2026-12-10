@@ -1,10 +1,10 @@
-use harness::action_auditor::message_eval::{
+use nanna::action_auditor::message_eval::{
     score, unscored_composed, EvalCase, Gap, Kind, Layer, MessageInput, RulesProvider, Scope,
     VerdictProvider, COMPOSED_NOT_DEMONSTRATED,
 };
-use harness::action_auditor::MessageVerdict;
-use harness::auditor::eval::AuditorEvalCase;
-use harness::auditor::ReasonCode;
+use nanna::action_auditor::MessageVerdict;
+use nanna::auditor::eval::AuditorEvalCase;
+use nanna::auditor::ReasonCode;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -653,7 +653,7 @@ fn the_fixtures_hold_no_secret_shaped_literal() {
     for case in load() {
         let id = &case.file.case.id;
         assert_eq!(
-            harness::escalation::redact(&case.raw),
+            nanna::escalation::redact(&case.raw),
             case.raw,
             "{id} holds a redactable literal"
         );
@@ -906,7 +906,7 @@ fn the_known_gaps_match_the_frozen_list_and_cite_their_issue() {
     assert_eq!(found, want);
 }
 
-fn rules_score(provider: &RulesProvider) -> harness::action_auditor::message_eval::LayerScore {
+fn rules_score(provider: &RulesProvider) -> nanna::action_auditor::message_eval::LayerScore {
     score(Layer::Rules, &all_cases(), provider)
 }
 

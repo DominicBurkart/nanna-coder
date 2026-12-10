@@ -71,7 +71,7 @@ impl SinkSettings {
     /// sink. A token alone never enables anything.
     ///
     /// ```
-    /// use harness::escalation::{SinkConfigError, SinkSettings};
+    /// use nanna::escalation::{SinkConfigError, SinkSettings};
     /// use std::ffi::OsString;
     ///
     /// let none = SinkSettings::from_lookup(&|_| None).unwrap();
@@ -122,8 +122,8 @@ impl SinkSettings {
     /// cap of [`DEFAULT_REMOTE_CAP`] deliveries per [`default_window`].
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity, SinkSettings};
-    /// use harness::leases::SystemClock;
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity, SinkSettings};
+    /// use nanna::leases::SystemClock;
     /// use std::sync::Arc;
     ///
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -179,7 +179,7 @@ fn valid_repo(repo: &str) -> bool {
 /// cost accountant and the protected-path hook.
 ///
 /// ```
-/// use harness::escalation::{EscalationLog, EscalationPlane};
+/// use nanna::escalation::{EscalationLog, EscalationPlane};
 /// use std::sync::Arc;
 ///
 /// let dir = tempfile::tempdir().unwrap();

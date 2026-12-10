@@ -23,7 +23,7 @@ fn load_environments(repo: &Path) -> Result<Option<Vec<String>>, ImpactError> {
 /// manifest or template is an error; only a missing template is not.
 ///
 /// ```
-/// use harness::impact::load_repo_context;
+/// use nanna::impact::load_repo_context;
 ///
 /// let repo = tempfile::tempdir().unwrap();
 /// assert!(load_repo_context(repo.path()).is_err());
@@ -38,7 +38,7 @@ pub fn load_repo_context(repo: &Path) -> Result<(AssetGraph, Option<Vec<String>>
 /// `repo`, as `git diff <rev>` prints it, including untracked files.
 ///
 /// ```
-/// use harness::impact::diff_against;
+/// use nanna::impact::diff_against;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// assert!(diff_against(dir.path(), "HEAD").is_err());
@@ -71,7 +71,7 @@ pub fn diff_against(repo: &Path, rev: &str) -> Result<String, ImpactError> {
 /// working tree root, wherever inside it `repo` points.
 ///
 /// ```
-/// use harness::impact::impact_of_diff;
+/// use nanna::impact::impact_of_diff;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// assert!(impact_of_diff(dir.path(), "HEAD").is_err());
@@ -181,7 +181,7 @@ fn change_for_call(root: &Path, call: &ToolCallRecord) -> Result<Option<Change>,
 /// deploy template cannot change how the task is scored.
 ///
 /// ```
-/// use harness::impact::TaskImpact;
+/// use nanna::impact::TaskImpact;
 ///
 /// let root = tempfile::tempdir().unwrap();
 /// assert!(TaskImpact::load(root.path()).unwrap().is_none());

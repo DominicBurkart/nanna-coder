@@ -31,7 +31,7 @@ pub enum CheckStatus {
 tail of its combined output.
 
 ```
-use harness::verify::{CheckOutcome, CheckStatus};
+use nanna::verify::{CheckOutcome, CheckStatus};
 
 let outcome = CheckOutcome {
     name: "clippy".into(),

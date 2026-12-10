@@ -8,8 +8,8 @@ use std::fmt;
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{InMemoryLeaseStore, LeaseName, LeaseSnapshot, LeaseStore};
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::leases::{InMemoryLeaseStore, LeaseName, LeaseSnapshot, LeaseStore};
+/// use nanna::telemetry::TelemetrySystem;
 ///
 /// let store = InMemoryLeaseStore::default();
 /// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();

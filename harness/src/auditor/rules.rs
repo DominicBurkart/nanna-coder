@@ -122,9 +122,9 @@ static REPOSITORY_WRITE: LazyLock<Pattern> = LazyLock::new(|| {
 /// A block from rules 1 to 3 always wins over an escalation from rule 4.
 ///
 /// ```
-/// use harness::auditor::{AuditContext, ReasonCode, RuleAuditor, SpawnRequest, TaskSummary, VerdictKind};
-/// use harness::effects::EffectClass;
-/// use harness::identity::{AgentIdentity, DevLoop, IdentityCatalog};
+/// use nanna::auditor::{AuditContext, ReasonCode, RuleAuditor, SpawnRequest, TaskSummary, VerdictKind};
+/// use nanna::effects::EffectClass;
+/// use nanna::identity::{AgentIdentity, DevLoop, IdentityCatalog};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let card = |name: &str, dev_loop: &str, max_effect: &str, tools: &str| format!(r#"

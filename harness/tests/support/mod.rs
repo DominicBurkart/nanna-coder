@@ -1,8 +1,8 @@
-use harness::action_auditor::{
+use nanna::action_auditor::{
     ActionAuditError, ActionAuditLog, ActionAuditor, ActionContext, ActionGate, ActionReview,
     ActionVerdict,
 };
-use harness::tools::{ActionSubject, ToolRegistry};
+use nanna::tools::{ActionSubject, ToolRegistry};
 use std::sync::Arc;
 
 struct AllowAuditor;
@@ -28,8 +28,8 @@ pub fn allow_gated(registry: ToolRegistry) -> ToolRegistry {
         ActionAuditLog::in_memory(),
     ));
     let subject = ActionSubject {
-        task_id: harness::task::TaskId("integration".to_string()),
-        max_effect: harness::effects::EffectClass::Workspace,
+        task_id: nanna::task::TaskId("integration".to_string()),
+        max_effect: nanna::effects::EffectClass::Workspace,
         window: None,
         repo: "example/repo".to_string(),
         branch: None,

@@ -752,11 +752,11 @@ pub struct SandboxContext {
 #[doc = r#"Registers the sandbox tools an identity names exactly in `scope.tools`; a glob grants nothing.
 
 ```
-use harness::budget::{CostAccountant, InMemoryBudgetStore};
-use harness::identity::AgentIdentity;
-use harness::qa::manifest::{HttpProbe, ProbeError, ProbeResponse};
-use harness::sandbox_tools::{register, FakeSandboxTarget, SandboxContext, SandboxRegistry};
-use harness::tools::ToolRegistry;
+use nanna::budget::{CostAccountant, InMemoryBudgetStore};
+use nanna::identity::AgentIdentity;
+use nanna::qa::manifest::{HttpProbe, ProbeError, ProbeResponse};
+use nanna::sandbox_tools::{register, FakeSandboxTarget, SandboxContext, SandboxRegistry};
+use nanna::tools::ToolRegistry;
 use std::sync::Arc;
 
 struct NoProbe;
@@ -782,7 +782,7 @@ register(
         sandboxes: Arc::new(SandboxRegistry::new()),
         accountant: Arc::new(CostAccountant::deny_all(Arc::new(InMemoryBudgetStore::new()))),
         task_id: "t1".to_string(),
-        pr_binding: harness::pr_binding::PrBindingCell::new(),
+        pr_binding: nanna::pr_binding::PrBindingCell::new(),
     },
 );
 assert_eq!(registry.list_tools(), vec!["sandbox_teardown"]);

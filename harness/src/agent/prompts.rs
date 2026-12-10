@@ -33,7 +33,7 @@ use crate::entities::QueryResult;
 ///
 /// # Example
 /// ```
-/// use harness::agent::prompts::PlanningPrompt;
+/// use nanna::agent::prompts::PlanningPrompt;
 ///
 /// let prompt = PlanningPrompt::build(
 ///     "Create a new git repository",
@@ -108,7 +108,7 @@ impl PlanningPrompt {
 ///
 /// # Example
 /// ```
-/// use harness::agent::prompts::DecisionPrompt;
+/// use nanna::agent::prompts::DecisionPrompt;
 ///
 /// let prompt = DecisionPrompt::build(
 ///     "Create a new git repository",
@@ -184,7 +184,7 @@ impl DecisionPrompt {
 ///
 /// # Example
 /// ```
-/// use harness::agent::prompts::CompletionPrompt;
+/// use nanna::agent::prompts::CompletionPrompt;
 ///
 /// let prompt = CompletionPrompt::build(
 ///     "Create a new git repository",

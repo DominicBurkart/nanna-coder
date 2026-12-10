@@ -37,7 +37,7 @@ pub enum ToolPatternError {
 /// the whole name.
 ///
 /// ```
-/// use harness::identity::ToolPattern;
+/// use nanna::identity::ToolPattern;
 ///
 /// let cargo: ToolPattern = "cargo_*".parse().unwrap();
 /// assert!(cargo.matches("cargo_check"));

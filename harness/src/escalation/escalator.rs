@@ -30,8 +30,8 @@ pub enum EscalationOutcome {
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::escalation::{Escalation, EscalationLog, EscalationOutcome, EscalationSource, Escalator, FanoutSink, Severity};
-/// use harness::leases::SimulatedClock;
+/// use nanna::escalation::{Escalation, EscalationLog, EscalationOutcome, EscalationSource, Escalator, FanoutSink, Severity};
+/// use nanna::leases::SimulatedClock;
 /// use std::sync::Arc;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {

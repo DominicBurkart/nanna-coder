@@ -164,8 +164,8 @@ impl fmt::Display for HealthBreach {
 /// is returned.
 ///
 /// ```
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{check_health, HealthObservation, HealthSample, HealthThreshold};
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{check_health, HealthObservation, HealthSample, HealthThreshold};
 ///
 /// let template = DeployTemplate::parse(
 ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"30m\"\n",

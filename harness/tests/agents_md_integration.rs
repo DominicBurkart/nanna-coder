@@ -8,7 +8,7 @@
 //! in `agents_md.rs` is already exercised by the unit tests; these integration
 //! tests add realistic end-to-end scenarios on top.
 
-use harness::agent::agents_md::{
+use nanna::agent::agents_md::{
     format_system_prompt_fragment, load, AgentsMdSource, AGENTS_MD_FILENAME, CLAUDE_MD_FILENAME,
     MAX_AGENTS_MD_BYTES,
 };

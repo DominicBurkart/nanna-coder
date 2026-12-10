@@ -13,7 +13,7 @@ pub const DEFAULT_RECORD_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 /// twice the limit however many escalations arrive.
 ///
 /// ```
-/// use harness::escalation::{Escalation, EscalationSink, EscalationSource, LocalRecordSink, Severity};
+/// use nanna::escalation::{Escalation, EscalationSink, EscalationSource, LocalRecordSink, Severity};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();

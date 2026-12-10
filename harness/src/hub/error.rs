@@ -7,7 +7,7 @@ use std::time::Duration;
 /// Why a hub call failed. No variant carries agent-authored text.
 ///
 /// ```
-/// use harness::hub::error::HubError;
+/// use nanna::hub::error::HubError;
 ///
 /// assert_eq!(HubError::NotVisible.to_string(), "session not visible");
 /// ```

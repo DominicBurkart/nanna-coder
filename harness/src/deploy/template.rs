@@ -468,7 +468,7 @@ impl DeployTemplate {
     /// Parse template content, validating every field.
     ///
     /// ```
-    /// use harness::deploy::{DeployError, DeployTemplate, RiskClass, RiskSpec};
+    /// use nanna::deploy::{DeployError, DeployTemplate, RiskClass, RiskSpec};
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n",
@@ -528,7 +528,7 @@ impl DeployTemplate {
     /// fails with [`DeployError::ScoreRequired`] otherwise.
     ///
     /// ```
-    /// use harness::deploy::{DeployError, DeployTemplate, RiskClass};
+    /// use nanna::deploy::{DeployError, DeployTemplate, RiskClass};
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"staging\"]\n[risk]\nclass = \"derived\"\n[risk.thresholds]\ninternal = 10\nedge = 50\n[rollout]\nstrategy = \"gradual\"\nsteps = [10, 50, 100]\nmin_step_duration = \"8h\"\n",
@@ -551,8 +551,8 @@ impl DeployTemplate {
     /// The effective risk class for a change with this blast radius.
     ///
     /// ```
-    /// use harness::deploy::{DeployTemplate, RiskClass};
-    /// use harness::impact::BlastRadius;
+    /// use nanna::deploy::{DeployTemplate, RiskClass};
+    /// use nanna::impact::BlastRadius;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"staging\"]\n[risk]\nclass = \"derived\"\n[risk.thresholds]\ninternal = 10\nedge = 50\n[rollout]\nstrategy = \"gradual\"\nsteps = [10, 50, 100]\nmin_step_duration = \"8h\"\n",

@@ -21,13 +21,13 @@
 //!
 //! Until those land, [`TelemetryEntity::new`] remains a zero-argument
 //! placeholder constructor so that existing call sites (notably
-//! `harness::agent::eval`) keep compiling.
+//! `nanna::agent::eval`) keep compiling.
 //!
-//! # Do not confuse with `harness::telemetry`
+//! # Do not confuse with `nanna::telemetry`
 //!
 //! The top-level [`crate::telemetry`] module is the runtime observability
 //! subsystem (exporters, trace contexts, etc.). This module
-//! (`harness::entities::telemetry`) is the **entity-store** representation
+//! (`nanna::entities::telemetry`) is the **entity-store** representation
 //! of telemetry samples — a separate abstraction that lets telemetry be
 //! queried, related, and persisted like any other entity.
 

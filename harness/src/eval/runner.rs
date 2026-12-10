@@ -7,8 +7,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::eval::runner::{run_eval, EvalRunnerConfig};
-//! use harness::agent::eval_case::EvalCase;
+//! use nanna::eval::runner::{run_eval, EvalRunnerConfig};
+//! use nanna::agent::eval_case::EvalCase;
 //! use std::path::Path;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {

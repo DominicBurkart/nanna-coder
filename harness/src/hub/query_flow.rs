@@ -23,7 +23,7 @@ const WHY_FENCE_CHARS: usize = 1024;
 /// A question for the session librarian: free text and how many matches to return (1 to 10).
 ///
 /// ```
-/// use harness::hub::query_flow::QueryRequest;
+/// use nanna::hub::query_flow::QueryRequest;
 ///
 /// let request = QueryRequest::new("who edits the parser", 5);
 /// assert_eq!(request.limit, 5);

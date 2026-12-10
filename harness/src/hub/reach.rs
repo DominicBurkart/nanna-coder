@@ -19,7 +19,7 @@ pub enum Relation {
 /// The relation of `other` to `me`.
 ///
 /// ```
-/// use harness::hub::reach::Relation;
+/// use nanna::hub::reach::Relation;
 /// assert_ne!(Relation::Parent, Relation::Child);
 /// ```
 pub fn relation_of(me: &SessionBinding, other: &SessionRecord) -> Relation {

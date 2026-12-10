@@ -11,10 +11,10 @@
 //! - Capability catalog: detection, uniqueness, registry gating
 //! - Arg builders: `cargo_deny_args`, `cargo_audit_args`
 
-use harness::capabilities::{detect_capabilities, find_capability, CARGO_CAPABILITIES};
-use harness::container::{ContainerHandle, ContainerRuntime};
-use harness::task::TaskId;
-use harness::tools::{
+use nanna::capabilities::{detect_capabilities, find_capability, CARGO_CAPABILITIES};
+use nanna::container::{ContainerHandle, ContainerRuntime};
+use nanna::task::TaskId;
+use nanna::tools::{
     cargo_audit_args, cargo_deny_args, create_container_tool_registry, member_working_dir,
     sqlx_migrate_args, trunk_build_args, CalculatorTool, ReadFileTool, SqlxMigrateTool, Tool,
     ToolError, ToolRegistry, TrunkBuildTool, WriteFileTool, CONTAINER_WORKSPACE_DIR,
@@ -475,7 +475,7 @@ fn core_cargo_tools_always_registered_with_cargo_toml() {
 
 #[tokio::test]
 async fn cargo_deny_tool_definition_name_matches_execute_name() {
-    use harness::tools::CargoDenyTool;
+    use nanna::tools::CargoDenyTool;
     let handle = test_container_handle();
     let tool = CargoDenyTool::new(handle, Some("/workspace".to_string()));
     assert_eq!(tool.name(), tool.definition().function.name);
@@ -483,7 +483,7 @@ async fn cargo_deny_tool_definition_name_matches_execute_name() {
 
 #[tokio::test]
 async fn cargo_audit_tool_definition_name_matches_execute_name() {
-    use harness::tools::CargoAuditTool;
+    use nanna::tools::CargoAuditTool;
     let handle = test_container_handle();
     let tool = CargoAuditTool::new(handle, Some("/workspace".to_string()));
     assert_eq!(tool.name(), tool.definition().function.name);
@@ -498,7 +498,7 @@ async fn cargo_audit_tool_definition_name_matches_execute_name() {
 
 #[tokio::test]
 async fn cargo_build_execute_error_path_covered() {
-    use harness::tools::CargoBuildTool;
+    use nanna::tools::CargoBuildTool;
     let handle = test_container_handle();
     let tool = CargoBuildTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -510,7 +510,7 @@ async fn cargo_build_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_test_execute_error_path_covered() {
-    use harness::tools::CargoTestTool;
+    use nanna::tools::CargoTestTool;
     let handle = test_container_handle();
     let tool = CargoTestTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -522,7 +522,7 @@ async fn cargo_test_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_check_execute_error_path_covered() {
-    use harness::tools::CargoCheckTool;
+    use nanna::tools::CargoCheckTool;
     let handle = test_container_handle();
     let tool = CargoCheckTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -534,7 +534,7 @@ async fn cargo_check_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_bench_execute_error_path_covered() {
-    use harness::tools::CargoBenchTool;
+    use nanna::tools::CargoBenchTool;
     let handle = test_container_handle();
     let tool = CargoBenchTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -546,7 +546,7 @@ async fn cargo_bench_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_run_execute_error_path_covered() {
-    use harness::tools::CargoRunTool;
+    use nanna::tools::CargoRunTool;
     let handle = test_container_handle();
     let tool = CargoRunTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -558,7 +558,7 @@ async fn cargo_run_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_deny_execute_error_path_covered() {
-    use harness::tools::CargoDenyTool;
+    use nanna::tools::CargoDenyTool;
     let handle = test_container_handle();
     let tool = CargoDenyTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -570,7 +570,7 @@ async fn cargo_deny_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_audit_execute_error_path_covered() {
-    use harness::tools::CargoAuditTool;
+    use nanna::tools::CargoAuditTool;
     let handle = test_container_handle();
     let tool = CargoAuditTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -582,7 +582,7 @@ async fn cargo_audit_execute_error_path_covered() {
 
 #[tokio::test]
 async fn cargo_deny_execute_no_check_arg_error_path() {
-    use harness::tools::CargoDenyTool;
+    use nanna::tools::CargoDenyTool;
     let handle = test_container_handle();
     let tool = CargoDenyTool::new(handle, Some("/workspace".to_string()));
     let err = tool
@@ -648,7 +648,7 @@ fn assert_fake_exec_output(result: &serde_json::Value, argv: &str, command: &str
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_build_execute_success_path_covered() {
-    use harness::tools::CargoBuildTool;
+    use nanna::tools::CargoBuildTool;
     let tool = CargoBuildTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"package": "harness", "release": "true"}))
@@ -665,7 +665,7 @@ async fn cargo_build_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_test_execute_success_path_covered() {
-    use harness::tools::CargoTestTool;
+    use nanna::tools::CargoTestTool;
     let tool = CargoTestTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"test_filter": "my_test"}))
@@ -678,7 +678,7 @@ async fn cargo_test_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_check_execute_success_path_covered() {
-    use harness::tools::CargoCheckTool;
+    use nanna::tools::CargoCheckTool;
     let tool = CargoCheckTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({}))
@@ -691,7 +691,7 @@ async fn cargo_check_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_bench_execute_success_path_covered() {
-    use harness::tools::CargoBenchTool;
+    use nanna::tools::CargoBenchTool;
     let tool = CargoBenchTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"bench_filter": "bench_foo"}))
@@ -704,7 +704,7 @@ async fn cargo_bench_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_run_execute_success_path_covered() {
-    use harness::tools::CargoRunTool;
+    use nanna::tools::CargoRunTool;
     let tool = CargoRunTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"bin": "nanna", "args": "--help"}))
@@ -721,7 +721,7 @@ async fn cargo_run_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_deny_execute_success_path_covered() {
-    use harness::tools::CargoDenyTool;
+    use nanna::tools::CargoDenyTool;
     let tool = CargoDenyTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"check": "advisories"}))
@@ -738,7 +738,7 @@ async fn cargo_deny_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_audit_execute_success_path_covered() {
-    use harness::tools::CargoAuditTool;
+    use nanna::tools::CargoAuditTool;
     let tool = CargoAuditTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({}))
@@ -751,7 +751,7 @@ async fn cargo_audit_execute_success_path_covered() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_build_nonzero_exit_reports_failure_not_success() {
-    use harness::tools::CargoBuildTool;
+    use nanna::tools::CargoBuildTool;
     let tool = CargoBuildTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let result = tool
         .execute(json!({"package": "boom"}))
@@ -769,7 +769,7 @@ async fn cargo_build_nonzero_exit_reports_failure_not_success() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_build_rejects_option_like_package() {
-    use harness::tools::CargoBuildTool;
+    use nanna::tools::CargoBuildTool;
     let tool = CargoBuildTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let err = tool
         .execute(json!({"package": "--release"}))
@@ -782,7 +782,7 @@ async fn cargo_build_rejects_option_like_package() {
 #[tokio::test]
 #[serial_test::serial(env_path)]
 async fn cargo_test_rejects_option_like_filter() {
-    use harness::tools::CargoTestTool;
+    use nanna::tools::CargoTestTool;
     let tool = CargoTestTool::new(fake_podman_handle(), Some("/workspace".to_string()));
     let err = tool
         .execute(json!({"test_filter": "--ignored"}))
@@ -964,16 +964,16 @@ async fn sqlx_migrate_execute_success_path_defaults_to_run_in_migrations_owner()
 
 #[test]
 fn cargo_deny_declares_repository_effect_class() {
-    use harness::tools::CargoDenyTool;
-    use harness::EffectClass;
+    use nanna::tools::CargoDenyTool;
+    use nanna::EffectClass;
     let tool = CargoDenyTool::new(test_container_handle(), None);
     assert_eq!(tool.effect_class(), EffectClass::Repository);
 }
 
 #[test]
 fn cargo_audit_declares_repository_effect_class() {
-    use harness::tools::CargoAuditTool;
-    use harness::EffectClass;
+    use nanna::tools::CargoAuditTool;
+    use nanna::EffectClass;
     let tool = CargoAuditTool::new(test_container_handle(), None);
     assert_eq!(tool.effect_class(), EffectClass::Repository);
 }

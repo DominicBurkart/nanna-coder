@@ -62,7 +62,7 @@ they run. A missing, empty or malformed declaration is an error, never an
 empty set, so a verifier cannot pass without running anything.
 
 ```
-use harness::verify::VerifyConfig;
+use nanna::verify::VerifyConfig;
 
 let config = VerifyConfig::parse(r#"
 [[check]]

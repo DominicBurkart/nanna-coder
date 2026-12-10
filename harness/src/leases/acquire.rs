@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 ///
 /// ```
 /// use chrono::{Duration, Utc};
-/// use harness::leases::{acquire_all, InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
+/// use nanna::leases::{acquire_all, InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
 /// let now = Utc::now();
