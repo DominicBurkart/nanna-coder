@@ -339,7 +339,6 @@ fn model_facing_registries_are_built_only_at_the_listed_sites() {
             "task.rs: ServedTools::registry calls build_tool_registry_for",
             "tools.rs: create_container_tool_registry calls create_container_tool_registry_guarded",
             "tools.rs: create_container_tool_registry_for calls create_container_tool_registry_for_guarded",
-            "tools.rs: create_container_tool_registry_guarded calls create_tool_registry_guarded",
             "tools.rs: create_tool_registry calls create_tool_registry_guarded",
             "tools.rs: create_tool_registry_for calls create_tool_registry_for_guarded",
             "tools.rs: create_tool_registry_in_checkout calls create_tool_registry_guarded",
