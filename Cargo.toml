@@ -5,6 +5,7 @@ members = [
     "model",
     "harness",
     "nanna-effects",
+    "xtask",
 ]
 exclude = [
     "tests/fixtures/fullstack",
