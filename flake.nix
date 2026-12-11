@@ -127,6 +127,7 @@
             (pkgs.lib.hasInfix "/docs/" path) ||
             (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
             (pkgs.lib.hasInfix "/LICENSE-" path) ||
+            (pkgs.lib.hasSuffix "/scripts/check-mcp-binary.sh" path) ||
             (type == "directory");
         };
 
@@ -323,6 +324,7 @@
               (pkgs.lib.hasInfix "/docs/" path) ||
               (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
               (pkgs.lib.hasInfix "/LICENSE-" path) ||
+              (pkgs.lib.hasSuffix "/scripts/check-mcp-binary.sh" path) ||
               (type == "directory");
           };
 
