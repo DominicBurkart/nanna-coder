@@ -76,7 +76,7 @@ EXTRA_ITEMS = {
 
 
 def run(args):
-    result = subprocess.run(["cargo", "test", "-p", "harness"] + args, capture_output=True, text=True)
+    result = subprocess.run(["cargo", "test", "-p", "nanna"] + args, capture_output=True, text=True)
     out = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr)
     return result.returncode, out
 
