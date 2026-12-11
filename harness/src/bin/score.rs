@@ -112,7 +112,10 @@ fn git_capture(args: &[&str]) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    run(Args::parse()).await
+}
+
+async fn run(args: Args) -> ExitCode {
     // `--orchestrator-model` is canonical; `--model` is the back-compat
     // alias, used only when the new flag is absent.
     let cli_model = args.orchestrator_model.as_deref().or(args.model.as_deref());
@@ -393,4 +396,45 @@ fn print_summary(card: &Scorecard) {
     );
     println!("commit:             {}", card.commit);
     println!("appended to evals/scorecards/index.jsonl");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_for(dir: &std::path::Path, extra: &[&str]) -> Args {
+        let dataset = dir.join("missing.jsonl");
+        let state = dir.join("state");
+        let mut argv = vec![
+            "harness-score".to_string(),
+            "--dataset".to_string(),
+            dataset.display().to_string(),
+            "--state-dir".to_string(),
+            state.display().to_string(),
+            "--category".to_string(),
+            "nanna_solo".to_string(),
+        ];
+        argv.extend(extra.iter().map(|a| a.to_string()));
+        Args::parse_from(argv)
+    }
+
+    #[tokio::test]
+    async fn run_creates_state_dirs_then_refuses_a_missing_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = run(args_for(dir.path(), &["--run-id", "t"])).await;
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(2)));
+        assert!(predictions_dir(&dir.path().join("state")).is_dir());
+        assert!(states_dir(&dir.path().join("state")).is_dir());
+    }
+
+    #[tokio::test]
+    async fn run_refuses_an_unwritable_state_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut args = args_for(dir.path(), &[]);
+        args.state_dir = blocker.join("state");
+        let code = run(args).await;
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::from(2)));
+    }
 }
