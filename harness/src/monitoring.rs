@@ -905,7 +905,7 @@ impl HealthMonitor for DefaultHealthMonitor {
         }
 
         // Check common models
-        let models = ["qwen3:0.6b", "llama3:8b"];
+        let models = [model::default_model::DEFAULT_MODEL, "llama3:8b"];
         for model in &models {
             match self.check_model_health(model).await {
                 Ok(result) => results.push(result),

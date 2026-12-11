@@ -46,7 +46,7 @@ const DEFAULT_QUERY_RAG_LIMIT: usize = 5;
 const PLANNING_TEMPERATURE: f32 = 0.7;
 const COMPLETION_TEMPERATURE: f32 = 0.2;
 const DECISION_TEMPERATURE: f32 = 0.3;
-const DEFAULT_MODEL: &str = "qwen2.5:0.5b";
+use model::default_model::DEFAULT_MODEL;
 const MAX_TOOL_ITERATIONS: usize = 10;
 
 /// Errors that can occur in the agent

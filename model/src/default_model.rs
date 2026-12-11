@@ -4,6 +4,13 @@ use crate::provider::ModelError;
 use crate::provider::ModelProvider;
 use async_trait::async_trait;
 
+/// The single source of truth for the model nanna uses when none is configured.
+///
+/// ```
+/// assert_eq!(model::default_model::DEFAULT_MODEL, "gemma4:e4b");
+/// ```
+pub const DEFAULT_MODEL: &str = "gemma4:e4b";
+
 /// Hardware accelerator class of the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accel {
