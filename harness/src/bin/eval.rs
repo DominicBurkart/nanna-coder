@@ -154,3 +154,30 @@ async fn main() -> ExitCode {
         ExitCode::FAILURE
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_model_prefers_flag_then_env_then_default() {
+        std::env::remove_var("NANNA_EVAL_MODEL");
+        std::env::remove_var("MODEL");
+        assert_eq!(resolve_model(None), model::default_model::DEFAULT_MODEL);
+        std::env::set_var("MODEL", "plain");
+        assert_eq!(resolve_model(None), "plain");
+        std::env::set_var("NANNA_EVAL_MODEL", "nanna");
+        assert_eq!(resolve_model(None), "nanna");
+        assert_eq!(resolve_model(Some("flag".into())), "flag");
+        std::env::remove_var("NANNA_EVAL_MODEL");
+        std::env::remove_var("MODEL");
+    }
+
+    #[test]
+    fn case_matches_filters_by_substring() {
+        assert!(case_matches("alpha-1", &None));
+        assert!(case_matches("alpha-1", &Some(String::new())));
+        assert!(case_matches("alpha-1", &Some("alpha".into())));
+        assert!(!case_matches("alpha-1", &Some("beta".into())));
+    }
+}
