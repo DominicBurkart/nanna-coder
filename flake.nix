@@ -126,6 +126,7 @@
             (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
             (pkgs.lib.hasInfix "/docs/" path) ||
             (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
+            (pkgs.lib.hasInfix "/LICENSE-" path) ||
             (type == "directory");
         };
 
@@ -321,6 +322,7 @@
               (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
               (pkgs.lib.hasInfix "/docs/" path) ||
               (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
+              (pkgs.lib.hasInfix "/LICENSE-" path) ||
               (type == "directory");
           };
 
@@ -348,7 +350,7 @@
             nativeCheckInputs = [ pkgs.jq ];
             cargoBuildCommand = "cargo build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
-            cargoTestCommand = "cargo test --package harness";
+            cargoTestCommand = "cargo test --package nanna";
             installPhase = ''
               mkdir -p $out/bin
               cp target/release/nanna $out/bin/

@@ -259,7 +259,7 @@ The evaluation framework can be integrated into CI pipelines:
 
 ```bash
 # Run evaluations as part of test suite
-cargo test --package harness --lib agent::eval
+cargo test --package nanna --lib agent::eval
 
 # Custom evaluation binary
 cargo run --bin evaluate-agent -- \
