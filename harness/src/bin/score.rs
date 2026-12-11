@@ -116,7 +116,7 @@ async fn main() -> ExitCode {
     // `--orchestrator-model` is canonical; `--model` is the back-compat
     // alias, used only when the new flag is absent.
     let cli_model = args.orchestrator_model.as_deref().or(args.model.as_deref());
-    let model = resolve_model(cli_model, "qwen3:0.6b");
+    let model = resolve_model(cli_model, model::default_model::DEFAULT_MODEL);
     let run_id = args.run_id.clone().unwrap_or_else(run_id_default);
 
     if let Err(e) = std::fs::create_dir_all(predictions_dir(&args.state_dir)) {

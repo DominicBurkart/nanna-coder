@@ -114,7 +114,7 @@ pub struct EvaluationConfig {
 impl Default for EvaluationConfig {
     fn default() -> Self {
         Self {
-            model: "qwen3:0.6b".to_string(),
+            model: model::default_model::DEFAULT_MODEL.to_string(),
             timeout: Duration::from_secs(300),
             verbose: false,
             max_retries: 2,

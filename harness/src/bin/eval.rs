@@ -36,7 +36,7 @@ struct Args {
 fn resolve_model(cli: Option<String>) -> String {
     cli.or_else(|| std::env::var("NANNA_EVAL_MODEL").ok())
         .or_else(|| std::env::var("MODEL").ok())
-        .unwrap_or_else(|| "qwen3:0.6b".to_string())
+        .unwrap_or_else(|| model::default_model::DEFAULT_MODEL.to_string())
 }
 
 fn case_matches(case_id: &str, filter: &Option<String>) -> bool {
