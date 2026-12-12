@@ -10,6 +10,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the harness control flow diagram.
 - Replace a numeric `target:` with `auto` or remove it. The guard rejects loss of a numeric floor.
 - Edit, rename, or delete `.github/workflows/codecov-guard.yml`, `.github/CODEOWNERS`, or other files in `.github/workflows/**` to circumvent the codecov guard.
 
+## Architecture review on push
+
+`.claude/hooks/architecture_review.py` runs before Claude Code pushes this repository, whether by `git push` or by opening a pull request from an unpushed branch. A read-only Opus reviewer judges the change against `ARCHITECTURE.md` and this file as they stood on the default branch, so editing a rule in the same push does not change what is enforced. It blocks broken invariants, architectural changes nobody declared, changes that help one feature at the system's expense, and architectural changes without documentation.
+
+- To change the architecture on purpose: state the change and why in the commit message or pull request, and update `ARCHITECTURE.md` (and any affected file in `docs/`) in the same push. Changing a Key Invariant also needs a request for it from a person or an issue.
+- Run the push as its own command. A missing, failing or timed-out reviewer blocks the push.
+- Only Claude Code is gated. A person pushing from their own terminal is the override.
+- Tests: `python3 -B -m unittest discover -s .claude/hooks`.
+
 ## Rules for tasks run by Nanna
 
 These bind the Nanna executable's runtime subagents. This section does not restrict developers or coding assistants (Claude Code and similar) working on Nanna's own source.

@@ -8,6 +8,14 @@ unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
 
 echo "Running comprehensive pre-commit checks..."
 
+# Claude hooks: tests
+if command -v python3 >/dev/null 2>&1; then
+  echo "Testing Claude hooks..."
+  python3 -B -m unittest discover -s .claude/hooks
+else
+  echo "python3 not available, skipping Claude hook tests"
+fi
+
 # Rust: Format check
 echo "Checking Rust formatting..."
 cargo fmt --all -- --check

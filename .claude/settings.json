@@ -1,5 +1,19 @@
 {
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -B \"$CLAUDE_PROJECT_DIR/.claude/hooks/architecture_review.py\"",
+            "timeout": 1800,
+            "onFailure": "block",
+            "statusMessage": "Reviewing architecture (Opus)"
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
