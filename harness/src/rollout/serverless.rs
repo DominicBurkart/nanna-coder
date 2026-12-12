@@ -139,7 +139,7 @@ impl ServerlessConfig {
 /// configured CLI, so no provider SDK enters the core crate.
 ///
 /// ```
-/// use harness::rollout::{CommandOutput, CommandRunner, FallbackPolicy, FallbackSupport, ServerlessAdapter, ServerlessConfig, TargetAdapter};
+/// use nanna::rollout::{CommandOutput, CommandRunner, FallbackPolicy, FallbackSupport, ServerlessAdapter, ServerlessConfig, TargetAdapter};
 /// use std::sync::{Arc, Mutex};
 ///
 /// struct Echo(Mutex<Vec<Vec<String>>>);

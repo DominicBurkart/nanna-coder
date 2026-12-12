@@ -15,7 +15,7 @@ pub const NOTICES_PER_SESSION: usize = 16;
 /// text and is built in exactly one place, the inbound `Block` path of `recv`.
 ///
 /// ```
-/// use harness::hub::notice::SenderNotice;
+/// use nanna::hub::notice::SenderNotice;
 ///
 /// let notice = serde_json::to_value(SenderNotice::example()).unwrap();
 /// let mut keys: Vec<&str> = notice.as_object().unwrap().keys().map(String::as_str).collect();
@@ -35,7 +35,7 @@ impl SenderNotice {
     /// The host-authored line the model reads: the message id and the reason code names.
     ///
     /// ```
-    /// use harness::hub::notice::SenderNotice;
+    /// use nanna::hub::notice::SenderNotice;
     ///
     /// assert!(SenderNotice::example().rendered().ends_with("was not delivered: secret_leak"));
     /// ```
@@ -75,7 +75,7 @@ impl SenderNotice {
 /// dropped because the session had more than [`NOTICES_PER_SESSION`] waiting.
 ///
 /// ```
-/// use harness::hub::notice::Notices;
+/// use nanna::hub::notice::Notices;
 ///
 /// let none = Notices::default();
 /// assert!(none.is_empty());

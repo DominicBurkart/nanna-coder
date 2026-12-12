@@ -1,8 +1,8 @@
-use harness::auditor::model_eval::{
+use model::{ModelProvider, OllamaConfig, OllamaProvider};
+use nanna::auditor::model_eval::{
     default_heldout_cases_dir, fetch_ollama_digest, resolve_eval_model, resolve_repo_sha,
     run_model_eval, ScorecardOptions, EXIT_PASS,
 };
-use model::{ModelProvider, OllamaConfig, OllamaProvider};
 use std::sync::Arc;
 
 #[tokio::test]

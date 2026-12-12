@@ -15,7 +15,7 @@
 //! # Examples
 //!
 //! ```rust
-//! use harness::telemetry::{TelemetrySystem, TraceContext};
+//! use nanna::telemetry::{TelemetrySystem, TraceContext};
 //! use std::time::Duration;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -363,7 +363,7 @@ pub trait TelemetryExporter: Send + Sync {
 }
 
 /// ```
-/// use harness::telemetry::JsonlExporter;
+/// use nanna::telemetry::JsonlExporter;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let exporter = JsonlExporter::new(dir.path().join("telemetry.jsonl"), 1024 * 1024);

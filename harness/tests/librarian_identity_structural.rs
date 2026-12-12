@@ -1,8 +1,8 @@
-use harness::action_auditor::MESSAGE_TOOLS;
-use harness::effects::EffectClass;
-use harness::hub::message::MessageReach;
-use harness::identity::{librarian_identity, AgentIdentity, IdentityCatalog, IdentityError};
-use harness::identity::{SystemPrompt, LIBRARIAN_CARD, LIBRARIAN_IDENTITY, REPO_AGENTS_DIR};
+use nanna::action_auditor::MESSAGE_TOOLS;
+use nanna::effects::EffectClass;
+use nanna::hub::message::MessageReach;
+use nanna::identity::{librarian_identity, AgentIdentity, IdentityCatalog, IdentityError};
+use nanna::identity::{SystemPrompt, LIBRARIAN_CARD, LIBRARIAN_IDENTITY, REPO_AGENTS_DIR};
 use std::fs;
 use std::path::{Path, PathBuf};
 

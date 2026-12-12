@@ -7,7 +7,7 @@ impl AssetGraph {
     /// concerns, owners and readers.
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
+    /// use nanna::assets::AssetGraph;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [concern.revenue]
@@ -67,7 +67,7 @@ impl AssetGraph {
     /// the asset it reads.
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
+    /// use nanna::assets::AssetGraph;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [asset."db.orders"]

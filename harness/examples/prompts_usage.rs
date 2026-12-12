@@ -2,7 +2,7 @@
 //!
 //! Run with: cargo run --package harness --example prompts_usage
 
-use harness::agent::prompts::{CompletionPrompt, DecisionPrompt, PlanningPrompt};
+use nanna::agent::prompts::{CompletionPrompt, DecisionPrompt, PlanningPrompt};
 
 fn main() {
     println!("=== LLM Prompt Templates Demo ===\n");

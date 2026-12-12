@@ -11,7 +11,7 @@ use thiserror::Error;
 /// `Inner < Middle < Outer`.
 ///
 /// ```
-/// use harness::identity::DevLoop;
+/// use nanna::identity::DevLoop;
 ///
 /// assert_eq!("middle".parse::<DevLoop>(), Ok(DevLoop::Middle));
 /// assert_eq!(DevLoop::Outer.to_string(), "outer");

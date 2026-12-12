@@ -7,7 +7,7 @@ use std::fmt;
 /// so two holders can never wait on each other in a cycle.
 ///
 /// ```
-/// use harness::leases::LeaseKind;
+/// use nanna::leases::LeaseKind;
 ///
 /// assert!(LeaseKind::Deploy < LeaseKind::Branch);
 /// assert!(LeaseKind::Branch < LeaseKind::Sandbox);
@@ -59,7 +59,7 @@ impl fmt::Display for LeaseKind {
 /// which [`acquire_all`](super::acquire_all) takes them.
 ///
 /// ```
-/// use harness::leases::LeaseName;
+/// use nanna::leases::LeaseName;
 ///
 /// assert_eq!(LeaseName::deploy("example/repo", "prod").to_string(), "deploy:example/repo:prod");
 /// assert_eq!(LeaseName::branch("example/repo", "main").to_string(), "branch:example/repo:main");
@@ -93,7 +93,7 @@ impl LeaseName {
     /// [`LeaseName::deploy`] does.
     ///
     /// ```
-    /// use harness::leases::LeaseName;
+    /// use nanna::leases::LeaseName;
     ///
     /// let a = LeaseName::deploy_image("example/one", "app", "prod");
     /// assert_eq!(a.to_string(), "deploy:example/one/app:prod");

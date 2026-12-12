@@ -53,7 +53,7 @@ impl AuditorProvider for Arc<dyn MessageAuditor> {
 /// The path that raised a [`QuarantineEvent`].
 ///
 /// ```
-/// use harness::hub::send::QuarantineOrigin;
+/// use nanna::hub::send::QuarantineOrigin;
 ///
 /// assert!(QuarantineOrigin::Send.escalated_by_registry());
 /// assert!(QuarantineOrigin::Gate.escalated_by_registry());
@@ -208,9 +208,9 @@ pub const OPERATOR_AUDITOR: &str = "operator-rules";
 /// Whom an operator message goes to. Both forms are resolved inside the operator's own root.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::send::OperatorTarget;
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::send::OperatorTarget;
+/// use nanna::task::TaskId;
 ///
 /// let one = OperatorTarget::Session { id: SessionId::from_task(TaskId("a".into())) };
 /// assert_ne!(one, OperatorTarget::TopLevel);
@@ -226,8 +226,8 @@ pub enum OperatorTarget {
 /// text.
 ///
 /// ```
-/// use harness::hub::message::MessageKind;
-/// use harness::hub::send::{OperatorSend, OperatorTarget};
+/// use nanna::hub::message::MessageKind;
+/// use nanna::hub::send::{OperatorSend, OperatorTarget};
 ///
 /// let req = OperatorSend {
 ///     to: OperatorTarget::TopLevel,
@@ -809,22 +809,22 @@ impl MessageHub {
     /// the message inbound like any other and receives it fenced as untrusted text.
     ///
     /// ```
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::lineage::RootId;
-    /// use harness::hub::message::MessageKind;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::lineage::RootId;
+    /// use nanna::hub::message::MessageKind;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{
     ///     AuditorProvider, MessageHub, OperatorSend, OperatorTarget, QuarantineEvent,
     ///     QuarantineSink,
     /// };
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SystemClock;
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SystemClock;
     /// use std::sync::Arc;
     ///
     /// struct Rules;
     /// impl AuditorProvider for Rules {
-    ///     fn for_sender(&self, _s: &harness::hub::lineage::SessionBinding) -> Arc<dyn MessageAuditor> {
+    ///     fn for_sender(&self, _s: &nanna::hub::lineage::SessionBinding) -> Arc<dyn MessageAuditor> {
     ///         Arc::new(RuleMessageAuditor::new())
     ///     }
     /// }

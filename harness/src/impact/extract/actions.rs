@@ -10,8 +10,8 @@ use crate::impact::{Access, Action, Change, Evidence, ExtractContext, Extractor}
 /// an action naming an environment outside it touches nothing.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Action, ActionExtractor, Change, ImpactAnalyzer};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Action, ActionExtractor, Change, ImpactAnalyzer};
 ///
 /// let graph = AssetGraph::parse("[asset.\"db.a\"]\nkind = \"table\"\n[asset.\"http.GET /a\"]\nkind = \"endpoint\"\n").unwrap();
 /// let analyzer = ImpactAnalyzer::without_extractors(&graph)

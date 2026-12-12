@@ -1,7 +1,5 @@
 use chrono::Utc;
-use harness::escalation::{
-    Escalation, EscalationLog, EscalationSource, Severity, AGENT_SESSION_ENV,
-};
+use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity, AGENT_SESSION_ENV};
 use std::path::Path;
 use std::process::{Command, Output};
 

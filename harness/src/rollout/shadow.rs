@@ -69,8 +69,8 @@ pub const DEFAULT_LATENCY_SLACK: f64 = 0.5;
 /// per attribute over every sample given; no samples means no divergence.
 ///
 /// ```
-/// use harness::deploy::ShadowCompare;
-/// use harness::rollout::{HealthObservation, HealthThreshold, ShadowComparator, ShadowSample};
+/// use nanna::deploy::ShadowCompare;
+/// use nanna::rollout::{HealthObservation, HealthThreshold, ShadowComparator, ShadowSample};
 ///
 /// let comparator = ShadowComparator::new(vec![ShadowCompare::Status, ShadowCompare::Latency], 0.25);
 /// let samples = [

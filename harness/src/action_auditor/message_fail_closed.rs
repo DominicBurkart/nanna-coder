@@ -23,7 +23,7 @@ const FAILURE_DETAIL: &str = "the message auditor failed or timed out; human rev
 /// have produced after the timeout is discarded.
 ///
 /// ```
-/// use harness::action_auditor::{
+/// use nanna::action_auditor::{
 ///     FailClosedMessageAuditor, MessageAuditor, RuleMessageAuditor, MESSAGE_AUDIT_TIMEOUT,
 /// };
 /// use std::time::Duration;
@@ -70,7 +70,7 @@ impl<A: MessageAuditor> FailClosedMessageAuditor<A> {
     /// Use `oracle` for the rules re-run after a failure.
     ///
     /// ```
-    /// use harness::action_auditor::{FailClosedMessageAuditor, NullOracle, RuleMessageAuditor};
+    /// use nanna::action_auditor::{FailClosedMessageAuditor, NullOracle, RuleMessageAuditor};
     /// use std::sync::Arc;
     ///
     /// let _ = FailClosedMessageAuditor::new(RuleMessageAuditor::new()).with_oracle(Arc::new(NullOracle));

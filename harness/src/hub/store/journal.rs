@@ -14,7 +14,7 @@ pub const LOCK_FILE: &str = "hub.lock";
 /// writers can never interleave on one file, in or across processes.
 ///
 /// ```
-/// use harness::hub::store::{HubLock, StoreError};
+/// use nanna::hub::store::{HubLock, StoreError};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let first = HubLock::acquire(dir.path()).unwrap();
@@ -62,7 +62,7 @@ impl HubLock {
     ///
     /// ```
     /// let dir = tempfile::tempdir().unwrap();
-    /// let lock = harness::hub::store::HubLock::acquire(&dir.path().join("state")).unwrap();
+    /// let lock = nanna::hub::store::HubLock::acquire(&dir.path().join("state")).unwrap();
     /// assert!(lock.dir().ends_with("state"));
     /// ```
     pub fn acquire(dir: &Path) -> Result<Arc<Self>, StoreError> {
@@ -84,7 +84,7 @@ impl HubLock {
     ///
     /// ```
     /// let dir = tempfile::tempdir().unwrap();
-    /// let lock = harness::hub::store::HubLock::acquire(dir.path()).unwrap();
+    /// let lock = nanna::hub::store::HubLock::acquire(dir.path()).unwrap();
     /// assert_eq!(lock.dir(), dir.path());
     /// ```
     pub fn dir(&self) -> &Path {

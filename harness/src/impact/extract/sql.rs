@@ -49,7 +49,7 @@ pub struct SqlAccess {
 /// including inside subselects. Comments and string literals are ignored.
 ///
 /// ```
-/// use harness::impact::{sql_accesses, Access};
+/// use nanna::impact::{sql_accesses, Access};
 ///
 /// let found = sql_accesses("UPDATE orders SET total = (SELECT sum(x) FROM lines) WHERE id = 1");
 /// let pairs: Vec<_> = found.iter().map(|a| (a.table.as_str(), a.access)).collect();
@@ -206,8 +206,8 @@ fn macro_literals(source: &str) -> Vec<Literal> {
 /// `db.<table>` assets. Writes touch the table; reads are evidence only.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Change, ChangedFile, ImpactAnalyzer, SqlExtractor};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Change, ChangedFile, ImpactAnalyzer, SqlExtractor};
 ///
 /// let graph = AssetGraph::parse("[asset.\"db.orders\"]\nkind = \"table\"\n[asset.\"db.users\"]\nkind = \"table\"\n").unwrap();
 /// let analyzer = ImpactAnalyzer::without_extractors(&graph).with_extractor(Box::new(SqlExtractor));

@@ -6,7 +6,7 @@
 //! what a session start actually pays.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use harness::agent::agents_md::load;
+use nanna::agent::agents_md::load;
 use std::fs;
 use tempfile::TempDir;
 

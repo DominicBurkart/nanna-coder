@@ -42,7 +42,7 @@ struct PolicyFile {
 }
 
 /// ```
-/// use harness::policy::{HumanGate, RepoPolicy};
+/// use nanna::policy::{HumanGate, RepoPolicy};
 ///
 /// assert_eq!(RepoPolicy::default().human_gate(), HumanGate::Github);
 /// let solo = RepoPolicy::parse("human_gate = \"solo\"").unwrap();

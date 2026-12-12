@@ -5,7 +5,7 @@
 //! # Reading git state
 //!
 //! ```no_run
-//! use harness::entities::git::*;
+//! use nanna::entities::git::*;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let repo = read_repository(".")?;
@@ -23,7 +23,7 @@
 //! # Converting to TOML for model
 //!
 //! ```no_run
-//! use harness::entities::git::*;
+//! use nanna::entities::git::*;
 //! use std::collections::HashMap;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -45,7 +45,7 @@
 //! # Branch status tracking
 //!
 //! ```no_run
-//! use harness::entities::git::*;
+//! use nanna::entities::git::*;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let branches = read_local_branches(".")?;

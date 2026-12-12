@@ -16,7 +16,7 @@ use thiserror::Error;
 /// A `CheckedPlan` cannot be constructed outside `launch_plan`:
 ///
 /// ```compile_fail
-/// use harness::harness_adapter::{CheckedPlan, LaunchPlan};
+/// use nanna::harness_adapter::{CheckedPlan, LaunchPlan};
 ///
 /// fn forge(plan: LaunchPlan) -> CheckedPlan {
 ///     CheckedPlan(plan)
@@ -36,7 +36,7 @@ impl Deref for CheckedPlan {
 /// Why a launch plan was refused.
 ///
 /// ```
-/// use harness::harness_adapter::{IsolationViolation, PlanError, Unsupported};
+/// use nanna::harness_adapter::{IsolationViolation, PlanError, Unsupported};
 ///
 /// let refused = PlanError::from(IsolationViolation::EmptyArgv);
 /// assert_eq!(refused.to_string(), "plan has an empty argv");
@@ -59,7 +59,7 @@ pub enum PlanError {
 /// is a draft; only [`launch_plan`] turns it into a [`CheckedPlan`].
 ///
 /// ```
-/// use harness::harness_adapter::{HarnessAdapter, LaunchPlan, ResolvedAgent, Unsupported};
+/// use nanna::harness_adapter::{HarnessAdapter, LaunchPlan, ResolvedAgent, Unsupported};
 ///
 /// struct Refuses;
 ///
@@ -80,11 +80,11 @@ pub trait HarnessAdapter {
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// # use harness::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
-/// # use harness::effects::EffectClass;
-/// # use harness::harness_adapter::{launch_plan, Endpoint, PiAdapter, PlanError, ResolvedAgent, ScopedCapabilities};
-/// # use harness::identity::{DevLoop, IdentityCatalog};
-/// # use harness::tools::create_tool_registry;
+/// # use nanna::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
+/// # use nanna::effects::EffectClass;
+/// # use nanna::harness_adapter::{launch_plan, Endpoint, PiAdapter, PlanError, ResolvedAgent, ScopedCapabilities};
+/// # use nanna::identity::{DevLoop, IdentityCatalog};
+/// # use nanna::tools::create_tool_registry;
 /// # let dir = tempfile::tempdir().unwrap();
 /// # let card = |name: &str, tools: &str| format!(
 /// #     "[identity]\nname = \"{name}\"\ndescription = \"d\"\nloop = \"inner\"\nmodel = \"m\"\n\

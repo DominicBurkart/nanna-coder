@@ -33,7 +33,7 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
+//! use nanna::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //!
 //! let config = EvaluationConfig::default()

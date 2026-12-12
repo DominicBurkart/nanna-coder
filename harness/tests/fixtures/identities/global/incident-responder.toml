@@ -2,7 +2,7 @@
 #
 # This is loaded through `IdentityCatalog` with the other cards in this
 # directory. Tests in `harness/src/rollout/incident.rs` pin
-# `harness::rollout::IncidentIdentity::incident_responder` to it and bound its
+# `nanna::rollout::IncidentIdentity::incident_responder` to it and bound its
 # loop, `max_effect` and tool set through the catalog.
 #
 # Scope: `outer` loop, `max_effect = "production"`, limited to rolling a

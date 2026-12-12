@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Lifecycle state of a session.
 ///
 /// ```
-/// use harness::hub::session::SessionStatus;
+/// use nanna::hub::session::SessionStatus;
 ///
 /// assert!(SessionStatus::Running.is_active());
 /// assert!(SessionStatus::WaitingOnMessages.is_active());
@@ -30,7 +30,7 @@ impl SessionStatus {
     /// The snake_case name used in storage and in summaries.
     ///
     /// ```
-    /// use harness::hub::session::SessionStatus;
+    /// use nanna::hub::session::SessionStatus;
     ///
     /// assert_eq!(SessionStatus::WaitingOnMessages.label(), "waiting_on_messages");
     /// assert_eq!(SessionStatus::Running.label(), "running");
@@ -49,7 +49,7 @@ impl SessionStatus {
     /// True while the session has not reached a terminal status.
     ///
     /// ```
-    /// use harness::hub::session::SessionStatus;
+    /// use nanna::hub::session::SessionStatus;
     ///
     /// assert!(SessionStatus::Pending.is_active());
     /// assert!(!SessionStatus::Failed.is_active());
@@ -66,7 +66,7 @@ impl SessionStatus {
 /// What kind of session a record describes.
 ///
 /// ```
-/// use harness::hub::session::SessionKind;
+/// use nanna::hub::session::SessionKind;
 ///
 /// assert_eq!(serde_json::to_string(&SessionKind::Librarian).unwrap(), "\"librarian\"");
 /// ```
@@ -83,11 +83,11 @@ pub enum SessionKind {
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::{Lineage, RootId, SessionId};
-/// use harness::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
-/// use harness::identity::DevLoop;
-/// use harness::task::TaskId;
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::{Lineage, RootId, SessionId};
+/// use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
+/// use nanna::identity::DevLoop;
+/// use nanna::task::TaskId;
 /// use uuid::Uuid;
 ///
 /// let now = Utc::now();
@@ -148,7 +148,7 @@ pub struct SessionRecord {
 /// as able to read everything. `Debug` prints the number of paths and never a path.
 ///
 /// ```
-/// use harness::hub::session::ReadScope;
+/// use nanna::hub::session::ReadScope;
 ///
 /// assert_eq!(ReadScope::default(), ReadScope::Unknown);
 /// let listed = ["docs/**".to_string()];
@@ -171,7 +171,7 @@ impl ReadScope {
     /// The scope an audited card declares: no `scope.read_paths` means unrestricted reads.
     ///
     /// ```
-    /// use harness::hub::session::ReadScope;
+    /// use nanna::hub::session::ReadScope;
     ///
     /// assert_eq!(ReadScope::of_card(None), ReadScope::Unrestricted);
     /// assert_eq!(ReadScope::of_card(Some(&[])), ReadScope::Paths(Vec::new()));
@@ -186,7 +186,7 @@ impl ReadScope {
     /// `Unknown` is the empty set (no authority).
     ///
     /// ```
-    /// use harness::hub::session::ReadScope;
+    /// use nanna::hub::session::ReadScope;
     ///
     /// assert_eq!(ReadScope::Unrestricted.for_sender(), None);
     /// assert_eq!(ReadScope::Unknown.for_sender(), Some(Vec::new()));
@@ -203,7 +203,7 @@ impl ReadScope {
     /// anything, which is how `Unknown` counts.
     ///
     /// ```
-    /// use harness::hub::session::ReadScope;
+    /// use nanna::hub::session::ReadScope;
     ///
     /// assert_eq!(ReadScope::Unknown.for_recipient(), None);
     /// assert_eq!(ReadScope::Paths(vec!["a".into()]).for_recipient(), Some(vec!["a".to_string()]));

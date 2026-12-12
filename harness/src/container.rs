@@ -97,8 +97,8 @@ pub enum ContainerError {
 /// exfiltrate or fetch anything.
 ///
 /// ```
-/// use harness::container::NetworkPolicy;
-/// use harness::effects::EffectClass;
+/// use nanna::container::NetworkPolicy;
+/// use nanna::effects::EffectClass;
 ///
 /// assert_eq!(NetworkPolicy::for_ceiling(EffectClass::Workspace), NetworkPolicy::Disabled);
 /// assert_eq!(NetworkPolicy::for_ceiling(EffectClass::Repository), NetworkPolicy::Enabled);
@@ -141,7 +141,7 @@ pub const NO_READ_ONLY_MOUNTS: Vec<ReadOnlyMount> = Vec::new();
 /// A host path bind-mounted read-only at a path inside the container.
 ///
 /// ```
-/// use harness::container::ReadOnlyMount;
+/// use nanna::container::ReadOnlyMount;
 ///
 /// let mount = ReadOnlyMount::new("/repo/.nanna", "/workspace/.nanna");
 /// assert_eq!(mount.run_arg(), "-v=/repo/.nanna:/workspace/.nanna:ro");
@@ -434,7 +434,7 @@ impl EnvFile {
     /// Write `vars` to a fresh, owner-only file in the temp directory.
     ///
     /// ```
-    /// use harness::container::EnvFile;
+    /// use nanna::container::EnvFile;
     /// let file = EnvFile::create(&[("A".to_string(), "b".to_string())]).unwrap();
     /// assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "A=b\n");
     /// let path = file.path().to_path_buf();

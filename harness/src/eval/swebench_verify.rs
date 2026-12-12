@@ -12,10 +12,10 @@
 //! the upstream harness installed.
 //!
 //! ```rust,no_run
-//! use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
+//! use nanna::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
 //! use std::path::PathBuf;
 //!
-//! # async fn example() -> Result<(), harness::eval::swebench_verify::VerifyError> {
+//! # async fn example() -> Result<(), nanna::eval::swebench_verify::VerifyError> {
 //! let predictions = vec![Prediction {
 //!     instance_id: "django__django-11099".to_string(),
 //!     model_patch: "diff --git ...".to_string(),

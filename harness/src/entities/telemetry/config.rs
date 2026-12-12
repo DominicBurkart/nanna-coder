@@ -4,7 +4,7 @@
 //! telemetry-entities subsystem. Only the parser is implemented here;
 //! consumers of the parsed config are deferred to follow-up work.
 //!
-//! # Not to be confused with `harness::telemetry::TelemetryConfig`
+//! # Not to be confused with `nanna::telemetry::TelemetryConfig`
 //!
 //! The top-level [`crate::telemetry::TelemetryConfig`] configures the
 //! runtime observability subsystem. The [`TelemetryConfig`] defined in this

@@ -37,7 +37,7 @@ impl Clock for SystemClock {
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{Clock, SimulatedClock};
+/// use nanna::leases::{Clock, SimulatedClock};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
@@ -90,7 +90,7 @@ impl Clock for SimulatedClock {
 ///
 /// ```
 /// use chrono::Duration;
-/// use harness::leases::Backoff;
+/// use nanna::leases::Backoff;
 ///
 /// let backoff = Backoff::default();
 /// assert_eq!(backoff.initial, Duration::milliseconds(100));
@@ -145,7 +145,7 @@ pub enum WaitOutcome {
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{wait_for, Backoff, Clock, InMemoryLeaseStore, LeaseName, LeaseStore, SimulatedClock, WaitOutcome};
+/// use nanna::leases::{wait_for, Backoff, Clock, InMemoryLeaseStore, LeaseName, LeaseStore, SimulatedClock, WaitOutcome};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let store = InMemoryLeaseStore::default();

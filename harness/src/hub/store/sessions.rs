@@ -202,9 +202,9 @@ macro_rules! session_store_impl {
 /// Volatile [`SessionStore`] for tests and for hubs that do not persist.
 ///
 /// ```
-/// use harness::hub::store::{InMemorySessionStore, SessionStore};
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::store::{InMemorySessionStore, SessionStore};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let store = InMemorySessionStore::new();
 /// assert!(store.get(SessionId::from_task(TaskId("none".into()))).unwrap().is_none());
@@ -217,8 +217,8 @@ impl InMemorySessionStore {
     /// An empty store.
     ///
     /// ```
-    /// let store = harness::hub::store::InMemorySessionStore::new();
-    /// let _same = harness::hub::store::InMemorySessionStore::default();
+    /// let store = nanna::hub::store::InMemorySessionStore::new();
+    /// let _same = nanna::hub::store::InMemorySessionStore::default();
     /// drop(store);
     /// ```
     pub fn new() -> Self {
@@ -244,12 +244,12 @@ session_store_impl!(InMemorySessionStore);
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::{Lineage, RootId, SessionId};
-/// use harness::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
-/// use harness::hub::store::{HubLock, JsonlSessionStore, SessionStore};
-/// use harness::identity::DevLoop;
-/// use harness::task::TaskId;
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::{Lineage, RootId, SessionId};
+/// use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
+/// use nanna::hub::store::{HubLock, JsonlSessionStore, SessionStore};
+/// use nanna::identity::DevLoop;
+/// use nanna::task::TaskId;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let lock = HubLock::acquire(dir.path()).unwrap();
@@ -291,7 +291,7 @@ impl JsonlSessionStore {
     /// `lock` must protect the directory that holds `path`.
     ///
     /// ```
-    /// use harness::hub::store::{HubLock, JsonlSessionStore};
+    /// use nanna::hub::store::{HubLock, JsonlSessionStore};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let lock = HubLock::acquire(dir.path()).unwrap();

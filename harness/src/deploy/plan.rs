@@ -54,7 +54,7 @@ impl PreconditionKind {
 /// plan output is labelled advisory.
 ///
 /// ```
-/// use harness::deploy::{Enforcement, PreconditionKind};
+/// use nanna::deploy::{Enforcement, PreconditionKind};
 ///
 /// assert!(Enforcement::of(|_| true).is_complete());
 /// let partial = Enforcement::of(|kind| kind != PreconditionKind::Lease);
@@ -255,7 +255,7 @@ impl DeployPlan {
     /// Human-readable rendering, one line per step.
     ///
     /// ```
-    /// use harness::deploy::DeployTemplate;
+    /// use nanna::deploy::DeployTemplate;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"staging\"]\n[risk]\nclass = \"internal\"\n[rollout]\nstrategy = \"blue-green\"\nmin_step_duration = \"1h\"\n[rollback]\nautomatic = true\non_breach = \"rollback\"\nretain_for = \"2d\"\n",
@@ -305,7 +305,7 @@ impl DeployPlan {
     /// JSON rendering; durations are in seconds.
     ///
     /// ```
-    /// use harness::deploy::DeployTemplate;
+    /// use nanna::deploy::DeployTemplate;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n",
@@ -388,8 +388,8 @@ pub fn plan_for_repo(
 /// windows file is refused.
 ///
 /// ```
-/// use harness::deploy::{plan_for_repo_with_windows, DeployError};
-/// use harness::windows::WindowSet;
+/// use nanna::deploy::{plan_for_repo_with_windows, DeployError};
+/// use nanna::windows::WindowSet;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// std::fs::create_dir_all(dir.path().join(".nanna")).unwrap();
@@ -482,7 +482,7 @@ impl DeployTemplate {
     /// present. A derived class needs [`DeployTemplate::plan_with_score`].
     ///
     /// ```
-    /// use harness::deploy::{DeployTemplate, Precondition, StepKind};
+    /// use nanna::deploy::{DeployTemplate, Precondition, StepKind};
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"production\"]\n[risk]\nclass = \"edge\"\n[rollout]\nstrategy = \"gradual\"\nsteps = [10, 50, 100]\nmin_step_duration = \"8h\"\nwindows = \"business-hours\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"30m\"\n",
@@ -508,7 +508,7 @@ impl DeployTemplate {
     /// Build the plan for `env`, resolving a derived risk class from `score`.
     ///
     /// ```
-    /// use harness::deploy::{DeployTemplate, RiskClass, StepKind};
+    /// use nanna::deploy::{DeployTemplate, RiskClass, StepKind};
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"staging\"]\n[risk]\nclass = \"derived\"\n[risk.thresholds]\nedge = 50\n[rollout]\nstrategy = \"shadow-then-gradual\"\nsteps = [10, 50, 100]\nmin_step_duration = \"8h\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"10m\"\n[shadow]\nenabled = true\nmirror_percent = 5\ncompare = [\"status\", \"latency\"]\n",
@@ -534,7 +534,7 @@ impl DeployTemplate {
     /// uses the target registry as `repo` when no repository is known.
     ///
     /// ```
-    /// use harness::deploy::DeployTemplate;
+    /// use nanna::deploy::DeployTemplate;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n",

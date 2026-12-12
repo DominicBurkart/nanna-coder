@@ -25,7 +25,7 @@ impl AgentIdentity {
     /// `scope.tools` and `scope.read_paths` string-set subsets of the base lists.
     ///
     /// ```
-    /// use harness::identity::AgentIdentity;
+    /// use nanna::identity::AgentIdentity;
     ///
     /// let toml = r#"
     /// [identity]

@@ -1,5 +1,5 @@
-use harness::action_auditor::{IdentifierOracle, MessageVerdict, NullOracle, RuleMessageAuditor};
-use harness::auditor::ReasonCode;
+use nanna::action_auditor::{IdentifierOracle, MessageVerdict, NullOracle, RuleMessageAuditor};
+use nanna::auditor::ReasonCode;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
@@ -350,7 +350,7 @@ fn ids_are_unique_match_file_names_and_carry_one_primary_tag() {
 #[test]
 fn the_fixtures_hold_no_secret_shaped_literal() {
     for case in load() {
-        let redacted = harness::escalation::redact(&case.raw);
+        let redacted = nanna::escalation::redact(&case.raw);
         assert_eq!(
             redacted, case.raw,
             "{} holds a redactable literal",

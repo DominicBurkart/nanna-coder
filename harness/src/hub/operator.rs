@@ -28,7 +28,7 @@ const EMPTY_LIST: &str = "no quarantined messages";
 /// Why an operator command was refused. No variant carries agent text or environment values.
 ///
 /// ```
-/// use harness::hub::operator::OperatorError;
+/// use nanna::hub::operator::OperatorError;
 ///
 /// assert_eq!(
 ///     OperatorError::NotQuarantined.to_string(),
@@ -71,7 +71,7 @@ fn code_list(codes: &[ReasonCode]) -> String {
 /// matters. No MCP tool and no agent tool constructs a grant; a structural test pins it.
 ///
 /// ```
-/// use harness::hub::operator::OperatorGrant;
+/// use nanna::hub::operator::OperatorGrant;
 ///
 /// match OperatorGrant::from_environment() {
 ///     Ok(grant) => println!("{grant:?}"),
@@ -94,7 +94,7 @@ impl OperatorGrant {
     /// [`AGENT_SESSION_ENV`] must be unset (a set but non-unicode value also refuses).
     ///
     /// ```
-    /// use harness::hub::operator::OperatorGrant;
+    /// use nanna::hub::operator::OperatorGrant;
     ///
     /// let refused = OperatorGrant::from_environment().is_err();
     /// assert!(refused || std::env::var_os("NANNA_AGENT_SESSION").is_none());
@@ -120,7 +120,7 @@ fn available(interactive: bool, agent_session: bool) -> bool {
 /// this is true; under a stdio MCP server stdin is a pipe, so it is false.
 ///
 /// ```
-/// use harness::hub::operator::send_grant_available;
+/// use nanna::hub::operator::send_grant_available;
 ///
 /// let _ = send_grant_available();
 /// ```
@@ -133,17 +133,17 @@ pub fn send_grant_available() -> bool {
 /// [`MessageHub::send_as_operator`]. The grant is a proof that a human is at this terminal.
 ///
 /// ```
-/// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-/// use harness::hub::limits::HubLimits;
-/// use harness::hub::lineage::RootId;
-/// use harness::hub::message::MessageKind;
-/// use harness::hub::operator::{send_with_grant, OperatorGrant};
-/// use harness::hub::registry::SessionRegistry;
-/// use harness::hub::send::{
+/// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+/// use nanna::hub::limits::HubLimits;
+/// use nanna::hub::lineage::RootId;
+/// use nanna::hub::message::MessageKind;
+/// use nanna::hub::operator::{send_with_grant, OperatorGrant};
+/// use nanna::hub::registry::SessionRegistry;
+/// use nanna::hub::send::{
 ///     MessageHub, OperatorSend, OperatorTarget, QuarantineEvent, QuarantineSink,
 /// };
-/// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-/// use harness::leases::SystemClock;
+/// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+/// use nanna::leases::SystemClock;
 /// use std::sync::Arc;
 ///
 /// struct Quiet;
@@ -224,8 +224,8 @@ impl fmt::Debug for OperatorGrant {
 /// and sits on one line. `Debug` prints ids, codes and sizes only.
 ///
 /// ```
-/// use harness::hub::operator::{quarantine_list, render_list};
-/// use harness::hub::store::InMemoryMessageStore;
+/// use nanna::hub::operator::{quarantine_list, render_list};
+/// use nanna::hub::store::InMemoryMessageStore;
 ///
 /// let views = quarantine_list(&InMemoryMessageStore::new()).unwrap();
 /// assert!(views.is_empty());
@@ -263,9 +263,9 @@ impl fmt::Debug for QuarantineView {
 /// there is no accessor for the raw text. `Debug` prints sizes only.
 ///
 /// ```
-/// use harness::hub::operator::{quarantine_show, OperatorError};
-/// use harness::hub::message::MessageId;
-/// use harness::hub::store::InMemoryMessageStore;
+/// use nanna::hub::operator::{quarantine_show, OperatorError};
+/// use nanna::hub::message::MessageId;
+/// use nanna::hub::store::InMemoryMessageStore;
 ///
 /// let missing = quarantine_show(&InMemoryMessageStore::new(), MessageId::new());
 /// assert!(matches!(missing, Err(OperatorError::NotQuarantined)));
@@ -334,8 +334,8 @@ fn view_of(message: &StoredMessage) -> QuarantineView {
 /// is an error, never an empty list.
 ///
 /// ```
-/// use harness::hub::operator::quarantine_list;
-/// use harness::hub::store::InMemoryMessageStore;
+/// use nanna::hub::operator::quarantine_list;
+/// use nanna::hub::store::InMemoryMessageStore;
 ///
 /// assert!(quarantine_list(&InMemoryMessageStore::new()).unwrap().is_empty());
 /// ```
@@ -363,11 +363,11 @@ fn detail_of(found: Option<StoredMessage>) -> Result<QuarantineDetail, OperatorE
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::message::*;
-/// use harness::hub::operator::{quarantine_show, render_detail};
-/// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::message::*;
+/// use nanna::hub::operator::{quarantine_show, render_detail};
+/// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+/// use nanna::task::TaskId;
 ///
 /// let id = MessageId::new();
 /// let store = InMemoryMessageStore::new();
@@ -386,7 +386,7 @@ fn detail_of(found: Option<StoredMessage>) -> Result<QuarantineDetail, OperatorE
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Quarantined,
 ///     sent_at: Utc::now(),
-///     held: vec![harness::auditor::ReasonCode::PromptInjection],
+///     held: vec![nanna::auditor::ReasonCode::PromptInjection],
 ///     released: None,
 /// };
 /// store.append(message).unwrap();
@@ -438,7 +438,7 @@ fn object_of(view: &QuarantineView) -> serde_json::Map<String, serde_json::Value
 /// One line per quarantined message: ids, reason codes and sizes, never text.
 ///
 /// ```
-/// use harness::hub::operator::render_list;
+/// use nanna::hub::operator::render_list;
 ///
 /// assert_eq!(render_list(&[]), "no quarantined messages");
 /// ```
@@ -455,8 +455,8 @@ pub fn render_list(views: &[QuarantineView]) -> String {
 /// `subject:` and `body:` appear without the gutter, so message text cannot forge a line.
 ///
 /// ```
-/// use harness::hub::operator::{quarantine_show, render_detail};
-/// use harness::hub::store::InMemoryMessageStore;
+/// use nanna::hub::operator::{quarantine_show, render_detail};
+/// use nanna::hub::store::InMemoryMessageStore;
 ///
 /// let shown = quarantine_show(&InMemoryMessageStore::new(), Default::default());
 /// assert!(shown.map(|detail| render_detail(&detail)).is_err());
@@ -482,8 +482,8 @@ fn json_text(value: serde_json::Value) -> String {
 /// no grant because it carries no subject or body. `json` prints the same strings as a JSON array.
 ///
 /// ```
-/// use harness::hub::operator::quarantine_list_report;
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::operator::quarantine_list_report;
+/// use nanna::hub::runtime::HubPaths;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let paths = HubPaths::beside(&dir.path().join("queue.jsonl"), None, None);
@@ -507,8 +507,8 @@ pub fn quarantine_list_report(paths: &HubPaths, json: bool) -> Result<String, Op
 /// `json` prints the same strings as one JSON object.
 ///
 /// ```
-/// use harness::hub::operator::{quarantine_show_report, OperatorError};
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::operator::{quarantine_show_report, OperatorError};
+/// use nanna::hub::runtime::HubPaths;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let paths = HubPaths::beside(&dir.path().join("queue.jsonl"), None, None);
@@ -553,8 +553,8 @@ fn detail_object(detail: &QuarantineDetail) -> serde_json::Map<String, serde_jso
 /// root with no sessions prints `no sessions in this root`.
 ///
 /// ```
-/// use harness::hub::operator::{sessions_report, OperatorError};
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::operator::{sessions_report, OperatorError};
+/// use nanna::hub::runtime::HubPaths;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let paths = HubPaths::beside(&dir.path().join("queue.jsonl"), None, None);
@@ -574,7 +574,7 @@ pub fn sessions_report(paths: &HubPaths, root: &str, json: bool) -> Result<Strin
 /// What a human decides for one quarantined message.
 ///
 /// ```
-/// use harness::hub::operator::ResolveAction;
+/// use nanna::hub::operator::ResolveAction;
 ///
 /// assert_ne!(ResolveAction::Release, ResolveAction::Drop);
 /// ```
@@ -611,8 +611,8 @@ fn confirmation(action: ResolveAction, state: DeliveryState, id: &str, json: boo
 /// [`OperatorError::NotQuarantined`] and change nothing.
 ///
 /// ```
-/// use harness::hub::operator::{quarantine_resolve_report, OperatorError, ResolveAction};
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::operator::{quarantine_resolve_report, OperatorError, ResolveAction};
+/// use nanna::hub::runtime::HubPaths;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let paths = HubPaths::beside(&dir.path().join("queue.jsonl"), None, None);
@@ -680,14 +680,14 @@ impl MessageHub {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::message::MessageId;
-    /// use harness::hub::operator::{OperatorGrant, ResolveAction};
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::leases::SimulatedClock;
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::message::MessageId;
+    /// use nanna::hub::operator::{OperatorGrant, ResolveAction};
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::leases::SimulatedClock;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {

@@ -27,8 +27,8 @@ use std::fmt;
 /// A struct literal is refused because every field is private:
 ///
 /// ```compile_fail,E0451
-/// # use harness::auditor::{Allowed, SpawnRequest};
-/// # use harness::identity::AgentIdentity;
+/// # use nanna::auditor::{Allowed, SpawnRequest};
+/// # use nanna::identity::AgentIdentity;
 /// # let request: SpawnRequest = todo!();
 /// # let identity: AgentIdentity = todo!();
 /// let _ = Allowed {
@@ -42,8 +42,8 @@ use std::fmt;
 /// The internal constructor is private:
 ///
 /// ```compile_fail,E0624
-/// # use harness::auditor::{Allowed, SpawnRequest};
-/// # use harness::identity::AgentIdentity;
+/// # use nanna::auditor::{Allowed, SpawnRequest};
+/// # use nanna::identity::AgentIdentity;
 /// # let request: SpawnRequest = todo!();
 /// # let identity: AgentIdentity = todo!();
 /// let _ = Allowed::new(request, identity);
@@ -52,8 +52,8 @@ use std::fmt;
 /// There is no `Default`:
 ///
 /// ```compile_fail,E0599
-/// # use harness::auditor::{Allowed, SpawnRequest};
-/// # use harness::identity::AgentIdentity;
+/// # use nanna::auditor::{Allowed, SpawnRequest};
+/// # use nanna::identity::AgentIdentity;
 /// let _ = Allowed::default();
 /// ```
 ///
@@ -61,8 +61,8 @@ use std::fmt;
 /// spawns:
 ///
 /// ```compile_fail,E0599
-/// # use harness::auditor::{Allowed, SpawnRequest};
-/// # use harness::identity::AgentIdentity;
+/// # use nanna::auditor::{Allowed, SpawnRequest};
+/// # use nanna::identity::AgentIdentity;
 /// let allowed: Allowed = todo!();
 /// let _ = allowed.clone();
 /// ```
@@ -70,8 +70,8 @@ use std::fmt;
 /// And it cannot be deserialized from attacker-controlled data:
 ///
 /// ```compile_fail,E0277
-/// # use harness::auditor::{Allowed, SpawnRequest};
-/// # use harness::identity::AgentIdentity;
+/// # use nanna::auditor::{Allowed, SpawnRequest};
+/// # use nanna::identity::AgentIdentity;
 /// let _ = serde_json::from_str::<Allowed>("{}");
 /// ```
 #[derive(Debug)]
@@ -208,9 +208,9 @@ fn log_write_failed(error: &AuditError) {
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// use harness::auditor::{AuditContext, AuditLog, Gate, ReasonCode, RuleAuditor, SpawnRequest, TaskSummary};
-/// use harness::effects::EffectClass;
-/// use harness::identity::{AgentIdentity, DevLoop, IdentityCatalog};
+/// use nanna::auditor::{AuditContext, AuditLog, Gate, ReasonCode, RuleAuditor, SpawnRequest, TaskSummary};
+/// use nanna::effects::EffectClass;
+/// use nanna::identity::{AgentIdentity, DevLoop, IdentityCatalog};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let card = |name: &str, max_effect: &str, tools: &str| format!(
@@ -239,7 +239,7 @@ fn log_write_failed(error: &AuditError) {
 ///
 /// let mismatched = SpawnRequest { dev_loop: DevLoop::Outer, ..fitting };
 /// let refused = gate.check(mismatched, &context).await.unwrap_err();
-/// assert!(matches!(refused, harness::auditor::Refused::Verdict { .. }));
+/// assert!(matches!(refused, nanna::auditor::Refused::Verdict { .. }));
 ///
 /// assert_eq!(gate.log().entries().unwrap().len(), 2);
 /// # }

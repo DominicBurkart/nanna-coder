@@ -35,8 +35,8 @@ one outside tests is [`ProcessCheckRunner::for_container`], so the host can
 never be made to run a repository-declared command through it.
 
 ```
-use harness::container::{ContainerHandle, ContainerRuntime};
-use harness::verify::ProcessCheckRunner;
+use nanna::container::{ContainerHandle, ContainerRuntime};
+use nanna::verify::ProcessCheckRunner;
 
 let handle = ContainerHandle {
     name: "nanna-task-1".to_string(),
@@ -52,7 +52,7 @@ assert_eq!(runner.prefix(), ["exec", "-w", "/workspace", "nanna-task-1"]);
 A launcher for an arbitrary host program cannot be built:
 
 ```compile_fail,E0599
-use harness::verify::ProcessCheckRunner;
+use nanna::verify::ProcessCheckRunner;
 
 let _ = ProcessCheckRunner::new("env", vec![]);
 ```"#]

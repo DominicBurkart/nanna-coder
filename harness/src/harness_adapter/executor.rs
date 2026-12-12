@@ -63,7 +63,7 @@ pub enum PiNetworkError {
 #[doc = r#"The network the agent container joins. `None` is the default and gives the container no network. `Named` is an operator-provisioned podman network chosen explicitly; nanna does not create it and cannot verify that it reaches only the model gateway.
 
 ```
-use harness::harness_adapter::PiNetwork;
+use nanna::harness_adapter::PiNetwork;
 
 assert_eq!(PiNetwork::default(), PiNetwork::None);
 assert!(PiNetwork::named("model-net").is_ok());
@@ -103,7 +103,7 @@ impl PiNetwork {
 #[doc = r#"Runs pi in a rootless-podman container created from the digest-pinned agent image: read-only root, all capabilities dropped, `no-new-privileges`, a non-root user, no pull, memory and pids limits, a writable volume only for pi's agent directory, and the broker socket as the only bind mount. The workspace is never mounted. The host serves the broker socket after the runtime's tool list has been verified against the plan.
 
 ```
-use harness::harness_adapter::{PiNetwork, PodmanPiExecutor};
+use nanna::harness_adapter::{PiNetwork, PodmanPiExecutor};
 
 let isolated = PodmanPiExecutor::isolated();
 assert_eq!(format!("{isolated:?}"), format!("{:?}", PodmanPiExecutor::new(PiNetwork::None)));
@@ -134,7 +134,7 @@ impl PodmanPiExecutor {
     /// pi turn. Without it nothing is registered and a ring is a no-op.
     ///
     /// ```
-    /// use harness::harness_adapter::{PiSteerDoorbell, PodmanPiExecutor};
+    /// use nanna::harness_adapter::{PiSteerDoorbell, PodmanPiExecutor};
     /// use std::sync::Arc;
     ///
     /// let bell = Arc::new(PiSteerDoorbell::new());
@@ -149,7 +149,7 @@ impl PodmanPiExecutor {
     #[doc = r#"Read the network from the environment: unset means none, set means a named network.
 
 ```
-use harness::harness_adapter::{PodmanPiExecutor, PI_NETWORK_ENV};
+use nanna::harness_adapter::{PodmanPiExecutor, PI_NETWORK_ENV};
 use std::ffi::OsString;
 
 let none = PodmanPiExecutor::from_lookup(&|_| None).unwrap();
@@ -169,7 +169,7 @@ assert!(PodmanPiExecutor::from_lookup(&|_| Some(OsString::from("host"))).is_err(
     #[doc = r#"Bind the broker socket under `root` instead of the plan's directory. The container still sees it at the fixed in-container path.
 
 ```
-use harness::harness_adapter::PodmanPiExecutor;
+use nanna::harness_adapter::PodmanPiExecutor;
 
 let executor = PodmanPiExecutor::isolated().with_socket_root("/run/user/1000/nanna/sockets");
 assert!(format!("{executor:?}").contains("sockets"));

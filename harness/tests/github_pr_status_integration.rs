@@ -5,13 +5,13 @@
 //! Tests gracefully handle environments where git or GITHUB_TOKEN may be unavailable.
 
 use async_trait::async_trait;
-use harness::action_auditor::{
+use nanna::action_auditor::{
     ActionAuditError, ActionAuditLog, ActionAuditor, ActionContext, ActionGate, ActionReview,
     ActionVerdict,
 };
-use harness::effects::EffectClass;
-use harness::task::TaskId;
-use harness::tools::{
+use nanna::effects::EffectClass;
+use nanna::task::TaskId;
+use nanna::tools::{
     create_tool_registry, ActionSubject, GitHubPrStatusTool, GitHubStatus, PrStatusData, Tool,
     ToolError, ToolRegistry,
 };

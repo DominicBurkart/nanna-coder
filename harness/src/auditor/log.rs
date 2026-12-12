@@ -57,9 +57,9 @@ fn open_append(path: &Path, private: bool) -> std::io::Result<File> {
 /// convention this mirrors).
 ///
 /// ```
-/// use harness::auditor::{AuditLog, AuditOutcome, AuditRecord, SpawnRequest, SpawnVerdict, TaskSummary};
-/// use harness::effects::EffectClass;
-/// use harness::identity::DevLoop;
+/// use nanna::auditor::{AuditLog, AuditOutcome, AuditRecord, SpawnRequest, SpawnVerdict, TaskSummary};
+/// use nanna::effects::EffectClass;
+/// use nanna::identity::DevLoop;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let log = AuditLog::file(dir.path().join("audit.jsonl"));
@@ -143,7 +143,7 @@ impl AuditLog {
     /// is opened until the first append.
     ///
     /// ```
-    /// use harness::auditor::AuditLog;
+    /// use nanna::auditor::AuditLog;
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let log = AuditLog::private_file(dir.path().join("librarian_audit.jsonl"));

@@ -1,6 +1,6 @@
-use harness::auditor::eval::default_catalog_dir;
-use harness::identity::{IdentityCatalog, IdentityError, AUDITOR_IDENTITY, REPO_AGENTS_DIR};
-use harness::protected::ProtectedPaths;
+use nanna::auditor::eval::default_catalog_dir;
+use nanna::identity::{IdentityCatalog, IdentityError, AUDITOR_IDENTITY, REPO_AGENTS_DIR};
+use nanna::protected::ProtectedPaths;
 use std::fs;
 use std::path::{Path, PathBuf};
 

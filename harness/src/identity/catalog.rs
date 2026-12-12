@@ -29,7 +29,7 @@ const REPO_OVERRIDE_MAX_BYTES: u64 = 64 * 1024;
 /// none of those is set. Nothing under a target repository is consulted.
 ///
 /// ```
-/// use harness::identity::config_dir_from;
+/// use nanna::identity::config_dir_from;
 /// use std::path::PathBuf;
 ///
 /// let lookup = |key: &str| (key == "NANNA_CONFIG_DIR").then(|| "/etc/nanna".into());
@@ -57,7 +57,7 @@ pub fn config_dir_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<Path
 /// may only narrow it (see [`AgentIdentity::narrows`]).
 ///
 /// ```
-/// use harness::identity::IdentityCatalog;
+/// use nanna::identity::IdentityCatalog;
 /// use std::fs;
 ///
 /// let dir = tempfile::tempdir().unwrap();
@@ -155,7 +155,7 @@ impl IdentityCatalog {
     /// is in no catalog an entry point can name.
     ///
     /// ```
-    /// use harness::identity::{IdentityCatalog, LIBRARIAN_IDENTITY};
+    /// use nanna::identity::{IdentityCatalog, LIBRARIAN_IDENTITY};
     ///
     /// let catalog = IdentityCatalog::default().with_builtins().unwrap();
     /// assert_eq!(catalog.names().collect::<Vec<_>>(), vec![LIBRARIAN_IDENTITY]);

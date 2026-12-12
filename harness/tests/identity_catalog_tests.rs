@@ -1,8 +1,8 @@
 //! Loads the fixture identity catalog under `tests/fixtures/identities` and
 //! layers the fixture repository's `.nanna/agents/` overrides on top.
 
-use harness::effects::EffectClass;
-use harness::identity::{DevLoop, IdentityCatalog, IdentityError, SystemPrompt};
+use nanna::effects::EffectClass;
+use nanna::identity::{DevLoop, IdentityCatalog, IdentityError, SystemPrompt};
 use std::path::PathBuf;
 
 fn fixtures() -> PathBuf {
@@ -53,10 +53,10 @@ fn global_catalog_loads_all_fixture_identities() {
     assert!(!shepherd.allows_effect(EffectClass::Sandbox));
 
     let verifier = catalog.get("verifier").unwrap();
-    assert!(harness::verify::is_verifier(verifier));
+    assert!(nanna::verify::is_verifier(verifier));
     assert_eq!(verifier.scope.max_effect, EffectClass::Workspace);
     assert!(verifier.scope.paths.is_empty());
-    assert!(!harness::verify::is_verifier(implementer));
+    assert!(!nanna::verify::is_verifier(implementer));
 
     let deployer = catalog.get("deployer").unwrap();
     assert_eq!(deployer.identity.dev_loop, DevLoop::Outer);
@@ -102,8 +102,7 @@ fn every_fixture_identity_round_trips_through_toml() {
     let catalog = IdentityCatalog::load(fixtures().join("global")).unwrap();
     for identity in catalog.iter() {
         let toml = identity.to_toml_string().unwrap();
-        let back =
-            harness::identity::AgentIdentity::from_toml_str(&toml, identity.source()).unwrap();
+        let back = nanna::identity::AgentIdentity::from_toml_str(&toml, identity.source()).unwrap();
         assert_eq!(&back, identity, "{}", identity.name());
     }
 }

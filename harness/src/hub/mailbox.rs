@@ -88,9 +88,9 @@ fn decode(rest: &str) -> Option<RootId> {
 /// operator flag is computed from [`is_mailbox`] on the stored sender, never from a name.
 ///
 /// ```
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::mailbox::{is_mailbox, MailboxId};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::mailbox::{is_mailbox, MailboxId};
+/// use nanna::task::TaskId;
 ///
 /// let root = RootId::plan("plan-0a1b").unwrap();
 /// let mailbox = MailboxId::for_root(&root).unwrap();
@@ -112,8 +112,8 @@ impl MailboxId {
     /// validating constructors would refuse has no mailbox.
     ///
     /// ```
-    /// use harness::hub::lineage::RootId;
-    /// use harness::hub::mailbox::MailboxId;
+    /// use nanna::hub::lineage::RootId;
+    /// use nanna::hub::mailbox::MailboxId;
     ///
     /// let forged = RootId::Plan { id: "NOT VALID".into() };
     /// assert!(MailboxId::for_root(&forged).is_err());
@@ -126,9 +126,9 @@ impl MailboxId {
     /// The mailbox `session` names, or `None` for every task-derived id.
     ///
     /// ```
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::mailbox::MailboxId;
-    /// use harness::task::TaskId;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::mailbox::MailboxId;
+    /// use nanna::task::TaskId;
     ///
     /// assert!(MailboxId::of(&SessionId::from_task(TaskId::new())).is_none());
     /// ```
@@ -163,9 +163,9 @@ impl fmt::Debug for MailboxId {
 /// Whether `session` is a root mailbox address (canonical form, not just a prefix).
 ///
 /// ```
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::mailbox::{is_mailbox, MailboxId};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::mailbox::{is_mailbox, MailboxId};
+/// use nanna::task::TaskId;
 ///
 /// let mailbox = MailboxId::for_root(&RootId::mcp(uuid::Uuid::nil())).unwrap();
 /// assert!(is_mailbox(mailbox.session()));
@@ -183,9 +183,9 @@ pub const OPERATOR_IDENTITY: &str = "operator";
 /// the recipient and runs the confused-deputy checks.
 ///
 /// ```
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::RootId;
-/// use harness::hub::mailbox::{operator_scope, MailboxId};
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::RootId;
+/// use nanna::hub::mailbox::{operator_scope, MailboxId};
 ///
 /// let mailbox = MailboxId::for_root(&RootId::plan("plan-1").unwrap()).unwrap();
 /// let scope = operator_scope(&mailbox);

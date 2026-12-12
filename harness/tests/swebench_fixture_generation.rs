@@ -10,8 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
-use harness::agent::eval_case::EvalCase;
-use harness::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
+use nanna::agent::eval_case::EvalCase;
+use nanna::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
 
 #[derive(serde::Serialize)]
 struct TomlEvalCase<'a> {
@@ -45,7 +45,7 @@ struct TomlMetadata<'a> {
     timeout_secs: u64,
 }
 
-fn to_toml(case: &harness::agent::eval_case::EvalCase) -> String {
+fn to_toml(case: &nanna::agent::eval_case::EvalCase) -> String {
     let t = TomlEvalCase {
         case: TomlCaseInfo {
             id: &case.case.id,

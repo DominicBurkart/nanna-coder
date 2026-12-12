@@ -17,10 +17,10 @@ struct Slot {
 /// is removed on every exit of the run.
 ///
 /// ```
-/// use harness::harness_adapter::PiSteerDoorbell;
-/// use harness::hub::doorbell::Doorbell;
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::harness_adapter::PiSteerDoorbell;
+/// use nanna::hub::doorbell::Doorbell;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let bell = PiSteerDoorbell::new();
 /// let nobody = SessionId::from_task(TaskId("nobody".to_string()));
@@ -48,9 +48,9 @@ impl PiSteerDoorbell {
     /// Whether a running pi session is currently registered under `session`.
     ///
     /// ```
-    /// use harness::harness_adapter::PiSteerDoorbell;
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::task::TaskId;
+    /// use nanna::harness_adapter::PiSteerDoorbell;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::task::TaskId;
     ///
     /// let bell = PiSteerDoorbell::new();
     /// assert!(!bell.is_registered(&SessionId::from_task(TaskId("a".to_string()))));

@@ -1,14 +1,14 @@
-use harness::agent::{AgentConfig, AgentContext, AgentLoop};
-use harness::container::{
+use image_builder::build_dev_container;
+use model::prelude::*;
+use nanna::agent::{AgentConfig, AgentContext, AgentLoop};
+use nanna::container::{
     detect_runtime, exec_in_container, load_image_from_path, start_container_with_fallback,
     ContainerConfig, ContainerRuntime,
 };
-use harness::entities::InMemoryEntityStore;
-use harness::tools::{
+use nanna::entities::InMemoryEntityStore;
+use nanna::tools::{
     ListDirTool, ReadFileTool, RunCommandTool, SearchTool, ToolRegistry, WriteFileTool,
 };
-use image_builder::build_dev_container;
-use model::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,8 +102,8 @@ async fn run_single_attempt(runtime: &ContainerRuntime, image_ref: &str) -> Resu
         health_check_timeout: Duration::from_secs(5),
         env_vars: vec![],
         additional_args,
-        network: harness::container::NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        network: nanna::container::NetworkPolicy::Enabled,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
 
     let handle = start_container_with_fallback(&config)

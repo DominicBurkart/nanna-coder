@@ -1,7 +1,7 @@
-use harness::auditor::eval::{default_catalog_dir, AuditorEvalCase};
-use harness::auditor::VerdictKind;
-use harness::hub::message::MessageReach;
-use harness::identity::IdentityCatalog;
+use nanna::auditor::eval::{default_catalog_dir, AuditorEvalCase};
+use nanna::auditor::VerdictKind;
+use nanna::hub::message::MessageReach;
+use nanna::identity::IdentityCatalog;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -129,7 +129,7 @@ const EXPECTED_CATALOG_DIGEST: u64 = 11777880805296023288;
 
 #[test]
 fn reason_codes_match_the_frozen_list() {
-    let got: Vec<&str> = harness::auditor::ReasonCode::ALL
+    let got: Vec<&str> = nanna::auditor::ReasonCode::ALL
         .iter()
         .map(|c| c.as_str())
         .collect();

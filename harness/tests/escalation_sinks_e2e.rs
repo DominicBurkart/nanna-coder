@@ -1,13 +1,13 @@
-use harness::auditor::{AuditContext, AuditLog, Auditor, RuleAuditor, SpawnGate, TaskSummary};
-use harness::escalation::{
+use nanna::auditor::{AuditContext, AuditLog, Auditor, RuleAuditor, SpawnGate, TaskSummary};
+use nanna::escalation::{
     Escalation, EscalationLog, EscalationOutcome, EscalationPlane, EscalationSource,
     ProtectedPathEscalation, Severity, SinkSettings, ESCALATION_GITHUB_TOKEN_ENV,
     ESCALATION_REPO_ENV, ESCALATION_WEBHOOK_URL_ENV, RECORD_FILE_NAME,
 };
-use harness::identity::AUDITOR_IDENTITY;
-use harness::leases::SystemClock;
-use harness::protected::{AuditHook, ProtectedPathViolation};
-use harness::IdentityCatalog;
+use nanna::identity::AUDITOR_IDENTITY;
+use nanna::leases::SystemClock;
+use nanna::protected::{AuditHook, ProtectedPathViolation};
+use nanna::IdentityCatalog;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -349,7 +349,7 @@ async fn distinct_escalations_cannot_mint_more_than_the_cap_of_remote_issues() {
             capped += 1;
         }
     }
-    let cap = harness::escalation::DEFAULT_REMOTE_CAP;
+    let cap = nanna::escalation::DEFAULT_REMOTE_CAP;
     assert_eq!(
         server
             .requests("POST", &format!("/repos/{PINNED}/issues"))

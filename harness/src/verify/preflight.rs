@@ -18,8 +18,8 @@ tool call and the iteration budget bounds tool calls. Anything else is a
 [`Refusal`] carrying the task's `error_type` label.
 
 ```
-use harness::identity::AgentIdentity;
-use harness::verify::preflight;
+use nanna::identity::AgentIdentity;
+use nanna::verify::preflight;
 
 let card = r#"
 [identity]

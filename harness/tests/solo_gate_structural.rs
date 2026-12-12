@@ -1,19 +1,19 @@
 use async_trait::async_trait;
-use harness::action_auditor::{ActionAuditLog, ActionGate, RuleActionAuditor};
-use harness::backlog::{
+use nanna::action_auditor::{ActionAuditLog, ActionGate, RuleActionAuditor};
+use nanna::backlog::{
     BacklogError, GithubClient, GithubComment, GithubIssue, GithubIssueDetail, GithubPullRequest,
     GithubPullRequestCreated, GithubPullRequestDetail, GithubReview,
 };
-use harness::effects::EffectClass;
-use harness::leases::InMemoryLeaseStore;
-use harness::policy::HumanGate;
-use harness::pr_tools::{
+use nanna::effects::EffectClass;
+use nanna::leases::InMemoryLeaseStore;
+use nanna::policy::HumanGate;
+use nanna::pr_tools::{
     GitCommitTool, GitPushBranchTool, GithubIssueCommentTool, GithubIssueReadTool,
     GithubPrCloseTool, GithubPrCommentsTool, GithubPrOpenTool, GithubPrPromoteTool,
 };
-use harness::task::TaskId;
-use harness::tools::{ActionSubject, GitStatusTool, Tool, ToolError, ToolRegistry, ToolResult};
-use harness::windows::WindowSet;
+use nanna::task::TaskId;
+use nanna::tools::{ActionSubject, GitStatusTool, Tool, ToolError, ToolRegistry, ToolResult};
+use nanna::windows::WindowSet;
 use proc_macro2::{TokenStream, TokenTree};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -748,7 +748,7 @@ fn a_new_tool_anywhere_in_src_fails_until_it_is_classified() {
         ("src/ci_tools.rs", "impl Tool for CiMergeTool {}"),
         (
             "src/qa/tools.rs",
-            "impl harness::tools::Tool for QaShipTool {}",
+            "impl nanna::tools::Tool for QaShipTool {}",
         ),
     ] {
         let found = tool_violations(&appended(&files, path, addition));

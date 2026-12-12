@@ -49,7 +49,7 @@ impl ReadLimits {
     #[doc = r#"Limits for one broker request: a line of at most `MAX_REQUEST_BYTES`, one line in total.
 
 ```
-use harness::harness_adapter::{ReadLimits, MAX_REQUEST_BYTES, REQUEST_READ_TIMEOUT};
+use nanna::harness_adapter::{ReadLimits, MAX_REQUEST_BYTES, REQUEST_READ_TIMEOUT};
 
 let limits = ReadLimits::for_requests();
 assert_eq!(limits.max_line, MAX_REQUEST_BYTES);
@@ -67,7 +67,7 @@ assert_eq!(limits.read_timeout, REQUEST_READ_TIMEOUT);
     #[doc = r#"Limits for the runtime's event stream.
 
 ```
-use harness::harness_adapter::{ReadLimits, MAX_RPC_LINE_BYTES, MAX_RPC_TOTAL_BYTES};
+use nanna::harness_adapter::{ReadLimits, MAX_RPC_LINE_BYTES, MAX_RPC_TOTAL_BYTES};
 use std::time::Duration;
 
 let limits = ReadLimits::for_events(Duration::from_secs(3));
@@ -91,7 +91,7 @@ const CHUNK_BYTES: usize = 8192;
 ```
 # #[tokio::main]
 # async fn main() {
-use harness::harness_adapter::{LineReader, ReadLimits};
+use nanna::harness_adapter::{LineReader, ReadLimits};
 use std::time::Duration;
 
 let limits = ReadLimits { max_line: 8, max_total: 64, read_timeout: Duration::from_secs(1) };
@@ -182,7 +182,7 @@ impl<R: AsyncRead + Unpin> LineReader<R> {
 ```
 # #[tokio::main]
 # async fn main() {
-use harness::harness_adapter::write_reply;
+use nanna::harness_adapter::write_reply;
 use std::time::Duration;
 
 let mut out = Vec::new();
@@ -220,7 +220,7 @@ impl Endpoint {
     #[doc = r#"The endpoint a runtime inside the container uses to reach a relay on the host (podman's `host.containers.internal`). A mechanism only: the broker itself is reached over the mounted unix socket.
 
 ```
-use harness::harness_adapter::Endpoint;
+use nanna::harness_adapter::Endpoint;
 
 let relay = Endpoint::in_container_relay(8080).unwrap();
 assert_eq!(relay.host(), "host.containers.internal");

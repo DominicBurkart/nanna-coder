@@ -20,7 +20,7 @@ const DEFAULT_CONCERNS: &str = "[concern.revenue]\nweight = 10\ndescription = \"
 /// as a manifest.
 ///
 /// ```
-/// use harness::assets::{propose, AssetGraph};
+/// use nanna::assets::{propose, AssetGraph};
 ///
 /// let repo = tempfile::tempdir().unwrap();
 /// std::fs::create_dir_all(repo.path().join("migrations")).unwrap();
@@ -111,7 +111,7 @@ pub fn propose(repo: &Path) -> String {
 /// when a manifest already exists nothing is written at all.
 ///
 /// ```
-/// use harness::assets::{propose_in_repo, AssetError, AssetGraph};
+/// use nanna::assets::{propose_in_repo, AssetError, AssetGraph};
 ///
 /// let repo = tempfile::tempdir().unwrap();
 /// let path = propose_in_repo(repo.path()).unwrap();

@@ -2,7 +2,7 @@
 //! per-instance state across sittings, and emit a leaderboard-comparable
 //! score line into `evals/scorecards/index.jsonl`.
 //!
-//! Most of the testable logic lives in [`harness::eval::scoring`]; this
+//! Most of the testable logic lives in [`nanna::eval::scoring`]; this
 //! binary is the async glue that calls `run_eval` (per instance) and
 //! `verify_predictions` (once in `--finalize`).
 
@@ -12,15 +12,15 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::Parser;
-use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
-use harness::eval::scoring::{
+use nanna::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+use nanna::eval::scoring::{
     aggregate_scorecard, append_line, instance_state_from_outcome, load_all_states,
     outcome_from_run_eval, predictions_dir, read_state, resolve_model, sanitize_model_for_path,
     should_attempt, state_path, states_dir, write_state, InstanceState, InstanceStatus, Scorecard,
     ScorecardCategory, ScorecardMetadata, StoredVerdict,
 };
-use harness::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
-use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
+use nanna::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
+use nanna::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
 
 fn parse_category(s: &str) -> Result<ScorecardCategory, String> {
     ScorecardCategory::from_str(s)

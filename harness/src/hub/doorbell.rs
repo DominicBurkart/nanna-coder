@@ -7,7 +7,7 @@ const DOORBELL_TEMPLATE: &str =
 /// subject or body, so nothing an agent wrote can reach a channel the model trusts as user input.
 ///
 /// ```
-/// use harness::hub::doorbell::doorbell_text;
+/// use nanna::hub::doorbell::doorbell_text;
 ///
 /// assert_eq!(
 ///     doorbell_text(3),
@@ -27,9 +27,9 @@ pub fn doorbell_text(unread: usize) -> String {
 /// implementor's job.
 ///
 /// ```
-/// use harness::hub::doorbell::{Doorbell, NoopDoorbell};
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::doorbell::{Doorbell, NoopDoorbell};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let to = SessionId::from_task(TaskId("worker".to_string()));
 /// NoopDoorbell.ring(&to, 3);
@@ -41,9 +41,9 @@ pub trait Doorbell: Send + Sync {
 /// The doorbell that rings nowhere: agents poll with `msg_recv`.
 ///
 /// ```
-/// use harness::hub::doorbell::{Doorbell, NoopDoorbell};
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::doorbell::{Doorbell, NoopDoorbell};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let to = SessionId::from_task(TaskId("worker".to_string()));
 /// let bell: &dyn Doorbell = &NoopDoorbell;

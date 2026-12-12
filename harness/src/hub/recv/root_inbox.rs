@@ -22,7 +22,7 @@ use std::fmt;
 /// `ack_through` acknowledges the mailbox's `Delivered` messages up to that `Seq` first.
 ///
 /// ```
-/// use harness::hub::recv::RootRequest;
+/// use nanna::hub::recv::RootRequest;
 ///
 /// let req = RootRequest::default();
 /// assert_eq!((req.max, req.after, req.ack_through), (10, None, None));
@@ -147,13 +147,13 @@ impl MessageHub {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::error::HubError;
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::error::HubError;
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {
@@ -215,14 +215,14 @@ impl MessageHub {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::lineage::RootId;
-    /// use harness::hub::recv::RootRequest;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::lineage::RootId;
+    /// use nanna::hub::recv::RootRequest;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {

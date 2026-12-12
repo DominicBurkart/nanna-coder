@@ -51,12 +51,12 @@ pub(crate) enum RuleOutcome {
 /// and lease checks pass.
 ///
 /// ```
-/// use harness::action_auditor::{ActionAuditor, ActionContext, ActionReview, RuleActionAuditor};
-/// use harness::auditor::{ReasonCode, VerdictKind};
-/// use harness::effects::EffectClass;
-/// use harness::leases::{InMemoryLeaseStore, LeaseContext};
-/// use harness::task::TaskId;
-/// use harness::windows::WindowSet;
+/// use nanna::action_auditor::{ActionAuditor, ActionContext, ActionReview, RuleActionAuditor};
+/// use nanna::auditor::{ReasonCode, VerdictKind};
+/// use nanna::effects::EffectClass;
+/// use nanna::leases::{InMemoryLeaseStore, LeaseContext};
+/// use nanna::task::TaskId;
+/// use nanna::windows::WindowSet;
 /// use std::sync::Arc;
 ///
 /// # #[tokio::main]
