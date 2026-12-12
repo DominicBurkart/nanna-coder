@@ -481,6 +481,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(path, "/api/chat")
         self.assertEqual(body["options"]["num_ctx"], 65536)
         self.assertEqual(body["options"]["temperature"], 0)
+        self.assertEqual(body["options"]["num_predict"], 16384)
         self.assertFalse(body["stream"])
         prompt = body["messages"][-1]["content"]
         for part in ("o\n", "t\n", "mid\n", "head\n", "tail\n"):
@@ -626,6 +627,21 @@ class CliTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(len(FakeOllama.requests), calls)
         self.assertEqual(json.loads(out.read_text())["strategies"]["model"]["headline"]["cases"], 1)
+
+    def test_turn_cases_limits_new_model_cases(self):
+        server = http.server.HTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        args = ("--public-dir", str(self.cases), "--no-verifier", "--strategies", "model",
+                "--endpoint", endpoint, "--case-budget-seconds", "60", "--turn-cases", "1")
+        done = self.run_cli(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(list(self.results.rglob("*.json"))), 1)
+        self.assertIn("budget", done.stdout)
+        self.run_cli(*args)
+        self.assertEqual(len(list(self.results.rglob("*.json"))), 2)
 
     def test_budget_stops_cleanly(self):
         server = http.server.HTTPServer(("127.0.0.1", 0), FakeOllama)
