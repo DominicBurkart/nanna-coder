@@ -1,3 +1,16 @@
+**Contents**
+
+- [Overview](#overview)
+- [Key Invariants](#key-invariants)
+- [Primary Use-Case (Background Agents Delegate Tasks to Nanna)](#primary-use-case-background-agents-delegate-tasks-to-nanna)
+- [API](#api)
+- [Delegation Sequence](#delegation-sequence)
+- [Harness Control Flow](#harness-control-flow)
+- [Container Topology](#container-topology)
+- [Agent Runtime](#agent-runtime)
+  - [Identity scope limits](#identity-scope-limits)
+  - [Verifier identity](#verifier-identity)
+
 # Overview
 
 Nanna is a parallel execution path beside a frontier agent, not a replacement for it. The frontier agent keeps interaction and orchestration, and decides which work suits a more constrained, specialized environment. That work goes to Nanna; everything else stays on the frontier path. Guardrails belong to the Nanna harness: they are properties of the execution environment, not another agent or model.
