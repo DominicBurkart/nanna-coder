@@ -1,6 +1,7 @@
 import argparse
 import collections
 import json
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -171,11 +172,15 @@ def manifest(rows, case_dirs):
     return lines
 
 
+def local_dir():
+    override = os.environ.get("NANNA_CONFLICTS_DIR")
+    return Path(override) if override else Path.home() / ".local" / "share" / "nanna-conflicts"
+
+
 def main(argv=None):
     root = Path(__file__).resolve().parents[2]
-    home = Path.home() / ".local" / "share" / "nanna-conflicts"
     ap = argparse.ArgumentParser(description="Render the stage B tables from cached model results")
-    ap.add_argument("--results-dir", default=str(home / "eval-results"))
+    ap.add_argument("--results-dir", default=str(local_dir() / "eval-results"))
     ap.add_argument("--gate", default=str(root / "evals" / "conflict-gate.json"))
     ap.add_argument("--case-dir", action="append", default=[])
     ap.add_argument("--manifest-out")

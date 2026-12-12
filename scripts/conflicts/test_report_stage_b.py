@@ -1,10 +1,12 @@
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,11 +68,23 @@ class ReportTests(unittest.TestCase):
         self.assertIn("trivial solved >= 80%: 1/2", text)
         self.assertIn("FAIL", text)
 
-    def test_blocking_l3_drops_failing_accepts(self):
-        text = report.render(ROWS, GATE)
-        line = next(l for l in text.splitlines() if l.startswith("| all | 3 |"))
-        self.assertIn("3/3", line)
-        self.assertIn("2/3", line)
+    def test_blocking_l3_columns_are_reported_in_order(self):
+        rows = [
+            row("conflict-a-1"),
+            row("conflict-a-2", l3="fail"),
+            row("conflict-a-3", equivalent=False, l3="fail"),
+            row("conflict-a-4", equivalent=False),
+            row("conflict-a-5", outcome="refused", equivalent=False),
+        ]
+        text = report.render(rows, GATE)
+        section = text[text.index("## What a blocking L3 would change"):]
+        line = next(l for l in section.splitlines() if l.startswith("| all |"))
+        counts = [c.strip().split(" ")[0] for c in line.strip("|").split("|")]
+        self.assertEqual(counts, ["all", "5", "4/5", "2/5", "2/5", "1/5", "2/5", "1/5"])
+
+    def test_results_dir_follows_the_conflicts_dir_override(self):
+        with mock.patch.dict(os.environ, {"NANNA_CONFLICTS_DIR": "/nowhere/conflicts"}):
+            self.assertEqual(report.local_dir(), Path("/nowhere/conflicts"))
 
     def test_private_case_ids_never_appear(self):
         self.assertNotIn("conflict-p-", report.render(ROWS, GATE))
