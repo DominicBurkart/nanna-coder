@@ -1,3 +1,34 @@
+# Overview
+
+Nanna is a parallel execution path beside a frontier agent, not a replacement for it. The frontier agent keeps interaction and orchestration, and decides which work suits a more constrained, specialized environment. That work goes to Nanna; everything else stays on the frontier path. Guardrails belong to the Nanna harness: they are properties of the execution environment, not another agent or model.
+
+```mermaid
+flowchart TB
+    A["Frontier agent<br/>interaction & orchestration"]
+    subgraph N["Nanna · self-hosted"]
+        direction TB
+        C["Harness"]
+        E["Isolated containers"]
+        F["Specialized local models"]
+        C --> E --> F
+    end
+    G["Frontier model<br/>provider-hosted"]
+    A <-- "delegated work" --> C
+    A <-- "everything else" --> G
+    classDef frontier fill:#242b50,stroke:#8998ff,color:#fff
+    classDef nanna fill:#38243e,stroke:#d69ae9,color:#fff
+    class A,G frontier
+    class C,E,F nanna
+```
+
+# Key Invariants
+
+- **One entry point.** External orchestrators reach Nanna only through the MCP interface served by `mcp-serve` (see [API](#api)). The orchestrator keeps responsibility for global task completion; if Nanna is unavailable its calls fail and the orchestrator falls back to its own subagents.
+- **Effects have a total order.** Every tool call is classified by blast radius (`EffectClass`, `harness/src/effects.rs`), from `Workspace` up to `Production`. A tool declares the maximum class it can reach, and role-based access, auditing and scheduling all compare against a single ceiling.
+- **Protected paths sit above identities.** Nanna's own configuration (`.nanna/**`, CI workflows, `CODEOWNERS`, `.git/**`, coverage config) is refused to every agent. No identity can widen this set, and write-capable tools, dev container mounts and patch extraction all consult it (`harness/src/protected.rs`).
+- **Repository-level actions are audited, fail closed.** Actions that leave the workspace pass through the action auditor (`harness/src/action_auditor/`), and a failure to review is a refusal, not an approval.
+- **Agents run in isolated containers.** Agent work happens in dev containers separate from the harness container (see [Container Topology](#container-topology)); a binary built there is a sandbox artifact until it is explicitly promoted.
+
 # Primary Use-Case (Background Agents Delegate Tasks to Nanna)
 
 ```mermaid
