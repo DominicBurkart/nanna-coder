@@ -220,7 +220,7 @@ The launcher reads these environment variables. Those that shape the container o
 | `NANNA_DAEMON_NAME` | `nanna-daemon` |
 | `NANNA_DAEMON_SOCKET` | `/run/nanna/mcp.sock` |
 | `NANNA_DAEMON_WAIT_SECS` | `30` |
-| `NANNA_AUDIT_TIMEOUT_SECS` | `300` (passed to the daemon) |
+| `NANNA_AUDIT_TIMEOUT_SECS` | `300` (passed to the daemon). Bounds the spawn audit, the restore audit and each model action audit; each fails closed when its wait ends |
 | `NANNA_RESULT_RETENTION_DAYS` | unset: the daemon's default of 14 |
 | `NANNA_CATALOG_SRC` | `$XDG_CONFIG_HOME/nanna/agents`, else `~/.config/nanna/agents` |
 | `NANNA_REPOS` | unset: every repository in the catalog. Comma-separated names to mount only those |
