@@ -7,8 +7,8 @@ all-features = true
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
 ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no patched version; it is used across the harness crate (about 90 files) and the replacement (jiff or time) is a separate migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
-  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained with no patched version; it is used only for business-hours timezone handling in harness/src/windows.rs and moves with the chrono migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
+  { id = "RUSTSEC-2026-0543", reason = "2026-12-03: chrono is unmaintained with no patched version; it is used across the harness crate (about 90 files) and the replacement (jiff or time) is a separate migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
+  { id = "RUSTSEC-2026-0555", reason = "2026-12-03: chrono-tz is unmaintained with no patched version; it is used only for business-hours timezone handling in harness/src/windows.rs and moves with the chrono migration, tracked in https://github.com/DominicBurkart/nanna-coder/issues/1242" },
 ]
 
 [licenses]
