@@ -1,0 +1,23 @@
+title = "nanna-coder gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic credentials used as redaction and secret-scrubbing test fixtures"
+stopwords = [
+  "abcdefghijklmnopqrstuvwxyz0123456789",
+  "FAKEFAKE",
+  "PLANTED",
+  "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8",
+  "AbCdEfGhIjKlMnOpQrSt",
+  "Zx9Qw3Lm7Rt5Yp2Vb8Nc4",
+  "ghp_aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5",
+  "ghp_E2Etoken0123456789abcdefghijklmnopqr",
+  "DETAIL-MARK-91c2",
+]
+
+[[allowlists]]
+description = "Private-key header strings used as scrubber test inputs, with no key body"
+targetRules = ["private-key"]
+paths = ['''harness/src/action_auditor/message_rules\.rs''']
