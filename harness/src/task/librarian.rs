@@ -240,6 +240,8 @@ impl TaskRunner {
                     blast_radius: None,
                     qa_summary: Default::default(),
                     budget,
+                    changes: None,
+                    tools_unavailable: Vec::new(),
                 };
                 TaskStatus::Completed {
                     finished_at: Utc::now(),
@@ -258,6 +260,8 @@ impl TaskRunner {
                     conversation_snapshot: None,
                     denials: Vec::new(),
                     action_audit: outcome.action_audit,
+                    changes: None,
+                    tools_unavailable: Vec::new(),
                 };
                 TaskStatus::Failed {
                     finished_at: Utc::now(),
@@ -784,6 +788,27 @@ mod tests {
         let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
         assert!(matches!(task.status, TaskStatus::Completed { .. }));
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_librarian_task_is_never_written_to_the_result_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = Duration::from_secs(86400);
+        let results = Arc::new(crate::result_store::ResultStore::open(dir.path(), day).unwrap());
+        let stub = Stub::new(Mode::Wait);
+        let manager = manager_with(&stub);
+        manager.attach_result_store(Arc::clone(&results)).await;
+        let allowed = librarian_allowed(QUERY).await;
+        let id = manager.submit_librarian(allowed, tools()).await.unwrap();
+        started(&stub).await;
+        assert!(results.load_all().is_empty());
+        stub.release.notify_one();
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        assert!(matches!(task.status, TaskStatus::Completed { .. }));
+        let other = manager.submit_librarian(librarian_allowed(QUERY).await, tools());
+        let other = other.await.unwrap();
+        manager.cancel(&other).await.unwrap();
+        assert!(results.load_all().is_empty());
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ pub mod backlog;
 pub mod budget;
 pub mod budget_export;
 pub mod capabilities;
+pub mod changes;
 mod ci_integrity;
 pub mod ci_policy;
 pub mod ci_tools;
@@ -16,6 +17,8 @@ pub mod effects;
 pub mod entities;
 pub mod escalation;
 pub mod eval;
+pub mod exec_capabilities;
+pub mod exec_sandbox;
 pub mod failure;
 pub mod harness_adapter;
 pub mod hub;
@@ -35,6 +38,7 @@ pub mod pr_binding;
 pub mod pr_tools;
 pub mod protected;
 pub mod qa;
+pub mod result_store;
 pub mod rollout;
 pub mod sandbox_tools;
 pub mod scheduler;
@@ -44,6 +48,7 @@ pub mod task;
 pub mod telemetry;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod tool_grants;
 pub mod tools;
 pub mod verify;
 pub mod windows;
@@ -97,9 +102,9 @@ pub use tools::{
     create_container_tool_registry_for, create_tool_registry, create_tool_registry_for,
     member_working_dir, sqlx_migrate_args, trunk_build_args, CalculatorTool, CargoAuditTool,
     CargoBenchTool, CargoBuildTool, CargoCheckTool, CargoDenyTool, CargoRunTool, CargoTestTool,
-    EchoTool, GitDiffTool, GitHubPrStatusTool, GitHubStatus, GitStatusTool, ListDirTool,
-    PrStatusData, ReadFileTool, RunCommandTool, SearchTool, SqlxMigrateTool, Tool, ToolError,
-    ToolRegistry, ToolResult, TrunkBuildTool, WriteFileTool, CONTAINER_WORKSPACE_DIR,
+    EchoTool, EditFileTool, GitDiffTool, GitHubPrStatusTool, GitHubStatus, GitStatusTool,
+    ListDirTool, PrStatusData, ReadFileTool, RunCommandTool, SearchTool, SqlxMigrateTool, Tool,
+    ToolError, ToolRegistry, ToolResult, TrunkBuildTool, WriteFileTool, CONTAINER_WORKSPACE_DIR,
     SQLX_MIGRATE_COMMANDS,
 };
 

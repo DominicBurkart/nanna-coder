@@ -248,6 +248,13 @@ impl SendGate {
         }
     }
 
+    pub(super) fn closed() -> Self {
+        Self {
+            available: || false,
+            ..Self::from_terminal()
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(available: fn() -> bool) -> Self {
         Self {
@@ -896,6 +903,18 @@ mod tests {
         assert_eq!((code, text.as_str()), (-32603, "hub unavailable"));
     }
 
+    const BASE_TOOLS: [&str; 9] = [
+        "assign_task",
+        "get_task_status",
+        "get_task_result",
+        "onboard_repo",
+        "list_identities",
+        "describe_identity",
+        "list_tasks",
+        "list_repos",
+        "get_task_changes",
+    ];
+
     #[tokio::test]
     async fn without_a_hub_the_tool_is_unknown_and_not_listed() {
         let server = server_over(None);
@@ -906,7 +925,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["assign_task", "onboard_repo"]);
+        assert_eq!(names, BASE_TOOLS);
         let (code, text) = refusal(&server, json!({ "root_task_id": "plan-aaaa" })).await;
         assert_eq!((code, text.as_str()), (-32602, "Unknown tool: hub_inbox"));
     }
@@ -946,7 +965,7 @@ mod tests {
         let manager = Arc::new(TaskManager::new(0));
         let server = NannaMcpServer::new(manager, Arc::new(provider), gate, 100).with_manager_hub();
         let listed = rpc(&server, "tools/list", json!({})).await.result.unwrap();
-        assert_eq!(listed["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(listed["tools"].as_array().unwrap().len(), BASE_TOOLS.len());
     }
 
     #[tokio::test]
@@ -963,14 +982,17 @@ mod tests {
             .await
             .result
             .unwrap();
-        let offered = 3 + usize::from(operator::send_grant_available());
+        let offered = BASE_TOOLS.len() + 1 + usize::from(operator::send_grant_available());
         assert_eq!(listed["tools"].as_array().unwrap().len(), offered);
         let explicit = server_over(Some(rig.hub.clone())).with_manager_hub();
         let kept = rpc(&explicit, "tools/list", json!({}))
             .await
             .result
             .unwrap();
-        assert_eq!(kept["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            kept["tools"].as_array().unwrap().len(),
+            BASE_TOOLS.len() + 2
+        );
     }
 
     fn who(name: &str) -> SessionId {
@@ -1525,14 +1547,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_without_operator_send_never_offers_it_even_with_the_grant() {
+        let rig = rig();
+        seat(&rig, &root_a(), "task-a");
+        let server = server_over(Some(rig.hub.clone())).without_operator_send();
+        let listed = rpc(&server, "tools/list", json!({})).await.result.unwrap();
+        assert!(names_of(&listed).contains(&"hub_inbox"));
+        assert!(!names_of(&listed).contains(&"hub_send"));
+        let refused = send_refusal(&server, base_args("task-a")).await;
+        assert_eq!(refused, (-32602, "Unknown tool: hub_send".to_string()));
+        assert!(inbox_of(&rig, "task-a").is_empty());
+    }
+
+    #[tokio::test]
     async fn without_the_grant_the_list_is_the_base_tools_plus_hub_inbox_only() {
         let rig = rig();
         let locked = locked_server(&rig);
         let listed = rpc(&locked, "tools/list", json!({})).await.result.unwrap();
-        assert_eq!(
-            names_of(&listed),
-            ["assign_task", "onboard_repo", "hub_inbox"]
-        );
+        let mut expected = BASE_TOOLS.to_vec();
+        expected.push("hub_inbox");
+        assert_eq!(names_of(&listed), expected);
     }
 
     #[tokio::test]
@@ -1576,7 +1610,7 @@ mod tests {
 
     const GOLDEN_INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tasks":{"cancel":{},"list":{},"requests":{"tools":{"call":{}}}},"tools":{}},"protocolVersion":"2025-11-25","serverInfo":{"name":"nanna","version":"VERSION"}}}"#;
 
-    const GOLDEN_TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"description":"Submit a coding task to be executed asynchronously in an isolated git worktree. This tool is task-augmented: clients MUST invoke it with a `task` field (MCP Tasks extension) and retrieve the result via tasks/result.","execution":{"taskSupport":"required"},"inputSchema":{"properties":{"branch":{"description":"Branch or ref to base the worktree on (default: HEAD)","type":"string"},"description":{"description":"Description of the task to perform","type":"string"},"dev_loop":{"description":"Development loop the task belongs to (inner, middle, outer). The auditor refuses a loop other than the identity's. Defaults to the identity's loop.","type":"string"},"identity":{"description":"Name of a registered agent identity. The task runs under that identity's scope (tools, effect ceiling, paths, repos); an unregistered identity, or a repository outside scope.repos, fails the task.","type":"string"},"max_iterations":{"description":"Maximum agent iterations (default: server default)","type":"integer"},"model":{"description":"Model name to use (default: server default)","type":"string"},"repo_path":{"description":"Absolute path to the git repository","type":"string"},"requested_effect":{"description":"Effect class the task is expected to reach (none, workspace, repository, ci, sandbox, production). The auditor refuses it when it exceeds the identity's ceiling. Defaults to the identity's ceiling.","type":"string"}},"required":["description","repo_path","identity"],"type":"object"},"name":"assign_task"},{"description":"Generate a flake.nix for a pure Cargo Rust project that has none","inputSchema":{"properties":{"repo_path":{"description":"Absolute path to the repository to onboard","type":"string"}},"required":["repo_path"],"type":"object"},"name":"onboard_repo"}]}}"#;
+    const GOLDEN_TOOLS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"description":"Delegate ONE coding change to a nanna agent. It works in an isolated copy of the repository and hands back the changed files and a patch. Nanna does not push or open pull requests: when the task completes, open the pull request yourself with your own GitHub tools (the `next` field of get_task_result lists the steps). Good: one issue or bug, a few files, the expected tests named in the description. Bad: a multi-step project, vague 'improve everything', or anything that needs pushing or deploying. Agents are slow: expect minutes to an hour. Flow: (1) if unsure, call list_repos and list_identities; (2) call assign_task, which only registers the task and returns {task_id, status} immediately; tell the user the task_id; (3) do not poll in a loop: call get_task_status when the user asks or after several minutes; (4) when it is completed call get_task_result, then get_task_changes to get file contents for a branch or pull request. Requests nanna can refuse on the rules (unknown identity, repository outside the identity's scope, effect above its ceiling) come back immediately as an error result with a `fix`; the model audit runs after the reply, so a task can still end failed later with its reason in get_task_status. Leave requested_effect unset. If a call times out, repeat it with the same client_ref: the same identity and client_ref return the existing task instead of creating another. Clients that support the MCP Tasks extension may pass a `task` field and read tasks/result.","execution":{"taskSupport":"optional"},"inputSchema":{"properties":{"branch":{"description":"Branch or ref to base the worktree on (default: HEAD)","type":"string"},"client_ref":{"description":"Optional idempotency key (1-128 printable characters). A second call with the same identity and client_ref returns the existing task (same task_id, current status) and creates nothing.","maxLength":128,"minLength":1,"type":"string"},"closes":{"description":"Optional issue or pull request this change closes, for example `#462` or `DominicBurkart/marigold#462`. It only shapes the suggested_pr_body that get_task_result returns (`Closes <ref>`).","maxLength":200,"minLength":1,"type":"string"},"description":{"description":"Description of the task to perform","type":"string"},"dev_loop":{"description":"Development loop the task belongs to (inner, middle, outer). The auditor refuses a loop other than the identity's. Defaults to the identity's loop.","type":"string"},"identity":{"description":"Name of an assignable agent identity. The task runs under that identity's scope (tools, effect ceiling, paths, repos). Optional when exactly one identity is assignable. Assignable identities: deployer (max_effect sandbox; repos: github.com/example/repo); incident-responder (max_effect production; repos: github.com/example/repo); pr-shepherd (max_effect ci; repos: github.com/example/repo); rust-implementer (max_effect repository; repos: github.com/example/repo); verifier (max_effect workspace; repos: github.com/example/repo).","enum":["deployer","incident-responder","pr-shepherd","rust-implementer","verifier"],"type":"string"},"max_iterations":{"description":"Maximum agent iterations (default: server default)","type":"integer"},"model":{"description":"Model name to use (default: server default)","type":"string"},"repo_path":{"description":"Repository to work on. Pass a path from list_repos (repositories live under the server's repos root, not at host paths), a GitHub URL, `github.com/owner/name`, `owner/name` or a bare repository name; it is resolved to the matching repository on the server and the result reports `resolved_repo_path`. A repository outside the identity's scope.repos is refused immediately.","type":"string"},"requested_effect":{"description":"Effect class the task is expected to reach (none, workspace, repository, ci, sandbox, production). It can only raise, never lower, the effect the task text implies (for example pushing a branch implies repository). Leave it unset unless the task needs a specific effect: omitted means the effect implied by the task text (none when it implies nothing). A resulting effect above the identity's `max_effect` ceiling is refused immediately, naming the ceiling.","type":"string"}},"required":["description","repo_path"],"type":"object"},"name":"assign_task"},{"description":"Return the status of a task created by assign_task (working, completed, failed or cancelled) without waiting, with its identity and repo. A failed task also reports reason_code, message, retryable and a short fix hint. Takes the `task_id` returned by assign_task.","inputSchema":{"properties":{"task_id":{"description":"The task_id returned by assign_task","type":"string"}},"required":["task_id"],"type":"object"},"name":"get_task_status"},{"description":"Return the outcome of a task created by assign_task. Never blocks: while the task is still working it returns its status instead, so call it again later. By default the answer is a compact summary (status, identity, repo, result_summary, files_modified, suggested_branch, suggested_pr_title, suggested_pr_body); call get_task_changes for the file contents. When it is completed, `next` tells you how to open the pull request with your own GitHub tools. Pass detail=\"full\" for the complete payload (patches, tool calls, audits), which can be very large. Takes the `task_id` returned by assign_task.","inputSchema":{"properties":{"detail":{"description":"compact (default) or full","enum":["compact","full"],"type":"string"},"task_id":{"description":"The task_id returned by assign_task","type":"string"}},"required":["task_id"],"type":"object"},"name":"get_task_result"},{"description":"Generate a flake.nix for a pure Cargo Rust project that has none","inputSchema":{"properties":{"repo_path":{"description":"Absolute path to the repository to onboard","type":"string"}},"required":["repo_path"],"type":"object"},"name":"onboard_repo"},{"description":"List the agent identities assign_task can run a task under. Call this before assign_task to learn each identity's name, development loop, model, effect ceiling (`max_effect`), allowed repositories (`scope.repos`), writable paths, tools and limits. Identities are capped by their effect ceiling: a request above it is refused, so pick an identity whose `max_effect` covers the task. System prompts are never disclosed.","inputSchema":{"properties":{},"type":"object"},"name":"list_identities"},{"description":"Describe one agent identity: loop, model, effect ceiling, scope (repos, paths, tools) and limits. Pass `repo_path` to see the card as it applies to that repository, after any narrowing from the repository's own `.nanna/agents` overrides. An unknown name lists the known identities.","inputSchema":{"properties":{"name":{"description":"Identity name, as returned by list_identities","type":"string"},"repo_path":{"description":"Optional absolute path on the server to a repository whose per-repo overrides should be applied","type":"string"}},"required":["name"],"type":"object"},"name":"describe_identity"},{"description":"List the tasks this server knows about, optionally filtered by the identity they run under and by status (working, completed, failed, cancelled). Returns id, status, created_at, updated_at, identity_hint and a description truncated to 200 characters. Use get_task_status or get_task_result with an id for details.","inputSchema":{"properties":{"identity":{"description":"Only tasks running under this identity","type":"string"},"status":{"description":"Only tasks in this status","enum":["working","completed","failed","cancelled"],"type":"string"}},"type":"object"},"name":"list_tasks"},{"description":"List the git repositories assign_task can target: every repository under the server's repos root, with its `path` (pass this as `repo_path`), `name`, `origin_slug` and the assignable `identities` whose scope.repos covers it. Host paths on the caller's machine are not visible to the server; use the paths listed here.","inputSchema":{"properties":{},"type":"object"},"name":"list_repos"},{"description":"Return the files a finished task changed, with their final contents, so they can be written into a branch or pull request: per file {path, status (added, modified, deleted, renamed), binary, content (UTF-8) or content_base64, bytes, truncated}, plus base_ref and next_offset for paging. A failed task that left partial changes also answers. Without `path`, `offset` is a file index and `limit` a file count (default 50, max 200), and about 200 KB of content is returned per call. With `path`, `offset` and `limit` are byte offsets into that one file (limit max 200000); use it to fetch a file reported with truncated=true.","inputSchema":{"properties":{"limit":{"description":"File count, or byte count when path is given","minimum":1,"type":"integer"},"offset":{"description":"File index, or byte offset when path is given","minimum":0,"type":"integer"},"path":{"description":"Return only this changed file, paged by bytes","type":"string"},"task_id":{"description":"The task_id returned by assign_task","type":"string"}},"required":["task_id"],"type":"object"},"name":"get_task_changes"}]}}"#;
 
     const GOLDEN_TASKS_LIST: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"_meta":{"escalations":{"at":"T","holds":[],"occurrences":0,"production_held":[],"tracked":0},"leases":{"at":"T","expired":0,"held":0,"leases":[]},"queue":{"dispatched_newest":0,"dispatched_oldest":0,"oldest_age_seconds":null,"parked":0,"queued":0,"running":0}},"tasks":[]}}"#;
 
@@ -1593,6 +1627,13 @@ mod tests {
             if let Some(stamp) = stamp {
                 *stamp = json!("T");
             }
+        }
+        let age = response
+            .result
+            .as_mut()
+            .and_then(|v| v.pointer_mut("/_meta/queue/oldest_age_seconds"));
+        if let Some(age) = age.filter(|age| age.is_number()) {
+            *age = json!("T");
         }
         serde_json::to_string(&response).unwrap()
     }
