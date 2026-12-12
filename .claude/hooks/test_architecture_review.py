@@ -212,6 +212,44 @@ class Gate(Repo):
         self.assertIn("DECLARED-CHANGE", self.section("declared_intent"))
 
 
+class Commands(Repo):
+    def test_every_branch_push_is_refused(self):
+        for flag in ["--all", "--branches", "--mirror"]:
+            with self.subTest(flag=flag):
+                self.assertEqual(self.decision(self.run_hook(f"git push {flag} origin")), "deny")
+        self.assertEqual(self.calls(), 0)
+
+    def test_pushes_that_publish_nothing_are_skipped(self):
+        for command in ["git push --dry-run", "git push origin --delete old", "git push origin :old",
+                        "cat <<EOF\ngit push\nEOF", "git commit -m 'git push later'"]:
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook(command), {})
+        self.assertEqual(self.calls(), 0)
+
+    def test_indirect_push_forms_are_reviewed(self):
+        parent = self.repo.parent
+        self.mode("block")
+        for command, cwd in [("bash -c 'git push origin feat'", self.repo), ("cd repo && git push origin feat", parent),
+                             ("pushd repo; git push origin feat", parent),
+                             ("d=repo; git -C $d push origin feat", parent)]:
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(self.run_hook(command, cwd=cwd)), "deny")
+
+    def test_unresolvable_directory_is_refused(self):
+        out = self.run_hook('cd "$ARCH_UNSET" && git push')
+        self.assertEqual(self.decision(out), "deny")
+        self.assertIn("literal path", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_oversized_diff_is_truncated_and_offered_as_a_file(self):
+        self.commit("big.txt", "x\n" * review.MAX_DIFF, "big")
+        self.run_hook()
+        diff = self.section("diff")
+        self.assertIn("[truncated: Read the full diff at ", diff)
+        self.assertLess(len(diff), review.MAX_DIFF + 300)
+        scratch = json.loads((self.stub / "argv.json").read_text())
+        self.assertIn(scratch[scratch.index("--add-dir") + 1], diff)
+
+
 class Evidence(Repo):
     def test_reviewer_receives_rules_intent_and_diff(self):
         self.run_hook(STUB_PR_BASE="main")
