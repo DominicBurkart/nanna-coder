@@ -269,6 +269,15 @@ class Commands(Repo):
         self.assertIn(scratch[scratch.index("--add-dir") + 1], diff)
 
 
+class Transcripts(Repo):
+    def test_a_session_without_a_saved_transcript_is_still_reviewed(self):
+        self.transcript.unlink()
+        out = self.run_hook()
+        self.assertIsNone(self.decision(out))
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(self.section("user_prompts"), "(none recorded)")
+
+
 class Evidence(Repo):
     def test_reviewer_receives_rules_intent_and_diff(self):
         self.run_hook(STUB_PR_BASE="main")

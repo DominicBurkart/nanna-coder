@@ -275,6 +275,8 @@ def show(cwd, rev, path):
 
 def user_prompts(path):
     prompts = []
+    if not path or not os.path.exists(path):
+        return prompts
     with open(path, errors="replace") as handle:
         for line in handle:
             with contextlib.suppress(ValueError, AttributeError):
@@ -425,7 +427,7 @@ def decide(payload):
             return deny("architecture review: this command changes commits and then pushes, so the review would "
                         "see stale commits. Run the push as its own command.")
         for spec in push.refspecs or ["HEAD"]:
-            if outcome := review(push, spec, command, payload["transcript_path"]):
+            if outcome := review(push, spec, command, payload.get("transcript_path")):
                 (blocks if outcome[0] else notes).append(outcome[1])
     if blocks:
         return deny("architecture review BLOCKED this push.\n\n" + "\n\n".join(blocks + notes) +
