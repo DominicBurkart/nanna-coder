@@ -26,6 +26,8 @@ fn script(name: &str) -> Option<PathBuf> {
 fn python(args: &[&std::ffi::OsStr]) -> Output {
     let mut command = Command::new("python3");
     command.arg("-I").args(args);
+    command.env_remove("NANNA_MODEL_LOCK_TURN");
+    command.env_remove("NANNA_CONFLICTS_DIR");
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
@@ -47,6 +49,24 @@ fn report(output: &Output) -> String {
 #[test]
 fn corpus_builder_script_tests_pass() {
     let Some(tests) = script("test_build_corpus.py") else {
+        return;
+    };
+    let output = python(&[tests.as_os_str()]);
+    assert!(output.status.success(), "{}", report(&output));
+}
+
+#[test]
+fn eval_runner_script_tests_pass() {
+    let Some(tests) = script("test_eval_conflicts.py") else {
+        return;
+    };
+    let output = python(&[tests.as_os_str()]);
+    assert!(output.status.success(), "{}", report(&output));
+}
+
+#[test]
+fn stage_b_report_script_tests_pass() {
+    let Some(tests) = script("test_report_stage_b.py") else {
         return;
     };
     let output = python(&[tests.as_os_str()]);
