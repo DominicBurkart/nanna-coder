@@ -795,6 +795,12 @@ pub fn audit_timeout_from(
         })
 }
 
+fn action_deadline_from(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::time::Duration {
+    audit_timeout_from(lookup).unwrap_or(crate::action_auditor::ACTION_AUDIT_TIMEOUT)
+}
+
 pub(crate) fn restore_deadline_from(
     lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> std::time::Duration {
@@ -1320,10 +1326,24 @@ impl TaskManager {
         log: crate::action_auditor::ActionAuditLog,
         router: Weak<crate::hub::router::HubRouter>,
     ) -> Arc<ActionGate> {
+        Self::action_policy_gate_timed(leases, windows, model, log, router, &|key| {
+            std::env::var_os(key)
+        })
+    }
+
+    fn action_policy_gate_timed(
+        leases: Arc<dyn LeaseStore>,
+        windows: crate::windows::WindowSet,
+        model: Option<(Arc<dyn ModelProvider>, String)>,
+        log: crate::action_auditor::ActionAuditLog,
+        router: Weak<crate::hub::router::HubRouter>,
+        lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Arc<ActionGate> {
+        let deadline = action_deadline_from(lookup);
         let windows = Arc::new(windows);
         let default: Arc<dyn crate::action_auditor::ActionAuditor> = match model {
-            Some((provider, name)) => {
-                Arc::new(crate::action_auditor::FailClosedActionAuditor::new(
+            Some((provider, name)) => Arc::new(
+                crate::action_auditor::FailClosedActionAuditor::new(
                     crate::action_auditor::ModelActionAuditor::new(
                         provider,
                         name,
@@ -1331,8 +1351,9 @@ impl TaskManager {
                         leases,
                         DEFAULT_ACTION_LEASE_TTL,
                     ),
-                ))
-            }
+                )
+                .with_timeout(deadline),
+            ),
             None => Arc::new(crate::action_auditor::FailClosedActionAuditor::new(
                 crate::action_auditor::RuleActionAuditor::new(
                     windows,
@@ -8646,6 +8667,52 @@ mod identity_tests {
             started.elapsed(),
             crate::action_auditor::ACTION_AUDIT_TIMEOUT
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_action_gate_waits_for_the_model_as_long_as_the_audit_timeout_setting_says() {
+        for (setting, expected) in [
+            (Some("900"), std::time::Duration::from_secs(900)),
+            (Some("5"), std::time::Duration::from_secs(5)),
+            (
+                Some("nonsense"),
+                crate::action_auditor::ACTION_AUDIT_TIMEOUT,
+            ),
+            (None, crate::action_auditor::ACTION_AUDIT_TIMEOUT),
+        ] {
+            let leases: Arc<dyn LeaseStore> =
+                Arc::new(crate::leases::InMemoryLeaseStore::default());
+            let gate = TaskManager::action_policy_gate_timed(
+                leases,
+                crate::windows::WindowSet::default(),
+                Some((Arc::new(HangingProvider), "auditor-model".to_string())),
+                crate::action_auditor::ActionAuditLog::in_memory(),
+                Weak::new(),
+                &|key| {
+                    assert_eq!(key, AUDIT_TIMEOUT_ENV);
+                    setting.map(std::ffi::OsString::from)
+                },
+            );
+            let review = crate::action_auditor::ActionReview {
+                identity: "rust-implementer".to_string(),
+                task_id: TaskId("t1".to_string()),
+                tool: "github_pr_status".to_string(),
+                args: serde_json::json!({}),
+                effect_class: crate::effects::EffectClass::Repository,
+                prior_actions: vec![],
+            };
+            let ctx = crate::action_auditor::ActionContext {
+                max_effect: crate::effects::EffectClass::Production,
+                window: None,
+                lease: crate::leases::LeaseContext::default(),
+                now: chrono::Utc::now(),
+                task: "",
+            };
+            let started = tokio::time::Instant::now();
+            let verdict = gate.run_gate(&review, &ctx).await;
+            assert!(!verdict.is_allow(), "{setting:?}");
+            assert_eq!(started.elapsed(), expected, "{setting:?}");
+        }
     }
 
     #[tokio::test]
