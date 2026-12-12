@@ -1,5 +1,5 @@
 [package]
-name = "image-builder"
+name = "nanna-image-builder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ description = "Container image building utilities for nanna-coder"
 repository.workspace = true
 
 [lib]
+name = "image_builder"
 
 [dependencies]
 thiserror = "1.0"
