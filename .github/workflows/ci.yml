@@ -203,6 +203,34 @@ jobs:
         files: lcov.info
         fail_ci_if_error: true
 
+  supply-chain-license-guard:
+    name: supply-chain/license-guard
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Test license guard
+      run: python3 -I -m unittest discover -s scripts/tests -v
+
+    - name: Detect license changes since the last release
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        if [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+          python3 -I scripts/license_guard.py --base "$PUSH_BEFORE"
+        else
+          python3 -I scripts/license_guard.py
+        fi
+
   build-matrix:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -627,6 +655,7 @@ jobs:
       actions: read
     needs:
       - test-matrix
+      - supply-chain-license-guard
       - build-matrix
       - build-containers
       - security-scan
