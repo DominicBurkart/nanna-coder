@@ -184,24 +184,22 @@ fn only_the_pull_request_open_tool_binds_a_pull_request() {
 #[test]
 fn the_binding_is_read_for_a_lease_only_through_the_repository_checked_helper() {
     let tools = source("src/tools.rs");
+    let hook = source("src/hooks/action_audit.rs");
+    assert_eq!(users(&tools, "number_for"), expected(&[]));
     assert_eq!(
-        users(&tools, "number_for"),
-        expected(&["ToolRegistry::review_action"])
+        users(&hook, "number_for"),
+        expected(&["ActionAuditHook::run_gate"])
     );
     assert_eq!(
         users(&tools, "pr_binding"),
-        expected(&[
-            "",
-            "ToolRegistry::new",
-            "ToolRegistry::pr_binding",
-            "ToolRegistry::review_action"
-        ])
+        expected(&["", "ToolRegistry::new", "ToolRegistry::pr_binding"])
     );
     let sandbox = source("src/sandbox_tools.rs");
     assert!(users(&sandbox, "same_repo").contains("SandboxDeployTool::execute"));
+    assert_eq!(users(&tools, "lease_pr"), expected(&[]));
     assert_eq!(
-        users(&tools, "lease_pr"),
-        expected(&["ToolRegistry::review_action"])
+        users(&hook, "lease_pr"),
+        expected(&["ActionAuditHook::run_gate"])
     );
 }
 

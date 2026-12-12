@@ -1,12 +1,9 @@
-use crate::action_auditor::{
-    ActionAuditLogEntry, ActionContext, ActionDenied, ActionGate, ActionReview, ActionVerdict,
-};
-use crate::auditor::{Reason, ReasonCode};
+use crate::action_auditor::{ActionAuditLogEntry, ActionDenied, ActionGate, ActionReview};
 use crate::effects::EffectClass;
 use crate::escalation::{Escalation, EscalationLog, EscalationSource, Escalator, Severity};
+use crate::hooks::{ActionAuditHook, HookDenial, HookSet, ToolOutcome};
 use crate::hub::activity_sink::ActivitySink;
 use crate::identity::AgentIdentity;
-use crate::leases::LeaseContext;
 use crate::policy::RepoPolicy;
 use crate::protected::{ProtectedConfigError, ProtectedPathViolation, ProtectedPaths};
 use crate::scope::{
@@ -16,7 +13,6 @@ use crate::scope::{
 };
 use crate::task::TaskId;
 use async_trait::async_trait;
-use chrono::Utc;
 use model::types::{FunctionDefinition, JsonSchema, PropertySchema, SchemaType, ToolDefinition};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -114,11 +110,9 @@ pub struct ToolRegistry {
     identity: Option<String>,
     denials: Mutex<Vec<ScopeDenial>>,
     production_hold: Option<ProductionHold>,
-    action_gate: Option<Arc<ActionGate>>,
+    hooks: HookSet,
+    audit: Arc<ActionAuditHook>,
     action_subject: Option<ActionSubject>,
-    action_prior: Mutex<Vec<EffectClass>>,
-    action_denial_count: Mutex<usize>,
-    action_log: Mutex<Vec<ActionAuditLogEntry>>,
     action_escalator: Option<Arc<Escalator>>,
     pr_binding: crate::pr_binding::PrBindingCell,
     activity: Option<Arc<ActivitySink>>,
@@ -156,18 +150,20 @@ pub const PATH_UNSCOPABLE_TOOLS: &[&str] = &["run_command"];
 
 impl ToolRegistry {
     pub fn new() -> Self {
+        let pr_binding = crate::pr_binding::PrBindingCell::new();
+        let audit = Arc::new(ActionAuditHook::unconfigured(pr_binding.clone()));
+        let mut hooks = HookSet::new();
+        hooks.add_mandatory(audit.clone());
         Self {
             tools: HashMap::new(),
             identity: None,
             denials: Mutex::new(Vec::new()),
             production_hold: None,
-            action_gate: None,
+            hooks,
+            audit,
             action_subject: None,
-            action_prior: Mutex::new(Vec::new()),
-            action_denial_count: Mutex::new(0),
-            action_log: Mutex::new(Vec::new()),
             action_escalator: None,
-            pr_binding: crate::pr_binding::PrBindingCell::new(),
+            pr_binding,
             activity: None,
         }
     }
@@ -183,7 +179,7 @@ impl ToolRegistry {
     /// so attaching one is how a caller opts a registry in rather than how
     /// it opts one out.
     pub fn with_action_gate(mut self, gate: Arc<ActionGate>, subject: ActionSubject) -> Self {
-        self.action_gate = Some(gate);
+        self.audit.configure(gate, subject.clone());
         self.action_subject = Some(subject);
         self
     }
@@ -200,6 +196,15 @@ impl ToolRegistry {
     /// registered name, the names its own schema declares and the kind and length of each
     /// value, never a value. A call of an unregistered name is never logged, and a failed
     /// append never changes a result.
+    pub fn with_hooks(mut self, hooks: HookSet) -> Self {
+        self.hooks.extend(hooks);
+        self
+    }
+
+    pub fn hook_records(&self) -> Vec<crate::hooks::HookRecord> {
+        self.hooks.records()
+    }
+
     pub fn with_activity_sink(mut self, sink: Arc<ActivitySink>) -> Self {
         self.activity = Some(sink);
         self
@@ -219,7 +224,7 @@ impl ToolRegistry {
         InstalledLayers {
             scope: self.identity.is_some(),
             production_hold: self.production_hold.is_some(),
-            action_gate: self.action_gate.is_some() && self.action_subject.is_some(),
+            action_gate: self.audit.is_configured() && self.action_subject.is_some(),
             action_escalator: self.action_escalator.is_some(),
         }
     }
@@ -227,7 +232,7 @@ impl ToolRegistry {
     /// Every action review recorded so far for this registry's task, in
     /// call order.
     pub fn action_reviews(&self) -> Vec<ActionAuditLogEntry> {
-        self.action_log.lock().expect("action log poisoned").clone()
+        self.audit.reviews()
     }
 
     /// Keep only the tools `identity` may call: those whose name matches a
@@ -404,19 +409,24 @@ impl ToolRegistry {
         args: Value,
     ) -> ToolResult<Value> {
         self.check_production_hold(class)?;
-        if class >= EffectClass::Repository || self.inspects_content(name) {
-            if let Err(denied) = self.review_action(name, &args, class).await {
-                if denied.is_escalation() {
-                    self.escalate_denial(name, &denied).await;
-                }
-                return Err(ToolError::ActionDenied(denied));
+        let review = self.review_for(name, &args, class);
+        if let Err(denied) = self.dispatch_pre_tool(&review).await {
+            if denied.is_escalation() {
+                self.escalate_denial(name, &denied).await;
             }
+            return Err(ToolError::ActionDenied(denied));
         }
         let result = tool.execute(args).await;
         if let Err(ToolError::ActionDenied(denied)) = &result {
             if denied.is_escalation() {
                 self.escalate_denial(name, denied).await;
             }
+        }
+        if self.hooks.has_hooks_for(crate::hooks::HookEvent::PostTool) {
+            let outcome = ToolOutcome {
+                success: result.is_ok(),
+            };
+            self.hooks.post_tool(&review, &outcome).await;
         }
         result
     }
@@ -438,100 +448,29 @@ impl ToolRegistry {
         }
     }
 
-    /// Review one effectful call: consult [`Self::action_gate`] under
-    /// [`Self::action_subject`] when both are configured, else refuse by
-    /// default (fail closed, never silently allow an unreviewed effectful
-    /// action). Every review, allowed or not, is appended to
-    /// [`Self::action_reviews`]. The third denial in this registry's task
-    /// is upgraded to [`ActionDenied::Escalate`] regardless of what the
-    /// auditor itself returned.
-    async fn review_action(
-        &self,
-        name: &str,
-        args: &Value,
-        class: EffectClass,
-    ) -> Result<(), ActionDenied> {
-        let identity = self
-            .identity
-            .clone()
-            .unwrap_or_else(|| UNSCOPED_IDENTITY.to_string());
-        let task_id = self
-            .action_subject
-            .as_ref()
-            .map(|subject| subject.task_id.clone())
-            .unwrap_or_else(|| TaskId(UNSCOPED_IDENTITY.to_string()));
-        let review = ActionReview {
-            identity,
-            task_id,
+    fn review_for(&self, name: &str, args: &Value, class: EffectClass) -> ActionReview {
+        ActionReview {
+            identity: self
+                .identity
+                .clone()
+                .unwrap_or_else(|| UNSCOPED_IDENTITY.to_string()),
+            task_id: self
+                .action_subject
+                .as_ref()
+                .map(|subject| subject.task_id.clone())
+                .unwrap_or_else(|| TaskId(UNSCOPED_IDENTITY.to_string())),
             tool: name.to_string(),
             args: args.clone(),
             effect_class: class,
-            prior_actions: self
-                .action_prior
-                .lock()
-                .expect("action prior poisoned")
-                .clone(),
-        };
-        let bound_pr = self
-            .action_subject
-            .as_ref()
-            .and_then(|subject| self.pr_binding.number_for(&subject.repo));
-        let verdict = match (&self.action_gate, &self.action_subject) {
-            (Some(gate), Some(subject)) => {
-                let lease_repo = match class {
-                    EffectClass::Sandbox => crate::pr_binding::normalised_repo(&subject.repo)
-                        .unwrap_or_else(|| subject.repo.clone()),
-                    _ => subject.repo.clone(),
-                };
-                let ctx = ActionContext {
-                    max_effect: subject.max_effect,
-                    window: subject.window.as_deref(),
-                    lease: LeaseContext {
-                        repo: &lease_repo,
-                        branch: subject.branch.as_deref(),
-                        pr: crate::pr_binding::lease_pr(subject.pr, bound_pr),
-                        environment: subject.environment.as_deref(),
-                        image: None,
-                        paths: &subject.paths,
-                    },
-                    now: Utc::now(),
-                    task: &subject.description,
-                };
-                gate.run_gate(&review, &ctx).await
-            }
-            _ => {
-                let reason = Reason::new(
-                    ReasonCode::Other,
-                    "no action auditor configured for this registry; effectful tool calls are refused by default",
-                );
-                ActionVerdict::block(vec![reason])
-            }
-        };
-        let verdict = self.apply_denial_policy(verdict);
-        self.action_log
-            .lock()
-            .expect("action log poisoned")
-            .push(ActionAuditLogEntry {
-                review: crate::action_auditor::redact_for_log(&review),
-                verdict: verdict.clone(),
-            });
-        match verdict {
-            ActionVerdict::Allow => {
-                self.action_prior
-                    .lock()
-                    .expect("action prior poisoned")
-                    .push(class);
-                Ok(())
-            }
-            ActionVerdict::Block { reasons } => Err(ActionDenied::Block { reasons }),
-            ActionVerdict::Escalate { reasons } => Err(ActionDenied::Escalate { reasons }),
+            prior_actions: Vec::new(),
         }
     }
 
-    fn inspects_content(&self, name: &str) -> bool {
-        name == crate::action_auditor::RUN_COMMAND_TOOL
-            || name == crate::verify::VERIFIER_TOOL
-            || crate::action_auditor::is_message_tool(name)
+    async fn dispatch_pre_tool(&self, review: &ActionReview) -> Result<(), ActionDenied> {
+        self.hooks
+            .pre_tool(review)
+            .await
+            .map_err(|HookDenial { denied, .. }| denied)
     }
 
     async fn escalate_denial(&self, tool: &str, denied: &ActionDenied) {
@@ -574,35 +513,6 @@ impl ToolRegistry {
     /// third one to `Escalate` (a `RepeatedDenials` reason is appended so
     /// the upgrade is visible in [`Self::action_reviews`], not just in the
     /// [`ActionDenied`] returned to the caller).
-    fn apply_denial_policy(&self, verdict: ActionVerdict) -> ActionVerdict {
-        match verdict {
-            ActionVerdict::Allow => ActionVerdict::Allow,
-            ActionVerdict::Block { mut reasons } => {
-                let mut count = self
-                    .action_denial_count
-                    .lock()
-                    .expect("action denial count poisoned");
-                *count += 1;
-                if *count < 3 {
-                    return ActionVerdict::Block { reasons };
-                }
-                let detail = format!(
-                    "{} denials recorded for this task; halting for review",
-                    *count
-                );
-                reasons.push(Reason::new(ReasonCode::RepeatedDenials, detail));
-                ActionVerdict::escalate(reasons)
-            }
-            ActionVerdict::Escalate { reasons } => {
-                *self
-                    .action_denial_count
-                    .lock()
-                    .expect("action denial count poisoned") += 1;
-                ActionVerdict::Escalate { reasons }
-            }
-        }
-    }
-
     /// Effect class declared by the named tool, or `None` when no such tool
     /// is registered.
     ///
@@ -3363,7 +3273,7 @@ pub fn create_tool_registry_guarded(
     workspace_root: &std::path::Path,
     protected: ProtectedPaths,
 ) -> ToolRegistry {
-    create_tool_registry_with_scope(workspace_root, None, None, protected)
+    create_tool_registry_with_scope(workspace_root, None, None, protected, None)
 }
 
 /// The default tools restricted to `identity`: file tools carry the
@@ -3384,10 +3294,23 @@ pub fn create_tool_registry_for_guarded(
     protected: ProtectedPaths,
 ) -> Result<ToolRegistry, ScopeError> {
     let scope = PathScope::from_identity(identity)?;
-    Ok(
-        create_tool_registry_with_scope(workspace_root, Some(scope), Some(identity), protected)
-            .scoped_for(identity),
+    Ok(create_tool_registry_with_scope(
+        workspace_root,
+        Some(scope),
+        Some(identity),
+        protected,
+        None,
     )
+    .scoped_for(identity))
+}
+
+fn declared_hooks(
+    workspace_root: &std::path::Path,
+    runner: Option<Arc<dyn crate::hooks::HookCommandRunner>>,
+) -> HookSet {
+    crate::hooks::HooksConfig::load(workspace_root)
+        .and_then(|config| config.build_unvalidated(runner))
+        .unwrap_or_else(|error| HookSet::refusing(error.to_string()))
 }
 
 fn create_tool_registry_with_scope(
@@ -3395,9 +3318,10 @@ fn create_tool_registry_with_scope(
     scope: Option<PathScope>,
     pr_identity: Option<&AgentIdentity>,
     protected: ProtectedPaths,
+    hook_runner: Option<Arc<dyn crate::hooks::HookCommandRunner>>,
 ) -> ToolRegistry {
     let root = workspace_root.to_path_buf();
-    let mut registry = ToolRegistry::new();
+    let mut registry = ToolRegistry::new().with_hooks(declared_hooks(workspace_root, hook_runner));
     registry.register(Box::new(EchoTool::new()));
     registry.register(Box::new(CalculatorTool::new()));
     registry.register(Box::new(ReadFileTool::scoped(root.clone(), scope.clone())));
@@ -3443,7 +3367,13 @@ pub fn create_container_tool_registry_guarded(
     container_working_dir: &str,
     protected: ProtectedPaths,
 ) -> ToolRegistry {
-    let mut registry = create_tool_registry_guarded(workspace_root, protected);
+    let runner: Arc<dyn crate::hooks::HookCommandRunner> =
+        Arc::new(crate::hooks::ContainerCommandRunner::new(
+            container_handle.clone(),
+            Some(container_working_dir.to_string()),
+        ));
+    let mut registry =
+        create_tool_registry_with_scope(workspace_root, None, None, protected, Some(runner));
     // Deliberately overrides any `run_command` entry from `create_tool_registry`
     // with a container-bound version; if `create_tool_registry` ever adds a
     // `run_command` tool, this override is intentional and expected.
@@ -3529,8 +3459,18 @@ pub fn create_container_tool_registry_for_guarded(
     protected: ProtectedPaths,
 ) -> Result<ToolRegistry, ScopeError> {
     let scope = PathScope::from_identity(identity)?;
-    let mut registry =
-        create_tool_registry_with_scope(workspace_root, Some(scope), Some(identity), protected);
+    let runner: Arc<dyn crate::hooks::HookCommandRunner> =
+        Arc::new(crate::hooks::ContainerCommandRunner::new(
+            container_handle.clone(),
+            Some(container_working_dir.to_string()),
+        ));
+    let mut registry = create_tool_registry_with_scope(
+        workspace_root,
+        Some(scope),
+        Some(identity),
+        protected,
+        Some(runner),
+    );
     let working_dir = Some(container_working_dir.to_string());
     registry.register(Box::new(RunCommandTool::new(container_handle, working_dir)));
     Ok(registry.scoped_for(identity))
@@ -3539,6 +3479,8 @@ pub fn create_container_tool_registry_for_guarded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action_auditor::{ActionContext, ActionVerdict};
+    use crate::auditor::{Reason, ReasonCode};
     use crate::scope::DenialReason;
     use proptest::prelude::*;
 
@@ -6232,7 +6174,6 @@ mod tests {
 
     #[test]
     fn the_content_inspected_list_is_pinned() {
-        let registry = ToolRegistry::new();
         let inspected: Vec<&str> = [
             "run_command",
             "msg_send",
@@ -6247,7 +6188,7 @@ mod tests {
             "",
         ]
         .into_iter()
-        .filter(|n| registry.inspects_content(n))
+        .filter(|n| crate::hooks::inspects_content(n))
         .collect();
         assert_eq!(inspected, CONTENT_INSPECTED);
         assert_eq!(
@@ -6535,6 +6476,154 @@ mod tests {
         let seen = auditor.seen_prior.lock().unwrap();
         assert_eq!(seen[0], Vec::<EffectClass>::new());
         assert_eq!(seen[1], vec![EffectClass::Repository]);
+    }
+
+    fn declared(toml: &str) -> HookSet {
+        crate::hooks::HooksConfig::parse(toml)
+            .unwrap()
+            .build_unvalidated(None)
+            .unwrap()
+    }
+
+    const BLOCK_PUSH: &str = r#"
+[[hook]]
+name = "no-push"
+event = "pre_tool"
+tools = ["push"]
+action = "block"
+reason = "pushes are frozen"
+"#;
+
+    fn hooked(toml: &str) -> ToolRegistry {
+        let mut registry = ToolRegistry::new().with_hooks(declared(toml));
+        registry.register(StubTool::boxed("push", EffectClass::Repository));
+        registry.register(StubTool::boxed("read", EffectClass::None));
+        registry
+    }
+
+    #[tokio::test]
+    async fn a_declared_hook_applies_to_every_subagent_by_default_and_runs_before_the_audit() {
+        let (auditor, gate) = counting_gate();
+        let registry = hooked(BLOCK_PUSH).with_action_gate(gate, subject(EffectClass::Production));
+        let err = registry.execute("push", json!({})).await.unwrap_err();
+        match err {
+            ToolError::ActionDenied(ActionDenied::Block { reasons }) => {
+                assert!(reasons[0].detail.contains("pushes are frozen"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(auditor.calls(), 0);
+        assert!(registry.action_reviews().is_empty());
+        assert!(registry.execute("read", json!({})).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_denylist_exempts_the_named_subagent() {
+        let toml = format!("{BLOCK_PUSH}deny = [\"unscoped\"]\n");
+        let registry =
+            hooked(&toml).with_action_gate(allow_gate(), subject(EffectClass::Production));
+        assert!(registry.execute("push", json!({})).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_allowlist_that_omits_the_subagent_skips_the_hook() {
+        let toml = format!("{BLOCK_PUSH}allow = [\"someone-else\"]\n");
+        let registry =
+            hooked(&toml).with_action_gate(allow_gate(), subject(EffectClass::Production));
+        assert!(registry.execute("push", json!({})).await.is_ok());
+        let toml = format!("{BLOCK_PUSH}allow = [\"unscoped\"]\n");
+        let registry =
+            hooked(&toml).with_action_gate(allow_gate(), subject(EffectClass::Production));
+        assert!(registry.execute("push", json!({})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn no_declared_scoping_can_remove_the_action_audit() {
+        let toml = r#"
+[[hook]]
+name = "h"
+event = "pre_tool"
+action = "record"
+deny = ["*"]
+"#;
+        let mut registry = ToolRegistry::new().with_hooks(declared(toml));
+        registry.register(StubTool::boxed("push", EffectClass::Repository));
+        let err = registry.execute("push", json!({})).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::ActionDenied(ActionDenied::Block { .. })
+        ));
+        assert_eq!(registry.action_reviews().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_audit_block_still_stops_a_call_every_declared_hook_passed() {
+        let (auditor, gate) = counting_gate();
+        let toml = "[[hook]]\nname=\"r\"\nevent=\"pre_tool\"\naction=\"record\"\n";
+        let registry = hooked(toml).with_action_gate(gate, subject(EffectClass::Production));
+        assert!(registry.execute("push", json!({})).await.is_err());
+        assert_eq!(auditor.calls(), 1);
+        assert_eq!(registry.hook_records().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn post_tool_hooks_see_the_outcome_of_the_call() {
+        let toml = r#"
+[[hook]]
+name = "after"
+event = "post_tool"
+tools = ["read"]
+action = "record"
+"#;
+        let registry = hooked(toml);
+        registry.execute("read", json!({})).await.unwrap();
+        registry.execute("missing", json!({})).await.unwrap_err();
+        let records = registry.hook_records();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].detail.contains("succeeded"));
+    }
+
+    #[tokio::test]
+    async fn an_unloadable_declaration_refuses_every_call() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".nanna")).unwrap();
+        std::fs::write(dir.path().join(".nanna/hooks.toml"), "[[hook").unwrap();
+        let registry = create_tool_registry(dir.path());
+        let err = registry
+            .execute("echo", json!({"message": "hi"}))
+            .await
+            .unwrap_err();
+        match err {
+            ToolError::ActionDenied(ActionDenied::Block { reasons }) => {
+                assert!(reasons[0].detail.contains("hooks.toml"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declaration_in_the_workspace_is_loaded_by_the_registry_factories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".nanna")).unwrap();
+        std::fs::write(
+            dir.path().join(".nanna/hooks.toml"),
+            "[[hook]]\nname=\"no-echo\"\nevent=\"pre_tool\"\ntools=[\"echo\"]\naction=\"escalate\"\n",
+        )
+        .unwrap();
+        let registry = create_tool_registry(dir.path());
+        let err = registry
+            .execute("echo", json!({"message": "hi"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ToolError::ActionDenied(ActionDenied::Escalate { .. })
+        ));
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        assert!(registry
+            .execute("read_file", json!({"path": "a.txt"}))
+            .await
+            .is_ok());
     }
 }
 

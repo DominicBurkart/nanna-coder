@@ -5,7 +5,9 @@ use super::{
     AuditContext, AuditError, AuditLog, AuditOutcome, AuditRecord, Auditor, CardSuggestion, Reason,
     ReasonCode, SpawnRequest, SpawnVerdict, TaskSummary, VerdictKind,
 };
+use crate::action_auditor::ActionDenied;
 use crate::effects::EffectClass;
+use crate::hooks::{HookDenial, HookSet, SpawnEvent};
 use crate::identity::{AgentIdentity, DevLoop};
 use async_trait::async_trait;
 use std::fmt;
@@ -284,6 +286,21 @@ impl<A: Auditor, H: SpawnEscalationHook> Gate<A, H> {
         request: SpawnRequest,
         context: &AuditContext,
     ) -> Result<Allowed, Refused> {
+        self.check_with(request, context, &HookSet::new()).await
+    }
+
+    pub async fn check_with(
+        &self,
+        request: SpawnRequest,
+        context: &AuditContext,
+        hooks: &HookSet,
+    ) -> Result<Allowed, Refused> {
+        if let Some(outcome) = hook_refusal(&request, context, hooks).await {
+            self.log
+                .append(&request, &outcome)
+                .map_err(Refused::AuditFailed)?;
+            return self.settle(request, context, outcome).await;
+        }
         let outcome = match self.auditor.audit_spawn(&request, context).await {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -351,6 +368,7 @@ impl<A: Auditor, H: SpawnEscalationHook> Gate<A, H> {
 pub struct SpawnGate {
     gate: Gate<Box<dyn Auditor>, Box<dyn SpawnEscalationHook>>,
     context: AuditContext,
+    hooks: HookSet,
 }
 
 impl SpawnGate {
@@ -368,7 +386,13 @@ impl SpawnGate {
         Self {
             gate: Gate::with_hook(auditor, log, hook),
             context,
+            hooks: HookSet::new(),
         }
+    }
+
+    pub fn with_hooks(mut self, hooks: HookSet) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     pub fn request(
@@ -404,7 +428,9 @@ impl SpawnGate {
 
     /// [`Gate::check`] against this gate's own context.
     pub async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.check(request, &self.context).await
+        self.gate
+            .check_with(request, &self.context, &self.hooks)
+            .await
     }
 
     pub(crate) fn for_repo(
@@ -412,9 +438,16 @@ impl SpawnGate {
         repo_root: &std::path::Path,
     ) -> Result<RepoSpawnGate<'_>, crate::identity::IdentityError> {
         let context = self.context.with_repo_overrides(repo_root)?;
+        let names: Vec<&str> = context.catalog().names().collect();
+        let mut hooks = self.hooks.clone();
+        match crate::hooks::HooksConfig::load(repo_root).and_then(|c| c.build(&names, None)) {
+            Ok(declared) => hooks.extend(declared),
+            Err(error) => hooks.extend(HookSet::refusing(error.to_string())),
+        }
         Ok(RepoSpawnGate {
             gate: self,
             context,
+            hooks,
         })
     }
 }
@@ -422,6 +455,7 @@ impl SpawnGate {
 pub(crate) struct RepoSpawnGate<'a> {
     gate: &'a SpawnGate,
     context: AuditContext,
+    hooks: HookSet,
 }
 
 impl RepoSpawnGate<'_> {
@@ -447,8 +481,39 @@ impl RepoSpawnGate<'_> {
     }
 
     pub(crate) async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.gate.check(request, &self.context).await
+        self.gate
+            .gate
+            .check_with(request, &self.context, &self.hooks)
+            .await
     }
+}
+
+async fn hook_refusal(
+    request: &SpawnRequest,
+    context: &AuditContext,
+    hooks: &HookSet,
+) -> Option<AuditOutcome> {
+    let event = SpawnEvent {
+        subagent: &request.identity,
+        subtask: &request.subtask,
+        repo: &request.parent_task.repo,
+    };
+    let HookDenial { hook, denied } = hooks.pre_spawn(&event).await.err()?;
+    let verdict = match (&denied, context.catalog().get(&request.identity)) {
+        (ActionDenied::Escalate { reasons }, Some(base)) => {
+            let rationale = format!("hook `{hook}` escalated this spawn");
+            let suggestion = CardSuggestion::widen(
+                base,
+                base.identity.dev_loop,
+                base.scope.max_effect,
+                rationale,
+            );
+            SpawnVerdict::escalate(reasons.clone(), suggestion)
+        }
+        _ => SpawnVerdict::block(denied.reasons().to_vec()),
+    };
+    let record = AuditRecord::deterministic(&format!("hook:{hook}"), request, &verdict);
+    Some(AuditOutcome { verdict, record })
 }
 
 fn reconcile_with_catalog(
@@ -787,5 +852,153 @@ mod tests {
         let caller =
             repo_gate.request_with_caller(parent(), "rust-implementer", "Add a test.", None, None);
         assert_eq!(caller.dev_loop, DevLoop::Middle);
+    }
+
+    fn spawn_hooks(toml: &str) -> HookSet {
+        crate::hooks::HooksConfig::parse(toml)
+            .unwrap()
+            .build(&["rust-implementer", "reviewer"], None)
+            .unwrap()
+    }
+
+    const BLOCK_ALL: &str = r#"
+[[hook]]
+name = "freeze"
+event = "pre_spawn"
+action = "block"
+reason = "spawns are frozen"
+"#;
+
+    #[tokio::test]
+    async fn a_pre_spawn_hook_refuses_before_the_auditor_runs_and_is_logged() {
+        let gate = Gate::new(RuleAuditor::new(), AuditLog::in_memory());
+        let hooks = spawn_hooks(BLOCK_ALL);
+        let refused = gate
+            .check_with(fitting(), &context(true), &hooks)
+            .await
+            .unwrap_err();
+        match refused {
+            Refused::Verdict { verdict, record } => {
+                assert_eq!(verdict.kind(), VerdictKind::Block);
+                assert_eq!(record.model, "hook:freeze");
+                assert!(verdict.to_string().contains("spawns are frozen"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(gate.log().entries().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pre_spawn_escalation_reaches_the_escalation_hook() {
+        let toml = BLOCK_ALL.replace("block", "escalate");
+        let gate = Gate::with_hook(
+            RuleAuditor::new(),
+            AuditLog::in_memory(),
+            RecordingHook::default(),
+        );
+        let refused = gate
+            .check_with(fitting(), &context(true), &spawn_hooks(&toml))
+            .await
+            .unwrap_err();
+        match refused {
+            Refused::Verdict { verdict, .. } => assert_eq!(verdict.kind(), VerdictKind::Escalate),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(gate.hook.seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_denylisted_subagent_spawns_and_is_still_audited() {
+        let toml = format!("{BLOCK_ALL}deny = [\"rust-implementer\"]\n");
+        let gate = Gate::new(RuleAuditor::new(), AuditLog::in_memory());
+        let hooks = spawn_hooks(&toml);
+        assert!(gate
+            .check_with(fitting(), &context(true), &hooks)
+            .await
+            .is_ok());
+        let outer = request(
+            "rust-implementer",
+            "Add a test.",
+            DevLoop::Outer,
+            EffectClass::Workspace,
+        );
+        let refused = gate
+            .check_with(outer, &context(true), &hooks)
+            .await
+            .unwrap_err();
+        match refused {
+            Refused::Verdict { record, .. } => {
+                assert_eq!(record.model, crate::auditor::RULE_AUDITOR_NAME)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowlist_scopes_a_pre_spawn_hook_to_the_named_cards() {
+        let toml = format!("{BLOCK_ALL}allow = [\"reviewer\"]\n");
+        let gate = Gate::new(RuleAuditor::new(), AuditLog::in_memory());
+        assert!(gate
+            .check_with(fitting(), &context(true), &spawn_hooks(&toml))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refusing_hook_set_blocks_every_spawn() {
+        let gate = Gate::new(RuleAuditor::new(), AuditLog::in_memory());
+        let hooks = HookSet::refusing("hooks.toml is malformed");
+        let refused = gate
+            .check_with(fitting(), &context(true), &hooks)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("hooks.toml is malformed"));
+    }
+
+    fn repo_with_hooks(toml: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".nanna")).unwrap();
+        std::fs::write(dir.path().join(".nanna/hooks.toml"), toml).unwrap();
+        dir
+    }
+
+    async fn repo_check(toml: &str) -> Result<Allowed, Refused> {
+        let repo = repo_with_hooks(toml);
+        let gate = crate::auditor::test_support::fixture_gate();
+        let scoped = gate.for_repo(repo.path()).unwrap();
+        let request = scoped.request(
+            crate::auditor::TaskSummary {
+                repo: "example/repo".into(),
+                ..crate::auditor::request::tests::request(
+                    "rust-implementer",
+                    "x",
+                    DevLoop::Inner,
+                    EffectClass::Workspace,
+                )
+                .parent_task
+            },
+            "rust-implementer",
+            "Add a test.",
+        );
+        scoped.check(request).await
+    }
+
+    #[tokio::test]
+    async fn the_repositorys_declaration_is_loaded_for_every_spawn() {
+        let refused = repo_check(BLOCK_ALL).await.unwrap_err();
+        assert!(refused.to_string().contains("spawns are frozen"));
+    }
+
+    #[tokio::test]
+    async fn a_declaration_naming_no_known_card_refuses_the_spawn() {
+        let toml = format!("{BLOCK_ALL}allow = [\"rust-implmenter\"]\n");
+        let refused = repo_check(&toml).await.unwrap_err();
+        assert!(refused.to_string().contains("rust-implmenter"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_declaration_refuses_the_spawn() {
+        let refused = repo_check("[[hook").await.unwrap_err();
+        assert!(refused.to_string().contains("hooks.toml"));
     }
 }
