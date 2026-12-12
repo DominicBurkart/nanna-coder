@@ -235,6 +235,21 @@ class Commands(Repo):
             with self.subTest(command=command):
                 self.assertEqual(self.decision(self.run_hook(command, cwd=cwd)), "deny")
 
+    def test_wrappers_and_refspec_forms_are_reviewed(self):
+        self.mode("block")
+        for command in ["timeout 60 git push origin feat", "FOO=1 env git push origin feat",
+                        "nohup git push origin feat", "git push origin feat:other", "git push origin +feat"]:
+            with self.subTest(command=command):
+                self.assertEqual(self.decision(self.run_hook(command)), "deny")
+
+    def test_pr_create_base_flag_narrows_the_diff(self):
+        git(self.repo, "update-ref", "refs/remotes/origin/lower", "feat")
+        git(self.repo, "checkout", "-qb", "upper")
+        self.commit("src/upper.py", "u = 1\n", "feat: upper")
+        self.run_hook("gh pr create --draft --base lower")
+        self.assertIn("src/upper.py", self.section("diff"))
+        self.assertNotIn("def door()", self.section("diff"))
+
     def test_unresolvable_directory_is_refused(self):
         out = self.run_hook('cd "$ARCH_UNSET" && git push')
         self.assertEqual(self.decision(out), "deny")
