@@ -6,12 +6,17 @@ on:
     branches: [main, develop]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   shellcheck:
     name: shellcheck install.sh
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update -y && sudo apt-get install -y shellcheck
       - run: shellcheck -x scripts/install.sh
 
@@ -19,7 +24,9 @@ jobs:
     name: PSScriptAnalyzer install.ps1
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - shell: pwsh
         run: |
           Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck
@@ -32,7 +39,9 @@ jobs:
     name: install.ps1 PowerShell parse
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - shell: pwsh
         run: |
           $errors = $null
@@ -46,13 +55,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Configure Cachix
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         with:
           name: nanna-coder
           authToken: ${{ secrets.CACHIX_AUTH }}
@@ -76,7 +87,7 @@ jobs:
           docker save nanna-coder-ollama:latest  -o _images/ollama.tar
           ls -lh _images/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: container-images
           path: _images/*.tar
@@ -89,8 +100,10 @@ jobs:
     needs: build-images
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: container-images
           path: _images
@@ -118,7 +131,7 @@ jobs:
         run: |
           podman pod ps
           podman ps -a
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -fsS --max-time 2 http://localhost:11434/api/tags >/dev/null 2>&1; then
               echo "ollama API up"; exit 0
             fi
@@ -163,7 +176,9 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Diagnostics
         run: |
@@ -235,7 +250,9 @@ jobs:
       CONTAINERS_MACHINE_PROVIDER: applehv
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Diagnostics
         run: |
@@ -286,14 +303,16 @@ jobs:
     needs: fast-checks-passed
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: container-images
           path: _images
 
       - name: Set up WSL2 (Ubuntu 24.04)
-        uses: Vampire/setup-wsl@v3
+        uses: Vampire/setup-wsl@6c400b755bcd0583e60c2e7aa0cdc61794355c9b # v3.1.4
         with:
           # Ubuntu-24.04 ships podman 4+, which correctly parses
           # docker-archive RepoTags. Ubuntu-22.04's apt podman is 3.4.4,
@@ -393,7 +412,7 @@ jobs:
           set -euo pipefail
           podman pod ps
           podman ps -a
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             if curl -fsS --max-time 2 http://localhost:11434/api/tags >/dev/null 2>&1; then
               echo "ollama API up"; exit 0
             fi
@@ -424,7 +443,9 @@ jobs:
       - macos-smoke
       - windows-bringup
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Verify gate covers every job
         run: |

@@ -45,11 +45,11 @@ runs:
   steps:
     - name: Install Nix
       if: inputs.install-nix == 'true'
-      uses: DeterminateSystems/nix-installer-action@main
+      uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
     - name: Configure Cachix
       if: inputs.configure-cachix == 'true'
-      uses: cachix/cachix-action@v15
+      uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
       with:
         name: nanna-coder
         authToken: ${{ inputs.cachix-auth-token }}
@@ -58,7 +58,7 @@ runs:
 
     - name: Setup host Rust toolchain
       if: inputs.install-host-rust == 'true'
-      uses: dtolnay/rust-toolchain@master
+      uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: ${{ inputs.rust-toolchain }}
         components: ${{ inputs.rust-components }}

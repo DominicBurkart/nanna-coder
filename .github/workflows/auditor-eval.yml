@@ -24,6 +24,9 @@ on:
         required: false
         default: "3"
 
+permissions:
+  contents: read
+
 jobs:
   gate:
     name: Gate - model-only false-allow on the held-out set
@@ -38,13 +41,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Configure Cachix (read-only)
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         with:
           name: nanna-coder
           skipPush: true
@@ -59,7 +64,7 @@ jobs:
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
           ollama serve &
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             ollama list > /dev/null 2>&1 && break
             sleep 1
           done
@@ -95,7 +100,7 @@ jobs:
 
       - name: Upload scorecard
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: auditor-scorecard
           path: auditor-scorecard.txt
@@ -115,13 +120,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
 
       - name: Configure Cachix (read-only)
-        uses: cachix/cachix-action@v15
+        uses: cachix/cachix-action@ad2ddac53f961de1989924296a1f236fcfbaa4fc # v15
         with:
           name: nanna-coder
           skipPush: true
@@ -136,7 +143,7 @@ jobs:
         run: |
           curl -fsSL https://ollama.com/install.sh | sh
           ollama serve &
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             ollama list > /dev/null 2>&1 && break
             sleep 1
           done
@@ -179,7 +186,7 @@ jobs:
 
       - name: Upload scorecard
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: auditor-scorecard-informational
           path: auditor-scorecard.txt
