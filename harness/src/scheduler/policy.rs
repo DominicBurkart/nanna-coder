@@ -170,7 +170,7 @@ pub trait SchedulingPolicy: Send + Sync {
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState};
+/// use nanna::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState};
 /// use std::path::PathBuf;
 ///
 /// let policy = HybridPolicy::new(0.5).unwrap().with_max_per_repo(Some(1));

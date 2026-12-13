@@ -1,6 +1,6 @@
-use harness::assets::{manifest_path_in, AssetGraph, MANIFEST_REL_PATH};
-use harness::protected::ProtectedPaths;
-use harness::tools::{create_tool_registry, ToolError};
+use nanna::assets::{manifest_path_in, AssetGraph, MANIFEST_REL_PATH};
+use nanna::protected::ProtectedPaths;
+use nanna::tools::{create_tool_registry, ToolError};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;

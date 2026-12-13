@@ -15,7 +15,7 @@
 //! # Examples
 //!
 //! ```rust
-//! use harness::monitoring::{
+//! use nanna::monitoring::{
 //!     DefaultMetricsCollector, DefaultHealthMonitor, DefaultAlertManager,
 //!     MetricsCollector, HealthMonitor, AlertManager, AlertSeverity, HealthStatus
 //! };

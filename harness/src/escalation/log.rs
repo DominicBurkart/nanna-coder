@@ -23,7 +23,7 @@ pub fn default_escalation_path() -> Option<PathBuf> {
 /// Pure form of [`default_escalation_path`].
 ///
 /// ```
-/// use harness::escalation::escalation_path_from;
+/// use nanna::escalation::escalation_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(escalation_path_from(Some("/var/lib/nanna/e.jsonl".into()), None), Some(PathBuf::from("/var/lib/nanna/e.jsonl")));
@@ -166,7 +166,7 @@ impl LogTable {
 ///
 /// ```
 /// use chrono::{Duration, TimeZone, Utc};
-/// use harness::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
+/// use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let path = dir.path().join("escalations.jsonl");
@@ -179,7 +179,7 @@ impl LogTable {
 ///
 /// let reopened = EscalationLog::open(&path).unwrap();
 /// assert!(reopened.production_held("example/repo"));
-/// assert_eq!(reopened.resolve(&harness::escalation::ResolveGrant::check(true, None).unwrap(), "inc-1", t0 + Duration::hours(1)).unwrap().repo, "example/repo");
+/// assert_eq!(reopened.resolve(&nanna::escalation::ResolveGrant::check(true, None).unwrap(), "inc-1", t0 + Duration::hours(1)).unwrap().repo, "example/repo");
 /// assert!(!EscalationLog::open(&path).unwrap().production_held("example/repo"));
 /// ```
 #[derive(Debug, Clone)]
@@ -389,8 +389,8 @@ fn replay(path: &Path) -> Result<LogTable, EscalationError> {
 ///
 /// ```
 /// use chrono::{TimeZone, Utc};
-/// use harness::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
+/// use nanna::telemetry::TelemetrySystem;
 ///
 /// let log = EscalationLog::in_memory();
 /// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();

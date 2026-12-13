@@ -28,8 +28,8 @@ impl BudgetClass {
     #[doc = r#"The budget class an effect class is charged under; only `Ci` and `Sandbox` are budgeted.
 
 ```
-use harness::budget::BudgetClass;
-use harness::effects::EffectClass;
+use nanna::budget::BudgetClass;
+use nanna::effects::EffectClass;
 
 assert_eq!(BudgetClass::from_effect(EffectClass::Ci), Some(BudgetClass::Ci));
 assert_eq!(BudgetClass::from_effect(EffectClass::Production), None);
@@ -115,7 +115,7 @@ impl BudgetLimits {
     #[doc = r#"The stricter of each dimension of `self` and `other`; an unset side defers to the other.
 
 ```
-use harness::budget::BudgetLimits;
+use nanna::budget::BudgetLimits;
 
 let host = BudgetLimits { max_count_per_task: Some(20), ..BudgetLimits::UNLIMITED };
 let identity = BudgetLimits { max_count_per_task: Some(3), ..BudgetLimits::UNLIMITED };
@@ -144,7 +144,7 @@ assert_eq!(identity.narrowed(&host).max_count_per_task, Some(3));
 #[doc = r#"Per-class limits.
 
 ```
-use harness::budget::{BudgetClass, BudgetConfig};
+use nanna::budget::{BudgetClass, BudgetConfig};
 
 let config = BudgetConfig::default();
 assert_eq!(config.limits(BudgetClass::Ci).max_count_per_task, Some(20));
@@ -776,7 +776,7 @@ impl BudgetStore for FileBudgetStore {
 #[doc = r#"A per-identity ceiling on `Ci` and `Sandbox` actions.
 
 ```
-use harness::budget::{BudgetClass, CostAccountant, InMemoryBudgetStore};
+use nanna::budget::{BudgetClass, CostAccountant, InMemoryBudgetStore};
 use std::sync::Arc;
 
 let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -818,9 +818,9 @@ impl CostAccountant {
     #[doc = r#"Attach the telemetry system that receives the budget counters after every charge or minutes record; the first attachment wins and a later one is refused.
 
 ```
-use harness::budget::{BudgetClass, CostAccountant, InMemoryBudgetStore};
-use harness::budget::BudgetConfig;
-use harness::telemetry::TelemetrySystem;
+use nanna::budget::{BudgetClass, CostAccountant, InMemoryBudgetStore};
+use nanna::budget::BudgetConfig;
+use nanna::telemetry::TelemetrySystem;
 use std::sync::Arc;
 
 let accountant = CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), BudgetConfig::default());

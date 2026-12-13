@@ -43,7 +43,7 @@ pub struct AuditOutcome {
 /// Used to identify prompts in audit logs; it is not a cryptographic hash.
 ///
 /// ```
-/// use harness::auditor::content_hash;
+/// use nanna::auditor::content_hash;
 ///
 /// assert_eq!(content_hash(""), "cbf29ce484222325");
 /// assert_eq!(content_hash("a"), "af63dc4c8601ec8c");

@@ -61,7 +61,7 @@ pub enum CiPolicyError {
 #[doc = r#"The workflows a task may dispatch, read from the repository's `.nanna/deploy.toml`.
 
 ```
-use harness::ci_policy::{CiPolicy, CiPolicyError};
+use nanna::ci_policy::{CiPolicy, CiPolicyError};
 use serde_json::json;
 
 let policy: CiPolicy = toml::from_str(

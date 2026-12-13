@@ -14,8 +14,8 @@ pub const DEFAULT_REMOTE_CAP: usize = 10;
 /// `inner`; a failed attempt still uses budget.
 ///
 /// ```
-/// use harness::escalation::{Escalation, EscalationSink, EscalationSource, FanoutSink, RateLimitedSink, Severity};
-/// use harness::leases::SystemClock;
+/// use nanna::escalation::{Escalation, EscalationSink, EscalationSource, FanoutSink, RateLimitedSink, Severity};
+/// use nanna::leases::SystemClock;
 /// use std::sync::Arc;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {

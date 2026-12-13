@@ -10,7 +10,7 @@ use std::path::Path;
 /// `edge` and `core` insist on a stepped strategy.
 ///
 /// ```
-/// use harness::deploy::{strategy_allowed, RiskClass, Strategy};
+/// use nanna::deploy::{strategy_allowed, RiskClass, Strategy};
 ///
 /// assert!(strategy_allowed(RiskClass::Unused, Strategy::Instant));
 /// assert!(!strategy_allowed(RiskClass::Internal, Strategy::Instant));
@@ -167,8 +167,8 @@ impl DeployTemplate {
     /// Check that the template's `rollout.windows` names a window in `windows`.
     ///
     /// ```
-    /// use harness::deploy::{DeployError, DeployTemplate};
-    /// use harness::windows::WindowSet;
+    /// use nanna::deploy::{DeployError, DeployTemplate};
+    /// use nanna::windows::WindowSet;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"production\"]\n[risk]\nclass = \"internal\"\n[rollout]\nstrategy = \"gradual\"\nsteps = [100]\nwindows = \"business-hours\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"30m\"\n",

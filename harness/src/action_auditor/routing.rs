@@ -13,7 +13,7 @@ use std::sync::{Arc, Weak};
 /// when its router is gone. The list is fixed and pinned by a test.
 ///
 /// ```
-/// use harness::action_auditor::MESSAGE_TOOLS;
+/// use nanna::action_auditor::MESSAGE_TOOLS;
 /// assert_eq!(MESSAGE_TOOLS, ["msg_send", "session_set_note", "sessions_query"]);
 /// ```
 pub const MESSAGE_TOOLS: [&str; 3] = ["msg_send", "session_set_note", "sessions_query"];
@@ -25,7 +25,7 @@ pub const MESSAGE_TOOLS: [&str; 3] = ["msg_send", "session_set_note", "sessions_
 /// other key is logged as `?`. Pinned by a test next to [`MESSAGE_TOOLS`].
 ///
 /// ```
-/// use harness::action_auditor::known_arguments;
+/// use nanna::action_auditor::known_arguments;
 /// assert_eq!(known_arguments("sessions_query"), ["query", "max_results"]);
 /// assert!(known_arguments("write_file").is_empty());
 /// ```
@@ -41,7 +41,7 @@ pub fn known_arguments(tool: &str) -> &'static [&'static str] {
 /// Whether `tool` is one of the [`MESSAGE_TOOLS`].
 ///
 /// ```
-/// use harness::action_auditor::is_message_tool;
+/// use nanna::action_auditor::is_message_tool;
 /// assert!(is_message_tool("msg_send"));
 /// assert!(!is_message_tool("write_file"));
 /// ```
@@ -57,10 +57,10 @@ pub fn is_message_tool(tool: &str) -> bool {
 ///
 /// ```
 /// use async_trait::async_trait;
-/// use harness::action_auditor::{
+/// use nanna::action_auditor::{
 ///     ActionAuditError, ActionContext, ActionReview, ActionVerdict, OutboundRouter,
 /// };
-/// use harness::auditor::Reason;
+/// use nanna::auditor::Reason;
 ///
 /// struct DenyAll;
 ///
@@ -120,9 +120,9 @@ pub trait OutboundRouter: Send + Sync {
 /// log entry.
 ///
 /// ```
-/// use harness::action_auditor::{RoutingActionAuditor, RuleActionAuditor, ActionAuditor};
-/// use harness::leases::InMemoryLeaseStore;
-/// use harness::windows::WindowSet;
+/// use nanna::action_auditor::{RoutingActionAuditor, RuleActionAuditor, ActionAuditor};
+/// use nanna::leases::InMemoryLeaseStore;
+/// use nanna::windows::WindowSet;
 /// use std::sync::Arc;
 ///
 /// let default = RuleActionAuditor::new(
@@ -134,10 +134,10 @@ pub trait OutboundRouter: Send + Sync {
 /// assert_eq!(router.name(), "rule-action-auditor");
 /// # struct NoRouter;
 /// # #[async_trait::async_trait]
-/// # impl harness::action_auditor::OutboundRouter for NoRouter {
+/// # impl nanna::action_auditor::OutboundRouter for NoRouter {
 /// #     fn handles(&self, _: &str) -> bool { false }
-/// #     async fn review(&self, _: &harness::action_auditor::ActionReview, _: &harness::action_auditor::ActionContext<'_>) -> Result<harness::action_auditor::ActionVerdict, harness::action_auditor::ActionAuditError> { unreachable!() }
-/// #     async fn on_quarantine(&self, _: &harness::action_auditor::ActionReview, _: &[harness::auditor::Reason]) -> Result<(), harness::action_auditor::ActionAuditError> { Ok(()) }
+/// #     async fn review(&self, _: &nanna::action_auditor::ActionReview, _: &nanna::action_auditor::ActionContext<'_>) -> Result<nanna::action_auditor::ActionVerdict, nanna::action_auditor::ActionAuditError> { unreachable!() }
+/// #     async fn on_quarantine(&self, _: &nanna::action_auditor::ActionReview, _: &[nanna::auditor::Reason]) -> Result<(), nanna::action_auditor::ActionAuditError> { Ok(()) }
 /// # }
 /// ```
 pub struct RoutingActionAuditor {

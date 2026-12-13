@@ -585,7 +585,7 @@ pub async fn run_auditor_eval<C: Auditor + ?Sized, M: Auditor + ?Sized>(
 #[doc = r#"Resolve the model to evaluate: the flag, then `NANNA_EVAL_MODEL`, then `MODEL`.
 
 ```
-use harness::auditor::model_eval::resolve_eval_model;
+use nanna::auditor::model_eval::resolve_eval_model;
 
 let env = |key: &str| (key == "MODEL").then(|| "from-env".to_string());
 assert_eq!(resolve_eval_model(Some("flag"), &env).unwrap(), "flag");

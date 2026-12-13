@@ -27,8 +27,8 @@ const BACKLOG_PREFIX: &str = "backlog-";
 /// escaped task id.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let task = TaskId("t-1".into());
 /// let session = SessionId::from_task(task.clone());
@@ -42,7 +42,7 @@ pub struct SessionId(TaskId);
 /// Text that is not the form of a task id or of a root mailbox id.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
+/// use nanna::hub::lineage::SessionId;
 ///
 /// let refused = "@forged".parse::<SessionId>();
 /// assert!(refused.is_err());
@@ -125,7 +125,7 @@ pub enum LineageError {
 /// deserializing, which applies the same validation.
 ///
 /// ```
-/// use harness::hub::lineage::{LineageError, RootId};
+/// use nanna::hub::lineage::{LineageError, RootId};
 ///
 /// assert!(RootId::plan("plan-0a1b").is_ok());
 /// assert_eq!(RootId::plan("Plan 1"), Err(LineageError::InvalidPlanId));
@@ -226,8 +226,8 @@ impl<'de> Deserialize<'de> for RootId {
 /// agree, so a stored lineage cannot claim a depth it does not have.
 ///
 /// ```
-/// use harness::hub::lineage::{Lineage, RootId, SessionId};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::{Lineage, RootId, SessionId};
+/// use nanna::task::TaskId;
 /// use uuid::Uuid;
 ///
 /// let root = Lineage::root_child(RootId::mcp(Uuid::nil()));

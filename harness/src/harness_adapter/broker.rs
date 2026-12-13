@@ -77,7 +77,7 @@ use thiserror::Error;
 /// below the extension's reply cap so the reply envelope still fits. The tool
 /// has already run when this is exceeded; the output is replaced, not undone.
 /// ```
-/// use harness::harness_adapter::MAX_OUTPUT_BYTES;
+/// use nanna::harness_adapter::MAX_OUTPUT_BYTES;
 ///
 /// assert_eq!(MAX_OUTPUT_BYTES, 1_000_000);
 /// ```
@@ -85,7 +85,7 @@ pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
 
 /// Largest request line the broker will parse, in bytes.
 /// ```
-/// use harness::harness_adapter::MAX_REQUEST_BYTES;
+/// use nanna::harness_adapter::MAX_REQUEST_BYTES;
 ///
 /// assert_eq!(MAX_REQUEST_BYTES, 1_048_576);
 /// ```
@@ -95,7 +95,7 @@ pub const MAX_REQUEST_BYTES: usize = 1_048_576;
 /// escaping. It is one seventh of [`MAX_OUTPUT_BYTES`] so the escaped text, at
 /// worst six bytes per control character, leaves room for the reply envelope.
 /// ```
-/// use harness::harness_adapter::{MAX_MESSAGE_BYTES, MAX_OUTPUT_BYTES};
+/// use nanna::harness_adapter::{MAX_MESSAGE_BYTES, MAX_OUTPUT_BYTES};
 ///
 /// assert_eq!(MAX_MESSAGE_BYTES, MAX_OUTPUT_BYTES / 7);
 /// ```
@@ -114,8 +114,8 @@ const MAX_LOGGED_NAME: usize = 128;
 /// does so.
 ///
 /// ```
-/// use harness::effects::EffectClass;
-/// use harness::harness_adapter::BrokerPolicy;
+/// use nanna::effects::EffectClass;
+/// use nanna::harness_adapter::BrokerPolicy;
 ///
 /// let policy = BrokerPolicy::default();
 /// assert!(policy.admits(EffectClass::Workspace));
@@ -134,8 +134,8 @@ impl BrokerPolicy {
 
     /// Whether a capability of class `effect` may run.
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::harness_adapter::BrokerPolicy;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::harness_adapter::BrokerPolicy;
     ///
     /// assert!(BrokerPolicy::default().admits(EffectClass::None));
     /// assert!(!BrokerPolicy::default().admits(EffectClass::Ci));
@@ -146,8 +146,8 @@ impl BrokerPolicy {
 
     /// The highest admitted class.
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::harness_adapter::BrokerPolicy;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::harness_adapter::BrokerPolicy;
     ///
     /// assert_eq!(BrokerPolicy::default().max_effect(), EffectClass::Workspace);
     /// ```
@@ -183,7 +183,7 @@ pub(crate) enum ArmError {
 /// A capability call arriving over the broker socket, one JSON object per line.
 ///
 /// ```
-/// use harness::harness_adapter::BrokerRequest;
+/// use nanna::harness_adapter::BrokerRequest;
 ///
 /// let request: BrokerRequest = serde_json::from_str(r#"{"tool":"read_file"}"#).unwrap();
 /// assert_eq!(request.tool, "read_file");
@@ -205,7 +205,7 @@ pub struct BrokerRequest {
 /// The reply written back to the runtime, one JSON object per line.
 ///
 /// ```
-/// use harness::harness_adapter::{BrokerOutcome, ToolErrorKind};
+/// use nanna::harness_adapter::{BrokerOutcome, ToolErrorKind};
 ///
 /// let reply = BrokerOutcome::Output(serde_json::json!("done")).to_response();
 /// assert_eq!(
@@ -238,7 +238,7 @@ pub struct BrokerResponse {
 /// Why a call returned an error to the agent without stopping the task.
 ///
 /// ```
-/// use harness::harness_adapter::ToolErrorKind;
+/// use nanna::harness_adapter::ToolErrorKind;
 ///
 /// assert_eq!(serde_json::to_string(&ToolErrorKind::NotGranted).unwrap(), "\"not_granted\"");
 /// ```
@@ -275,7 +275,7 @@ pub enum ToolErrorKind {
 /// that the task was halted.
 ///
 /// ```
-/// use harness::harness_adapter::HaltReason;
+/// use nanna::harness_adapter::HaltReason;
 ///
 /// let reason = HaltReason::ProductionHeld {
 ///     repo: "r".into(),
@@ -321,7 +321,7 @@ impl HaltReason {
     /// the label `AgentLoop` uses when an action review escalates.
     ///
     /// ```
-    /// use harness::harness_adapter::HaltReason;
+    /// use nanna::harness_adapter::HaltReason;
     ///
     /// let reason = HaltReason::ActionEscalated { tool: "t".into(), reasons: vec![] };
     /// assert_eq!(reason.error_type(), "StateError");
@@ -335,7 +335,7 @@ impl HaltReason {
     /// not included.
     ///
     /// ```
-    /// use harness::harness_adapter::HaltReason;
+    /// use nanna::harness_adapter::HaltReason;
     ///
     /// let reason = HaltReason::ActionEscalated { tool: "run_command".into(), reasons: vec![] };
     /// assert!(reason.message().starts_with("action review escalated `run_command`"));
@@ -357,7 +357,7 @@ impl HaltReason {
 /// What the broker decided for one request.
 ///
 /// ```
-/// use harness::harness_adapter::BrokerOutcome;
+/// use nanna::harness_adapter::BrokerOutcome;
 ///
 /// let output = BrokerOutcome::Output(serde_json::json!("done"));
 /// assert!(!output.is_halt());
@@ -383,7 +383,7 @@ impl BrokerOutcome {
     /// Whether the executor must stop the task.
     ///
     /// ```
-    /// use harness::harness_adapter::{BrokerOutcome, HaltReason};
+    /// use nanna::harness_adapter::{BrokerOutcome, HaltReason};
     ///
     /// let halt = BrokerOutcome::Halt(HaltReason::ActionEscalated {
     ///     tool: "t".into(),
@@ -398,7 +398,7 @@ impl BrokerOutcome {
     /// The wire reply for this outcome. A halt carries a fixed notice only.
     ///
     /// ```
-    /// use harness::harness_adapter::{BrokerOutcome, HaltReason};
+    /// use nanna::harness_adapter::{BrokerOutcome, HaltReason};
     ///
     /// let halt = BrokerOutcome::Halt(HaltReason::ProductionHeld {
     ///     repo: "r".into(),
@@ -437,7 +437,7 @@ impl BrokerOutcome {
 /// How a recorded call ended.
 ///
 /// ```
-/// use harness::harness_adapter::{AuditOutcome, ToolErrorKind};
+/// use nanna::harness_adapter::{AuditOutcome, ToolErrorKind};
 ///
 /// assert_ne!(AuditOutcome::Ok, AuditOutcome::Error(ToolErrorKind::NotGranted));
 /// ```
@@ -458,7 +458,7 @@ pub enum AuditOutcome {
 /// contents and cannot grow with argument size.
 ///
 /// ```
-/// use harness::harness_adapter::{AuditOutcome, CallRecord};
+/// use nanna::harness_adapter::{AuditOutcome, CallRecord};
 ///
 /// let record = CallRecord {
 ///     started: 0,
@@ -496,7 +496,7 @@ pub struct CallRecord {
 /// does not fit and no bridge is attempted here.
 ///
 /// ```
-/// use harness::harness_adapter::{AuditOutcome, AuditSink, CallRecord};
+/// use nanna::harness_adapter::{AuditOutcome, AuditSink, CallRecord};
 /// use std::sync::Mutex;
 ///
 /// struct Collect(Mutex<Vec<CallRecord>>);
@@ -528,7 +528,7 @@ pub trait AuditSink: Send + Sync {
 /// counts the drop.
 ///
 /// ```
-/// use harness::harness_adapter::{AuditOutcome, AuditSink, CallRecord, RingAuditSink};
+/// use nanna::harness_adapter::{AuditOutcome, AuditSink, CallRecord, RingAuditSink};
 ///
 /// let record = |n: u64| CallRecord {
 ///     started: n,
@@ -557,7 +557,7 @@ impl RingAuditSink {
     /// A sink keeping the most recent `capacity` records (at least one).
     ///
     /// ```
-    /// use harness::harness_adapter::{AuditOutcome, AuditSink, CallRecord, RingAuditSink};
+    /// use nanna::harness_adapter::{AuditOutcome, AuditSink, CallRecord, RingAuditSink};
     ///
     /// let sink = RingAuditSink::new(0);
     /// let record = CallRecord {
@@ -584,7 +584,7 @@ impl RingAuditSink {
     /// The retained records, oldest first.
     ///
     /// ```
-    /// use harness::harness_adapter::RingAuditSink;
+    /// use nanna::harness_adapter::RingAuditSink;
     ///
     /// assert!(RingAuditSink::default().entries().is_empty());
     /// ```
@@ -596,7 +596,7 @@ impl RingAuditSink {
     /// How many records were dropped because the sink was full.
     ///
     /// ```
-    /// use harness::harness_adapter::RingAuditSink;
+    /// use nanna::harness_adapter::RingAuditSink;
     ///
     /// assert_eq!(RingAuditSink::new(2).dropped(), 0);
     /// ```

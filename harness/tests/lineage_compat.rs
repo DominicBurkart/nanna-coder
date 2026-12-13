@@ -1,6 +1,6 @@
-use harness::hub::lineage::{Lineage, RootId};
-use harness::scheduler::{JsonlQueueStore, QueueStore, QueueStoreError, QueuedTask};
-use harness::task::Task;
+use nanna::hub::lineage::{Lineage, RootId};
+use nanna::scheduler::{JsonlQueueStore, QueueStore, QueueStoreError, QueuedTask};
+use nanna::task::Task;
 use std::path::PathBuf;
 
 fn fixture(name: &str) -> PathBuf {

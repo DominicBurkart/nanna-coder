@@ -21,7 +21,7 @@ pub fn default_rollout_path() -> Option<PathBuf> {
 /// Pure form of [`default_rollout_path`].
 ///
 /// ```
-/// use harness::rollout::rollout_path_from;
+/// use nanna::rollout::rollout_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(
@@ -79,8 +79,8 @@ impl RolloutTransition {
 ///
 /// ```
 /// use chrono::Utc;
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{RolloutLog, RolloutRecord, RolloutState};
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{RolloutLog, RolloutRecord, RolloutState};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let log = RolloutLog::open(&dir.path().join("rollouts.jsonl")).unwrap();
