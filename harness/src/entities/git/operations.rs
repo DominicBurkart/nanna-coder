@@ -493,6 +493,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_branch_name_is_reported() {
         let (dir, _repo) = repo_with_head(b"refs/heads/b\xff", b"a <a@example.com>");
