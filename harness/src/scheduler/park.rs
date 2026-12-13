@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 ///
 /// ```
 /// use chrono::{TimeZone, Utc};
-/// use harness::scheduler::parked_until;
-/// use harness::windows::WindowSet;
+/// use nanna::scheduler::parked_until;
+/// use nanna::windows::WindowSet;
 ///
 /// let set = WindowSet::parse(
 ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",

@@ -7,8 +7,8 @@ use std::fmt;
 /// Snapshot of the backlog for telemetry and health output.
 ///
 /// ```
-/// use harness::scheduler::QueueMetrics;
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::scheduler::QueueMetrics;
+/// use nanna::telemetry::TelemetrySystem;
 ///
 /// let metrics = QueueMetrics {
 ///     queued: 3,

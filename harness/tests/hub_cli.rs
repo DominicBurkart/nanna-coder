@@ -1,17 +1,15 @@
 use chrono::Utc;
-use harness::auditor::ReasonCode;
-use harness::effects::EffectClass;
-use harness::escalation::AGENT_SESSION_ENV;
-use harness::hub::lineage::{Lineage, RootId, SessionId};
-use harness::hub::message::{
-    DeliveryState, MessageId, MessageKind, Seq, StoredMessage, VerdictRef,
-};
-use harness::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
-use harness::hub::store::{
+use nanna::auditor::ReasonCode;
+use nanna::effects::EffectClass;
+use nanna::escalation::AGENT_SESSION_ENV;
+use nanna::hub::lineage::{Lineage, RootId, SessionId};
+use nanna::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMessage, VerdictRef};
+use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
+use nanna::hub::store::{
     HubLock, JsonlMessageStore, JsonlSessionStore, MessageStore, SessionStore,
 };
-use harness::identity::DevLoop;
-use harness::task::TaskId;
+use nanna::identity::DevLoop;
+use nanna::task::TaskId;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

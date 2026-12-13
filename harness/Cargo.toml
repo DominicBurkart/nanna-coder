@@ -7,12 +7,10 @@ authors.workspace = true
 description = "AI-powered coding assistant: the nanna executable and its agent, tool and orchestration library"
 repository.workspace = true
 
-[lib]
-name = "harness"
-
 [[bin]]
 name = "nanna"
 path = "src/main.rs"
+doc = false
 
 [[bin]]
 name = "harness-eval"

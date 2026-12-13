@@ -427,7 +427,7 @@ pub struct RefusedIssue {
 /// Issue numbers referenced as `#123` in `text`.
 ///
 /// ```
-/// use harness::backlog::referenced_issues;
+/// use nanna::backlog::referenced_issues;
 ///
 /// let refs = referenced_issues("Closes #12, relates to #7 and #12; not #x");
 /// assert_eq!(refs.into_iter().collect::<Vec<_>>(), vec![7, 12]);
@@ -454,14 +454,14 @@ pub fn describe_issue(repo: &str, issue: &GithubIssue) -> String {
 /// Pull matching open issues from every source into `sink`.
 ///
 /// ```
-/// use harness::backlog::{
+/// use nanna::backlog::{
 ///     backlog_sync, BacklogConfig, BacklogError, BacklogSource, GithubClient, GithubComment,
 ///     GithubIssue, GithubIssueDetail, GithubPullRequest, GithubPullRequestCreated,
 ///     GithubPullRequestDetail, GithubReview, StoreSink,
 /// };
-/// use harness::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate};
-/// use harness::identity::IdentityCatalog;
-/// use harness::scheduler::InMemoryQueueStore;
+/// use nanna::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate};
+/// use nanna::identity::IdentityCatalog;
+/// use nanna::scheduler::InMemoryQueueStore;
 /// use std::path::PathBuf;
 ///
 /// struct OneIssue;

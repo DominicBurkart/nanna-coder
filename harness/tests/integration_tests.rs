@@ -1,13 +1,4 @@
 use async_trait::async_trait;
-use harness::agent::{AgentConfig, AgentContext, AgentLoop};
-use harness::container::{
-    detect_runtime, health_check_container, start_container_with_fallback, verify_image_exists,
-    ContainerConfig, ContainerError, ContainerRuntime,
-};
-use harness::entities::InMemoryEntityStore;
-use harness::entities::{EntityQuery, EntityStore, EntityType};
-use harness::task::{TaskManager, TaskStatus};
-use harness::tools::{CalculatorTool, EchoTool, Tool, ToolRegistry};
 use model::judge::{
     JudgeConfig, ModelJudge, ValidationCriteria, ValidationMetrics, ValidationResult,
 };
@@ -16,6 +7,15 @@ use model::types::{
     ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, FunctionCall, ModelInfo, ToolCall,
 };
 use model::{ModelError, ModelProvider, ModelResult};
+use nanna::agent::{AgentConfig, AgentContext, AgentLoop};
+use nanna::container::{
+    detect_runtime, health_check_container, start_container_with_fallback, verify_image_exists,
+    ContainerConfig, ContainerError, ContainerRuntime,
+};
+use nanna::entities::InMemoryEntityStore;
+use nanna::entities::{EntityQuery, EntityStore, EntityType};
+use nanna::task::{TaskManager, TaskStatus};
+use nanna::tools::{CalculatorTool, EchoTool, Tool, ToolRegistry};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
@@ -312,7 +312,7 @@ async fn test_enhanced_containerized_ollama_qwen3() {
         health_check_timeout: Duration::from_secs(10),
         env_vars: vec![],
         additional_args: vec![],
-        network: harness::container::NetworkPolicy::Enabled,
+        network: nanna::container::NetworkPolicy::Enabled,
         read_only_mounts: vec![],
     };
 
@@ -729,7 +729,7 @@ async fn test_container_configuration() {
             ("ANOTHER_VAR".to_string(), "another_value".to_string()),
         ],
         additional_args: vec!["--memory".to_string(), "2g".to_string()],
-        network: harness::container::NetworkPolicy::Enabled,
+        network: nanna::container::NetworkPolicy::Enabled,
         read_only_mounts: vec![],
     };
 
@@ -773,7 +773,7 @@ async fn test_e2e_container_to_validated_inference() {
         health_check_timeout: HEALTH_CHECK_TIMEOUT,
         env_vars: vec![("OLLAMA_MODELS".to_string(), "/models".to_string())],
         additional_args: vec!["--memory".to_string(), "2g".to_string()],
-        network: harness::container::NetworkPolicy::Enabled,
+        network: nanna::container::NetworkPolicy::Enabled,
         read_only_mounts: vec![],
     };
 
@@ -1063,7 +1063,7 @@ async fn test_e2e_multi_model_comparison() {
             health_check_timeout: HEALTH_CHECK_TIMEOUT,
             env_vars: vec![],
             additional_args: vec![],
-            network: harness::container::NetworkPolicy::Enabled,
+            network: nanna::container::NetworkPolicy::Enabled,
             read_only_mounts: vec![],
         };
 
@@ -1181,7 +1181,7 @@ async fn test_e2e_performance_and_reliability() {
             ("OLLAMA_MAX_LOADED_MODELS".to_string(), "1".to_string()),
         ],
         additional_args: vec!["--memory".to_string(), "4g".to_string()],
-        network: harness::container::NetworkPolicy::Enabled,
+        network: nanna::container::NetworkPolicy::Enabled,
         read_only_mounts: vec![],
     };
 
@@ -1771,7 +1771,7 @@ async fn test_e2e_agent_with_containerized_ollama() {
         health_check_timeout: HEALTH_CHECK_TIMEOUT,
         env_vars: vec![],
         additional_args: vec![],
-        network: harness::container::NetworkPolicy::Enabled,
+        network: nanna::container::NetworkPolicy::Enabled,
         read_only_mounts: vec![],
     };
 
@@ -1925,9 +1925,9 @@ async fn submit_audited(
     repo_path: std::path::PathBuf,
     max_iterations: usize,
     provider: Arc<dyn ModelProvider>,
-) -> harness::task::TaskId {
-    use harness::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
-    use harness::identity::{DevLoop, IdentityCatalog};
+) -> nanna::task::TaskId {
+    use nanna::auditor::{AuditContext, AuditLog, Gate, RuleAuditor, SpawnRequest, TaskSummary};
+    use nanna::identity::{DevLoop, IdentityCatalog};
 
     let has_origin = git_cmd_clean(&repo_path)
         .args(["remote", "get-url", "origin"])
@@ -1954,7 +1954,7 @@ async fn submit_audited(
         identity: "rust-implementer".to_string(),
         subtask: subtask.to_string(),
         dev_loop: DevLoop::Inner,
-        requested_effect: harness::effects::EffectClass::Workspace,
+        requested_effect: nanna::effects::EffectClass::Workspace,
     };
     let allowed = Gate::new(RuleAuditor::new(), AuditLog::in_memory())
         .check(request, &context)
@@ -2076,7 +2076,7 @@ async fn test_e2e_task_working_before_terminal_then_result() {
     );
 
     // An unknown task id has no terminal state to await.
-    let unknown = harness::task::TaskId("does-not-exist".to_string());
+    let unknown = nanna::task::TaskId("does-not-exist".to_string());
     assert!(manager.wait_terminal(&unknown).await.is_none());
 }
 
@@ -2142,7 +2142,7 @@ async fn test_e2e_multiple_concurrent_tasks_complete_independently() {
 // These tests verify that the agent loop follows the architecture described
 // in ARCHITECTURE.md: Planning → CheckingCompletion → Deciding → Performing
 
-use harness::agent::AgentState;
+use nanna::agent::AgentState;
 
 #[tokio::test]
 async fn test_state_machine_follows_architecture_with_tools() {

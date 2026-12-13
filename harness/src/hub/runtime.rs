@@ -27,7 +27,7 @@ use std::sync::{Arc, Weak};
 /// Where the session and message journals live.
 ///
 /// ```
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::runtime::HubPaths;
 /// use std::path::Path;
 ///
 /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, Some("/m/messages.jsonl"));
@@ -52,7 +52,7 @@ impl HubPaths {
     /// beside the sessions journal. `HubPaths` itself does not carry it.
     ///
     /// ```
-    /// use harness::hub::runtime::HubPaths;
+    /// use nanna::hub::runtime::HubPaths;
     /// use std::path::Path;
     ///
     /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, None);
@@ -81,8 +81,8 @@ impl HubPaths {
 /// plane that reaches a human.
 ///
 /// ```
-/// use harness::escalation::{EscalationLog, EscalationPlane};
-/// use harness::hub::runtime::HubOpen;
+/// use nanna::escalation::{EscalationLog, EscalationPlane};
+/// use nanna::hub::runtime::HubOpen;
 /// use model::{OllamaConfig, OllamaProvider};
 /// use std::sync::Arc;
 ///
@@ -110,7 +110,7 @@ fn named(name: Option<&str>) -> Option<&str> {
 /// placeholder and is never sent to a provider.
 ///
 /// ```
-/// use harness::hub::runtime::librarian_model;
+/// use nanna::hub::runtime::librarian_model;
 ///
 /// assert_eq!(librarian_model(Some("flag"), Some("default"), "auditor"), "flag");
 /// assert_eq!(librarian_model(None, Some("default"), "auditor"), "default");
@@ -129,9 +129,9 @@ pub fn librarian_model(configured: Option<&str>, resolved: Option<&str>, auditor
 /// that could audit another identity.
 ///
 /// ```
-/// use harness::hub::runtime::LibrarianConfig;
-/// use harness::identity::AgentIdentity;
-/// use harness::task::UnavailableLibrarian;
+/// use nanna::hub::runtime::LibrarianConfig;
+/// use nanna::identity::AgentIdentity;
+/// use nanna::task::UnavailableLibrarian;
 /// use std::sync::Arc;
 ///
 /// let card = AgentIdentity::from_toml_str(
@@ -256,7 +256,7 @@ impl Parts {
 /// The hub of one host process, or the fact that it is unavailable.
 ///
 /// ```
-/// use harness::hub::runtime::HubRuntime;
+/// use nanna::hub::runtime::HubRuntime;
 ///
 /// assert!(!HubRuntime::unavailable().is_available());
 /// ```
@@ -511,7 +511,7 @@ impl HubRuntime {
     /// The activity log, when the hub and the log both opened.
     ///
     /// ```
-    /// use harness::hub::runtime::HubRuntime;
+    /// use nanna::hub::runtime::HubRuntime;
     ///
     /// assert!(HubRuntime::unavailable().activity().is_none());
     /// ```

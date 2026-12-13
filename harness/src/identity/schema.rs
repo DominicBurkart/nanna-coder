@@ -16,8 +16,8 @@ use std::path::{Component, Path, PathBuf};
 /// equal value, which [`AgentIdentity::to_toml_string`] relies on.
 ///
 /// ```
-/// use harness::effects::EffectClass;
-/// use harness::identity::{AgentIdentity, DevLoop};
+/// use nanna::effects::EffectClass;
+/// use nanna::identity::{AgentIdentity, DevLoop};
 ///
 /// let toml = r#"
 /// [identity]
@@ -558,7 +558,7 @@ impl AgentIdentity {
     /// them for such an identity (see [`crate::tools::PATH_UNSCOPABLE_TOOLS`]).
     ///
     /// ```
-    /// use harness::identity::AgentIdentity;
+    /// use nanna::identity::AgentIdentity;
     ///
     /// let toml = r#"
     /// [identity]
@@ -618,8 +618,8 @@ impl AgentIdentity {
     }
 
     #[doc = r#"```
-use harness::budget::BudgetClass;
-use harness::identity::AgentIdentity;
+use nanna::budget::BudgetClass;
+use nanna::identity::AgentIdentity;
 
 let src = "[identity]\nname = \"a\"\ndescription = \"d\"\nloop = \"middle\"\nmodel = \"m\"\nsystem_prompt = { inline = \"p\" }\n[scope]\nrepos = [\"github.com/o/n\"]\npaths = [\"**\"]\nmax_effect = \"ci\"\ntools = [\"ci_status\"]\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n[limits.ci]\nmax_count_per_task = 2\n";
 let identity = AgentIdentity::from_toml_str(src, "agents/a.toml").unwrap();

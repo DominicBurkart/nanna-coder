@@ -15,8 +15,8 @@ use std::sync::Arc;
 /// never be spawned as an agent that acts.
 ///
 /// ```
-/// use harness::auditor::AuditContext;
-/// use harness::identity::{AgentIdentity, IdentityCatalog};
+/// use nanna::auditor::AuditContext;
+/// use nanna::identity::{AgentIdentity, IdentityCatalog};
 ///
 /// let auditor = AgentIdentity::from_toml_str(r#"
 /// [identity]
@@ -113,8 +113,8 @@ impl AuditContext {
     }
 
     /// ```
-    /// use harness::auditor::AuditContext;
-    /// use harness::identity::IdentityCatalog;
+    /// use nanna::auditor::AuditContext;
+    /// use nanna::identity::IdentityCatalog;
     /// let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/identities");
     /// let catalog = IdentityCatalog::load(format!("{fixtures}/global")).unwrap();
     /// let auditor = catalog.get("auditor").unwrap().clone();

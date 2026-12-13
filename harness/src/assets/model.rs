@@ -6,7 +6,7 @@ use thiserror::Error;
 /// What sort of state an [`Asset`] is.
 ///
 /// ```
-/// use harness::assets::AssetKind;
+/// use nanna::assets::AssetKind;
 ///
 /// assert_eq!("table".parse::<AssetKind>(), Ok(AssetKind::Table));
 /// assert_eq!(AssetKind::Endpoint.as_str(), "endpoint");
@@ -63,7 +63,7 @@ impl FromStr for AssetKind {
 /// A business concern with a weight, for example revenue or authentication.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
+/// use nanna::assets::AssetGraph;
 ///
 /// let graph = AssetGraph::parse("[concern.pii]\nweight = 8\ndescription = \"Personal data\"\n").unwrap();
 /// let pii = graph.concerns().next().unwrap();
@@ -90,7 +90,7 @@ pub struct WeightedConcern {
 /// A table:
 ///
 /// ```
-/// use harness::assets::{AssetGraph, AssetKind};
+/// use nanna::assets::{AssetGraph, AssetKind};
 ///
 /// let graph = AssetGraph::parse(r#"
 /// [concern.auth]
@@ -109,7 +109,7 @@ pub struct WeightedConcern {
 /// An endpoint that reads a table:
 ///
 /// ```
-/// use harness::assets::{AssetGraph, AssetKind};
+/// use nanna::assets::{AssetGraph, AssetKind};
 ///
 /// let graph = AssetGraph::parse(r#"
 /// [asset."db.orders"]
@@ -127,7 +127,7 @@ pub struct WeightedConcern {
 /// A scheduled job:
 ///
 /// ```
-/// use harness::assets::{AssetGraph, AssetKind};
+/// use nanna::assets::{AssetGraph, AssetKind};
 ///
 /// let graph = AssetGraph::parse("[asset.\"job.invoice_nightly\"]\nkind = \"job\"\n").unwrap();
 /// assert_eq!(graph.asset("job.invoice_nightly").unwrap().kind, AssetKind::Job);
@@ -136,7 +136,7 @@ pub struct WeightedConcern {
 /// An external service:
 ///
 /// ```
-/// use harness::assets::{AssetGraph, AssetKind};
+/// use nanna::assets::{AssetGraph, AssetKind};
 ///
 /// let graph = AssetGraph::parse("[asset.\"ext.payment_provider\"]\nkind = \"external\"\n").unwrap();
 /// assert_eq!(graph.asset("ext.payment_provider").unwrap().kind, AssetKind::External);
