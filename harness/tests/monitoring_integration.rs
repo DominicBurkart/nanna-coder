@@ -1,4 +1,4 @@
-//! Integration coverage for `harness::rollout`'s monitoring surface
+//! Integration coverage for `nanna::rollout`'s monitoring surface
 //! (#652): a real network round trip through [`EndpointHealthSource`] and
 //! [`ReqwestProbe`], driving the executor's actual breach and rollback
 //! path.
@@ -15,13 +15,13 @@
 //! the next poll, the way a real deploy-then-break would look.
 
 use chrono::{Duration, Utc};
-use harness::deploy::DeployTemplate;
-use harness::leases::{InMemoryLeaseStore, SimulatedClock};
-use harness::rollout::{
+use nanna::deploy::DeployTemplate;
+use nanna::leases::{InMemoryLeaseStore, SimulatedClock};
+use nanna::rollout::{
     EndpointHealthSource, FakeAdapter, ReqwestProbe, RolloutConfig, RolloutExecutor, RolloutLog,
     RolloutState,
 };
-use harness::windows::WindowSet;
+use nanna::windows::WindowSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

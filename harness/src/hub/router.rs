@@ -30,7 +30,7 @@ struct Entry {
 /// entry. An entry lives exactly as long as its [`BindingGuard`].
 ///
 /// ```
-/// use harness::hub::router::BindingTable;
+/// use nanna::hub::router::BindingTable;
 ///
 /// assert!(BindingTable::new().is_empty());
 /// ```
@@ -211,8 +211,8 @@ fn refuse(detail: &str) -> ActionVerdict {
 /// registry delivers to the human plane. `None` for every other error.
 ///
 /// ```
-/// use harness::hub::error::HubError;
-/// use harness::hub::router::halting_denial;
+/// use nanna::hub::error::HubError;
+/// use nanna::hub::router::halting_denial;
 ///
 /// assert!(halting_denial(&HubError::Quarantined { recipients: 1 }).unwrap().is_escalation());
 /// assert!(halting_denial(&HubError::NotVisible).is_none());

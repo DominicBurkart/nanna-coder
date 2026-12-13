@@ -50,7 +50,7 @@ const IDENTITY_RENDER_CAP: usize = 120;
 /// What a caller asks `msg_recv` for. No field carries text.
 ///
 /// ```
-/// use harness::hub::recv::RecvRequest;
+/// use nanna::hub::recv::RecvRequest;
 ///
 /// let req = RecvRequest::default();
 /// assert_eq!((req.max, req.wait_secs, req.ack_through), (10, 0, None));

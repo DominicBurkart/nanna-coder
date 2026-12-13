@@ -22,11 +22,11 @@ fn verdict_name(kind: VerdictKind) -> &'static str {
 }
 
 /// ```
-/// use harness::action_auditor::{ActionAuditEvent, ActionReview, ActionVerdict};
-/// use harness::auditor::{Reason, ReasonCode};
-/// use harness::effects::EffectClass;
-/// use harness::task::TaskId;
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::action_auditor::{ActionAuditEvent, ActionReview, ActionVerdict};
+/// use nanna::auditor::{Reason, ReasonCode};
+/// use nanna::effects::EffectClass;
+/// use nanna::task::TaskId;
+/// use nanna::telemetry::TelemetrySystem;
 ///
 /// let review = ActionReview {
 ///     identity: "deployer".to_string(),
@@ -85,7 +85,7 @@ impl ActionAuditEvent {
 }
 
 /// ```
-/// use harness::action_auditor::{ActionAuditEvent, ActionAuditSink, NullSink};
+/// use nanna::action_auditor::{ActionAuditEvent, ActionAuditSink, NullSink};
 ///
 /// fn takes_a_sink(_sink: &dyn ActionAuditSink) {}
 /// takes_a_sink(&NullSink);
@@ -95,7 +95,7 @@ pub trait ActionAuditSink: Send + Sync {
 }
 
 /// ```
-/// use harness::action_auditor::{ActionAuditSink, NullSink};
+/// use nanna::action_auditor::{ActionAuditSink, NullSink};
 ///
 /// let sink: &dyn ActionAuditSink = &NullSink;
 /// # let _ = sink;
@@ -108,8 +108,8 @@ impl ActionAuditSink for NullSink {
 }
 
 /// ```
-/// use harness::action_auditor::TelemetrySink;
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::action_auditor::TelemetrySink;
+/// use nanna::telemetry::TelemetrySystem;
 /// use std::sync::Arc;
 ///
 /// let telemetry = Arc::new(TelemetrySystem::new());

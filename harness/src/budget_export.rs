@@ -23,9 +23,9 @@ fn dimension(
 }
 
 /// ```
-/// use harness::budget::{BudgetClass, BudgetLimits, Usage};
-/// use harness::budget_export::BudgetObservation;
-/// use harness::telemetry::TelemetrySystem;
+/// use nanna::budget::{BudgetClass, BudgetLimits, Usage};
+/// use nanna::budget_export::BudgetObservation;
+/// use nanna::telemetry::TelemetrySystem;
 ///
 /// let limits = BudgetLimits { max_count_per_task: Some(3), ..BudgetLimits::UNLIMITED };
 /// let observation = BudgetObservation {

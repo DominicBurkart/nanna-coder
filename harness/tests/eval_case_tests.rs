@@ -1,4 +1,4 @@
-use harness::agent::eval_case::EvalCase;
+use nanna::agent::eval_case::EvalCase;
 use std::path::Path;
 
 const CASES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../evals/cases");

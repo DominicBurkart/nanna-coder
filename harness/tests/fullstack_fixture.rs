@@ -1,8 +1,8 @@
-use harness::capabilities::detect_capabilities;
-use harness::onboarding::detect::scan_project;
-use harness::onboarding::flake_template::generate_flake;
-use harness::onboarding::fullstack::DatabaseUsage;
-use harness::onboarding::profile::BuildSystem;
+use nanna::capabilities::detect_capabilities;
+use nanna::onboarding::detect::scan_project;
+use nanna::onboarding::flake_template::generate_flake;
+use nanna::onboarding::fullstack::DatabaseUsage;
+use nanna::onboarding::profile::BuildSystem;
 use std::fs;
 use std::path::PathBuf;
 

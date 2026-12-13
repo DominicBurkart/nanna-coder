@@ -240,9 +240,9 @@ impl ToolRegistry {
     /// restricts paths, because path globs cannot be applied to a shell.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::identity::AgentIdentity;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::identity::AgentIdentity;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let toml = r#"
     /// [identity]
@@ -292,12 +292,12 @@ impl ToolRegistry {
     /// is denied and recorded instead of executing.
     ///
     /// ```
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let registry = create_tool_registry(std::path::Path::new(".")).read_only_unscoped();
     /// assert!(registry.get_tool("read_file").is_some());
     /// assert!(registry.get_tool("write_file").is_none());
-    /// assert_eq!(registry.identity(), Some(harness::scope::UNSCOPED_IDENTITY));
+    /// assert_eq!(registry.identity(), Some(nanna::scope::UNSCOPED_IDENTITY));
     /// ```
     pub fn read_only_unscoped(mut self) -> Self {
         self.retain_at_most(EffectClass::None);
@@ -607,8 +607,8 @@ impl ToolRegistry {
     /// is registered.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// assert_eq!(registry.effect_class_of("read_file"), Some(EffectClass::None));
@@ -629,8 +629,8 @@ impl ToolRegistry {
     /// Every tool whose effect class is at most `ceiling`, sorted by name.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let allowed: Vec<&str> = registry
@@ -652,8 +652,8 @@ impl ToolRegistry {
     /// Every tool declaring exactly `class`, sorted by name.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let names: Vec<&str> = registry
@@ -672,8 +672,8 @@ impl ToolRegistry {
     /// with an empty list for classes no registered tool declares.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let registry = create_tool_registry(std::path::Path::new("."));
     /// let grouped = registry.by_class();
@@ -699,8 +699,8 @@ impl ToolRegistry {
     /// registry that can only produce effects at or below that class.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
-    /// use harness::tools::create_tool_registry;
+    /// use nanna::effects::EffectClass;
+    /// use nanna::tools::create_tool_registry;
     ///
     /// let mut registry = create_tool_registry(std::path::Path::new("."));
     /// registry.retain_at_most(EffectClass::None);

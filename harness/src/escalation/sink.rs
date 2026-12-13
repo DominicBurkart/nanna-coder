@@ -82,7 +82,7 @@ pub enum EscalationError {
 /// [`Escalation::to_json`], which are redacted, rather than the raw fields.
 ///
 /// ```
-/// use harness::escalation::{DeliveryOutcome, DeliveryReceipt, Escalation, EscalationError, EscalationSink, EscalationSource, Severity};
+/// use nanna::escalation::{DeliveryOutcome, DeliveryReceipt, Escalation, EscalationError, EscalationSink, EscalationSource, Severity};
 /// use std::sync::Mutex;
 ///
 /// struct Notebook(Mutex<Vec<String>>);
@@ -119,7 +119,7 @@ pub trait EscalationSink: Send + Sync {
 /// failure: an error is logged and reported as [`DeliveryOutcome::Degraded`].
 ///
 /// ```
-/// use harness::escalation::{BestEffortSink, DeliveryOutcome, Escalation, EscalationSink, EscalationSource, LocalRecordSink, Severity};
+/// use nanna::escalation::{BestEffortSink, DeliveryOutcome, Escalation, EscalationSink, EscalationSource, LocalRecordSink, Severity};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();
