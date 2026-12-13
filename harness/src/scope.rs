@@ -73,7 +73,7 @@ impl fmt::Display for DenialReason {
 /// A refused call, attributed to the identity that made it.
 ///
 /// ```
-/// use harness::scope::{DenialReason, PathAccess, ScopeDenial};
+/// use nanna::scope::{DenialReason, PathAccess, ScopeDenial};
 ///
 /// let denial = ScopeDenial {
 ///     identity: "rust-implementer".to_string(),
@@ -167,8 +167,8 @@ const MATCH_OPTIONS: MatchOptions = MatchOptions {
 /// `api/**` covers both.
 ///
 /// ```
-/// use harness::identity::AgentIdentity;
-/// use harness::scope::{PathAccess, PathScope};
+/// use nanna::identity::AgentIdentity;
+/// use nanna::scope::{PathAccess, PathScope};
 /// use std::path::Path;
 ///
 /// let toml = r#"
@@ -311,7 +311,7 @@ impl PathScope {
 /// host.
 ///
 /// ```
-/// use harness::scope::repo_slug;
+/// use nanna::scope::repo_slug;
 ///
 /// assert_eq!(
 ///     repo_slug("git@GitHub.com:example/repo.git").as_deref(),
@@ -364,7 +364,7 @@ pub fn origin_slug(repo_path: &Path) -> Option<String> {
 /// `origin` slug.
 ///
 /// ```
-/// use harness::scope::names_repo;
+/// use nanna::scope::names_repo;
 /// use std::path::Path;
 ///
 /// assert!(names_repo("/work/repo", Path::new("/work/repo")));
@@ -386,8 +386,8 @@ pub fn names_repo(label: &str, repo_path: &Path) -> bool {
 /// recognisable one it cannot be named, so the check fails closed.
 ///
 /// ```
-/// use harness::identity::AgentIdentity;
-/// use harness::scope::check_repo;
+/// use nanna::identity::AgentIdentity;
+/// use nanna::scope::check_repo;
 ///
 /// let toml = r#"
 /// [identity]

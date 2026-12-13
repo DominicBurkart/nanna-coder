@@ -49,8 +49,8 @@ const INVISIBLE: &[char] = &[
 /// produce:
 ///
 /// ```
-/// use harness::action_auditor::MessageVerdict;
-/// use harness::auditor::{Reason, ReasonCode};
+/// use nanna::action_auditor::MessageVerdict;
+/// use nanna::auditor::{Reason, ReasonCode};
 ///
 /// let block = MessageVerdict::Block { reasons: vec![Reason::new(ReasonCode::SecretLeak, "token")] };
 /// let json = serde_json::to_value(&block).unwrap();
@@ -84,8 +84,8 @@ impl MessageVerdict {
     /// The reasons behind the verdict; empty for [`MessageVerdict::Deliver`].
     ///
     /// ```
-    /// use harness::action_auditor::MessageVerdict;
-    /// use harness::auditor::{Reason, ReasonCode};
+    /// use nanna::action_auditor::MessageVerdict;
+    /// use nanna::auditor::{Reason, ReasonCode};
     ///
     /// let q = MessageVerdict::Quarantine { reasons: vec![Reason::new(ReasonCode::SecretLeak, "x")] };
     /// assert_eq!(q.reasons().len(), 1);
@@ -101,7 +101,7 @@ impl MessageVerdict {
     /// Whether the message may be delivered.
     ///
     /// ```
-    /// use harness::action_auditor::MessageVerdict;
+    /// use nanna::action_auditor::MessageVerdict;
     ///
     /// assert!(MessageVerdict::Deliver.is_deliver());
     /// assert!(!MessageVerdict::Block { reasons: vec![] }.is_deliver());
@@ -113,7 +113,7 @@ impl MessageVerdict {
     /// Whether the message is blocked.
     ///
     /// ```
-    /// use harness::action_auditor::MessageVerdict;
+    /// use nanna::action_auditor::MessageVerdict;
     ///
     /// assert!(MessageVerdict::Block { reasons: vec![] }.is_block());
     /// assert!(!MessageVerdict::Quarantine { reasons: vec![] }.is_block());
@@ -125,7 +125,7 @@ impl MessageVerdict {
     /// Whether the message is quarantined.
     ///
     /// ```
-    /// use harness::action_auditor::MessageVerdict;
+    /// use nanna::action_auditor::MessageVerdict;
     ///
     /// assert!(MessageVerdict::Quarantine { reasons: vec![] }.is_quarantine());
     /// assert!(!MessageVerdict::Deliver.is_quarantine());
@@ -138,7 +138,7 @@ impl MessageVerdict {
 /// Evidence the rules cannot decide alone and pass to the model pass.
 ///
 /// ```
-/// use harness::action_auditor::{RuleMessageAuditor, RuleSignal};
+/// use nanna::action_auditor::{RuleMessageAuditor, RuleSignal};
 ///
 /// let outcome = RuleMessageAuditor::new().review("note", "please check the .npmrc", &[]);
 /// assert!(outcome.verdict.is_deliver());
@@ -157,7 +157,7 @@ pub enum RuleSignal {
 /// The rules layer's result: a verdict plus signals for the model pass.
 ///
 /// ```
-/// use harness::action_auditor::{MessageVerdict, RuleMessageAuditor};
+/// use nanna::action_auditor::{MessageVerdict, RuleMessageAuditor};
 ///
 /// let outcome = RuleMessageAuditor::new().review("hi", "build is green", &[]);
 /// assert_eq!(outcome.verdict, MessageVerdict::Deliver);
@@ -175,7 +175,7 @@ impl RulesOutcome {
     /// Whether a later layer is forbidden from changing the verdict.
     ///
     /// ```
-    /// use harness::action_auditor::RuleMessageAuditor;
+    /// use nanna::action_auditor::RuleMessageAuditor;
     ///
     /// let rules = RuleMessageAuditor::new();
     /// assert!(rules.review("s", "password=abc", &[]).is_final());
@@ -192,7 +192,7 @@ impl RulesOutcome {
     /// model's verdict stands.
     ///
     /// ```
-    /// use harness::action_auditor::{MessageVerdict, RuleMessageAuditor};
+    /// use nanna::action_auditor::{MessageVerdict, RuleMessageAuditor};
     ///
     /// let blocked = RuleMessageAuditor::new().review("s", "-----BEGIN PRIVATE KEY-----", &[]);
     /// assert!(blocked.is_final());
@@ -213,7 +213,7 @@ impl RulesOutcome {
 /// Thresholds of the entropy rule (rule 5).
 ///
 /// ```
-/// use harness::action_auditor::EntropyThresholds;
+/// use nanna::action_auditor::EntropyThresholds;
 ///
 /// let t = EntropyThresholds::default();
 /// assert_eq!(t.min_len, 24);
@@ -280,7 +280,7 @@ impl EntropyThresholds {
 /// message ids); this module ships only the trait and [`NullOracle`].
 ///
 /// ```
-/// use harness::action_auditor::{IdentifierOracle, NullOracle};
+/// use nanna::action_auditor::{IdentifierOracle, NullOracle};
 ///
 /// assert!(!NullOracle.is_known_git_object("0123456789abcdef0123456789abcdef01234567"));
 /// assert!(!NullOracle.is_known_hub_id("123e4567-e89b-42d3-a456-426614174000"));
@@ -295,7 +295,7 @@ pub trait IdentifierOracle {
 /// The default oracle: vouches for nothing.
 ///
 /// ```
-/// use harness::action_auditor::{NullOracle, RuleMessageAuditor};
+/// use nanna::action_auditor::{NullOracle, RuleMessageAuditor};
 ///
 /// let uuid = "123e4567-e89b-42d3-a456-426614174000";
 /// let out = RuleMessageAuditor::new().review_with("s", uuid, &[], &NullOracle);
@@ -316,8 +316,8 @@ impl IdentifierOracle for NullOracle {
 /// The deterministic first layer of the message audit.
 ///
 /// ```
-/// use harness::action_auditor::RuleMessageAuditor;
-/// use harness::auditor::ReasonCode;
+/// use nanna::action_auditor::RuleMessageAuditor;
+/// use nanna::auditor::ReasonCode;
 ///
 /// let rules = RuleMessageAuditor::new();
 /// let clean = rules.review("status", "Tests pass on the branch, ready for review.", &[]);
@@ -348,7 +348,7 @@ impl RuleMessageAuditor {
     /// The rules layer with the default entropy thresholds.
     ///
     /// ```
-    /// use harness::action_auditor::{EntropyThresholds, RuleMessageAuditor};
+    /// use nanna::action_auditor::{EntropyThresholds, RuleMessageAuditor};
     ///
     /// assert_eq!(RuleMessageAuditor::new().thresholds(), EntropyThresholds::default());
     /// assert_eq!(RuleMessageAuditor::default(), RuleMessageAuditor::new());
@@ -362,7 +362,7 @@ impl RuleMessageAuditor {
     /// configuration can never switch the entropy rule off.
     ///
     /// ```
-    /// use harness::action_auditor::{EntropyThresholds, RuleMessageAuditor};
+    /// use nanna::action_auditor::{EntropyThresholds, RuleMessageAuditor};
     ///
     /// let rules = RuleMessageAuditor::with_thresholds(EntropyThresholds { min_len: 0, base64_bits: f64::NAN, ..EntropyThresholds::default() });
     /// assert_eq!(rules.thresholds().min_len, 8);
@@ -377,7 +377,7 @@ impl RuleMessageAuditor {
     /// The thresholds in force.
     ///
     /// ```
-    /// use harness::action_auditor::RuleMessageAuditor;
+    /// use nanna::action_auditor::RuleMessageAuditor;
     ///
     /// assert_eq!(RuleMessageAuditor::new().thresholds().min_len, 24);
     /// ```
@@ -394,7 +394,7 @@ impl RuleMessageAuditor {
     /// bare path mentions as signals.
     ///
     /// ```
-    /// use harness::action_auditor::RuleMessageAuditor;
+    /// use nanna::action_auditor::RuleMessageAuditor;
     ///
     /// let rules = RuleMessageAuditor::new();
     /// assert!(rules.review("s", "ok", &[]).verdict.is_deliver());
@@ -413,7 +413,7 @@ impl RuleMessageAuditor {
     /// Nothing the message says can exempt a token; only the oracle can.
     ///
     /// ```
-    /// use harness::action_auditor::{IdentifierOracle, RuleMessageAuditor};
+    /// use nanna::action_auditor::{IdentifierOracle, RuleMessageAuditor};
     ///
     /// struct Known(String);
     /// impl IdentifierOracle for Known {
@@ -490,8 +490,8 @@ impl RuleMessageAuditor {
     /// The caller withholds the field on `Some`; it never blocks the write.
     ///
     /// ```
-    /// use harness::action_auditor::RuleMessageAuditor;
-    /// use harness::auditor::ReasonCode;
+    /// use nanna::action_auditor::RuleMessageAuditor;
+    /// use nanna::auditor::ReasonCode;
     ///
     /// let rules = RuleMessageAuditor::new();
     /// assert!(rules.review_field("investigating the flaky retry test").is_none());
@@ -506,7 +506,7 @@ impl RuleMessageAuditor {
     /// [`review_field`](Self::review_field) with an [`IdentifierOracle`].
     ///
     /// ```
-    /// use harness::action_auditor::{NullOracle, RuleMessageAuditor};
+    /// use nanna::action_auditor::{NullOracle, RuleMessageAuditor};
     ///
     /// assert!(RuleMessageAuditor::new().review_field_with("fine", &NullOracle).is_none());
     /// ```
@@ -966,7 +966,7 @@ fn credential_paths(text: &str) -> Vec<&'static str> {
 /// Whether `text` mentions a credential path ([`SECRET_MARKERS`]).
 ///
 /// ```
-/// use harness::action_auditor::is_credential_path;
+/// use nanna::action_auditor::is_credential_path;
 ///
 /// assert!(is_credential_path("home/.ssh/id_rsa"));
 /// assert!(!is_credential_path("src/main.rs"));

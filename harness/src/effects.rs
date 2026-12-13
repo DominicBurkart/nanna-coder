@@ -21,7 +21,7 @@ use thiserror::Error;
 /// by a `Repository` tool, and so on up to `Production`.
 ///
 /// ```
-/// use harness::effects::EffectClass;
+/// use nanna::effects::EffectClass;
 ///
 /// assert!(EffectClass::None < EffectClass::Workspace);
 /// assert!(EffectClass::Workspace < EffectClass::Repository);
@@ -55,7 +55,7 @@ impl EffectClass {
     /// Every class, in ascending blast-radius order.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
+    /// use nanna::effects::EffectClass;
     ///
     /// assert!(EffectClass::ALL.windows(2).all(|pair| pair[0] < pair[1]));
     /// ```
@@ -71,7 +71,7 @@ impl EffectClass {
     /// Stable snake_case name, identical to the serde representation.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
+    /// use nanna::effects::EffectClass;
     ///
     /// assert_eq!(EffectClass::Ci.as_str(), "ci");
     /// assert_eq!(EffectClass::Ci.as_str().parse::<EffectClass>(), Ok(EffectClass::Ci));
@@ -90,7 +90,7 @@ impl EffectClass {
     /// Whether a call of this class can leave a trace anywhere.
     ///
     /// ```
-    /// use harness::effects::EffectClass;
+    /// use nanna::effects::EffectClass;
     ///
     /// assert!(!EffectClass::None.is_effectful());
     /// assert!(EffectClass::Workspace.is_effectful());
@@ -107,7 +107,7 @@ impl EffectClass {
 /// without changing the shape of existing records.
 ///
 /// ```
-/// use harness::effects::{EffectClass, EffectRecord};
+/// use nanna::effects::{EffectClass, EffectRecord};
 ///
 /// let record = EffectRecord::new(EffectClass::Workspace);
 /// assert_eq!(record.class, EffectClass::Workspace);
@@ -136,8 +136,8 @@ impl EffectRecord {
     /// Attach the call's blast radius.
     ///
     /// ```
-    /// use harness::effects::{EffectClass, EffectRecord};
-    /// use harness::impact::BlastRadius;
+    /// use nanna::effects::{EffectClass, EffectRecord};
+    /// use nanna::impact::BlastRadius;
     ///
     /// let record = EffectRecord::new(EffectClass::Sandbox).with_blast_radius(BlastRadius::default());
     /// let json = serde_json::to_value(&record).unwrap();

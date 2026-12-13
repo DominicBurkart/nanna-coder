@@ -69,7 +69,7 @@ impl CardRequest {
     /// the human replaces every placeholder.
     ///
     /// ```
-    /// use harness::escalation::CardRequest;
+    /// use nanna::escalation::CardRequest;
     ///
     /// let request = CardRequest {
     ///     name: "sandbox-qa".into(),

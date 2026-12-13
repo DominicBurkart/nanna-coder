@@ -15,8 +15,8 @@ pub struct ExtractContext<'a> {
 /// that are not in the graph is discarded by the analyzer.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Access, Change, Evidence, ExtractContext, Extractor, ImpactAnalyzer};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Access, Change, Evidence, ExtractContext, Extractor, ImpactAnalyzer};
 ///
 /// struct Everything;
 ///
@@ -46,8 +46,8 @@ pub trait Extractor: Send + Sync {
 /// Computes [`BlastRadius`] for changes and actions against an asset graph.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Change, ImpactAnalyzer};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Change, ImpactAnalyzer};
 ///
 /// let graph = AssetGraph::parse(r#"
 /// [concern.revenue]
@@ -131,8 +131,8 @@ impl<'g> ImpactAnalyzer<'g> {
     /// that are not assets of the graph are dropped (tracked in #847).
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
-    /// use harness::impact::ImpactAnalyzer;
+    /// use nanna::assets::AssetGraph;
+    /// use nanna::impact::ImpactAnalyzer;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [concern.content]

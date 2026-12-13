@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 /// the largest restored value so it stays monotonic across restarts.
 ///
 /// ```
-/// use harness::scheduler::{QueuedTask, TaskQueue};
+/// use nanna::scheduler::{QueuedTask, TaskQueue};
 /// use std::path::PathBuf;
 ///
 /// let mut queue = TaskQueue::new();

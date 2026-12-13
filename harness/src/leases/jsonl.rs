@@ -21,7 +21,7 @@ pub fn default_lease_path() -> Option<PathBuf> {
 /// Pure form of [`default_lease_path`].
 ///
 /// ```
-/// use harness::leases::lease_path_from;
+/// use nanna::leases::lease_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(
@@ -57,7 +57,7 @@ enum Record {
 ///
 /// ```
 /// use chrono::{Duration, Utc};
-/// use harness::leases::{JsonlLeaseStore, LeaseName, LeaseStore};
+/// use nanna::leases::{JsonlLeaseStore, LeaseName, LeaseStore};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let path = dir.path().join("leases.jsonl");

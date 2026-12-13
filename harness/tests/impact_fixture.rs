@@ -1,5 +1,5 @@
-use harness::assets::AssetGraph;
-use harness::impact::{Access, Action, Change, ChangedFile, ImpactAnalyzer};
+use nanna::assets::AssetGraph;
+use nanna::impact::{Access, Action, Change, ChangedFile, ImpactAnalyzer};
 use std::path::PathBuf;
 
 fn fixture_root() -> PathBuf {
@@ -29,7 +29,7 @@ fn edit_line(path: &str, needle: &str) -> Change {
     let source = read(path);
     let number = line_containing(&source, needle);
     let mut file = ChangedFile::new(path);
-    file.added.push(harness::impact::AddedLine {
+    file.added.push(nanna::impact::AddedLine {
         number,
         text: source.lines().nth(number as usize - 1).unwrap().to_string(),
     });
@@ -102,7 +102,7 @@ fn migration_diff_yields_table_plus_downstream_endpoint() {
 #[test]
 fn migration_sql_extractor_finds_create_and_insert() {
     let sql = read("migrations/20260924000000_create_greetings.sql");
-    let found = harness::impact::sql_accesses(&sql);
+    let found = nanna::impact::sql_accesses(&sql);
     assert!(found
         .iter()
         .all(|a| a.table == "greetings" && a.access == Access::Write));
@@ -135,7 +135,7 @@ fn query_with_subselect_reads_inner_table_and_writes_outer() {
 #[test]
 fn actions_follow_the_deploy_template_environments() {
     let graph = graph();
-    let template = harness::deploy::DeployTemplate::load_from_repo(&fixture_root()).unwrap();
+    let template = nanna::deploy::DeployTemplate::load_from_repo(&fixture_root()).unwrap();
     let analyzer =
         ImpactAnalyzer::new(&graph).with_environments(template.target.environments.clone());
     let deploy = Change::from_actions([Action::SandboxDeploy {

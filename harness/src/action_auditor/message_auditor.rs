@@ -31,7 +31,7 @@ pub const RULE_MESSAGE_AUDITOR_NAME: &str = "rule-message-auditor";
 /// against an adversary who can search for collisions.
 ///
 /// ```
-/// use harness::action_auditor::message_content_hash;
+/// use nanna::action_auditor::message_content_hash;
 ///
 /// assert_eq!(message_content_hash("s", "b"), message_content_hash("s", "b"));
 /// assert_ne!(message_content_hash("ab", "c"), message_content_hash("a", "bc"));
@@ -46,9 +46,9 @@ pub fn message_content_hash(subject: &str, body: &str) -> String {
 /// `Debug` prints lengths and the content hash, never the text.
 ///
 /// ```
-/// use harness::action_auditor::ThreadMessage;
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::ThreadMessage;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let m = ThreadMessage {
 ///     from: SessionId::from_task(TaskId("t-1".into())),
@@ -88,10 +88,10 @@ impl fmt::Debug for ThreadMessage {
 /// What the audit knows about one session's reach: the sender or a recipient.
 ///
 /// ```
-/// use harness::action_auditor::RecipientScope;
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::RecipientScope;
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let scope = RecipientScope {
 ///     session: SessionId::from_task(TaskId("t-2".into())),
@@ -124,8 +124,8 @@ impl RecipientScope {
     /// binding, never from anything the agent wrote.
     ///
     /// ```no_run
-    /// use harness::action_auditor::RecipientScope;
-    /// use harness::hub::lineage::SessionBinding;
+    /// use nanna::action_auditor::RecipientScope;
+    /// use nanna::hub::lineage::SessionBinding;
     ///
     /// fn scope(binding: &SessionBinding) -> RecipientScope {
     ///     RecipientScope::of(binding)
@@ -155,7 +155,7 @@ impl RecipientScope {
 /// review reuses the verdict only while the stored content still matches.
 ///
 /// ```
-/// use harness::action_auditor::{BoundVerdict, MessageVerdict};
+/// use nanna::action_auditor::{BoundVerdict, MessageVerdict};
 ///
 /// let bound = BoundVerdict::new(MessageVerdict::Deliver, "status", "all green");
 /// assert!(bound.binds("status", "all green"));
@@ -189,8 +189,8 @@ impl BoundVerdict {
 /// `Debug` prints lengths and the content hash, never the text.
 ///
 /// ```no_run
-/// use harness::action_auditor::{MessageAuditor, OutboundReview, RuleMessageAuditor};
-/// use harness::hub::lineage::SessionBinding;
+/// use nanna::action_auditor::{MessageAuditor, OutboundReview, RuleMessageAuditor};
+/// use nanna::hub::lineage::SessionBinding;
 ///
 /// async fn review(sender: &SessionBinding) {
 ///     let r = OutboundReview {
@@ -249,8 +249,8 @@ impl fmt::Debug for OutboundReview<'_> {
 /// never the text.
 ///
 /// ```no_run
-/// use harness::action_auditor::{InboundReview, MessageAuditor, RecipientScope, RuleMessageAuditor, ThreadMessage};
-/// use harness::hub::lineage::SessionBinding;
+/// use nanna::action_auditor::{InboundReview, MessageAuditor, RecipientScope, RuleMessageAuditor, ThreadMessage};
+/// use nanna::hub::lineage::SessionBinding;
 ///
 /// async fn review(recipient: &SessionBinding, sender: RecipientScope, message: &ThreadMessage) {
 ///     let r = InboundReview { recipient, sender, message, outbound: None, thread: &[] };
@@ -319,10 +319,10 @@ pub trait MessageAuditor: Send + Sync {
 /// model pass.
 ///
 /// ```
-/// use harness::action_auditor::{is_privilege_asymmetric, RecipientScope};
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::action_auditor::{is_privilege_asymmetric, RecipientScope};
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let scope = |effect, tools: &[&str], paths: &[&str]| RecipientScope {
 ///     session: SessionId::from_task(TaskId("t".into())),

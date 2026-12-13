@@ -15,7 +15,7 @@
 //! # Examples
 //!
 //! ```rust
-//! use harness::observability::{ObservabilitySystem, AlertPolicy, HealthThreshold};
+//! use nanna::observability::{ObservabilitySystem, AlertPolicy, HealthThreshold};
 //! use std::time::Duration;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
