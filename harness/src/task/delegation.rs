@@ -25,7 +25,11 @@ const KEY_TEMP_PREFIX: &str = "delegations.tmp";
 const KEY_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_FINISHED_RUNS: usize = 1024;
 const MAX_ID_CHARS: usize = 128;
-const PARKED: [&str; 2] = ["RestoreAuditFailed", "RestoreAuditDeferred"];
+const PARKED: [&str; 3] = [
+    "RestoreAuditFailed",
+    "RestoreAuditDeferred",
+    "RestoreSessionRegistryFailed",
+];
 
 fn log_path_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let set = |key| {
@@ -380,26 +384,17 @@ impl Ledger {
 pub(super) struct RunGuard {
     runner: Arc<super::TaskRunner>,
     id: TaskId,
-    armed: bool,
 }
 
 impl RunGuard {
     pub(super) fn new(runner: Arc<super::TaskRunner>, id: TaskId) -> Self {
-        Self {
-            runner,
-            id,
-            armed: true,
-        }
-    }
-
-    pub(super) fn disarm(mut self) {
-        self.armed = false;
+        Self { runner, id }
     }
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if self.armed {
+        if std::thread::panicking() {
             self.runner.delegations.abandon(&self.id);
         }
     }
@@ -850,14 +845,13 @@ mod tests {
             self.text().lines().map(pinned_record).collect()
         }
 
-        async fn run(
+        async fn submit(
             &self,
             description: &str,
             max_iterations: usize,
             provider: Arc<dyn ModelProvider>,
-        ) -> (TaskId, TaskStatus) {
-            let id = self
-                .manager
+        ) -> TaskId {
+            self.manager
                 .submit(
                     description.to_string(),
                     shared_repo().to_path_buf(),
@@ -866,7 +860,16 @@ mod tests {
                     max_iterations,
                     provider,
                 )
-                .await;
+                .await
+        }
+
+        async fn run(
+            &self,
+            description: &str,
+            max_iterations: usize,
+            provider: Arc<dyn ModelProvider>,
+        ) -> (TaskId, TaskStatus) {
+            let id = self.submit(description, max_iterations, provider).await;
             let status = self.manager.wait_terminal(&id).await.unwrap();
             (id, status)
         }
@@ -1071,7 +1074,11 @@ mod tests {
         ledger.log_to(path.clone());
         let queued = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 3);
         ledger.open(&queued);
-        for parked in ["RestoreAuditFailed", "RestoreAuditDeferred"] {
+        for parked in [
+            "RestoreAuditFailed",
+            "RestoreAuditDeferred",
+            "RestoreSessionRegistryFailed",
+        ] {
             ledger.observe(&queued.id, &failed(parked));
             assert_eq!(ledger.metrics(&queued.id), None);
         }
@@ -1249,6 +1256,120 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["outcome"], "failed");
         assert!(!logged.text().contains("PROMPT-TEXT"));
+    }
+
+    struct Gated {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+        inner: Arc<MockProvider>,
+    }
+
+    impl Gated {
+        fn new(responses: Vec<ChatResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Semaphore::new(0),
+                inner: MockProvider::new(responses),
+            })
+        }
+
+        async fn entered(&self) {
+            tokio::time::timeout(Duration::from_secs(30), self.entered.notified())
+                .await
+                .expect("the run never reached the model");
+        }
+
+        fn open(&self) {
+            self.release.add_permits(1024);
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for Gated {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            self.entered.notify_one();
+            let _open = self.release.acquire().await.expect("never closed");
+            self.inner.chat(request).await
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            self.inner.list_models().await
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            self.inner.health_check().await
+        }
+
+        fn provider_name(&self) -> &'static str {
+            self.inner.provider_name()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contended_cancel_is_recorded_as_cancelled_and_only_once() {
+        let logged = Logged::new(1);
+        let provider = Gated::new(vec![]);
+        let id = logged.submit("t", 3, provider.clone()).await;
+        provider.entered().await;
+        let contended = logged.manager.runner.progress.read().await;
+        let manager = Arc::clone(&logged.manager);
+        let task = id.clone();
+        let cancel = tokio::spawn(async move { manager.cancel(&task).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(contended);
+        cancel.await.unwrap().unwrap();
+        let records = logged.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "cancelled");
+        let metrics = logged.manager.run_metrics(&id).unwrap();
+        assert_eq!(metrics.terminal_reason, "cancelled");
+    }
+
+    #[test]
+    fn a_task_interrupted_by_runtime_shutdown_is_not_recorded() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let logged = runtime.block_on(async {
+            let logged = Logged::new(1);
+            let provider = Gated::new(vec![]);
+            logged.submit("t", 3, provider.clone()).await;
+            provider.entered().await;
+            logged
+        });
+        runtime.shutdown_timeout(Duration::from_secs(10));
+        assert_eq!(logged.text(), "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancel_that_loses_to_completion_still_leaves_the_completed_record() {
+        let logged = Logged::new(1);
+        let provider = Gated::new(vec![
+            stop_response("plan"),
+            stop_response("summary"),
+            stop_response("COMPLETE"),
+        ]);
+        let id = logged.submit("t", 20, provider.clone()).await;
+        provider.entered().await;
+        let contended = logged.manager.runner.bound.read().await;
+        provider.open();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !logged.manager.poll(&id).await.unwrap().status.is_terminal() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run never finished");
+        logged.manager.cancel(&id).await.unwrap_err();
+        drop(contended);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while logged.text().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the completed run was never recorded");
+        let records = logged.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["outcome"], "completed");
     }
 
     #[test]

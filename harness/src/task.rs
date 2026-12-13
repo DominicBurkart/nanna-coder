@@ -1842,9 +1842,8 @@ impl Launcher for Arc<TaskRunner> {
         let runner = Arc::clone(self);
         let task = task.clone();
         Box::pin(async move {
-            let guard = delegation::RunGuard::new(Arc::clone(&runner), task.id.clone());
+            let _guard = delegation::RunGuard::new(Arc::clone(&runner), task.id.clone());
             runner.run(task, side).await;
-            guard.disarm();
         })
     }
 }
@@ -1934,12 +1933,12 @@ impl TaskRunner {
                 task.last_updated_at = Utc::now();
             }
         }
+        self.delegations.observe(task_id, &status);
         if status.is_terminal() {
             self.release_leases(task_id);
             self.bound.write().await.remove(task_id);
             self.take_tools(task_id);
         }
-        self.delegations.observe(task_id, &status);
         self.mirror_session(task_id, &status);
         let senders = self.status_senders.read().await;
         if let Some((tx, _keepalive)) = senders.get(task_id) {
