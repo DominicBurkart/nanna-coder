@@ -459,4 +459,100 @@ mod tests {
         let result = read_diff(get_repo_root(), "invalid_sha_1", "invalid_sha_2");
         assert!(result.is_err(), "Should fail for invalid SHAs");
     }
+
+    fn write_commit(repo: &Repository, author: &[u8]) -> git2::Oid {
+        let tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let mut raw = format!("tree {tree}\nauthor ").into_bytes();
+        raw.extend_from_slice(author);
+        raw.extend_from_slice(b" 0 +0000\ncommitter c <c@example.com> 0 +0000\n\nmessage\n");
+        repo.odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, &raw)
+            .unwrap()
+    }
+
+    fn repo_with_head(head: &[u8], author: &[u8]) -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let oid = write_commit(&repo, author);
+        let mut packed = format!("{oid} ").into_bytes();
+        packed.extend_from_slice(head);
+        packed.push(b'\n');
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+        let mut symbolic = b"ref: ".to_vec();
+        symbolic.extend_from_slice(head);
+        symbolic.push(b'\n');
+        std::fs::write(repo.path().join("HEAD"), symbolic).unwrap();
+        (dir, repo)
+    }
+
+    fn assert_invalid_utf8<T: std::fmt::Debug>(result: GitOperationResult<T>, what: &str) {
+        match result {
+            Err(GitOperationError::InvalidUtf8(field)) => assert_eq!(field, what),
+            other => panic!("expected invalid UTF-8 {what}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_utf8_branch_name_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/b\xff", b"a <a@example.com>");
+
+        assert_invalid_utf8(read_repository(dir.path()), "branch name");
+        assert_invalid_utf8(read_current_branch(dir.path()), "branch name");
+    }
+
+    #[test]
+    fn non_utf8_author_name_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a\xff <a@example.com>");
+
+        assert_invalid_utf8(read_head_commit(dir.path()), "author name");
+    }
+
+    #[test]
+    fn non_utf8_author_email_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a <a\xff@example.com>");
+
+        assert_invalid_utf8(read_head_commit(dir.path()), "author email");
+    }
+
+    #[test]
+    fn non_utf8_file_path_is_reported() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: repo.blob(b"").unwrap(),
+            flags: 0,
+            flags_extended: 0,
+            path: b"f\xff".to_vec(),
+        };
+        let mut index = repo.index().unwrap();
+        index.add(&entry).unwrap();
+        index.write().unwrap();
+
+        assert_invalid_utf8(read_working_directory(dir.path()), "file path");
+    }
+
+    #[test]
+    fn submodule_urls_are_read() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"dep\"]\n\tpath = dep\n\turl = https://example.com/dep.git\n",
+        )
+        .unwrap();
+
+        let repository = read_repository(dir.path()).unwrap();
+
+        assert_eq!(
+            repository.submodules.get("dep").map(String::as_str),
+            Some("https://example.com/dep.git")
+        );
+    }
 }

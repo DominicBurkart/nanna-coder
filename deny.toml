@@ -38,7 +38,6 @@ license-files = [{ path = "LICENSE.md", hash = 0x5a019257 }]
 # Lint level for when multiple versions of the same crate are detected
 multiple-versions = "warn"
 wildcards = "deny"
-allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
