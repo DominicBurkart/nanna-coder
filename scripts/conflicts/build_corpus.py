@@ -69,8 +69,8 @@ GENERATED = (
 )
 GENERATED_SUFFIXES = (".min.css", ".min.js", ".snap", ".svg")
 REGULAR = ("100644", "100755")
-MARKER = re.compile(r"^(<{7}|\|{7}|={7}|>{7})(\s|$)", re.MULTILINE)
-GOLD_MARKER = re.compile(r"^(<{7}|\|{7}|>{7})(\s|$)", re.MULTILINE)
+MARKER = re.compile(r"^(<{7,}|\|{7,}|={7,}|>{7,})(\s|$)", re.MULTILINE)
+GOLD_MARKER = re.compile(r"^(<{7,}|\|{7,}|>{7,})(\s|$)", re.MULTILINE)
 GITHUB = re.compile(
     r"^(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
     r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
@@ -79,7 +79,22 @@ PRIVATE_ID = re.compile(r"^conflict-p-[0-9a-f]{24}$")
 PUBLIC_ID = re.compile(r"^conflict-(?!p-[0-9a-f]{24}$)[a-z0-9_.-]+-[0-9a-f]{12}$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 HEX_RUN = re.compile(r"[0-9a-f]{8,}")
-LICENSE_FILE = re.compile(r"^(licen[sc]e|copying|notice)([-._].*)?$", re.IGNORECASE)
+LICENSE_FILE = re.compile(r"^((un)?licen[sc]e|copying)([-._].*)?$", re.IGNORECASE)
+NOTICE_FILE = re.compile(r"^notice([-._].*)?$", re.IGNORECASE)
+TOML_LICENCE = re.compile(r"""^[ \t]*license[ \t]*=(.*)$""", re.MULTILINE)
+TOML_STRING = re.compile(r"""^[ \t]*(?:"([^"]*)"|'([^']*)')[ \t]*(?:#.*)?\r?$""")
+TOML_INHERITED = re.compile(r"^[ \t]*\{[ \t]*workspace[ \t]*=[ \t]*true[ \t]*\}[ \t]*\r?$")
+RESTRICTIONS = (
+    "general public license",
+    "mozilla public license",
+    "eclipse public license",
+    "server side public license",
+    "business source license",
+    "commons clause",
+    "noncommercial",
+    "non-commercial",
+    "all advertising materials",
+)
 SECRETS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\bgh[oprsu]_[A-Za-z0-9]{36}"),
@@ -129,7 +144,7 @@ MIN_SHA = 8
 MIN_LINE = 40
 MIN_LETTERS = 12
 MIN_PATH = 16
-MAX_LINES_PER_CASE = 1000
+LEGACY_LINE_CAP = 1000
 DEFAULT_LIMITS = {"files": 10, "hunks": 40, "bytes": 200_000}
 
 
@@ -233,6 +248,114 @@ def conflict_text(directory):
 def licence_ok(expression):
     terms = expression.split(" OR ")
     return bool(expression) and all(term in LICENSES for term in terms)
+
+
+def identify_licence(text):
+    words = " ".join(text.lower().split())
+    if any(term in words for term in RESTRICTIONS):
+        return None
+    found = []
+    if (
+        "permission is hereby granted, free of charge, to any person obtaining a copy" in words
+        and "the above copyright notice and this permission notice shall be included" in words
+    ):
+        found.append("MIT")
+    if (
+        "apache license" in words
+        and "version 2.0, january 2004" in words
+        and "terms and conditions for use, reproduction, and distribution" in words
+    ):
+        found.append("Apache-2.0")
+    if "redistribution and use in source and binary forms" in words:
+        found.append("BSD-3-Clause" if "neither the name" in words else "BSD-2-Clause")
+    if (
+        "permission to use, copy, modify, and/or distribute this software for any "
+        "purpose with or without fee is hereby granted" in words
+    ):
+        found.append("ISC" if "provided that the above" in words else "0BSD")
+    if "this is free and unencumbered software released into the public domain" in words:
+        found.append("Unlicense")
+    if "cc0 1.0 universal" in words:
+        found.append("CC0-1.0")
+    return found[0] if len(found) == 1 else None
+
+
+def declared_licences(name, text):
+    if name == "package.json":
+        try:
+            package = json.loads(text)
+            if "licenses" in package:
+                return [None]
+            value = package.get("license")
+        except (ValueError, TypeError, AttributeError):
+            return [None]
+        if value is None:
+            return []
+        return [value if isinstance(value, str) else None]
+    declared = []
+    for value in TOML_LICENCE.findall(text):
+        if TOML_INHERITED.match(value):
+            continue
+        string = TOML_STRING.match(value)
+        declared.append(string and (string.group(1) or string.group(2) or ""))
+    return declared
+
+
+def tree_licence(repo, merge, paths):
+    directories = {""}
+    for path in paths:
+        parts = path.split("/")[:-1]
+        directories.update("/".join(parts[:end]) for end in range(1, len(parts) + 1))
+    declared, identified, notices = [], {}, {}
+    acceptable = True
+    for directory in sorted(directories):
+        revision = merge + ":" + directory if directory else merge
+        _, out = git(repo, "ls-tree", "-z", revision)
+        for record in out.split(b"\0"):
+            meta, _, raw = record.partition(b"\t")
+            name = raw.decode(errors="replace")
+            fields = meta.split()
+            manifest = name in ("Cargo.toml", "package.json", "pyproject.toml")
+            licence = bool(LICENSE_FILE.match(name))
+            notice = bool(NOTICE_FILE.match(name))
+            if len(fields) != 3 or not (manifest or licence or notice):
+                continue
+            if fields[1] != b"blob":
+                continue
+            if fields[0].decode() not in REGULAR:
+                acceptable = acceptable and notice
+                continue
+            data = git(repo, "cat-file", "blob", fields[2].decode())[1]
+            if notice and not directory:
+                notices[name] = data
+            if manifest:
+                found = declared_licences(name, data.decode(errors="replace"))
+                acceptable = acceptable and all(
+                    value is not None and licence_ok(value) for value in found
+                )
+                if not directory and name == "Cargo.toml":
+                    declared = found
+            if licence:
+                kind = identify_licence(data.decode(errors="replace"))
+                acceptable = acceptable and kind is not None
+                if not directory:
+                    identified[name] = (kind, data)
+    if not identified:
+        return "no_licence_at_merge", None, {}
+    kinds = {kind for kind, _ in identified.values()}
+    expression = None
+    if declared:
+        expression = declared[0]
+    elif len(kinds) == 1:
+        expression = next(iter(kinds))
+    elif kinds == {"MIT", "Apache-2.0"} and {"license-mit", "license-apache"} <= {
+        name.lower().split(".")[0] for name in identified
+    }:
+        expression = "MIT OR Apache-2.0"
+    if not acceptable or not expression or not licence_ok(expression):
+        return "licence_not_permissive", None, {}
+    notices.update({name: data for name, (_, data) in identified.items()})
+    return None, expression, notices
 
 
 def private_dir(path):
@@ -835,9 +958,8 @@ def build(paths, local_dir, gh=run_gh, max_merges=None, progress=None):
                 and len(p) >= MIN_PATH
                 and p not in public_paths
             ),
-            "lines": sorted(lines - public_lines)[:MAX_LINES_PER_CASE]
-            if secret_source
-            else [],
+            "lines": sorted(lines - public_lines) if secret_source else [],
+            "complete": True,
         }
         store(local_dir, case)
     tiers = collections.Counter(c["visibility"] for _, c in stored_cases(local_dir))
@@ -879,31 +1001,13 @@ def replay_case(local_dir, case):
             raise Refused("replay failed: %s" % reason) from None
         if result is None:
             raise Refused("the merge no longer conflicts")
-        licences = {}
-        declared = None
-        _, out = git(repo, "ls-tree", "-z", case["source"]["merge"])
-        for record in out.split(b"\0"):
-            meta, _, name = record.partition(b"\t")
-            name = name.decode(errors="replace")
-            fields = meta.split()
-            if len(fields) != 3 or fields[0].decode() not in REGULAR:
-                continue
-            if LICENSE_FILE.match(name):
-                licences[name] = git(repo, "cat-file", "blob", fields[2].decode())[1]
-            if name == "Cargo.toml":
-                text = git(repo, "cat-file", "blob", fields[2].decode())[1]
-                found = re.search(
-                    r'^license\s*=\s*"([^"]+)"', text.decode(errors="replace"), re.MULTILINE
-                )
-                declared = found.group(1) if found else None
-    if declared is None:
-        held = {name.lower() for name in licences}
-        if {"license-mit", "license-apache"} <= held:
-            declared = "MIT OR Apache-2.0"
+        licence = tree_licence(
+            repo, case["source"]["merge"], [item["path"] for item in result["files"]]
+        )
     expected = {k: case[k] for k in manifest_of(result)}
     if manifest_of(result) != expected:
         raise Refused("the replay does not match the manifest")
-    return result, licences, declared
+    return result, licence
 
 
 def write_files(directory, result, mkdir, write):
@@ -922,7 +1026,7 @@ def materialize(local_dir, case_id, out=None):
     inside = local_dir in target.parents
     if case["visibility"] != "public" and not inside:
         raise Refused("private material stays in the local directory")
-    result, _, _ = replay_case(local_dir, case)
+    result, _ = replay_case(local_dir, case)
     if inside:
         mkdir, write = private_dir, private_write
     else:
@@ -974,10 +1078,6 @@ def clone_remote(slug, dest):
     )
 
 
-def tree_licence(expression):
-    return expression if expression and licence_ok(expression) else None
-
-
 class Publisher:
     def __init__(self, local_dir, scratch, gh, options, clone):
         self.local_dir = local_dir
@@ -994,9 +1094,9 @@ class Publisher:
         self.total = 0
         self.staged = scratch / "staged"
 
-    def remote_licence(self, path, slug):
+    def eligible(self, path, slug):
         if (path, slug) not in self.sources:
-            licence = None
+            eligible = False
             if Path(path).is_dir():
                 source = source_info(path, self.gh)
                 owned = self.owners is None or all(
@@ -1006,13 +1106,7 @@ class Publisher:
                 if eligible and not self.allow_forks:
                     query = ["api", "repos/" + slug, "--jq", ".fork"]
                     eligible = self.gh(query) == (True, "false")
-                if eligible:
-                    ok, answer = self.gh(
-                        ["api", "repos/" + slug, "--jq", ".license.spdx_id"]
-                    )
-                    if ok and licence_ok(answer):
-                        licence = answer
-            self.sources[(path, slug)] = licence
+            self.sources[(path, slug)] = eligible
         return self.sources[(path, slug)]
 
     def in_remote(self, slug, merge):
@@ -1044,17 +1138,16 @@ class Publisher:
     def publish(self, case):
         source = case["source"]
         slug, merge = source["repo"], source["merge"]
-        remote = self.remote_licence(source["path"], slug)
-        if remote is None:
+        if not self.eligible(source["path"], slug):
             self.counts["ineligible_source"] += 1
             return False
         try:
-            result, licences, declared = replay_case(self.local_dir, case)
+            result, (rejected, licence, notices_kept) = replay_case(self.local_dir, case)
         except Refused:
             self.counts["replay_failed"] += 1
             return False
-        if not licences:
-            self.counts["no_licence_at_merge"] += 1
+        if rejected:
+            self.counts[rejected] += 1
             return False
         if any(
             len(item["blobs"][v]) > self.max_file_bytes
@@ -1081,7 +1174,7 @@ class Publisher:
             "repo": slug,
             "merge": merge,
             "parents": source["parents"],
-            "license": tree_licence(declared) or remote,
+            "license": licence,
         }
         with tempfile.TemporaryDirectory(dir=self.scratch) as raw:
             candidate = Path(raw)
@@ -1096,7 +1189,7 @@ class Publisher:
             (directory / "case.json").write_bytes(dump(public))
             notices = candidate / "evals" / "conflict-licenses" / slug.replace("/", "__")
             notices.mkdir(parents=True)
-            for name, data in licences.items():
+            for name, data in notices_kept.items():
                 (notices / name).write_bytes(data)
             if leak_scan(candidate, self.local_dir):
                 self.counts["withheld_for_leaks"] += 1
@@ -1175,6 +1268,7 @@ def publish(
         "ineligible_source",
         "replay_failed",
         "no_licence_at_merge",
+        "licence_not_permissive",
         "over_size_limit",
         "over_total_limit",
         "not_published",
@@ -1248,7 +1342,7 @@ class Denylist:
     def __init__(self, local_dir):
         self.names = None
         self.qualified = None
-        self.substrings = set()
+        self.truncated = False
         self.shas = set()
         self.lines = set()
         self.paths = set()
@@ -1290,14 +1384,16 @@ class Denylist:
             self.shas.update(sha[:MIN_SHA] for sha in terms["shas"])
             self.paths.update(terms["paths"])
             self.lines.update(terms["lines"])
+            if not terms.get("complete") and len(terms["lines"]) >= LEGACY_LINE_CAP:
+                self.truncated = True
+
+    def loaded(self):
+        return bool(self.names or self.qualified or self.shas or self.lines or self.paths)
 
     def kinds(self, text):
         lowered = text.lower()
-        if (
-            (self.names and self.names.search(lowered))
-            or (self.qualified and self.qualified.search(lowered))
-        ) or any(
-            s in lowered for s in self.substrings
+        if (self.names and self.names.search(lowered)) or (
+            self.qualified and self.qualified.search(lowered)
         ):
             yield "name"
         if self.shas and any(
@@ -1367,6 +1463,10 @@ def integrity(directory, case):
             return ["file path or language does not match in " + directory.name]
         folder = directory / item["dir"]
         blobs = {v: (folder / v).read_bytes() for v in VERSIONS}
+        if any(
+            MARKER.search(blobs[v].decode()) for v in ("base", "ours", "theirs")
+        ) or GOLD_MARKER.search(blobs["gold"].decode()):
+            return ["conflict marker lines inside the files of " + directory.name]
         text = merged_conflict(blobs["base"], blobs["ours"], blobs["theirs"]).decode()
         try:
             segments = parse_conflicted(text, "ours", "theirs")
@@ -1473,6 +1573,10 @@ def check_rows(relative, text):
 
 
 def leak_scan(repo_root, local_dir):
+    return scan_repository(repo_root, local_dir)[0]
+
+
+def scan_repository(repo_root, local_dir):
     repo_root = Path(repo_root)
     findings = []
     try:
@@ -1480,6 +1584,8 @@ def leak_scan(repo_root, local_dir):
     except (OSError, ValueError, KeyError, TypeError):
         denylist = Denylist(None)
         findings.append("unreadable local denylist")
+    if denylist.truncated:
+        findings.append("private line terms were truncated: rebuild the local corpus")
     for directory in conflict_directories(repo_root):
         findings.extend(check_case(directory))
     for path in scan_targets(repo_root):
@@ -1505,7 +1611,7 @@ def leak_scan(repo_root, local_dir):
             findings.append("secret or local path pattern in " + shown)
         if relative.startswith("evals/scorecards/") and relative.endswith(".jsonl"):
             findings.extend(check_rows(shown, text))
-    return findings
+    return findings, denylist.loaded()
 
 
 def default_local_dir():
@@ -1589,10 +1695,11 @@ def main(argv=None):
             cases = [case for _, case in stored_cases(local_dir)]
             print(json.dumps(tally(cases), indent=2, sort_keys=True))
         else:
-            findings = leak_scan(args.repo_root, local_dir)
+            findings, denied = scan_repository(args.repo_root, local_dir)
             for finding in findings:
                 print(finding, file=sys.stderr)
-            print("leak scan: %d finding(s)" % len(findings))
+            used = "with" if denied else "without"
+            print("leak scan: %d finding(s), %s a local denylist" % (len(findings), used))
             return 1 if findings else 0
     except Refused as reason:
         print("refused: %s" % reason, file=sys.stderr)

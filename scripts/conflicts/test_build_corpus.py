@@ -19,6 +19,26 @@ bc = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(bc)
 
 
+MIT_TEXT = (
+    "Permission is hereby granted, free of charge, to any person obtaining a copy\n"
+    "of this software, to deal in the Software without restriction. The above\n"
+    "copyright notice and this permission notice shall be included in all copies.\n"
+)
+APACHE_TEXT = (
+    "Apache License\nVersion 2.0, January 2004\n"
+    "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n"
+)
+BSD2_TEXT = (
+    "Redistribution and use in source and binary forms, with or without\n"
+    "modification, are permitted provided that the following conditions are met:\n"
+)
+ISC_GRANT = (
+    "Permission to use, copy, modify, and/or distribute this software for any\n"
+    "purpose with or without fee is hereby granted"
+)
+GPL_TEXT = "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n"
+
+
 def clean_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(
@@ -66,7 +86,7 @@ def make_repo(root, name, remote=None):
     repo = Path(root) / name
     repo.mkdir(parents=True)
     git(repo, "init", "-q", "-b", "main")
-    commit(repo, {"LICENSE": "licence text\n"}, "init")
+    commit(repo, {"LICENSE": MIT_TEXT}, "init")
     if remote:
         git(repo, "remote", "add", "origin", remote)
     return repo
@@ -670,6 +690,23 @@ class BuildTests(Sources):
             b"t\r\n>>>>>>> theirs\r\nz\r\n",
         )
 
+    def test_long_conflict_markers_in_a_source_or_resolution_are_skipped(self):
+        repo = self.public_repo()
+        for index, marker in enumerate(["<" * 9, "|" * 9, "=" * 9, ">" * 32]):
+            text = "head\n%s nested\ntail\n" % marker
+            make_merge(
+                repo,
+                {"f%d.rs" % index: text},
+                {"f%d.rs" % index: text.replace("head", "ours")},
+                {"f%d.rs" % index: text.replace("head", "theirs")},
+                {"f%d.rs" % index: "head\ntail\n"},
+                "src%d" % index,
+            )
+        simple_merge(repo, "g.rs", "gold", resolved="head\n%s left\ntail\n" % ("<" * 9))
+        report = self.build([repo], self.gh())
+        self.assertEqual(report["cases"], 0)
+        self.assertEqual(report["skipped"], {"markers-in-source": 4, "gold-has-markers": 1})
+
     def test_export_carries_only_safe_fields(self):
         public = self.public_repo()
         private = self.private_repo()
@@ -735,8 +772,6 @@ class PublishTests(Sources):
         for gh in [
             FakeGh({}),
             FakeGh({"me/pubrepo": {"private": "true"}}),
-            FakeGh({"me/pubrepo": {"license": ""}}),
-            FakeGh({"me/pubrepo": {"license": "GPL-3.0"}}),
         ]:
             self.assertEqual(self.publish(gh)["published"], 0)
             self.assertEqual(self.published(), [])
@@ -765,7 +800,7 @@ class PublishTests(Sources):
         self.build([public], self.gh())
         self.assertEqual(self.publish()["published"], 1)
         before = snapshot(self.root)
-        for gh in [FakeGh({}), FakeGh({"me/pubrepo": {"license": "GPL-3.0"}})]:
+        for gh in [FakeGh({}), FakeGh({"me/pubrepo": {"private": "true"}})]:
             report = self.publish(gh)
             self.assertEqual(report["published"], 0)
             self.assertEqual(report["kept_existing"], 1)
@@ -790,49 +825,131 @@ class PublishTests(Sources):
         case = json.loads((case_dir / "case.json").read_text())
         self.assertEqual(case["source"]["license"], "MIT OR Apache-2.0")
 
-    def test_every_term_of_a_licence_expression_must_be_allowed(self):
+    def licence_case(self, name, files, path="a.rs"):
+        public = self.public_repo(name)
+        base = {"LICENSE": None, path: "x\n"}
+        base.update(files)
+        make_merge(public, base, {path: "o\n"}, {path: "t\n"}, {path: "o\nt\n"}, "lic")
+        gh = FakeGh({"me/" + name: {"license": "MIT"}})
+        self.local = self.tmp / ("local-" + name)
+        self.root = self.tmp / ("root-" + name)
+        self.root.mkdir()
+        self.build([public], gh)
+        report = self.publish(gh)
+        licences = [
+            json.loads((d / "case.json").read_text())["source"]["license"]
+            for d in self.published()
+        ]
+        return report, licences, gh
+
+    def test_every_term_of_a_declared_expression_must_be_allowed(self):
+        for index, (line, expected) in enumerate([
+            ('license = "MIT OR Apache-2.0"', ["MIT OR Apache-2.0"]),
+            ("license = 'BSD-3-Clause' # ok", ["BSD-3-Clause"]),
+            ('license = "MIT OR GPL-3.0"', []),
+            ('license = "MIT AND Apache-2.0"', []),
+            ('license = "MIT WITH Exception"', []),
+            ('license = "GPL-3.0-only"', []),
+            ("license = 'AGPL-3.0'", []),
+            ('license = "LicenseRef-Proprietary"', []),
+            ('license = "MIT/Apache-2.0"', []),
+            ('license = ""', []),
+            ("license = 7", []),
+        ]):
+            report, licences, _ = self.licence_case(
+                "expr%d" % index,
+                {"LICENSE": MIT_TEXT, "Cargo.toml": "[package]\n" + line + "\n"},
+            )
+            self.assertEqual(licences, expected, line)
+            self.assertEqual(report["licence_not_permissive"], 1 - len(expected), line)
+
+    def test_other_manifests_and_nested_directories_can_veto(self):
+        for index, (files, path) in enumerate([
+            ({"package.json": '{"license": "GPL-3.0"}'}, "a.rs"),
+            ({"package.json": '{"licenses": [{"type": "MIT"}]}'}, "a.rs"),
+            ({"package.json": "{"}, "a.rs"),
+            ({"pyproject.toml": '[project]\nlicense = {text = "GPL"}\n'}, "a.rs"),
+            ({"sub/Cargo.toml": '[package]\nlicense = "GPL-3.0"\n'}, "sub/src/a.rs"),
+            ({"sub/COPYING": GPL_TEXT}, "sub/src/a.rs"),
+        ]):
+            report, licences, _ = self.licence_case(
+                "veto%d" % index, dict(files, LICENSE=MIT_TEXT), path
+            )
+            self.assertEqual(licences, [], files)
+            self.assertEqual(report["licence_not_permissive"], 1, files)
+
+    def test_inherited_and_permissive_nested_declarations_are_accepted(self):
+        report, licences, _ = self.licence_case(
+            "inherit",
+            {
+                "LICENSE": MIT_TEXT,
+                "Cargo.toml": '[workspace.package]\nlicense = "MIT"\n',
+                "sub/Cargo.toml": "[package]\nlicense.workspace = true\n",
+                "sub/other/Cargo.toml": "[package]\nlicense = { workspace = true }\n",
+                "sub/package.json": '{"name": "x"}',
+            },
+            "sub/other/a.rs",
+        )
+        self.assertEqual(licences, ["MIT"])
+
+    def test_the_licence_is_read_from_the_tree_never_from_the_host(self):
         public = self.public_repo()
         simple_merge(public, "a.rs", "c1")
         self.build([public], self.gh())
-        for answer, expected in [
-            ("MIT OR Apache-2.0", 1),
-            ("MIT OR GPL-3.0", 0),
-            ("MIT AND Apache-2.0", 0),
-            ("MIT WITH Exception", 0),
-            ("GPL-3.0-only", 0),
-        ]:
-            report = self.publish(FakeGh({"me/pubrepo": {"license": answer}}))
-            self.assertEqual(report["published"], expected, answer)
-        tree = self.public_repo("invalid")
-        make_merge(
-            tree,
-            {"Cargo.toml": 'license = "MIT AND GPL-3.0"\n', "a.rs": "x\n"},
-            {"a.rs": "o\n"},
-            {"a.rs": "t\n"},
-            {"a.rs": "o\nt\n"},
-            "bad",
-        )
-        self.build([tree], FakeGh({"me/invalid": {"license": "MIT"}}))
-        report = self.publish(FakeGh({"me/invalid": {"license": "MIT"}}))
-        self.assertEqual(report["published"], 1)
-        (case_dir,) = self.published()
-        case = json.loads((case_dir / "case.json").read_text())
-        self.assertEqual(case["source"]["license"], "MIT")
+        for answer in ["GPL-3.0", "", "Apache-2.0"]:
+            gh = FakeGh({"me/pubrepo": {"license": answer}})
+            self.assertEqual(self.publish(gh)["published"], 1, answer)
+            self.assertFalse([c for c in gh.calls if ".license.spdx_id" in c])
+            (case_dir,) = self.published()
+            case = json.loads((case_dir / "case.json").read_text())
+            self.assertEqual(case["source"]["license"], "MIT")
 
-    def test_a_merge_that_predates_any_licence_file_is_not_published(self):
+    def test_licence_files_are_identified_by_their_text(self):
+        for index, (files, expected) in enumerate([
+            ({"LICENSE": MIT_TEXT}, ["MIT"]),
+            ({"COPYING": APACHE_TEXT}, ["Apache-2.0"]),
+            ({"LICENCE": BSD2_TEXT}, ["BSD-2-Clause"]),
+            ({"LICENSE": BSD2_TEXT + "Neither the name of the owner\n"}, ["BSD-3-Clause"]),
+            ({"LICENSE": ISC_GRANT + ", provided that the above\n"}, ["ISC"]),
+            ({"LICENSE": ISC_GRANT + ".\n"}, ["0BSD"]),
+            (
+                {"UNLICENSE": "This is free and unencumbered software released into the public domain.\n"},
+                ["Unlicense"],
+            ),
+            ({"LICENSE": "CC0 1.0 Universal\n"}, ["CC0-1.0"]),
+            ({"LICENSE-MIT": MIT_TEXT, "LICENSE-APACHE": APACHE_TEXT}, ["MIT OR Apache-2.0"]),
+            ({"LICENSE": MIT_TEXT, "LICENSE-MIT": MIT_TEXT}, ["MIT"]),
+            ({"LICENSE": MIT_TEXT, "COPYING": APACHE_TEXT}, []),
+            ({"LICENSE": "All rights reserved.\n"}, []),
+            ({"LICENSE": MIT_TEXT + APACHE_TEXT}, []),
+            ({"LICENSE": MIT_TEXT + "Commons Clause\n"}, []),
+            ({"LICENSE": MIT_TEXT, "COPYING": GPL_TEXT}, []),
+            ({"LICENSE": BSD2_TEXT + "All advertising materials mentioning\n"}, []),
+        ]):
+            _, licences, _ = self.licence_case("text%d" % index, files)
+            self.assertEqual(licences, expected, files)
+
+    def test_a_symlinked_licence_file_is_not_trusted(self):
         public = self.public_repo()
-        make_merge(
-            public,
-            {"LICENSE": None, "a.rs": "x\n"},
-            {"a.rs": "o\n"},
-            {"a.rs": "t\n"},
-            {"a.rs": "o\nt\n"},
-            "bare",
-        )
+        (public / "COPYING").symlink_to("LICENSE")
+        commit(public, {}, "link")
+        simple_merge(public, "a.rs", "c1")
         self.build([public], self.gh())
         report = self.publish()
         self.assertEqual(report["published"], 0)
+        self.assertEqual(report["licence_not_permissive"], 1)
+
+    def test_a_notice_alone_is_not_a_licence(self):
+        report, licences, _ = self.licence_case("notice", {"NOTICE": MIT_TEXT})
+        self.assertEqual(licences, [])
         self.assertEqual(report["no_licence_at_merge"], 1)
+
+    def test_a_notice_is_kept_next_to_the_licence(self):
+        _, licences, _ = self.licence_case("kept", {"LICENSE": MIT_TEXT, "NOTICE": "n\n"})
+        self.assertEqual(licences, ["MIT"])
+        self.assertTrue(
+            (self.root / "evals" / "conflict-licenses" / "me__kept" / "NOTICE").is_file()
+        )
 
     def test_every_remote_owner_must_be_allowed(self):
         public = self.public_repo()
@@ -881,24 +998,6 @@ class PublishTests(Sources):
         report = self.publish(max_file_bytes=largest)
         self.assertEqual(report["published"], 1)
         self.assertEqual(report["over_size_limit"], 0)
-
-    def test_dual_licence_files_without_a_declaration_give_a_dual_licence(self):
-        for index, (files, expected) in enumerate([
-            ({"LICENSE-MIT": "m\n", "LICENSE-APACHE": "a\n"}, "MIT OR Apache-2.0"),
-            ({"LICENSE-MIT": "m\n"}, "Apache-2.0"),
-            ({"LICENSE-APACHE": "a\n", "COPYING": "c\n"}, "Apache-2.0"),
-        ]):
-            public = self.public_repo("dual%d" % index)
-            base = dict(files, **{"LICENSE": None, "a.rs": "x\n"})
-            make_merge(public, base, {"a.rs": "o\n"}, {"a.rs": "t\n"}, {"a.rs": "o\nt\n"}, "dual")
-            slug = "me/" + public.name
-            gh = FakeGh({slug: {"license": "Apache-2.0"}})
-            bc.build([public], self.local, gh)
-            self.assertEqual(self.publish(gh)["published"], 1, files)
-            (case_dir,) = [d for d in self.published() if slug.split("/")[1] in d.name]
-            case = json.loads((case_dir / "case.json").read_text())
-            self.assertEqual(case["source"]["license"], expected, files)
-            shutil.rmtree(case_dir)
 
     def test_outside_cases_are_published_only_on_request(self):
         public = self.public_repo()
@@ -1232,6 +1331,58 @@ class LeakScanTests(Temp):
         ]:
             self.artifact("docs/conflict-cases.md", text + "\n")
             self.assertEqual(self.scan(), [], text)
+
+    def test_every_private_line_is_scanned_however_long_the_file(self):
+        repo = make_repo(self.tmp / "code", "zzhidden-proj", "https://github.com/a/zzhidden-proj")
+        lines = ["let confidential_value_number_%05d = compute_secret();" % i for i in range(1500)]
+        body = "\n".join(lines) + "\n"
+        make_merge(
+            repo,
+            {"a.rs": "head\n" + body},
+            {"a.rs": "ours\n" + body},
+            {"a.rs": "theirs\n" + body},
+            {"a.rs": "ours\n" + body},
+            "long",
+        )
+        bc.build([repo], self.local, FakeGh({"a/zzhidden-proj": {"private": "true"}}))
+        for line in (lines[0], lines[-1]):
+            self.artifact("docs/conflict-cases.md", line + "\n")
+            self.assertTrue(any("content" in f for f in self.scan()), line)
+
+    def test_truncated_private_terms_from_an_older_build_fail_the_scan(self):
+        self.private_local()
+        manifest = next((self.local / "private").glob("*/case.json"))
+        case = json.loads(manifest.read_text())
+        del case["terms"]["complete"]
+        manifest.write_text(json.dumps(case))
+        self.assertEqual(self.scan(), [])
+        case["terms"]["lines"] = ["distinct private line %05d" % i for i in range(1000)]
+        manifest.write_text(json.dumps(case))
+        self.assertTrue(any("truncated" in f for f in self.scan()))
+        case["terms"]["complete"] = True
+        manifest.write_text(json.dumps(case))
+        self.assertEqual(self.scan(), [])
+
+    def test_the_scan_states_whether_a_denylist_was_used(self):
+        def run(local):
+            done = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT), "--local-dir", str(local),
+                 "leak-scan", "--repo-root", str(self.root)],
+                stdout=subprocess.PIPE,
+            )
+            return done.stdout.decode().strip()
+
+        self.assertEqual(run(self.tmp / "absent"), "leak scan: 0 finding(s), without a local denylist")
+        self.local.mkdir(mode=0o700)
+        self.assertEqual(run(self.local), "leak scan: 0 finding(s), without a local denylist")
+        (self.local / "denylist.txt").write_text("zzmanual-proj\n")
+        self.assertEqual(run(self.local), "leak scan: 0 finding(s), with a local denylist")
+
+    def test_committed_cases_with_marker_lines_in_a_source_are_findings(self):
+        for version in ("base", "ours", "theirs"):
+            self.blobs = {version: "a\n" + "<" * 9 + " nested\nz\n"}
+            self.put_case(self.case())
+            self.assertTrue(any("marker" in f for f in self.scan()), version)
 
     def test_corrupt_local_manifest_fails(self):
         self.private_local()

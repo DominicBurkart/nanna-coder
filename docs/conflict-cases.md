@@ -32,8 +32,8 @@ those commands do load the clone's repository configuration.
 
 A merge is skipped, and counted by reason, if it has more than two parents, any
 conflict other than a content or add/add conflict on regular text files, a
-generated file (lockfiles, snapshots, SVG and minified assets), marker-like
-lines in a source or in the resolution, a resolution that removed or renamed a
+generated file (lockfiles, snapshots, SVG and minified assets), lines of seven
+or more marker characters in a source or in the resolution, a resolution that removed or renamed a
 conflicted file, or if it exceeds 10 files, 40 hunks or 200 kB per file. Shallow
 clones are skipped. Merges that git cannot replay are counted as
 `unrelated-histories` (the parents share no history, typical for subtree and
@@ -58,13 +58,27 @@ if all of these hold when it runs:
   remote owner is in `--owner` when that option is given;
 - the merge is an ancestor of a branch or tag in a fresh bare clone of the public
   remote, so stale or local-only remote-tracking refs do not count;
-- the merge's tree has a licence file, and its licence is permissive: the
-  `license` of the root `Cargo.toml` when it is an SPDX expression of allowed
-  identifiers joined by `OR`, else the repository licence reported by GitHub;
+- the merge's tree passes the licence gate below;
 - the files stay within `--max-file-bytes` (default 40 kB) and the set within
   `--max-total-bytes` (default 2 MB);
 - `git merge-file --diff3` reproduces the recorded conflict from the stored files;
 - the leak scan finds nothing in the new case.
+
+### Licence gate
+
+The licence is read from the merge's tree only, never from what the host reports
+today. It looks at the root and every directory above a conflicted file.
+
+- A licence file is a regular file named `LICENSE`, `LICENCE`, `UNLICENSE` or
+  `COPYING`, with any suffix. `NOTICE` files are copied but are not licences.
+- Every licence file must be recognised by its text as one of 0BSD, Apache-2.0,
+  BSD-2-Clause, BSD-3-Clause, CC0-1.0, ISC, MIT or Unlicense. The root must have
+  at least one.
+- Every `license` declared in `Cargo.toml`, `package.json` or `pyproject.toml`
+  must be an allowed identifier, or several joined by `OR`.
+- The recorded expression is the root `Cargo.toml` declaration. Without one it is
+  the single licence of the root files, or `MIT OR Apache-2.0` for a
+  `LICENSE-MIT` and `LICENSE-APACHE` pair. Any other mix is rejected.
 
 New cases are staged first. The existing `conflict-*` directories are replaced
 only if the new set is non-empty; otherwise they are left untouched.
@@ -160,3 +174,7 @@ plus anything listed one per line in `denylist.txt` or
 `captures/denylist.txt`. A private name that is also
 an ordinary word can be listed in `generic_names.txt`; it is then matched only
 in qualified forms such as `owner/name`. Findings never repeat the matched term.
+The last line of `leak-scan` says whether it ran with a local denylist: without
+one, as in CI, only the generic rules were applied. Every distinctive line of a
+private case is checked. Manifests from older builds kept at most 1000 lines;
+the scan fails on them until the corpus is rebuilt.
