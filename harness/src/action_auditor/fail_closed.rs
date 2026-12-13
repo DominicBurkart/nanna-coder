@@ -14,11 +14,11 @@ pub const ACTION_AUDIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// maps every `Err` to a `Block`, so neither outcome can be an `Allow`.
 ///
 /// ```
-/// use harness::action_auditor::{
+/// use nanna::action_auditor::{
 ///     ActionAuditor, FailClosedActionAuditor, RuleActionAuditor, ACTION_AUDIT_TIMEOUT,
 /// };
-/// use harness::leases::InMemoryLeaseStore;
-/// use harness::windows::WindowSet;
+/// use nanna::leases::InMemoryLeaseStore;
+/// use nanna::windows::WindowSet;
 /// use std::sync::Arc;
 /// use std::time::Duration;
 ///

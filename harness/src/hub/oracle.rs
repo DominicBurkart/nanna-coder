@@ -68,7 +68,7 @@ pub trait GitRunner: Send + Sync {
 /// environment scrubbed of `GIT_*` variables.
 ///
 /// ```
-/// use harness::hub::oracle::{GitRunner, SystemGit};
+/// use nanna::hub::oracle::{GitRunner, SystemGit};
 /// let dir = tempfile::tempdir().unwrap();
 /// assert!(!SystemGit.object_exists(dir.path(), "0123456789abcdef0123456789abcdef01234567"));
 /// ```
@@ -88,8 +88,8 @@ fn is_object_name(hex: &str) -> bool {
 /// directory is fixed by the host when the oracle is built; nothing the sender writes selects it.
 ///
 /// ```
-/// use harness::action_auditor::IdentifierOracle;
-/// use harness::hub::oracle::{GitObjectOracle, SystemGit};
+/// use nanna::action_auditor::IdentifierOracle;
+/// use nanna::hub::oracle::{GitObjectOracle, SystemGit};
 /// use std::sync::Arc;
 ///
 /// let oracle = GitObjectOracle::new("/nonexistent-workspace".into(), Arc::new(SystemGit));
@@ -128,10 +128,10 @@ impl IdentifierOracle for GitObjectOracle {
 /// root, so a guess at an id of another root is scored like any other token.
 ///
 /// ```
-/// use harness::action_auditor::IdentifierOracle;
-/// use harness::hub::lineage::RootId;
-/// use harness::hub::oracle::HubIdOracle;
-/// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+/// use nanna::action_auditor::IdentifierOracle;
+/// use nanna::hub::lineage::RootId;
+/// use nanna::hub::oracle::HubIdOracle;
+/// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
 /// use std::sync::Arc;
 ///
 /// let root = RootId::mcp(uuid::Uuid::nil());
@@ -177,8 +177,8 @@ impl IdentifierOracle for HubIdOracle {
 /// Git questions go to `git`, hub-id questions to `ids`.
 ///
 /// ```
-/// use harness::action_auditor::{IdentifierOracle, NullOracle};
-/// use harness::hub::oracle::ComposedOracle;
+/// use nanna::action_auditor::{IdentifierOracle, NullOracle};
+/// use nanna::hub::oracle::ComposedOracle;
 /// use std::sync::Arc;
 ///
 /// let oracle = ComposedOracle::new(Arc::new(NullOracle), Arc::new(NullOracle));

@@ -62,8 +62,8 @@ struct ProbeRecord {
 ///
 /// ```
 /// use chrono::Duration;
-/// use harness::leases::SystemClock;
-/// use harness::rollout::{EndpointHealthSource, FakeHttpProbe, HealthSource, Slot};
+/// use nanna::leases::SystemClock;
+/// use nanna::rollout::{EndpointHealthSource, FakeHttpProbe, HealthSource, Slot};
 /// use std::sync::Arc;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {

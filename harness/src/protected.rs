@@ -30,7 +30,7 @@ use unicode_normalization::UnicodeNormalization;
 /// ending in `/**` also matches the directory itself.
 ///
 /// ```
-/// use harness::protected::ProtectedPaths;
+/// use nanna::protected::ProtectedPaths;
 /// use std::path::Path;
 ///
 /// let protected = ProtectedPaths::with_config_dir(Path::new("."), None);
@@ -296,7 +296,7 @@ pub struct MountRoot {
 /// The set of paths a task run by Nanna may not write, regardless of identity.
 ///
 /// ```
-/// use harness::protected::ProtectedPaths;
+/// use nanna::protected::ProtectedPaths;
 /// use std::path::Path;
 ///
 /// let protected = ProtectedPaths::for_repo(Path::new("."));

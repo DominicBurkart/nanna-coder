@@ -17,13 +17,13 @@
 
 mod support;
 
-use harness::container::{
+use nanna::container::{
     detect_runtime, start_container_with_fallback, ContainerConfig, ContainerHandle, NetworkPolicy,
     ReadOnlyMount,
 };
-use harness::protected::ProtectedPaths;
-use harness::tools::{create_container_tool_registry, ToolRegistry, CONTAINER_WORKSPACE_DIR};
-use harness::workspace::protected_mounts;
+use nanna::protected::ProtectedPaths;
+use nanna::tools::{create_container_tool_registry, ToolRegistry, CONTAINER_WORKSPACE_DIR};
+use nanna::workspace::protected_mounts;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;

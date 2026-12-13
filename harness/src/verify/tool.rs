@@ -19,9 +19,9 @@ as JSON. It is `workspace` class, and the registry reviews every call to it
 (see [`ToolRegistry::execute`]), so each check leaves an audit record.
 
 ```
-use harness::effects::EffectClass;
-use harness::tools::Tool;
-use harness::verify::{CheckRunner, CheckTool, RawRun, VerifyConfig};
+use nanna::effects::EffectClass;
+use nanna::tools::Tool;
+use nanna::verify::{CheckRunner, CheckTool, RawRun, VerifyConfig};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,7 +118,7 @@ that keeps the outcomes already collected. There is no ungated way to run
 the checks outside tests:
 
 ```compile_fail,E0432
-use harness::verify::run_checks;
+use nanna::verify::run_checks;
 ```"#]
 pub async fn run_gated(
     config: &VerifyConfig,

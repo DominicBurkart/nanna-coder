@@ -89,7 +89,7 @@ fn parse_dev_container(src: &str) -> Result<DevContainerPaths, WorkspaceError> {
 /// the shared `harness/dev-container.toml`.
 ///
 /// ```
-/// let paths = harness::workspace::dev_container_paths().unwrap();
+/// let paths = nanna::workspace::dev_container_paths().unwrap();
 /// assert_eq!(paths.cargo_home, "/tmp/cargo");
 /// assert_eq!(paths.tmp_dir, "/tmp");
 /// assert!(paths.cargo_home.starts_with(&paths.tmp_dir));
@@ -947,8 +947,8 @@ pub struct ProtectedMounts {
 /// [`ProtectedMounts::placeholders`].
 ///
 /// ```
-/// use harness::protected::ProtectedPaths;
-/// use harness::workspace::protected_mounts;
+/// use nanna::protected::ProtectedPaths;
+/// use nanna::workspace::protected_mounts;
 ///
 /// let workspace = tempfile::tempdir().unwrap();
 /// let protected = ProtectedPaths::with_config_dir(workspace.path(), None);

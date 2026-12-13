@@ -129,7 +129,7 @@ impl SidecarSpec {
 /// A per-task Postgres database.
 ///
 /// ```
-/// use harness::sidecar::PostgresSidecar;
+/// use nanna::sidecar::PostgresSidecar;
 ///
 /// let pg = PostgresSidecar::with_password("Task-42", "secret");
 /// assert_eq!(pg.database, "task_task_42");

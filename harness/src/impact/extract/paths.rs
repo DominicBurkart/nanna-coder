@@ -4,8 +4,8 @@ use crate::impact::{Access, Change, Evidence, ExtractContext, Extractor};
 /// Maps changed file paths to assets through their `owners` globs.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Change, ImpactAnalyzer, OwnerPathExtractor};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Change, ImpactAnalyzer, OwnerPathExtractor};
 ///
 /// let graph = AssetGraph::parse("[asset.\"db.users\"]\nkind = \"table\"\nowners = [\"api/src/auth/**\"]\n").unwrap();
 /// let analyzer = ImpactAnalyzer::without_extractors(&graph).with_extractor(Box::new(OwnerPathExtractor));
@@ -39,8 +39,8 @@ impl Extractor for OwnerPathExtractor {
 /// Maps changed files to assets whose in-code `touches` declarations live in them.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Change, ImpactAnalyzer, TouchesExtractor};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Change, ImpactAnalyzer, TouchesExtractor};
 /// use nanna_effects::Touch;
 ///
 /// let mut graph = AssetGraph::parse("[asset.\"db.orders\"]\nkind = \"table\"\n").unwrap();

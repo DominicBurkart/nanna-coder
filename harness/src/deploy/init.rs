@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// always parses.
 ///
 /// ```
-/// use harness::deploy::{starter_template, DeployTemplate, RiskClass, Strategy};
+/// use nanna::deploy::{starter_template, DeployTemplate, RiskClass, Strategy};
 ///
 /// let template = DeployTemplate::parse(&starter_template(RiskClass::Core)).unwrap();
 /// assert_eq!(template.rollout.strategy, Strategy::Gradual);
@@ -32,7 +32,7 @@ pub fn starter_template(class: RiskClass) -> String {
 /// Creates `.nanna/` when missing and refuses to overwrite an existing template.
 ///
 /// ```
-/// use harness::deploy::{init, DeployError, RiskClass};
+/// use nanna::deploy::{init, DeployError, RiskClass};
 ///
 /// let repo = tempfile::tempdir().unwrap();
 /// let path = init(repo.path(), RiskClass::Edge).unwrap();

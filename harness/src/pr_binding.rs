@@ -11,7 +11,7 @@ fn plain_part(part: &str) -> bool {
 #[doc = r#"The pull request number a Sandbox lease is keyed by: the host-set number and the bound number must agree. When both exist and differ nothing is offered, so the gate refuses (fail closed) instead of leasing one pull request while the tool deploys another.
 
 ```
-use harness::pr_binding::lease_pr;
+use nanna::pr_binding::lease_pr;
 
 assert_eq!(lease_pr(None, Some(7)), Some(7));
 assert_eq!(lease_pr(Some(7), None), Some(7));
@@ -30,7 +30,7 @@ pub fn lease_pr(host: Option<u64>, bound: Option<u64>) -> Option<u64> {
 #[doc = r#"A repository name reduced to the form two names are compared in: `owner/name`, both parts plain ASCII letters, digits, `-`, `_` or `.`, lower-cased. Anything else (a non-ASCII lookalike, a trailing slash, extra path parts, an empty part) is `None`, so it never equals anything.
 
 ```
-use harness::pr_binding::normalised_repo;
+use nanna::pr_binding::normalised_repo;
 
 assert_eq!(normalised_repo("Example/Repo").as_deref(), Some("example/repo"));
 assert_eq!(normalised_repo("example/repo."), Some("example/repo.".to_string()));
@@ -55,7 +55,7 @@ pub fn normalised_repo(repo: &str) -> Option<String> {
 #[doc = r#"Whether two repository names are the same repository after [`normalised_repo`]; a name that cannot be normalised is never the same as anything, itself included.
 
 ```
-use harness::pr_binding::same_repo;
+use nanna::pr_binding::same_repo;
 
 assert!(same_repo("Example/Repo", "example/repo"));
 assert!(!same_repo("example/repo", "example/repo."));
@@ -72,13 +72,13 @@ pub fn same_repo(left: &str, right: &str) -> bool {
 #[doc = r#"The pull request a task opened: its repository (normalised `owner/name`, resolved from `origin` by the harness), its number (from the host's response when it was created), the branch it was opened from and the commit that branch pointed at, as `git rev-parse HEAD` reported it. The fields are private and there is no way to build one from data or from tool arguments.
 
 ```compile_fail,E0451
-use harness::pr_binding::PrBinding;
+use nanna::pr_binding::PrBinding;
 
 let _ = PrBinding { repo: "o/n".into(), number: 1, head_branch: "b".into(), head_sha: "0".repeat(40) };
 ```
 
 ```compile_fail,E0277
-use harness::pr_binding::PrBinding;
+use nanna::pr_binding::PrBinding;
 
 let _ = serde_json::from_str::<PrBinding>("{}");
 ```
@@ -124,7 +124,7 @@ impl PrBinding {
 #[doc = r#"A task's one-shot pull request binding, shared by the tools of one tool registry: the first binding wins and nothing can replace or clear it. Only the harness's own `github_pr_open` can bind (after the host created the pull request); the cell's `bind` is crate-private, so no tool argument, queue field or other crate can set it.
 
 ```
-use harness::pr_binding::PrBindingCell;
+use nanna::pr_binding::PrBindingCell;
 
 let cell = PrBindingCell::new();
 assert!(cell.get().is_none());
@@ -132,7 +132,7 @@ assert_eq!(cell.number_for("example/repo"), None);
 ```
 
 ```compile_fail,E0624
-use harness::pr_binding::PrBindingCell;
+use nanna::pr_binding::PrBindingCell;
 
 let cell = PrBindingCell::new();
 cell.bind(todo!());

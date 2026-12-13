@@ -10,9 +10,9 @@ use chrono::{DateTime, Utc};
 /// lease context it would need, and the instant to evaluate both against.
 ///
 /// ```
-/// use harness::action_auditor::ActionContext;
-/// use harness::effects::EffectClass;
-/// use harness::leases::LeaseContext;
+/// use nanna::action_auditor::ActionContext;
+/// use nanna::effects::EffectClass;
+/// use nanna::leases::LeaseContext;
 ///
 /// let ctx = ActionContext {
 ///     max_effect: EffectClass::Sandbox,

@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 /// Counts of QA runs, checks and steps plus the artefacts they produced.
 ///
 /// ```
-/// use harness::qa::summary::QaSummary;
+/// use nanna::qa::summary::QaSummary;
 ///
 /// let summary = QaSummary::default();
 /// assert!(summary.is_empty());

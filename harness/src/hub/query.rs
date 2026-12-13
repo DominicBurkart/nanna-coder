@@ -9,28 +9,28 @@ use std::fmt;
 /// The largest librarian reply the hub will look at, in bytes.
 ///
 /// ```
-/// assert_eq!(harness::hub::query::MAX_RAW_BYTES, 16 * 1024);
+/// assert_eq!(nanna::hub::query::MAX_RAW_BYTES, 16 * 1024);
 /// ```
 pub const MAX_RAW_BYTES: usize = 16 * 1024;
 
 /// The longest session id accepted from a librarian reply, in characters.
 ///
 /// ```
-/// assert_eq!(harness::hub::query::MAX_ID_CHARS, 128);
+/// assert_eq!(nanna::hub::query::MAX_ID_CHARS, 128);
 /// ```
 pub const MAX_ID_CHARS: usize = 128;
 
 /// The most matches a query may ask for.
 ///
 /// ```
-/// assert_eq!(harness::hub::query::MAX_RESULTS, 10);
+/// assert_eq!(nanna::hub::query::MAX_RESULTS, 10);
 /// ```
 pub const MAX_RESULTS: u8 = 10;
 
 /// Why a librarian reply was refused. No variant carries any of the reply's text.
 ///
 /// ```
-/// use harness::hub::query::ParseError;
+/// use nanna::hub::query::ParseError;
 ///
 /// assert_eq!(ParseError::Malformed.to_string(), "librarian reply refused: not the expected JSON object");
 /// ```
@@ -57,7 +57,7 @@ pub enum ParseError {
 /// The final text of a librarian run, size-capped at construction and never shown by `Debug`.
 ///
 /// ```
-/// use harness::hub::query::{ParseError, RawLibrarianAnswer, MAX_RAW_BYTES};
+/// use nanna::hub::query::{ParseError, RawLibrarianAnswer, MAX_RAW_BYTES};
 ///
 /// let raw = RawLibrarianAnswer::new("{\"matches\":[]}".to_string()).unwrap();
 /// assert_eq!(format!("{raw:?}"), "RawLibrarianAnswer { bytes: 14 }");
@@ -71,7 +71,7 @@ impl RawLibrarianAnswer {
     /// Wraps the final librarian text; refuses more than [`MAX_RAW_BYTES`] bytes.
     ///
     /// ```
-    /// use harness::hub::query::{RawLibrarianAnswer, MAX_RAW_BYTES};
+    /// use nanna::hub::query::{RawLibrarianAnswer, MAX_RAW_BYTES};
     ///
     /// assert!(RawLibrarianAnswer::new("x".repeat(MAX_RAW_BYTES)).is_ok());
     /// assert!(RawLibrarianAnswer::new("x".repeat(MAX_RAW_BYTES + 1)).is_err());
@@ -93,9 +93,9 @@ impl fmt::Debug for RawLibrarianAnswer {
 /// `Debug` shows the relevance and the reason's length, never its text.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::query::{parse_strict, RawLibrarianAnswer};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::query::{parse_strict, RawLibrarianAnswer};
+/// use nanna::task::TaskId;
 /// use std::collections::BTreeSet;
 ///
 /// let id = SessionId::from_task(TaskId("t-1".into()));
@@ -117,9 +117,9 @@ impl LibrarianMatch {
     /// The matched session, always a member of the known set.
     ///
     /// ```
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::query::{parse_strict, RawLibrarianAnswer};
-    /// use harness::task::TaskId;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::query::{parse_strict, RawLibrarianAnswer};
+    /// use nanna::task::TaskId;
     /// use std::collections::BTreeSet;
     ///
     /// let id = SessionId::from_task(TaskId("t-1".into()));
@@ -135,9 +135,9 @@ impl LibrarianMatch {
     /// The relevance, a finite number in `[0, 1]` that is never negative zero.
     ///
     /// ```
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::query::{parse_strict, RawLibrarianAnswer};
-    /// use harness::task::TaskId;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::query::{parse_strict, RawLibrarianAnswer};
+    /// use nanna::task::TaskId;
     /// use std::collections::BTreeSet;
     ///
     /// let known = BTreeSet::from([SessionId::from_task(TaskId("t-1".into()))]);
@@ -152,9 +152,9 @@ impl LibrarianMatch {
     /// The reason: non-empty, at most 179 characters, printable and unchanged by redaction.
     ///
     /// ```
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::query::{parse_strict, RawLibrarianAnswer};
-    /// use harness::task::TaskId;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::query::{parse_strict, RawLibrarianAnswer};
+    /// use nanna::task::TaskId;
     /// use std::collections::BTreeSet;
     ///
     /// let known = BTreeSet::from([SessionId::from_task(TaskId("t-1".into()))]);
@@ -169,9 +169,9 @@ impl LibrarianMatch {
     /// Splits the match into `(id, relevance, why)`.
     ///
     /// ```
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::query::{parse_strict, RawLibrarianAnswer};
-    /// use harness::task::TaskId;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::query::{parse_strict, RawLibrarianAnswer};
+    /// use nanna::task::TaskId;
     /// use std::collections::BTreeSet;
     ///
     /// let id = SessionId::from_task(TaskId("t-1".into()));
@@ -257,9 +257,9 @@ fn rank(a: &LibrarianMatch, b: &LibrarianMatch) -> std::cmp::Ordering {
 /// Matches come back by relevance, highest first, then by id.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::query::{parse_strict, ParseError, RawLibrarianAnswer};
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::query::{parse_strict, ParseError, RawLibrarianAnswer};
+/// use nanna::task::TaskId;
 /// use std::collections::BTreeSet;
 ///
 /// let known = BTreeSet::from([SessionId::from_task(TaskId("a".into()))]);

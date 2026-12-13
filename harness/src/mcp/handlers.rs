@@ -29,8 +29,8 @@ pub const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 caller can branch on without parsing the message.
 
 ```
-use harness::failure::FailureKind;
-use harness::mcp::handlers::AssignError;
+use nanna::failure::FailureKind;
+use nanna::mcp::handlers::AssignError;
 
 let invalid = AssignError::from("Missing required field: identity".to_string());
 assert_eq!(invalid.kind, FailureKind::InvalidRequest);

@@ -17,7 +17,7 @@ return [`AuditError::Unavailable`], which [`Gate::check`](super::Gate::check)
 logs and refuses. Output the model produces that is not a verdict escalates.
 
 ```
-use harness::auditor::{Auditor, FailClosedModelAuditor, MODEL_AUDIT_TIMEOUT};
+use nanna::auditor::{Auditor, FailClosedModelAuditor, MODEL_AUDIT_TIMEOUT};
 use model::prelude::*;
 use std::sync::Arc;
 use std::time::Duration;
