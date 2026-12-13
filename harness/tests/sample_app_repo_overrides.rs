@@ -1,15 +1,15 @@
 use async_trait::async_trait;
-use harness::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate};
-use harness::identity::IdentityCatalog;
-use harness::mcp::handlers::handle_assign_task;
-use harness::scope::DenialReason;
-use harness::task::{TaskId, TaskManager, TaskResult, TaskStatus};
 use model::provider::{ModelError, ModelResult};
 use model::types::{
     ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, FunctionCall, MessageRole,
     ModelInfo, ToolCall,
 };
 use model::ModelProvider;
+use nanna::auditor::{AuditContext, AuditLog, RuleAuditor, SpawnGate};
+use nanna::identity::IdentityCatalog;
+use nanna::mcp::handlers::handle_assign_task;
+use nanna::scope::DenialReason;
+use nanna::task::{TaskId, TaskManager, TaskResult, TaskStatus};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;

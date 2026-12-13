@@ -13,7 +13,7 @@ pub const ROOT_WINDOW_SECS: i64 = 3600;
 /// blocked inside `msg_recv`, summed over every call since the hub started.
 ///
 /// ```
-/// use harness::hub::limits::HubLimits;
+/// use nanna::hub::limits::HubLimits;
 ///
 /// let limits = HubLimits::default();
 /// assert_eq!(limits.body_max, 8192);
@@ -182,7 +182,7 @@ impl Windows {
 /// starve messaging and a message flood cannot starve queries.
 ///
 /// ```
-/// use harness::hub::limits::QueryLimits;
+/// use nanna::hub::limits::QueryLimits;
 ///
 /// let limits = QueryLimits::default();
 /// assert_eq!(limits.per_caller_per_10m, 6);

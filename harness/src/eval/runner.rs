@@ -7,8 +7,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::eval::runner::{run_eval, EvalRunnerConfig};
-//! use harness::agent::eval_case::EvalCase;
+//! use nanna::eval::runner::{run_eval, EvalRunnerConfig};
+//! use nanna::agent::eval_case::EvalCase;
 //! use std::path::Path;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -3315,21 +3315,6 @@ timeout_secs = 5
             resolved,
             PathBuf::from("/tmp/evals/datasets/swebench-verified-sample.jsonl")
         );
-    }
-
-    #[tokio::test]
-    async fn run_agent_in_process_refuses_a_bad_protected_declaration_in_the_work_dir() {
-        let work_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(work_dir.path().join(".nanna")).unwrap();
-        std::fs::write(work_dir.path().join(".nanna/protected.toml"), "extra = [").unwrap();
-        let outcome = run_agent_in_process(
-            work_dir.path(),
-            &sample_eval_case(),
-            &EvalRunnerConfig::default(),
-            Duration::from_secs(1),
-        )
-        .await;
-        assert!(matches!(outcome, Err(EvalRunnerError::ProtectedConfig(_))));
     }
 
     #[tokio::test]

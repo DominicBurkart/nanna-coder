@@ -29,12 +29,12 @@ pub const ENTRY_OVERHEAD: usize = 32;
 /// part of the log's meaning and is not configurable.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
-/// use harness::hub::store::ACTIVITY_PER_SESSION_MAX;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
+/// use nanna::hub::store::ACTIVITY_PER_SESSION_MAX;
 ///
 /// let store = InMemoryActivityStore::new();
-/// let session = SessionId::from_task(harness::task::TaskId("s".into()));
+/// let session = SessionId::from_task(nanna::task::TaskId("s".into()));
 /// for n in 0..=ACTIVITY_PER_SESSION_MAX {
 ///     let text = format!("turn {n}");
 ///     let at = chrono::Utc::now();
@@ -53,14 +53,14 @@ pub const ACTIVITY_PER_SESSION_MAX: usize = 512;
 /// shortened by an eviction; it shrinks at the next open.
 ///
 /// ```
-/// assert_eq!(harness::hub::store::ACTIVITY_TOTAL_BYTES_MAX, 8 * 1024 * 1024);
+/// assert_eq!(nanna::hub::store::ACTIVITY_TOTAL_BYTES_MAX, 8 * 1024 * 1024);
 /// ```
 pub const ACTIVITY_TOTAL_BYTES_MAX: usize = 8 * 1024 * 1024;
 
 /// Which way a message went, from the logging session's point of view.
 ///
 /// ```
-/// use harness::hub::store::Direction;
+/// use nanna::hub::store::Direction;
 /// assert_ne!(Direction::Sent, Direction::Received);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,10 +78,10 @@ pub enum Direction {
 /// `Debug` prints ids, times and byte lengths, never the text.
 ///
 /// ```
-/// use harness::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
-/// use harness::hub::lineage::SessionId;
+/// use nanna::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
+/// use nanna::hub::lineage::SessionId;
 ///
-/// let session = SessionId::from_task(harness::task::TaskId("s-1".into()));
+/// let session = SessionId::from_task(nanna::task::TaskId("s-1".into()));
 /// let entry = ActivityEntry::AssistantTurn {
 ///     session: session.clone(),
 ///     at: chrono::Utc::now(),
@@ -128,8 +128,8 @@ impl ActivityEntry {
     /// are the declared parameter names of the tool (see [`ArgsSummary::from_args`]).
     ///
     /// ```
-    /// use harness::hub::store::ActivityEntry;
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::ActivityEntry;
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::tool_call(
     ///     session, chrono::Utc::now(), "write_file", &serde_json::json!({"path": "a"}), &["path"], true,
     /// );
@@ -155,12 +155,12 @@ impl ActivityEntry {
     /// The session this entry belongs to.
     ///
     /// ```
-    /// use harness::hub::store::ActivityEntry;
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::ActivityEntry;
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session: session.clone(),
     ///     at: chrono::Utc::now(),
-    ///     status: harness::hub::session::SessionStatus::Running,
+    ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// assert_eq!(entry.session(), &session);
     /// ```
@@ -176,13 +176,13 @@ impl ActivityEntry {
     /// When the entry happened.
     ///
     /// ```
-    /// use harness::hub::store::ActivityEntry;
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::ActivityEntry;
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let now = chrono::Utc::now();
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
     ///     at: now,
-    ///     status: harness::hub::session::SessionStatus::Failed,
+    ///     status: nanna::hub::session::SessionStatus::Failed,
     /// };
     /// assert_eq!(entry.at(), now);
     /// ```
@@ -199,8 +199,8 @@ impl ActivityEntry {
     /// plus the byte length of every text field.
     ///
     /// ```
-    /// use harness::hub::store::{ActivityEntry, ENTRY_OVERHEAD};
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::{ActivityEntry, ENTRY_OVERHEAD};
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let turn = ActivityEntry::AssistantTurn {
     ///     session,
     ///     at: chrono::Utc::now(),
@@ -336,10 +336,10 @@ impl fmt::Debug for ActivityEntry {
 /// succeeds and the original is never stored, logged or echoed in an error.
 ///
 /// ```
-/// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
+/// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
 ///
 /// fn empty(store: &dyn ActivityStore) {
-///     let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+///     let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
 ///     assert!(store.for_session(session, 1024).unwrap().is_empty());
 ///     assert_eq!(store.prune(chrono::Utc::now(), &Default::default()).unwrap(), 0);
 /// }
@@ -351,13 +351,13 @@ pub trait ActivityStore: Send + Sync {
     /// logging session's workspace).
     ///
     /// ```
-    /// use harness::action_auditor::NullOracle;
-    /// use harness::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::action_auditor::NullOracle;
+    /// use nanna::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
     ///     at: chrono::Utc::now(),
-    ///     status: harness::hub::session::SessionStatus::Running,
+    ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// InMemoryActivityStore::new().append_with(entry, &NullOracle).unwrap();
     /// ```
@@ -371,12 +371,12 @@ pub trait ActivityStore: Send + Sync {
     /// nothing.
     ///
     /// ```
-    /// use harness::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
     ///     at: chrono::Utc::now(),
-    ///     status: harness::hub::session::SessionStatus::Running,
+    ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// InMemoryActivityStore::new().append(entry).unwrap();
     /// ```
@@ -390,8 +390,8 @@ pub trait ActivityStore: Send + Sync {
     /// the list.
     ///
     /// ```
-    /// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// assert!(InMemoryActivityStore::new().for_session(session, 0).unwrap().is_empty());
     /// ```
     fn for_session(
@@ -408,7 +408,7 @@ pub trait ActivityStore: Send + Sync {
     /// prunes a session.
     ///
     /// ```
-    /// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
+    /// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
     /// let removed = InMemoryActivityStore::new().prune(chrono::Utc::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
@@ -418,8 +418,8 @@ pub trait ActivityStore: Send + Sync {
     /// ignored. Returns the number of sessions dropped.
     ///
     /// ```
-    /// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
-    /// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+    /// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
+    /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// assert_eq!(InMemoryActivityStore::new().forget(&[session]).unwrap(), 0);
     /// ```
     fn forget(&self, sessions: &[SessionId]) -> Result<usize, StoreError>;
@@ -616,8 +616,8 @@ macro_rules! activity_store_impl {
 /// Volatile [`ActivityStore`] for tests and for hubs that do not persist.
 ///
 /// ```
-/// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
-/// let session = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("s".into()));
+/// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
+/// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
 /// assert!(InMemoryActivityStore::default().for_session(session, 10).unwrap().is_empty());
 /// ```
 pub struct InMemoryActivityStore {
@@ -628,7 +628,7 @@ impl InMemoryActivityStore {
     /// An empty store.
     ///
     /// ```
-    /// let _store = harness::hub::store::InMemoryActivityStore::new();
+    /// let _store = nanna::hub::store::InMemoryActivityStore::new();
     /// ```
     pub fn new() -> Self {
         Self {
@@ -651,14 +651,14 @@ activity_store_impl!(InMemoryActivityStore);
 /// failed write leaves the in-memory log unchanged.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::session::SessionStatus;
-/// use harness::hub::store::{ActivityEntry, ActivityStore, HubLock, JsonlActivityStore};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::session::SessionStatus;
+/// use nanna::hub::store::{ActivityEntry, ActivityStore, HubLock, JsonlActivityStore};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let lock = HubLock::acquire(dir.path()).unwrap();
 /// let path = dir.path().join("activity.jsonl");
-/// let session = SessionId::from_task(harness::task::TaskId("s-1".into()));
+/// let session = SessionId::from_task(nanna::task::TaskId("s-1".into()));
 /// let store = JsonlActivityStore::open(&path, &lock).unwrap();
 /// store
 ///     .append(ActivityEntry::StatusChange {
@@ -684,7 +684,7 @@ impl JsonlActivityStore {
     /// [`StoreError::Locked`].
     ///
     /// ```
-    /// use harness::hub::store::{HubLock, JsonlActivityStore, StoreError};
+    /// use nanna::hub::store::{HubLock, JsonlActivityStore, StoreError};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let lock = HubLock::acquire(dir.path()).unwrap();
@@ -707,7 +707,7 @@ activity_store_impl!(JsonlActivityStore);
 /// neither is available.
 ///
 /// ```
-/// use harness::hub::store::activity_path_from;
+/// use nanna::hub::store::activity_path_from;
 /// use std::path::{Path, PathBuf};
 ///
 /// assert_eq!(activity_path_from(Some("/x/a.jsonl"), None), Some(PathBuf::from("/x/a.jsonl")));

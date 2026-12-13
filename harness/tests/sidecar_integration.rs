@@ -3,18 +3,18 @@
 //! available; run them with
 //! `cargo test -p harness --test sidecar_integration -- --ignored --test-threads=1`.
 
-use harness::container::NetworkPolicy;
-use harness::container::{
+use image_builder::build_dev_container;
+use nanna::container::NetworkPolicy;
+use nanna::container::{
     detect_runtime, exec_in_container, load_image_from_path, start_container_with_fallback,
     ContainerConfig,
 };
-use harness::onboarding::{DeterministicOnboarder, Onboarder};
-use harness::sidecar::{
+use nanna::onboarding::{DeterministicOnboarder, Onboarder};
+use nanna::sidecar::{
     build_image_from_containerfile, network_exists, task_leftovers, PostgresSidecar,
     ReadinessConfig, SidecarSet, SystemRunner,
 };
-use harness::workspace::TaskWorkspace;
-use image_builder::build_dev_container;
+use nanna::workspace::TaskWorkspace;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -223,7 +223,7 @@ async fn fixture_flake_builds_dev_container_with_profile_tools() {
         env_vars: vec![],
         additional_args: vec![],
         network: NetworkPolicy::Enabled,
-        read_only_mounts: harness::container::NO_READ_ONLY_MOUNTS,
+        read_only_mounts: nanna::container::NO_READ_ONLY_MOUNTS,
     };
     let handle = start_container_with_fallback(&config)
         .await

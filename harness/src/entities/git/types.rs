@@ -17,7 +17,7 @@ use std::process::Command;
 /// # Examples
 ///
 /// ```
-/// use harness::entities::git::GitRepository;
+/// use nanna::entities::git::GitRepository;
 ///
 /// let repo = GitRepository::new(
 ///     "git@github.com:DominicBurkart/nanna-coder.git".to_string(),

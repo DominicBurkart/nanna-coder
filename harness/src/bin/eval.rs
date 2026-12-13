@@ -1,6 +1,6 @@
 use clap::Parser;
-use harness::agent::eval_case::EvalCase;
-use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+use nanna::agent::eval_case::EvalCase;
+use nanna::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 #[derive(Parser, Debug)]
 #[command(
     name = "harness-eval",
-    about = "Run nanna-coder eval cases via harness::eval::runner::run_eval"
+    about = "Run nanna-coder eval cases via nanna::eval::runner::run_eval"
 )]
 struct Args {
     #[arg(long, default_value = "evals/cases")]

@@ -34,8 +34,8 @@ it has no model-facing capability and the harness runs the repository's
 declared checks itself.
 
 ```
-use harness::identity::AgentIdentity;
-use harness::verify::is_verifier;
+use nanna::identity::AgentIdentity;
+use nanna::verify::is_verifier;
 
 let card = |tools: &str| format!(r#"
 [identity]
@@ -72,9 +72,9 @@ effects, and any higher ceiling would give its dev container network access
 other identity is not this function's concern.
 
 ```
-use harness::effects::EffectClass;
-use harness::identity::AgentIdentity;
-use harness::verify::ceiling_violation;
+use nanna::effects::EffectClass;
+use nanna::identity::AgentIdentity;
+use nanna::verify::ceiling_violation;
 
 let card = |effect: &str| format!(r#"
 [identity]

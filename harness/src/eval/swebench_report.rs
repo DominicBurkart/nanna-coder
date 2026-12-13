@@ -6,8 +6,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::eval::swebench_results::{SweBenchRunResult, SweBenchRunConfig, TokenUsage};
-//! use harness::eval::swebench_report::SweBenchReport;
+//! use nanna::eval::swebench_results::{SweBenchRunResult, SweBenchRunConfig, TokenUsage};
+//! use nanna::eval::swebench_report::SweBenchReport;
 //!
 //! # fn example(run_result: SweBenchRunResult) {
 //! let report = SweBenchReport::new("SWE-bench Run", run_result);
