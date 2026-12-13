@@ -121,9 +121,10 @@ A consumer builds the conflict from `base`, `ours` and `theirs` with
 compares its result with `gold`. The leak scan recomputes hunk counts and class
 from these files for every committed case.
 
-Committed data is Rust-only for now: every trivial case and nearly every other
-case is Rust, with a few Markdown, TOML, Nix and YAML cases. Other languages
-exist only in the local corpus.
+Committed data is Rust-only for now: the 26 public cases all come from two Rust
+projects. Fourteen are Rust files and twelve are Markdown, TOML, Nix or YAML
+files of those projects. Conflicts from other projects exist only in the local
+corpus.
 
 ## Private cases
 
@@ -145,7 +146,7 @@ takes a JSON object mapping ids to outcomes.
 
 ## Leak check
 
-`cargo test -p harness --test conflict_corpus` runs the script tests and the
+`cargo test -p nanna --test conflict_corpus` runs the script tests and the
 leak scan. The scan covers everything under `evals/`, this document and the corpus
 tooling, and recomputes the integrity of each committed case.
 

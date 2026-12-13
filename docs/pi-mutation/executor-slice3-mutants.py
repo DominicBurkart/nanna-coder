@@ -126,7 +126,7 @@ MUTANTS = [
 
 def run(args):
     try:
-        result = subprocess.run(["cargo", "test", "-p", "harness"] + args, capture_output=True, text=True, timeout=900)
+        result = subprocess.run(["cargo", "test", "-p", "nanna"] + args, capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return None, ""
     out = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr)

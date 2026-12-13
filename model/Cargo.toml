@@ -1,5 +1,5 @@
 [package]
-name = "model"
+name = "nanna-model"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ description = "AI model abstraction and provider implementations for nanna-coder
 repository.workspace = true
 
 [lib]
+name = "model"
 
 [features]
 default = ["ollama"]
@@ -17,7 +18,7 @@ ollama = ["dep:ollama-rs"]
 async-trait = "0.1"
 futures = "0.3"
 ollama-rs = { version = "0.2", optional = true }
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
