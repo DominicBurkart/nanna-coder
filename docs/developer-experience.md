@@ -313,7 +313,7 @@ cargo nextest run --test-threads=4
 cargo nextest run test_pattern
 
 # Run tests for specific package
-cargo nextest run -p harness
+cargo nextest run -p nanna
 ```
 
 ## Troubleshooting
