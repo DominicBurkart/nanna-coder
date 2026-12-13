@@ -33,7 +33,8 @@ those commands do load the clone's repository configuration.
 A merge is skipped, and counted by reason, if it has more than two parents, any
 conflict other than a content or add/add conflict on regular text files, a
 generated file (lockfiles, snapshots, SVG and minified assets), lines of seven
-or more marker characters in a source or in the resolution, a resolution that removed or renamed a
+or more `<`, `|`, `=` or `>` characters in a source (the same without `=` in the
+resolution, so that underlined headings survive there), a resolution that removed or renamed a
 conflicted file, or if it exceeds 10 files, 40 hunks or 200 kB per file. Shallow
 clones are skipped. Merges that git cannot replay are counted as
 `unrelated-histories` (the parents share no history, typical for subtree and
