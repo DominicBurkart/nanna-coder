@@ -11,6 +11,7 @@ use crate::failure::FailureKind;
 use crate::identity::DevLoop;
 use crate::onboarding::DeterministicOnboarder;
 use crate::onboarding::Onboarder;
+use crate::task::delegation::{with_caller, CallerArguments, RunMetrics};
 use crate::task::{Task, TaskManager, TaskStatus};
 use model::provider::ModelProvider;
 use serde_json::Value;
@@ -119,6 +120,16 @@ pub async fn handle_assign_task(
         .ok_or_else(|| "Missing required field: identity".to_string())?
         .to_string();
 
+    let caller = CallerArguments {
+        episode_id: params.get("episode_id"),
+        orchestrator_session_id: params.get("orchestrator_session_id"),
+        merge_base_sha: params.get("merge_base_sha"),
+        merge_ours_sha: params.get("merge_ours_sha"),
+        merge_theirs_sha: params.get("merge_theirs_sha"),
+        shadow: params.get("shadow"),
+    }
+    .checked()?;
+
     let ttl = ttl_ms.map(|t| t.min(MAX_TTL_MS));
     let repo_gate = spawn_gate.for_repo(&repo_path).map_err(|e| {
         AssignError::refused(format!("repo-local identity overrides rejected: {e}"))
@@ -149,15 +160,15 @@ pub async fn handle_assign_task(
         .await
         .map_err(|refused| AssignError::refused(refused.to_string()))?;
     let model = requested_model.unwrap_or(allowed.model()).to_string();
-    let task_id = task_manager
-        .submit_spawn(
-            allowed,
-            repo_path,
-            branch,
-            model,
-            max_iterations,
-            Arc::clone(provider),
-        )
+    let submission = task_manager.submit_spawn(
+        allowed,
+        repo_path,
+        branch,
+        model,
+        max_iterations,
+        Arc::clone(provider),
+    );
+    let task_id = with_caller(caller, submission)
         .await
         .map_err(|refused| AssignError::refused(refused.to_string()))?;
 
@@ -273,6 +284,20 @@ fn bounded_diagnostics(diagnostics: &crate::task::FailureDiagnostics) -> Value {
 /// metadata. For non-terminal input the caller is expected to have awaited a
 /// terminal state first; a defensive `isError` result is returned regardless.
 pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Value {
+    task_result_with_metrics(task_id, status, None)
+}
+
+pub(crate) fn task_result_with_metrics(
+    task_id: &str,
+    status: &TaskStatus,
+    metrics: Option<&RunMetrics>,
+) -> Value {
+    let annotated = |mut json: Value| {
+        if let Some(metrics) = metrics {
+            metrics.annotate(&mut json);
+        }
+        json
+    };
     let related = serde_json::json!({
         "io.modelcontextprotocol/related-task": { "taskId": task_id }
     });
@@ -280,7 +305,8 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
         TaskStatus::Completed { result, .. } => serde_json::json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&result.to_json()).unwrap_or_default()
+                "text": serde_json::to_string_pretty(&annotated(result.to_json()))
+                    .unwrap_or_default()
             }],
             "isError": false,
             "_meta": related,
@@ -293,15 +319,16 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
                 "text": format!(
                     "{}\n\n{}",
                     error,
-                    serde_json::to_string_pretty(&diagnostics.to_json()).unwrap_or_default()
+                    serde_json::to_string_pretty(&annotated(diagnostics.to_json()))
+                        .unwrap_or_default()
                 )
             }],
-            "structuredContent": {
+            "structuredContent": annotated(serde_json::json!({
                 "failure_kind": diagnostics.failure_kind(),
                 "error_type": diagnostics.error_type,
                 "error": error,
                 "diagnostics": bounded_diagnostics(diagnostics),
-            },
+            })),
             "isError": true,
             "_meta": related,
         }),
@@ -313,10 +340,10 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
                 "type": "text",
                 "text": format!("Task was cancelled after {} iterations.", iterations_completed)
             }],
-            "structuredContent": {
+            "structuredContent": annotated(serde_json::json!({
                 "failure_kind": FailureKind::Cancelled,
                 "iterations_completed": iterations_completed,
-            },
+            })),
             "isError": true,
             "_meta": related,
         }),
