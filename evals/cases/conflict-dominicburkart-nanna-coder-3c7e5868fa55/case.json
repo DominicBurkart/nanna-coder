@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "nix",
+      "path": "flake.nix"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-3c7e5868fa55",
+  "language": "nix",
+  "languages": [
+    "nix"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "MIT OR Apache-2.0",
+    "merge": "3c7e5868fa55a899e09275b05c4dc80750ae01bf",
+    "parents": [
+      "a93aa5fe14135b5835279c0d4207601145248d6f",
+      "126322457836992cc4b6d5199ac0db7f50b49ad9"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}
