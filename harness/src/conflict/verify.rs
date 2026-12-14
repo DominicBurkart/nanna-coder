@@ -8,7 +8,7 @@ use super::syntax::Language;
 use super::take::{keeps_fixed_text, locate, taken_definitions, taken_text, Resolved};
 use super::verdict::{
     blocked, flags, summarise, Collector, ConflictSummary, HunkChange, Level, LevelReport, Origin,
-    ResultKind, Status, Take, Verdict, VERDICT_VERSION,
+    ResultKind, Status, Take, Verdict, MAX_CHANGE_LINES, VERDICT_VERSION,
 };
 use super::MAX_FILE_BYTES;
 use git2::{ObjectType, Oid, Repository, Status as GitStatus, StatusOptions, TreeWalkResult};
@@ -226,8 +226,12 @@ impl Attribution {
         &self.open
     }
 
+    fn owners(&self, line: &str) -> Option<&[HunkId]> {
+        self.lines.get(line).map(Vec::as_slice)
+    }
+
     fn of_line(&self, line: &str) -> &[HunkId] {
-        self.lines.get(line).unwrap_or(&self.open)
+        self.owners(line).unwrap_or(&self.open)
     }
 
     fn at(&self, lines: &[&str], number: usize) -> &[HunkId] {
@@ -524,6 +528,30 @@ fn preservation(
     Ok(report.finish(Level::Preservation, merge.files.is_empty()))
 }
 
+#[derive(Default)]
+struct Missing<'a> {
+    first: Vec<(usize, &'a str)>,
+    total: usize,
+}
+
+impl<'a> Missing<'a> {
+    fn add(&mut self, order: usize, line: &'a str) {
+        self.total += 1;
+        if self.first.len() < MAX_CHANGE_LINES {
+            self.first.push((order, line));
+        }
+    }
+
+    fn joined(&self, other: &Self) -> (Vec<String>, usize) {
+        let mut lines = [self.first.as_slice(), other.first.as_slice()].concat();
+        lines.sort_unstable_by_key(|&(order, _)| order);
+        lines.truncate(MAX_CHANGE_LINES);
+        let omitted = self.total + other.total - lines.len();
+        let lines = lines.into_iter().map(|(_, line)| line.to_string());
+        (lines.collect(), omitted)
+    }
+}
+
 fn text_preservation(report: &mut Collector, file: &ConflictFile, text: &str) {
     let Some(marked) = &file.marked else {
         return;
@@ -545,8 +573,10 @@ fn text_preservation(report: &mut Collector, file: &ConflictFile, text: &str) {
     );
     let explained = taken_definitions(language, marked, &resolved);
     let attribution = Attribution::of(file, &resolved);
-    let mut missing: HashMap<HunkId, Vec<String>> = HashMap::new();
-    for lost in dropped {
+    let mut missing: HashMap<&HunkId, Missing<'_>> = HashMap::new();
+    let mut shared = Missing::default();
+    let mut open_flagged = false;
+    for (order, lost) in dropped.iter().enumerate() {
         let definition = matches!(
             lost.change,
             LostChange::AddedDefinition
@@ -556,18 +586,23 @@ fn text_preservation(report: &mut Collector, file: &ConflictFile, text: &str) {
         if definition && explained.contains(&lost.text) {
             continue;
         }
-        let hunks = if definition {
-            attribution.open()
-        } else {
-            attribution.of_line(&lost.text)
-        };
+        let owners = attribution.owners(&lost.text).filter(|_| !definition);
         if matches!(lost.change, LostChange::AddedLine | LostChange::KeptLine) {
-            for id in hunks {
-                missing
-                    .entry(id.clone())
-                    .or_default()
-                    .push(lost.text.clone());
+            match owners {
+                Some(ids) => {
+                    for id in ids {
+                        missing.entry(id).or_default().add(order, &lost.text);
+                    }
+                }
+                None => shared.add(order, &lost.text),
             }
+        }
+        let mut hunks = owners.unwrap_or_else(|| attribution.open());
+        if owners.is_none() {
+            if open_flagged && report.is_full() {
+                hunks = &[];
+            }
+            open_flagged = true;
         }
         report.find(
             &file.path,
@@ -578,13 +613,15 @@ fn text_preservation(report: &mut Collector, file: &ConflictFile, text: &str) {
     }
     for entry in resolved {
         let id = entry.hunk.id.clone();
-        let dropped = match entry.taken {
-            Some(_) => Vec::new(),
-            None => missing.remove(&id).unwrap_or_default(),
+        let (dropped, omitted) = match entry.taken {
+            Some(_) => (Vec::new(), 0),
+            None => missing.remove(&id).unwrap_or_default().joined(&shared),
         };
         let added = entry.novel_lines();
         if entry.taken.is_some() || !dropped.is_empty() || !added.is_empty() {
-            report.change(HunkChange::new(&file.path, id, entry.taken, dropped, added));
+            let mut change = HunkChange::new(&file.path, id, entry.taken, dropped, added);
+            change.omitted_lines += omitted;
+            report.change(change);
         }
     }
 }
@@ -604,20 +641,29 @@ fn outside_regions(
     result: &Snapshot,
     report: &mut Collector,
 ) -> Result<(), ConflictError> {
-    let marked = merge
-        .files
-        .iter()
-        .filter_map(|file| file.marked.as_ref().map(|marked| (file, marked)));
-    for (file, marked) in marked {
+    for file in &merge.files {
         let ids = file.hunk_ids();
-        if let Content::Bytes(bytes) = result.content(repo, &file.path)? {
-            if !keeps_fixed_text(marked, &String::from_utf8_lossy(&bytes)) {
-                let reason = "changed outside every conflict region";
+        match result.content(repo, &file.path)? {
+            Content::Absent if file.ours.is_some() && file.theirs.is_some() => {
+                let reason = "deleted although neither side removed it";
                 report.find(&file.path, &ids, None, reason);
             }
+            Content::Bytes(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                if file
+                    .marked
+                    .as_ref()
+                    .is_some_and(|marked| !keeps_fixed_text(marked, &text))
+                {
+                    let reason = "changed outside every conflict region";
+                    report.find(&file.path, &ids, None, reason);
+                }
+            }
+            Content::Absent | Content::Unreadable => {}
         }
         let left_behind = file.other_paths.iter().filter(|old| {
-            !merge.automatic.contains_key(*old)
+            file.marked.is_some()
+                && !merge.automatic.contains_key(*old)
                 && (result.entries.contains_key(*old) || result.drift.contains_key(*old))
         });
         for old in left_behind {

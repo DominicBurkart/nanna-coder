@@ -162,6 +162,51 @@ fn a_symlink_committed_in_place_of_a_text_conflict_is_refused() {
     assert!(verdict.blocked, "{verdict:#?}");
 }
 
+fn removed(repo: &Repo, path: &str) {
+    repo.git(&["rm", "-q", "-f", path]);
+    let verdict = worktree(repo);
+    let scope = verdict.level(Level::Scope);
+    assert_eq!(scope.status, Status::Fail, "{verdict:#?}");
+    assert_eq!(scope.findings[0].path, path);
+    assert!(verdict.blocked, "{verdict:#?}");
+    let external = check(repo, ResultSource::WorkTree, Origin::External);
+    assert!(!external.level(Level::Scope).blocking);
+    assert_eq!(external.level(Level::Scope).status, Status::Fail);
+}
+
+#[test]
+fn deleting_a_file_that_neither_side_removed_blocks_the_resolver() {
+    removed(&conflicted(), "lib.rs");
+
+    let repo = Repo::new();
+    repo.diverge(
+        &[("clean.txt", "a\n")],
+        &[("new.txt", Some("ours\n"))],
+        &[("new.txt", Some("theirs\n"))],
+    );
+    repo.merge_conflicting();
+    removed(&repo, "new.txt");
+
+    let repo = Repo::new();
+    repo.diverge(
+        &[("data.bin", "\0base\n")],
+        &[("data.bin", Some("\0ours\n"))],
+        &[("data.bin", Some("\0theirs\n"))],
+    );
+    repo.merge_conflicting();
+    removed(&repo, "data.bin");
+
+    removed(&renamed(false), "b.txt");
+
+    let repo = conflicted();
+    repo.git(&["rm", "-q", "-f", "lib.rs"]);
+    repo.git(&["commit", "-q", "-m", "dropped"]);
+    let state = MergeState::from_revs(repo.path(), Operation::Merge, "HEAD^1", "HEAD^2").unwrap();
+    let source = ResultSource::Commit("HEAD".to_string());
+    let verdict = verify(repo.path(), &state, &source, Origin::Resolver).unwrap();
+    assert!(verdict.blocked, "{verdict:#?}");
+}
+
 fn timed(repo: &Repo) -> (Verdict, Duration) {
     let started = Instant::now();
     let verdict = worktree(repo);

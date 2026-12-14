@@ -131,10 +131,15 @@ pub(crate) struct Collector {
 impl Collector {
     fn flag(&mut self, hunks: &[HunkId]) {
         for id in hunks {
-            if self.hunks.insert(id.clone()) {
+            if !self.hunks.contains(id) {
+                self.hunks.insert(id.clone());
                 self.ordered.push(id.clone());
             }
         }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.findings.len() >= MAX_FINDINGS
     }
 
     pub fn find(&mut self, path: &str, hunks: &[HunkId], line: Option<usize>, reason: &str) {
