@@ -32,10 +32,11 @@ impl Repo {
 
     pub fn try_git(&self, args: &[&str]) -> Output {
         let mut command = Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
+        let inherited = std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| name.to_string_lossy().starts_with("GIT_"));
+        for name in inherited.chain(["GIT_DIR".into()]) {
+            command.env_remove(name);
         }
         command
             .current_dir(&self.root)
@@ -55,11 +56,7 @@ impl Repo {
 
     pub fn git(&self, args: &[&str]) -> String {
         let output = self.try_git(args);
-        assert!(
-            output.status.success(),
-            "git {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 

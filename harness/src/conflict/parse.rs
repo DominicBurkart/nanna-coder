@@ -25,8 +25,8 @@ impl HunkId {
             bytes.extend_from_slice(field.as_bytes());
         }
         let digest = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
-            .map(|oid| oid.to_string())
-            .unwrap_or_else(|error| panic!("hashing a buffer cannot fail: {error}"));
+            .expect("hashing a buffer cannot fail")
+            .to_string();
         Self(format!("h{}", &digest[..ID_CHARS]))
     }
 

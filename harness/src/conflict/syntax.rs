@@ -109,6 +109,13 @@ fn text_of<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     source.get(node.byte_range()).unwrap_or_default()
 }
 
+fn fault(fingerprint: String, line: usize, detail: String) -> Fault {
+    Fault {
+        fingerprint,
+        error: SyntaxError { line, detail },
+    }
+}
+
 pub(crate) fn faults(language: Language, source: &str) -> Option<Vec<Fault>> {
     let tree = language.parse(source)?;
     let mut found = Vec::new();
@@ -123,28 +130,17 @@ pub(crate) fn faults(language: Language, source: &str) -> Option<Vec<Fault>> {
                 format!("unexpected `{}`", first_line(text_of(node, source)))
             };
             let parent = node.parent().map_or("", |parent| parent.kind());
-            found.push(Fault {
-                fingerprint: format!("{parent}\u{0}{detail}"),
-                error: SyntaxError {
-                    line: node.start_position().row + 1,
-                    detail,
-                },
-            });
+            let fingerprint = format!("{parent}\u{0}{detail}");
+            found.push(fault(fingerprint, node.start_position().row + 1, detail));
         }
         if !faulty && node.has_error() && cursor.goto_first_child() {
             continue;
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                if found.is_empty() && tree.root_node().has_error() {
-                    found.push(Fault {
-                        fingerprint: "root".to_string(),
-                        error: SyntaxError {
-                            line: 1,
-                            detail: "syntax error".to_string(),
-                        },
-                    });
-                }
+                let unlocated = found.is_empty() && tree.root_node().has_error();
+                found
+                    .extend(unlocated.then(|| fault("root".to_string(), 1, "syntax error".into())));
                 return Some(found);
             }
         }
@@ -389,10 +385,8 @@ fn go_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
                 .and_then(|parameter| field_text(parameter, "type", source))
                 .unwrap_or_default()
                 .trim_start_matches('*');
-            match field_text(node, "name", source) {
-                Some(name) => Step::item("method_declaration", format!("{receiver}.{name}")),
-                None => Step::default(),
-            }
+            let method = |name| Step::item("method_declaration", format!("{receiver}.{name}"));
+            field_text(node, "name", source).map_or_else(Step::default, method)
         }
         kind @ ("type_spec" | "type_alias") => named(kind, node, source),
         kind @ ("const_spec" | "var_spec") => {
@@ -598,8 +592,7 @@ pub(crate) fn outline(language: Language, tree: &Tree, source: &str) -> Vec<Item
         Language::Toml => toml_step,
         Language::Json => json_step,
         Language::Yaml => yaml_step,
-        Language::Markdown => markdown_step,
-        Language::Text => return Vec::new(),
+        Language::Markdown | Language::Text => markdown_step,
     };
     let mut items = Vec::new();
     let root = Place {

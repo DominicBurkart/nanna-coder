@@ -4,7 +4,7 @@ use super::syntax::{definitions, outline, rows, syntax_errors, Item, Language};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,9 +42,8 @@ pub fn pre_resolve(file: &MarkedFile) -> Vec<PreResolution> {
             })
         })
         .collect();
-    if joined_file_has_new_problems(language, file, &found) {
-        found.retain(|resolution| resolution.rule != Rule::IndependentAdditions);
-    }
+    let unsafe_together = joined_file_has_new_problems(language, file, &found);
+    found.retain(|found| !(unsafe_together && found.rule == Rule::IndependentAdditions));
     found
 }
 
@@ -97,12 +96,10 @@ fn whitespace(language: Language, file: &MarkedFile, hunk: &Hunk) -> Option<(Rul
 }
 
 fn touches_multiline_text(language: Language, source: &str, lines: Range<usize>) -> bool {
-    let Some(tree) = language.parse(source) else {
+    let tree = language.parse(source);
+    let Some(tree) = tree.filter(|tree| !tree.root_node().has_error()) else {
         return true;
     };
-    if tree.root_node().has_error() {
-        return true;
-    }
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
         let span = rows(node);
@@ -163,10 +160,7 @@ fn independent(language: Language, file: &MarkedFile, hunk: &Hunk) -> Option<(Ru
     {
         return None;
     }
-    let mut ours = hunk.ours.clone();
-    if !ours.ends_with('\n') {
-        ours.push('\n');
-    }
+    let ours = &hunk.ours;
     let joined = format!("{ours}{}", hunk.theirs);
     let variant = |text: &str| {
         file.render(|other| {
@@ -212,7 +206,7 @@ fn independent(language: Language, file: &MarkedFile, hunk: &Hunk) -> Option<(Ru
         return None;
     }
     let start = file.side_lines(&hunk.id, Side::Ours)?.start;
-    let middle = start + count_lines(&ours);
+    let middle = start + count_lines(ours);
     let end = middle + count_lines(&hunk.theirs);
     siblings(language, &combined, [start..middle, middle..end])
         .then_some((Rule::IndependentAdditions, joined))
@@ -241,17 +235,14 @@ fn movable(language: Language, node: Node<'_>, items: &[Item], source: &str) -> 
         return false;
     }
     let declared = if node.kind() == "export_statement" {
-        if text.starts_with("export default") {
-            return false;
-        }
-        match node.child_by_field_name("declaration") {
-            Some(declaration) => declaration,
-            None => return false,
-        }
+        node.child_by_field_name("declaration")
+            .filter(|_| !text.starts_with("export default"))
     } else {
-        node
+        Some(node)
     };
-    let kind = declared.kind();
+    let Some(kind) = declared.map(|declared| declared.kind()) else {
+        return false;
+    };
     match language {
         Language::Rust => match kind {
             "use_declaration" => !text.contains('*'),
@@ -285,16 +276,18 @@ fn movable(language: Language, node: Node<'_>, items: &[Item], source: &str) -> 
         Language::Toml => matches!(kind, "pair" | "table"),
         Language::Json => kind == "pair",
         Language::Yaml => kind == "block_mapping_pair",
-        Language::Markdown => kind == "section",
-        Language::Text => false,
+        Language::Markdown | Language::Text => kind == "section",
     }
 }
 
 fn siblings(language: Language, source: &str, segments: [Range<usize>; 2]) -> bool {
-    let Some(tree) = language.parse(source) else {
-        return false;
-    };
-    let items = outline(language, &tree, source);
+    language
+        .parse(source)
+        .is_some_and(|tree| siblings_in(language, &tree, source, segments))
+}
+
+fn siblings_in(language: Language, tree: &Tree, source: &str, segments: [Range<usize>; 2]) -> bool {
+    let items = outline(language, tree, source);
     let lines: Vec<&str> = source.lines().collect();
     let mut parents = HashSet::new();
     for segment in segments {

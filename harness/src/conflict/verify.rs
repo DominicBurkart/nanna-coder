@@ -675,3 +675,22 @@ pub fn verify(
         levels,
     })
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{read_worktree, Content};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_path_that_cannot_be_followed_or_opened_is_unreadable() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::write(&locked, "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let long = "n".repeat(300);
+        for path in ["../up", &long, "locked/child", "locked"] {
+            let found = read_worktree(root.path(), path);
+            assert!(matches!(found, Content::Unreadable), "{path}");
+        }
+    }
+}

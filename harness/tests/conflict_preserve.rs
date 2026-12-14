@@ -76,12 +76,9 @@ proptest::proptest! {
     ) {
         let text = |lines: &[String]| lines.iter().map(|l| format!("{l}\n")).collect::<String>();
         let (base, changed) = (text(&base), text(&changed));
-        proptest::prop_assert!(
-            preservation_check(Language::Text, Some(&base), &changed, &base, &changed).is_empty()
-        );
-        proptest::prop_assert!(
-            preservation_check(Language::Text, Some(&base), &base, &changed, &changed).is_empty()
-        );
+        let ours = preservation_check(Language::Text, Some(&base), &changed, &base, &changed);
+        let theirs = preservation_check(Language::Text, Some(&base), &base, &changed, &changed);
+        proptest::prop_assert_eq!((ours, theirs), (vec![], vec![]));
     }
 }
 

@@ -117,10 +117,11 @@ pub(crate) fn locate<'a>(marked: &'a MarkedFile, text: &str) -> Vec<Resolved<'a>
     let result: Vec<&str> = text.lines().collect();
     let mut cursor = 0;
     let mut found = Vec::new();
-    for (index, segment) in marked.segments.iter().enumerate() {
-        let Segment::Hunk(hunk) = segment else {
-            continue;
-        };
+    let hunks = marked.segments.iter().enumerate();
+    for (index, hunk) in hunks.filter_map(|(index, segment)| match segment {
+        Segment::Hunk(hunk) => Some((index, hunk)),
+        Segment::Text(_) => None,
+    }) {
         let (before, after) = anchors(&marked.segments, index);
         let taken = [(Take::Ours, &hunk.ours), (Take::Theirs, &hunk.theirs)]
             .into_iter()
@@ -128,10 +129,7 @@ pub(crate) fn locate<'a>(marked: &'a MarkedFile, text: &str) -> Vec<Resolved<'a>
             .map(|(take, _)| take);
         let lines = region(&result, &before, &after, cursor).map(|range| {
             cursor = range.end;
-            result[range]
-                .iter()
-                .map(|line| (*line).to_string())
-                .collect()
+            result[range].iter().copied().map(str::to_string).collect()
         });
         found.push(Resolved { hunk, taken, lines });
     }

@@ -229,7 +229,7 @@ impl Verdict {
         self.levels
             .iter()
             .find(|report| report.level == level)
-            .unwrap_or_else(|| panic!("every verdict reports every level, missing {level:?}"))
+            .expect("every verdict reports every level")
     }
 }
 
@@ -296,4 +296,15 @@ pub(crate) fn summarise(levels: &[LevelReport], highest: Option<u8>) -> String {
         ranges(&not_run),
         highest.map_or_else(|| "none".to_string(), |level| level.to_string())
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_summary_of_nothing_claims_nothing() {
+        assert_eq!(
+            super::summarise(&[], None),
+            "no level passed; 0 flags; not run: ; highest level run: none"
+        );
+    }
 }

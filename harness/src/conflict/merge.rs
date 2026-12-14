@@ -186,9 +186,7 @@ fn blob(repo: &Repository, entry: &IndexEntry) -> Result<(Blob, bool), ConflictE
     }
     let found = repo.find_blob(entry.id)?;
     if !found.is_binary() && !found.content().contains(&0) {
-        result.text = std::str::from_utf8(found.content())
-            .ok()
-            .map(str::to_string);
+        result.text = String::from_utf8(found.content().to_vec()).ok();
     }
     Ok((result, false))
 }
@@ -284,17 +282,10 @@ fn conflict_file(
                 .our_label("ours")
                 .their_label("theirs");
             let merged = repo.merge_file_from_index(&ancestor, ours, theirs, Some(&mut options))?;
-            match std::str::from_utf8(merged.content()) {
-                Ok(content) => {
-                    let parsed = MarkedFile::parse_with_marker_size(&path, content, size)?;
-                    if parsed.hunks().next().is_some() {
-                        marked = Some(parsed);
-                    } else {
-                        kind = ConflictKind::Special;
-                    }
-                }
-                Err(_) => kind = ConflictKind::Binary,
-            }
+            let content = String::from_utf8_lossy(merged.content());
+            let parsed = MarkedFile::parse_with_marker_size(&path, &content, size)?;
+            marked = Some(parsed).filter(|parsed| parsed.hunks().next().is_some());
+            kind = marked.as_ref().map_or(ConflictKind::Special, |_| kind);
         }
     }
     Ok(ConflictFile {
