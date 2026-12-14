@@ -23,6 +23,17 @@ Definitions:
 
 Intervals are Wilson 95%, in percent.
 
+## The public case set changed after this run
+
+Every number in this report was measured on the case set as it stood at run time. No model case was run again and no table was recomputed. `evals/cases/` now differs from that set:
+
+- **Removed:** `conflict-dominicburkart-marigold-7d3ab2a3f6ad` (semantic). Its base file contains nested conflict marker lines, which the current builder rejects. It was scored and counted as a false success, so it is still part of the 7/10 semantic figure and of every total that includes it. Of the 83 scored cases it is the only one with marker lines in its files.
+- **Added:** `conflict-dominicburkart-nanna-coder-c3ad0f0450a8` (semantic, markdown). It was not run. No result in this report covers it.
+
+Six other public cases had only their licence metadata changed.
+
+Tracking: #1216 and #1220. The delegation rollout is deferred.
+
 ## What was run
 
 | part | version |
@@ -36,7 +47,7 @@ Intervals are Wilson 95%, in percent.
 | sampling | temperature 0, `num_ctx` 65536, no seed set |
 | hardware | AMD Ryzen AI 7 350, 16 threads, 54 GiB, CPU inference only |
 
-The blob ids are those of the files that ran. The commit hashes are the ones on this branch; the run used local commits `86805c6c` and `116fca11`, whose runner files are byte-identical.
+The blob ids are those of the files that ran. The runner and builder commit hashes above are reachable through `git fetch origin refs/pull/1286/head`; the run used local commits `86805c6c` and `116fca11`, whose runner files are byte-identical.
 
 Pipeline: a Python proxy of the deterministic pre-pass, then one model call per hunk still open, with 30 lines of context each side. Syntactic-unit widening was not available, so these results are a lower bound for the grammar-aware path.
 
@@ -48,7 +59,7 @@ Pipeline: a Python proxy of the deterministic pre-pass, then one model call per 
 
 | tier | cases | reproducible by |
 | --- | --- | --- |
-| public | 26 | anyone; the cases are in `evals/cases/` |
+| public | 26 | anyone; 25 are in `evals/cases/`, the removed one is in the history of `refs/pull/1286/head` |
 | local_public | 47 | anyone with clones of the source repositories; listed in `evals/reports/stage-b-cases.jsonl` |
 | private | 10 | only the machine that holds them; published as aggregates only |
 
@@ -65,6 +76,8 @@ git worktree add /var/tmp/verifier 5a723a664dd13cdc5f3c16b13add61ed30b642a8
 The package is named `harness` at that commit; on current `main` it is `nanna`.
 
 ### 2. Materialize the local_public cases
+
+The builder now on `main` is stricter than the one used for this run. Rebuilding these cases with it has not been checked.
 
 Clone every repository named in the manifest, then:
 
@@ -104,7 +117,7 @@ On the machine that holds the original results, omit `--results-dir` to reproduc
 
 ### No-model check
 
-`--strategies oracle` scores the gold resolutions against the verifier without calling a model. On the 26 public cases it gives 25/26 solved and 0/26 false success.
+`--strategies oracle` scores the gold resolutions against the verifier without calling a model. On the 26 public cases of the run-time set it gave 25/26 solved and 0/26 false success. It has not been run on the current set.
 
 ### Sample selection
 
@@ -123,7 +136,7 @@ The 57 sampled trivial cases (47 local_public and 10 private) are exactly what `
 
 ## Context
 
-- **No-model floor** (`evals/scorecards/conflict-offline-stage-a.md`): the pre-pass proxy resolves 62% of public, 14% of local_public and 4% of private trivial cases with near-zero false success, and almost no semantic cases. Take-ours, take-theirs and union have 25% to 96% false success.
+- **No-model floor** (`evals/scorecards/conflict-offline-stage-a.md`, also scored on the run-time case set): the pre-pass proxy resolves 62% of public, 14% of local_public and 4% of private trivial cases with near-zero false success, and almost no semantic cases. Take-ours, take-theirs and union have 25% to 96% false success.
 - **Verifier fix:** one public case was blocked by a TOML array-of-tables bug that `5a723a66` fixes. One other case stays blocked at L2 because its gold resolution does not parse.
 - **L3 (change preservation)** is advisory. Making it blocking would cut false success from 37% to 10%, which still fails the 2% bar, and would cut resolved from 87% to 51%.
 
