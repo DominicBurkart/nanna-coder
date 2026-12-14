@@ -66,7 +66,7 @@ and full access to whatever it runs on, so the guarantee is built around it:
 | No secrets | the environment is an exact (name, value) allowlist (`HOME`, `PI_CODING_AGENT_DIR`, `NANNA_BROKER_SOCKET`, `NANNA_CAPABILITIES`); there is no secret-name heuristic; the model `apiKey` is a placeholder |
 | Fixed hardening | privileges, Linux capabilities and devices are not expressible in a plan; `PodmanPiExecutor` fixes them (non-root, read-only root, all caps dropped, no-new-privileges), tested only against a fake `podman`. |
 | Fail closed | `Unsupported` for empty capability sets or unrepresentable capability names; `ResolveError::InvalidModel`, `InvalidImage` and `InvalidBrokerSocket` for a bad model name, image reference or socket path; a plan that drops the agent's scope, limits or audited repository is rejected |
-| Verified lockdown | **Planned.** After start the executor compares the runtime's reported tool set to the plan with `verify_runtime_tools` and aborts on any difference. `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm` on the runtime's first tool list and fails the task with "lockdown not verified" on a mismatch. |
+| Verified lockdown | **Implemented; not yet verified against real pi.** After start the executor compares the runtime's reported tool set to the plan with `verify_runtime_tools` and aborts on any difference. `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm` on the runtime's first tool list and fails the task with "lockdown not verified" on a mismatch. |
 
 `IsolationPolicy` encodes the rows that a plan can express. The property test
 `plans_always_satisfy_isolation` and `narrower_identity_never_widens_the_plan`
@@ -211,9 +211,9 @@ up to 60 s while it waits.
 A runtime that silently ignores a lockdown flag fails open, and
 `IsolationPolicy` cannot see argv semantics. After start, the executor must
 query the runtime's registered tools (pi RPC) and abort the run unless
-`verify_runtime_tools(plan, reported)` succeeds. The comparison function exists and is tested; `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm`. **Lockdown is not verified until the executor has run against real pi** (`NANNA_PI_BIN` integration test, a blocker for merging the executor).
+`verify_runtime_tools(plan, reported)` succeeds. The comparison function exists and is tested; `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm`. **Lockdown is not verified until the executor has run against real pi** (`NANNA_PI_BIN` integration test).
 
-## Limits and scope are carried, not yet enforced
+## Limits and scope
 
 `LaunchPlan.limits` and `LaunchPlan.scope` must equal the agent's
 (`IsolationPolicy` rejects a plan that differs). This catches an adapter that forgets them; `PiAdapter` copies them, so for pi the check is a guard for future adapters. `PodmanPiExecutor` enforces the wall-clock deadline and the turn limit. Pi has no iteration cap, so
