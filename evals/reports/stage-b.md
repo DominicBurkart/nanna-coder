@@ -58,8 +58,8 @@ For the 73 public-repository cases, this run got 36/73 solved, 64/73 resolved an
 
 ```sh
 git fetch origin conflict/grammar-verdict
-git worktree add /tmp/verifier 5a723a664dd13cdc5f3c16b13add61ed30b642a8
-(cd /tmp/verifier && cargo build -p harness --bin conflict-verify)
+git worktree add /var/tmp/verifier 5a723a664dd13cdc5f3c16b13add61ed30b642a8
+(cd /var/tmp/verifier && cargo build -p harness --bin conflict-verify)
 ```
 
 The package is named `harness` at that commit; on current `main` it is `nanna`.
@@ -70,8 +70,8 @@ Clone every repository named in the manifest, then:
 
 ```sh
 M=evals/reports/stage-b-cases.jsonl
-python3 scripts/conflicts/build_corpus.py --local-dir /tmp/corpus build <clone> [<clone> ...]
-python3 scripts/conflicts/build_corpus.py --local-dir /tmp/corpus materialize \
+python3 scripts/conflicts/build_corpus.py --local-dir /var/tmp/corpus build <clone> [<clone> ...]
+python3 scripts/conflicts/build_corpus.py --local-dir /var/tmp/corpus materialize \
   $(python3 -c "import json;print(*[e['id'] for e in map(json.loads,open('$M')) if e['tier']=='local_public'])")
 ```
 
@@ -81,11 +81,11 @@ python3 scripts/conflicts/build_corpus.py --local-dir /tmp/corpus materialize \
 ollama pull gemma4:e4b
 NANNA_MODEL_LOCK_TURN=1 python3 scripts/conflicts/eval_conflicts.py \
   --strategies model --skip-outside \
-  --work-dir /tmp/corpus/work \
-  --results-dir /tmp/stage-b-results \
-  --verifier /tmp/verifier/target/debug/conflict-verify \
+  --work-dir /var/tmp/corpus/work \
+  --results-dir /var/tmp/stage-b-results \
+  --verifier /var/tmp/verifier/target/debug/conflict-verify \
   --budget-seconds 172800 --case-budget-seconds 3300 \
-  --out-md /tmp/stage-b-run.md
+  --out-md /var/tmp/stage-b-run.md
 ```
 
 - Always pass a fresh `--results-dir`: the default reuses cached results and calls no model.
@@ -97,7 +97,7 @@ NANNA_MODEL_LOCK_TURN=1 python3 scripts/conflicts/eval_conflicts.py \
 ### 4. Regenerate the tables
 
 ```sh
-python3 scripts/conflicts/report_stage_b.py --results-dir /tmp/stage-b-results
+python3 scripts/conflicts/report_stage_b.py --results-dir /var/tmp/stage-b-results
 ```
 
 On the machine that holds the original results, omit `--results-dir` to reproduce the tables below exactly.
