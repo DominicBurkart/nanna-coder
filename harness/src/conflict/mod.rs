@@ -1,3 +1,4 @@
+pub mod cli;
 mod merge;
 mod oracle;
 mod parse;

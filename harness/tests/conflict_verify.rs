@@ -3,8 +3,8 @@ mod conflict_repo;
 
 use conflict_repo::Repo;
 use nanna::conflict::{
-    verify, ConflictKind, Level, Merge, MergeState, Operation, Origin, ResultSource, Status, Take,
-    Verdict,
+    cli, verify, ConflictKind, Level, Merge, MergeState, Operation, Origin, ResultSource, Status,
+    Take, Verdict,
 };
 
 const BASE: &str = "fn keep() {}\n\nfn tail() {}\n";
@@ -774,4 +774,77 @@ fn parse_and_marker_failures_are_blocking_levels() {
     assert!(verdict.level(Level::Parse).blocking);
     assert!(verdict.level(Level::Unresolved).blocking);
     assert!(verdict.blocked);
+}
+
+fn in_process(repo: &Repo, args: &[&str]) -> (u8, String, String) {
+    let mut argv = vec![
+        "conflict-verify".to_string(),
+        "--repo".to_string(),
+        repo.path().display().to_string(),
+    ];
+    argv.extend(args.iter().map(|arg| arg.to_string()));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = cli::run(argv, &mut out, &mut err);
+    (
+        status,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn the_command_line_maps_the_verdict_to_its_exit_status() {
+    let repo = conflicted();
+    let (status, out, err) = in_process(&repo, &[]);
+    assert_eq!((status, err.as_str()), (1, ""));
+    assert!(serde_json::from_str::<Verdict>(&out).unwrap().blocked);
+    repo.write("lib.rs", GOOD);
+    repo.git(&["add", "lib.rs"]);
+    assert_eq!(in_process(&repo, &[]).0, 0);
+    repo.write("new.txt", "n\n");
+    assert_eq!(in_process(&repo, &[]).0, 1);
+    assert_eq!(in_process(&repo, &["--origin", "external"]).0, 0);
+    assert_eq!(in_process(&repo, &["--origin", "resolver"]).0, 1);
+    std::fs::remove_file(repo.path().join("new.txt")).unwrap();
+    repo.commit("resolved");
+    for operation in ["merge", "cherry-pick", "rebase"] {
+        let args = [
+            "--ours",
+            "HEAD^1",
+            "--theirs",
+            "HEAD^2",
+            "--result",
+            "HEAD",
+            "--operation",
+            operation,
+        ];
+        let (status, out, _) = in_process(&repo, &args);
+        let verdict: Verdict = serde_json::from_str(&out).unwrap();
+        assert_eq!(status, u8::from(verdict.blocked), "{operation}: {out}");
+    }
+    let (status, out, err) = in_process(&repo, &[]);
+    assert_eq!((status, out.as_str()), (2, ""));
+    assert!(err.starts_with("conflict-verify: "), "{err}");
+}
+
+#[test]
+fn the_command_line_reports_usage_help_and_write_failures() {
+    let repo = conflicted();
+    let (status, out, err) = in_process(&repo, &["--ours", "HEAD"]);
+    assert_eq!((status, out.as_str()), (2, ""));
+    assert!(err.contains("--theirs"), "{err}");
+    let (status, out, err) = in_process(&repo, &["--help"]);
+    assert_eq!((status, err.as_str()), (0, ""));
+    assert!(out.contains("Exit status"), "{out}");
+    let mut err = Vec::new();
+    let mut full: &mut [u8] = &mut [];
+    let argv = [
+        std::ffi::OsString::from("conflict-verify"),
+        "--repo".into(),
+        repo.path().into(),
+    ];
+    assert_eq!(cli::run(argv, &mut full, &mut err), 2);
+    assert!(String::from_utf8(err)
+        .unwrap()
+        .starts_with("conflict-verify: "));
 }
