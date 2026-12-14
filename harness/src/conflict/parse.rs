@@ -126,6 +126,12 @@ pub(crate) fn marker_of(line: &str, size: usize) -> Option<Marker> {
     (run == size && (rest.is_empty() || labelled)).then_some(marker)
 }
 
+pub(crate) fn looks_like_marker(line: &str) -> bool {
+    let first = line.bytes().next();
+    let run = line.bytes().take_while(|byte| Some(*byte) == first).count();
+    run >= DEFAULT_MARKER_SIZE && marker_of(line, run).is_some()
+}
+
 struct Open {
     line: usize,
     open: String,

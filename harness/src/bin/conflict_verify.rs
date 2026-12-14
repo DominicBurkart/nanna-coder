@@ -4,11 +4,15 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::io::sink;
+    use std::process::ExitCode;
+
     #[test]
-    fn the_entry_point_reports_status_2_outside_a_repository_root() {
+    fn the_entry_point_exits_as_run_does_for_the_process_arguments() {
+        let expected = nanna::conflict::cli::run(std::env::args_os(), &mut sink(), &mut sink());
         assert_eq!(
             format!("{:?}", super::main()),
-            format!("{:?}", std::process::ExitCode::from(2))
+            format!("{:?}", ExitCode::from(expected))
         );
     }
 }

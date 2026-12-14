@@ -1,12 +1,15 @@
 use super::parse::{marker_of, HunkId, MarkedFile, ParseError, DEFAULT_MARKER_SIZE};
 use super::MAX_FILE_BYTES;
-use git2::{IndexEntry, MergeFileOptions, MergeOptions, Oid, Repository, RepositoryState};
+use git2::{
+    Delta, DiffFile, DiffFindOptions, IndexEntry, MergeFileOptions, MergeOptions, Oid, Repository,
+    RepositoryState,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) const MEMORY_PRIORITY: i32 = 1000;
-const LINK_MODE: u32 = 0o120_000;
+pub(crate) const LINK_MODE: u32 = 0o120_000;
 const SUBMODULE_MODE: u32 = 0o160_000;
 
 #[derive(Debug, thiserror::Error)]
@@ -209,6 +212,44 @@ fn marker_size(texts: [&str; 3]) -> usize {
     }
 }
 
+type Sides = [Option<IndexEntry>; 3];
+
+fn renames(
+    repo: &Repository,
+    base: &git2::Tree<'_>,
+    side: &git2::Tree<'_>,
+) -> Result<Vec<(String, String)>, ConflictError> {
+    let mut diff = repo.diff_tree_to_tree(Some(base), Some(side), None)?;
+    diff.find_similar(Some(DiffFindOptions::new().renames(true)))?;
+    let name = |file: DiffFile<'_>| path_of(file.path_bytes().unwrap_or_default());
+    diff.deltas()
+        .filter(|delta| delta.status() == Delta::Renamed)
+        .map(|delta| Ok((name(delta.old_file())?, name(delta.new_file())?)))
+        .collect()
+}
+
+fn at(entry: &Option<IndexEntry>, path: &str) -> bool {
+    entry
+        .as_ref()
+        .is_some_and(|entry| entry.path == path.as_bytes())
+}
+
+fn pair(conflicts: &mut Vec<Sides>, side: usize, renames: &[(String, String)]) {
+    let other = 3 - side;
+    for (old, new) in renames {
+        let modified = conflicts.iter().position(|entries| {
+            at(&entries[0], old) && at(&entries[other], old) && entries[side].is_none()
+        });
+        let moved = conflicts.iter().position(|entries| {
+            at(&entries[side], new) && entries[0].is_none() && entries[other].is_none()
+        });
+        if let (Some(modified), Some(moved)) = (modified, moved) {
+            conflicts[modified][side] = conflicts[moved][side].take();
+            conflicts.remove(moved);
+        }
+    }
+}
+
 fn conflict_file(
     repo: &Repository,
     [ancestor, ours, theirs]: [Option<IndexEntry>; 3],
@@ -216,16 +257,12 @@ fn conflict_file(
     let name =
         |entry: &Option<IndexEntry>| entry.as_ref().map(|entry| path_of(&entry.path)).transpose();
     let (a, o, t) = (name(&ancestor)?, name(&ours)?, name(&theirs)?);
-    let mut paths: Vec<String> = [&o, &t, &a].into_iter().flatten().cloned().collect();
-    let mut renamed_both_ways = false;
-    if let (Some(a), Some(o), Some(t)) = (&a, &o, &t) {
-        if o != a && t != a && o != t {
-            renamed_both_ways = true;
-        } else if o == a {
-            paths.insert(0, t.clone());
-        }
-    }
-    let path = paths.first().cloned().unwrap_or_default();
+    let paths: Vec<String> = [&o, &t, &a].into_iter().flatten().cloned().collect();
+    let renamed = [&o, &t]
+        .into_iter()
+        .flatten()
+        .find(|side| a.as_ref().is_some_and(|a| a != *side));
+    let path = renamed.or(paths.first()).cloned().unwrap_or_default();
     let mut other_paths: Vec<String> = paths.into_iter().filter(|other| *other != path).collect();
     other_paths.sort();
     other_paths.dedup();
@@ -236,9 +273,7 @@ fn conflict_file(
     let [base, our_blob, their_blob] = loaded.map(|side| side.map(|(blob, _)| blob));
     let present = || [&base, &our_blob, &their_blob].into_iter().flatten();
     let both = our_blob.is_some() && their_blob.is_some();
-    let mut kind = if renamed_both_ways || (!both && !other_paths.is_empty()) {
-        ConflictKind::Structural
-    } else if present().any(|blob| matches!(blob.mode, LINK_MODE | SUBMODULE_MODE)) {
+    let mut kind = if present().any(|blob| matches!(blob.mode, LINK_MODE | SUBMODULE_MODE)) {
         ConflictKind::Special
     } else if too_large {
         ConflictKind::TooLarge
@@ -349,16 +384,28 @@ impl Merge {
                 automatic.insert(path_of(&entry.path)?, (entry.id, entry.mode));
             }
         }
-        let mut files = Vec::new();
+        let mut conflicts = Vec::new();
         if index.has_conflicts() {
             for conflict in index.conflicts()? {
                 let conflict = conflict?;
-                files.push(conflict_file(
-                    repo,
-                    [conflict.ancestor, conflict.our, conflict.their],
-                )?);
+                conflicts.push([conflict.ancestor, conflict.our, conflict.their]);
             }
         }
+        let ancestor = match &state.base {
+            Some(id) => Some(Oid::from_str(id)?),
+            None => repo.merge_base(ours.id(), theirs.id()).ok(),
+        };
+        if let Some(ancestor) = ancestor {
+            let base = repo.find_commit(ancestor)?.tree()?;
+            for (side, commit) in [(1, &ours), (2, &theirs)] {
+                let renamed = renames(repo, &base, &commit.tree()?)?;
+                pair(&mut conflicts, side, &renamed);
+            }
+        }
+        let mut files = conflicts
+            .into_iter()
+            .map(|sides| conflict_file(repo, sides))
+            .collect::<Result<Vec<_>, _>>()?;
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
             state: state.clone(),

@@ -2,7 +2,7 @@ use super::oracle::normalise;
 use super::parse::{Hunk, MarkedFile, Segment, Side};
 use super::syntax::{definitions, Language};
 use super::verdict::Take;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 const ANCHOR_LINES: usize = 3;
@@ -75,7 +75,23 @@ fn anchors(segments: &[Segment], index: usize) -> (Anchor<'_>, Anchor<'_>) {
     )
 }
 
-fn occurs(result: &[&str], before: &Anchor<'_>, side: &str, after: &Anchor<'_>) -> bool {
+type Positions<'a> = HashMap<&'a str, Vec<usize>>;
+
+fn positions<'a>(result: &[&'a str]) -> Positions<'a> {
+    let mut found = Positions::new();
+    for (index, line) in result.iter().enumerate() {
+        found.entry(line).or_default().push(index);
+    }
+    found
+}
+
+fn occurs(
+    result: &[&str],
+    known: &Positions<'_>,
+    before: &Anchor<'_>,
+    side: &str,
+    after: &Anchor<'_>,
+) -> bool {
     let needle: Vec<&str> = before
         .lines
         .iter()
@@ -88,7 +104,13 @@ fn occurs(result: &[&str], before: &Anchor<'_>, side: &str, after: &Anchor<'_>) 
     };
     let first = if after.pinned { last } else { 0 };
     let last = if before.pinned { 0 } else { last };
-    (first..=last).any(|start| result[start..start + needle.len()] == needle[..])
+    needle.first().is_none_or(|head| {
+        let starts = known.get(head).map(Vec::as_slice).unwrap_or_default();
+        starts[starts.partition_point(|&start| start < first)..]
+            .iter()
+            .take_while(|&&start| start <= last)
+            .any(|&start| result[start..].starts_with(&needle))
+    })
 }
 
 fn region(
@@ -115,6 +137,7 @@ fn region(
 
 pub(crate) fn locate<'a>(marked: &'a MarkedFile, text: &str) -> Vec<Resolved<'a>> {
     let result: Vec<&str> = text.lines().collect();
+    let known = positions(&result);
     let mut cursor = 0;
     let mut found = Vec::new();
     let hunks = marked.segments.iter().enumerate();
@@ -125,7 +148,7 @@ pub(crate) fn locate<'a>(marked: &'a MarkedFile, text: &str) -> Vec<Resolved<'a>
         let (before, after) = anchors(&marked.segments, index);
         let taken = [(Take::Ours, &hunk.ours), (Take::Theirs, &hunk.theirs)]
             .into_iter()
-            .find(|(_, side)| occurs(&result, &before, side, &after))
+            .find(|(_, side)| occurs(&result, &known, &before, side, &after))
             .map(|(take, _)| take);
         let lines = region(&result, &before, &after, cursor).map(|range| {
             cursor = range.end;
@@ -134,6 +157,28 @@ pub(crate) fn locate<'a>(marked: &'a MarkedFile, text: &str) -> Vec<Resolved<'a>
         found.push(Resolved { hunk, taken, lines });
     }
     found
+}
+
+pub(crate) fn keeps_fixed_text(marked: &MarkedFile, text: &str) -> bool {
+    let result: Vec<&str> = text.lines().collect();
+    let last = marked.segments.len().saturating_sub(1);
+    let mut cursor = 0;
+    marked.segments.iter().enumerate().all(|(index, segment)| {
+        let Segment::Text(fixed) = segment else {
+            return true;
+        };
+        let fixed: Vec<&str> = fixed.lines().collect();
+        let rest = &result[cursor..];
+        let start = if index == 0 {
+            rest.starts_with(&fixed).then_some(0)
+        } else if index == last {
+            rest.ends_with(&fixed).then(|| rest.len() - fixed.len())
+        } else {
+            find(rest, &fixed, 0)
+        };
+        cursor += start.map_or(0, |start| start + fixed.len());
+        start.is_some()
+    })
 }
 
 pub(crate) fn taken_text(resolved: &[Resolved<'_>]) -> [String; 4] {

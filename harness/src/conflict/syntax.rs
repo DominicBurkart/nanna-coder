@@ -270,19 +270,60 @@ fn bindings(node: Node<'_>, source: &str, prefix: &str, found: &mut Vec<String>)
     found.retain(|name| name != "_" && !name.is_empty());
 }
 
+const RUST_ITEMS: [&str; 10] = [
+    "function_item",
+    "function_signature_item",
+    "struct_item",
+    "enum_item",
+    "union_item",
+    "const_item",
+    "static_item",
+    "type_item",
+    "associated_type",
+    "macro_definition",
+];
+const SCRIPT_WRAPPERS: [&str; 7] = [
+    "program",
+    "export_statement",
+    "lexical_declaration",
+    "variable_declaration",
+    "class_body",
+    "statement_block",
+    "ambient_declaration",
+];
+const SCRIPT_ITEMS: [&str; 5] = [
+    "function_declaration",
+    "generator_function_declaration",
+    "interface_declaration",
+    "type_alias_declaration",
+    "enum_declaration",
+];
+const SCRIPT_SCOPES: [&str; 4] = [
+    "class_declaration",
+    "abstract_class_declaration",
+    "internal_module",
+    "module",
+];
+const GO_WRAPPERS: [&str; 5] = [
+    "source_file",
+    "type_declaration",
+    "const_declaration",
+    "var_declaration",
+    "var_spec_list",
+];
+const YAML_WRAPPERS: [&str; 6] = [
+    "document",
+    "block_node",
+    "flow_node",
+    "block_mapping",
+    "flow_mapping",
+    "block_sequence_item",
+];
+
 fn rust_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
     match node.kind() {
         "source_file" | "declaration_list" => Step::through(node),
-        kind @ ("function_item"
-        | "function_signature_item"
-        | "struct_item"
-        | "enum_item"
-        | "union_item"
-        | "const_item"
-        | "static_item"
-        | "type_item"
-        | "associated_type"
-        | "macro_definition") => named(kind, node, source),
+        kind if RUST_ITEMS.contains(&kind) => named(kind, node, source),
         kind @ ("mod_item" | "trait_item") => body_scope(named(kind, node, source), node),
         "impl_item" => {
             let target = field_text(node, "type", source).unwrap_or_default();
@@ -322,13 +363,7 @@ fn python_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
 
 fn script_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
     match node.kind() {
-        "program"
-        | "export_statement"
-        | "lexical_declaration"
-        | "variable_declaration"
-        | "class_body"
-        | "statement_block"
-        | "ambient_declaration" => Step::through(node),
+        kind if SCRIPT_WRAPPERS.contains(&kind) => Step::through(node),
         "expression_statement" => Step {
             children: named_children(node)
                 .into_iter()
@@ -337,21 +372,12 @@ fn script_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
                 .collect(),
             ..Step::default()
         },
-        kind @ ("function_declaration"
-        | "generator_function_declaration"
-        | "interface_declaration"
-        | "type_alias_declaration"
-        | "enum_declaration") => named(kind, node, source),
-        kind @ ("class_declaration"
-        | "abstract_class_declaration"
-        | "internal_module"
-        | "module") => body_scope(named(kind, node, source), node),
+        kind if SCRIPT_ITEMS.contains(&kind) => named(kind, node, source),
+        kind if SCRIPT_SCOPES.contains(&kind) => body_scope(named(kind, node, source), node),
         "method_definition" => {
             let mut cursor = node.walk();
-            let accessor = node
-                .children(&mut cursor)
-                .map(|child| child.kind())
-                .find(|kind| matches!(*kind, "get" | "set" | "static"));
+            let mut children = node.children(&mut cursor).map(|child| child.kind());
+            let accessor = children.find(|kind| matches!(*kind, "get" | "set" | "static"));
             let kind = match accessor {
                 Some("get") => "getter",
                 Some("set") => "setter",
@@ -372,8 +398,7 @@ fn script_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
 
 fn go_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
     match node.kind() {
-        "source_file" | "type_declaration" | "const_declaration" | "var_declaration"
-        | "var_spec_list" => Step::through(node),
+        kind if GO_WRAPPERS.contains(&kind) => Step::through(node),
         "function_declaration" => match field_text(node, "name", source) {
             Some("init" | "_") | None => Step::default(),
             Some(name) => Step::item("function_declaration", name.to_string()),
@@ -426,23 +451,19 @@ fn toml_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
             let mut count = 0;
             let mut step = Step::through(node);
             for (child, segment) in &mut step.children {
-                match child.kind() {
-                    "table_array_element" => {
-                        *segment = Some(format!("[{count}]"));
-                        arrays.insert(toml_key(*child, source), count);
-                        count += 1;
+                if child.kind() == "table_array_element" {
+                    *segment = Some(format!("[{count}]"));
+                    arrays.insert(toml_key(*child, source), count);
+                    count += 1;
+                } else if child.kind() == "table" {
+                    let name = toml_key(*child, source);
+                    let owner = name
+                        .match_indices('.')
+                        .filter_map(|(at, _)| arrays.get(&name[..at]))
+                        .max();
+                    if let Some(index) = owner {
+                        *segment = Some(format!("[{index}]"));
                     }
-                    "table" => {
-                        let name = toml_key(*child, source);
-                        let owner = name
-                            .match_indices('.')
-                            .filter_map(|(at, _)| arrays.get(&name[..at]))
-                            .max();
-                        if let Some(index) = owner {
-                            *segment = Some(format!("[{index}]"));
-                        }
-                    }
-                    _ => {}
                 }
             }
             step
@@ -503,12 +524,7 @@ fn yaml_step<'t>(node: Node<'t>, source: &str) -> Step<'t> {
             }
             step
         }
-        "document"
-        | "block_node"
-        | "flow_node"
-        | "block_mapping"
-        | "flow_mapping"
-        | "block_sequence_item" => Step::through(node),
+        kind if YAML_WRAPPERS.contains(&kind) => Step::through(node),
         "block_sequence" => indexed(node, |child| child.kind() == "block_sequence_item"),
         "flow_sequence" => indexed(node, |child| child.kind() != "comment"),
         kind @ ("block_mapping_pair" | "flow_pair") => keyed(kind, node, source),

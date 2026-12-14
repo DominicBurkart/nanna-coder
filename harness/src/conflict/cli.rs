@@ -93,9 +93,8 @@ fn check(args: Args) -> Result<Verdict, ConflictError> {
     verify(&args.repo, &state, &source, args.origin.into())
 }
 
-fn report(error: impl std::fmt::Display, err: &mut impl Write) -> u8 {
+fn report(error: impl std::fmt::Display, err: &mut impl Write) {
     let _ = writeln!(err, "conflict-verify: {error}");
-    FAILURE
 }
 
 pub fn run<I, T>(argv: I, out: &mut impl Write, err: &mut impl Write) -> u8
@@ -116,15 +115,17 @@ where
     };
     let verdict = match check(args) {
         Ok(verdict) => verdict,
-        Err(error) => return report(error, err),
+        Err(error) => {
+            report(error, err);
+            return FAILURE;
+        }
     };
-    let printed = serde_json::to_writer_pretty(&mut *out, &verdict)
-        .map_err(std::io::Error::from)
-        .and_then(|()| writeln!(out));
-    match printed {
-        Ok(()) => u8::from(verdict.blocked),
-        Err(error) => report(error, err),
+    let json = serde_json::to_string_pretty(&verdict).expect("a verdict always serializes");
+    if let Err(error) = writeln!(out, "{json}") {
+        report(error, err);
+        return FAILURE;
     }
+    u8::from(verdict.blocked)
 }
 
 pub fn main() -> ExitCode {

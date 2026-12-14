@@ -138,17 +138,26 @@ impl Collector {
     }
 
     pub fn find(&mut self, path: &str, hunks: &[HunkId], line: Option<usize>, reason: &str) {
-        self.flag(hunks);
-        if self.findings.len() < MAX_FINDINGS {
-            self.findings.push(Finding {
+        self.find_each(path, hunks, &[line], reason);
+    }
+
+    pub fn find_each(
+        &mut self,
+        path: &str,
+        hunks: &[HunkId],
+        lines: &[Option<usize>],
+        reason: &str,
+    ) {
+        self.flag(if lines.is_empty() { &[] } else { hunks });
+        let room = MAX_FINDINGS.saturating_sub(self.findings.len());
+        self.omitted += lines.len().saturating_sub(room);
+        self.findings
+            .extend(lines.iter().take(room).map(|&line| Finding {
                 path: path.to_string(),
                 hunks: hunks.to_vec(),
                 line,
                 reason: bounded(reason),
-            });
-        } else {
-            self.omitted += 1;
-        }
+            }));
     }
 
     pub fn change(&mut self, change: HunkChange) {

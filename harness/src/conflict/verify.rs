@@ -1,10 +1,11 @@
 use super::merge::{
-    path_of, ConflictError, ConflictFile, ConflictKind, Merge, MergeState, Tree, MEMORY_PRIORITY,
+    path_of, ConflictError, ConflictFile, ConflictKind, Merge, MergeState, Tree, LINK_MODE,
+    MEMORY_PRIORITY,
 };
 use super::oracle::{normalise, parse_check, preservation_outside, Contributor, LostChange};
-use super::parse::{marker_of, HunkId};
+use super::parse::{looks_like_marker, HunkId};
 use super::syntax::Language;
-use super::take::{locate, taken_definitions, taken_text, Resolved};
+use super::take::{keeps_fixed_text, locate, taken_definitions, taken_text, Resolved};
 use super::verdict::{
     blocked, flags, summarise, Collector, ConflictSummary, HunkChange, Level, LevelReport, Origin,
     ResultKind, Status, Take, Verdict, VERDICT_VERSION,
@@ -21,6 +22,9 @@ pub enum ResultSource {
     Commit(String),
 }
 
+const ASSUME_UNCHANGED: u16 = 0x8000;
+const SKIP_WORKTREE: u16 = 0x4000;
+
 enum Content {
     Absent,
     Bytes(Vec<u8>),
@@ -31,6 +35,7 @@ struct Snapshot {
     entries: Tree,
     unmerged: BTreeSet<String>,
     drift: BTreeMap<String, &'static str>,
+    hidden: BTreeMap<String, Oid>,
     worktree: Option<PathBuf>,
 }
 
@@ -60,6 +65,7 @@ fn commit_snapshot(repo: &Repository, revision: &str) -> Result<(Snapshot, Oid),
         entries,
         unmerged: BTreeSet::new(),
         drift: BTreeMap::new(),
+        hidden: BTreeMap::new(),
         worktree: None,
     };
     Ok((snapshot, commit.id()))
@@ -73,8 +79,12 @@ fn worktree_snapshot(repo: &Repository) -> Result<Snapshot, ConflictError> {
     let index = repo.index()?;
     let mut entries = Tree::new();
     let mut unmerged = BTreeSet::new();
+    let mut hidden = BTreeMap::new();
     for entry in index.iter() {
         let path = path_of(&entry.path)?;
+        if entry.flags & ASSUME_UNCHANGED != 0 || entry.flags_extended & SKIP_WORKTREE != 0 {
+            hidden.insert(path.clone(), entry.id);
+        }
         if (entry.flags >> 12) & 0x3 == 0 {
             entries.insert(path, (entry.id, entry.mode));
         } else {
@@ -106,6 +116,7 @@ fn worktree_snapshot(repo: &Repository) -> Result<Snapshot, ConflictError> {
         entries,
         unmerged,
         drift,
+        hidden,
         worktree: Some(root),
     })
 }
@@ -149,9 +160,12 @@ impl Snapshot {
         if let Some(root) = &self.worktree {
             return Ok(read_worktree(root, path));
         }
-        let Some((id, _)) = self.entries.get(path) else {
+        let Some((id, mode)) = self.entries.get(path) else {
             return Ok(Content::Absent);
         };
+        if *mode == LINK_MODE {
+            return Ok(Content::Unreadable);
+        }
         let Ok((size, ObjectType::Blob)) = repo.odb()?.read_header(*id) else {
             return Ok(Content::Unreadable);
         };
@@ -216,29 +230,39 @@ impl Attribution {
         self.lines.get(line).unwrap_or(&self.open)
     }
 
-    fn at(&self, text: &str, number: usize) -> &[HunkId] {
-        text.lines()
-            .nth(number.saturating_sub(1))
-            .and_then(normalise)
+    fn at(&self, lines: &[&str], number: usize) -> &[HunkId] {
+        lines
+            .get(number.saturating_sub(1))
+            .and_then(|line| normalise(line))
             .map_or(&self.open, |line| self.of_line(line))
     }
 }
 
-fn leftover_markers<'a>(
-    result: &str,
+fn leftover_markers<'a, 'r>(
+    result: &'r str,
     sides: impl Iterator<Item = &'a str>,
-    size: usize,
-) -> Vec<usize> {
+) -> Vec<(usize, &'r str)> {
     let known: BTreeSet<&str> = sides.flat_map(str::lines).collect();
     result
         .lines()
         .enumerate()
-        .filter(|(_, line)| {
-            (marker_of(line, size).is_some() || marker_of(line, 7).is_some())
-                && !known.contains(line)
-        })
-        .map(|(index, _)| index + 1)
+        .filter(|(_, line)| looks_like_marker(line) && !known.contains(line))
+        .map(|(index, line)| (index + 1, line))
         .collect()
+}
+
+fn hides_a_difference(
+    repo: &Repository,
+    result: &Snapshot,
+    path: &str,
+) -> Result<bool, ConflictError> {
+    let Some(indexed) = result.hidden.get(path) else {
+        return Ok(false);
+    };
+    Ok(match result.content(repo, path)? {
+        Content::Bytes(bytes) => Oid::hash_object(ObjectType::Blob, &bytes)? != *indexed,
+        Content::Absent | Content::Unreadable => true,
+    })
 }
 
 fn unresolved(
@@ -260,6 +284,10 @@ fn unresolved(
     }
     for file in &merge.files {
         for path in std::iter::once(&file.path).chain(&file.other_paths) {
+            if hides_a_difference(repo, result, path)? {
+                let reason = "the index entry is hidden from status and differs from the worktree";
+                report.find(path, &file.hunk_ids(), None, reason);
+            }
             if let Some(reason) = result.drift.get(path) {
                 if !result.unmerged.contains(path) {
                     report.find(path, &file.hunk_ids(), None, reason);
@@ -269,14 +297,12 @@ fn unresolved(
         match result.content(repo, &file.path)? {
             Content::Bytes(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                for line in leftover_markers(&text, texts(file), file.marker_size) {
-                    report.find(
-                        &file.path,
-                        &file.hunk_ids(),
-                        Some(line),
-                        "conflict marker left in the result",
-                    );
-                }
+                let lines: Vec<Option<usize>> = leftover_markers(&text, texts(file))
+                    .into_iter()
+                    .map(|(number, _)| Some(number))
+                    .collect();
+                let reason = "conflict marker left in the result";
+                report.find_each(&file.path, &file.hunk_ids(), &lines, reason);
             }
             Content::Unreadable if is_text_conflict(file) || is_modify_delete_text(file) => {
                 report.find(
@@ -307,12 +333,14 @@ fn unresolved(
                 .and_then(|(id, _)| repo.find_blob(*id).ok())
                 .map(|blob| String::from_utf8_lossy(blob.content()).into_owned());
             let text = String::from_utf8_lossy(&bytes);
-            let opened = |line: &str| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> ");
-            for line in leftover_markers(&text, expected.as_deref().into_iter(), 7) {
-                if text.lines().nth(line - 1).is_some_and(opened) {
-                    report.find(path, &[], Some(line), "conflict marker left in the result");
-                }
-            }
+            let opened = |line: &str| line.starts_with(['<', '>']) && line.contains(' ');
+            let lines: Vec<Option<usize>> =
+                leftover_markers(&text, expected.as_deref().into_iter())
+                    .into_iter()
+                    .filter(|(_, line)| opened(line))
+                    .map(|(number, _)| Some(number))
+                    .collect();
+            report.find_each(path, &[], &lines, "conflict marker left in the result");
         }
     }
     Ok(report.finish(Level::Unresolved, false))
@@ -357,9 +385,10 @@ fn parse(
             report.unchecked(&file.path, &ids);
         }
         let attribution = Attribution::of(file, &[]);
+        let lines: Vec<&str> = text.lines().collect();
         for error in check.new_errors {
             let reason = format!("new syntax error: {}", error.detail);
-            let hunks = attribution.at(&text, error.line);
+            let hunks = attribution.at(&lines, error.line);
             report.find(&file.path, hunks, Some(error.line), &reason);
         }
         for definition in check.duplicates {
@@ -367,7 +396,7 @@ fn parse(
                 "duplicate definition: {} {}",
                 definition.kind, definition.path
             );
-            let hunks = attribution.at(&text, definition.line);
+            let hunks = attribution.at(&lines, definition.line);
             report.find(&file.path, hunks, Some(definition.line), &reason);
         }
     }
@@ -569,8 +598,42 @@ fn conflicted_paths(merge: &Merge) -> BTreeSet<&str> {
         .collect()
 }
 
-fn scope(merge: &Merge, result: &Snapshot) -> LevelReport {
+fn outside_regions(
+    repo: &Repository,
+    merge: &Merge,
+    result: &Snapshot,
+    report: &mut Collector,
+) -> Result<(), ConflictError> {
+    let marked = merge
+        .files
+        .iter()
+        .filter_map(|file| file.marked.as_ref().map(|marked| (file, marked)));
+    for (file, marked) in marked {
+        let ids = file.hunk_ids();
+        if let Content::Bytes(bytes) = result.content(repo, &file.path)? {
+            if !keeps_fixed_text(marked, &String::from_utf8_lossy(&bytes)) {
+                let reason = "changed outside every conflict region";
+                report.find(&file.path, &ids, None, reason);
+            }
+        }
+        let left_behind = file.other_paths.iter().filter(|old| {
+            !merge.automatic.contains_key(*old)
+                && (result.entries.contains_key(*old) || result.drift.contains_key(*old))
+        });
+        for old in left_behind {
+            report.find(old, &ids, None, "renamed file is still present");
+        }
+    }
+    Ok(())
+}
+
+fn scope(
+    repo: &Repository,
+    merge: &Merge,
+    result: &Snapshot,
+) -> Result<LevelReport, ConflictError> {
     let mut report = Collector::default();
+    outside_regions(repo, merge, result, &mut report)?;
     let conflicted = conflicted_paths(merge);
     let paths: BTreeSet<&String> = merge
         .automatic
@@ -598,7 +661,7 @@ fn scope(merge: &Merge, result: &Snapshot) -> LevelReport {
         };
         report.find(path, &[], None, reason);
     }
-    report.finish(Level::Scope, false)
+    Ok(report.finish(Level::Scope, false))
 }
 
 fn oracles() -> LevelReport {
@@ -636,7 +699,7 @@ pub fn verify(
         unresolved(&repo, &merge, &snapshot)?,
         parse(&repo, &merge, &snapshot)?,
         preservation(&repo, &merge, &snapshot)?,
-        scope(&merge, &snapshot),
+        scope(&repo, &merge, &snapshot)?,
         oracles(),
     ];
     for report in &mut levels {
