@@ -951,6 +951,21 @@ class PublishTests(Sources):
             (self.root / "evals" / "conflict-licenses" / "me__kept" / "NOTICE").is_file()
         )
 
+    def test_a_merge_that_predates_any_licence_file_is_not_published(self):
+        public = self.public_repo()
+        make_merge(
+            public,
+            {"LICENSE": None, "a.rs": "x\n"},
+            {"a.rs": "o\n"},
+            {"a.rs": "t\n"},
+            {"a.rs": "o\nt\n"},
+            "bare",
+        )
+        self.build([public], self.gh())
+        report = self.publish()
+        self.assertEqual(report["published"], 0)
+        self.assertEqual(report["no_licence_at_merge"], 1)
+
     def test_every_remote_owner_must_be_allowed(self):
         public = self.public_repo()
         git(public, "remote", "add", "upstream", "https://github.com/other/pubrepo")
