@@ -141,8 +141,9 @@ fn index_content_hidden_from_status_is_still_verified() {
 
         let repo = conflicted();
         let honest = resolve(&repo, "lib.rs", GOOD);
+        assert!(!honest.blocked, "{flag}: {honest:#?}");
         repo.git(&["update-index", flag, "lib.rs"]);
-        assert_eq!(worktree(&repo).blocked, honest.blocked, "{flag}");
+        assert!(!worktree(&repo).blocked, "{flag}");
     }
 }
 
