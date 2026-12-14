@@ -825,11 +825,12 @@ class PublishTests(Sources):
         case = json.loads((case_dir / "case.json").read_text())
         self.assertEqual(case["source"]["license"], "MIT OR Apache-2.0")
 
-    def licence_case(self, name, files, path="a.rs"):
+    def licence_case(self, name, files, path="a.rs", sides=None):
         public = self.public_repo(name)
-        base = {"LICENSE": None, path: "x\n"}
+        text, ours, theirs, gold = sides or ("x\n", "o\n", "t\n", "o\nt\n")
+        base = {"LICENSE": None, path: text}
         base.update(files)
-        make_merge(public, base, {path: "o\n"}, {path: "t\n"}, {path: "o\nt\n"}, "lic")
+        make_merge(public, base, {path: ours}, {path: theirs}, {path: gold}, "lic")
         gh = FakeGh({"me/" + name: {"license": "MIT"}})
         self.local = self.tmp / ("local-" + name)
         self.root = self.tmp / ("root-" + name)
@@ -965,6 +966,87 @@ class PublishTests(Sources):
         report = self.publish()
         self.assertEqual(report["published"], 0)
         self.assertEqual(report["no_licence_at_merge"], 1)
+
+    def assert_rejected(self, files, path="a.rs", sides=None):
+        files = dict({"LICENSE": MIT_TEXT}, **files)
+        report, licences, _ = self.licence_case("gate", files, path, sides)
+        self.assertEqual(licences, [])
+        self.assertEqual(report["licence_not_permissive"], 1)
+
+    def assert_spdx_rejected(self, index):
+        sides = ["x\n", "o\n", "t\n", "o\nt\n"]
+        sides[index] = "// SPDX-License-Identifier: GPL-3.0-only\n" + sides[index]
+        self.assert_rejected({}, sides=sides)
+
+    def test_a_quoted_licence_key_is_rejected(self):
+        self.assert_rejected({'Cargo.toml': '[package]\n"license" = "GPL-3.0"\n'})
+
+    def test_an_inline_table_licence_is_rejected(self):
+        self.assert_rejected({'Cargo.toml': 'package = { name = "x", license = "GPL-3.0" }\n'})
+
+    def test_a_dotted_licence_key_is_rejected(self):
+        self.assert_rejected({'Cargo.toml': 'package.license = "GPL-3.0"\n'})
+
+    def test_a_cargo_licence_file_field_is_rejected(self):
+        self.assert_rejected({'Cargo.toml': '[package]\nlicense = "MIT"\nlicense-file = "TERMS"\n'})
+
+    def test_an_inherited_licence_file_field_is_rejected(self):
+        self.assert_rejected({'Cargo.toml': '[package]\nlicense-file.workspace = true\n'})
+
+    def test_a_licence_table_header_is_rejected(self):
+        self.assert_rejected({'pyproject.toml': '[project.license]\ntext = "GPL-3.0"\n'})
+
+    def test_a_licence_classifier_is_rejected(self):
+        self.assert_rejected({'pyproject.toml': '[project]\nclassifiers = [\n  "License :: Other/Proprietary License",\n]\n'})
+
+    def test_a_package_json_licence_file_field_is_rejected(self):
+        self.assert_rejected({'package.json': '{"license": "MIT", "licenseFile": "TERMS"}'})
+
+    def test_a_package_json_licence_spelling_is_rejected(self):
+        self.assert_rejected({'package.json': '{"licence": "GPL-3.0"}'})
+
+    def test_a_repeated_package_json_licence_key_is_rejected(self):
+        self.assert_rejected({'package.json': '{"license": "GPL-3.0", "license": "MIT"}'})
+
+    def test_a_null_package_json_licence_is_rejected(self):
+        self.assert_rejected({'package.json': '{"license": null}'})
+
+    def test_a_licences_directory_is_checked(self):
+        self.assert_rejected({"LICENSES/GPL-3.0.txt": GPL_TEXT}, 'a.rs')
+
+    def test_a_prefixed_licence_file_name_is_checked(self):
+        self.assert_rejected({"GPL-LICENSE": GPL_TEXT}, 'a.rs')
+
+    def test_a_licence_named_file_above_a_conflicted_file_is_checked(self):
+        self.assert_rejected({"vendor/THIRD-PARTY-LICENSES.md": "see upstream\n"}, 'vendor/src/a.rs')
+
+    def test_restriction_clauses_added_to_a_permissive_text_are_rejected(self):
+        self.assert_rejected({"LICENSE": MIT_TEXT + "No commercial use.\n"}, 'a.rs')
+
+    def test_a_non_permissive_spdx_header_in_base_is_rejected(self):
+        self.assert_spdx_rejected(0)
+
+    def test_a_non_permissive_spdx_header_in_ours_is_rejected(self):
+        self.assert_spdx_rejected(1)
+
+    def test_a_non_permissive_spdx_header_in_theirs_is_rejected(self):
+        self.assert_spdx_rejected(2)
+
+    def test_a_non_permissive_spdx_header_in_gold_is_rejected(self):
+        self.assert_spdx_rejected(3)
+
+    def test_permissive_spdx_headers_are_accepted(self):
+        header = "/* SPDX-License-Identifier: MIT OR Apache-2.0 */\n"
+        sides = [header + text for text in ("x\n", "o\n", "t\n", "o\nt\n")]
+        _, licences, _ = self.licence_case("spdx", {"LICENSE": MIT_TEXT}, sides=sides)
+        self.assertEqual(licences, ["MIT"])
+
+    def test_a_permissive_licences_directory_is_accepted_and_kept(self):
+        files = {"LICENSES/MIT.txt": MIT_TEXT}
+        _, licences, _ = self.licence_case("reuse", files)
+        self.assertEqual(licences, ["MIT"])
+        kept = self.root / "evals" / "conflict-licenses" / "me__reuse" / "LICENSES" / "MIT.txt"
+        self.assertTrue(kept.is_file())
 
     def test_every_remote_owner_must_be_allowed(self):
         public = self.public_repo()

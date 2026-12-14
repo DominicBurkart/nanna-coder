@@ -79,11 +79,25 @@ PRIVATE_ID = re.compile(r"^conflict-p-[0-9a-f]{24}$")
 PUBLIC_ID = re.compile(r"^conflict-(?!p-[0-9a-f]{24}$)[a-z0-9_.-]+-[0-9a-f]{12}$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 HEX_RUN = re.compile(r"[0-9a-f]{8,}")
-LICENSE_FILE = re.compile(r"^((un)?licen[sc]e|copying)([-._].*)?$", re.IGNORECASE)
+LICENCE_NAMED = re.compile(r"licen[sc]e|copying", re.IGNORECASE)
 NOTICE_FILE = re.compile(r"^notice([-._].*)?$", re.IGNORECASE)
-TOML_LICENCE = re.compile(r"""^[ \t]*license[ \t]*=(.*)$""", re.MULTILINE)
-TOML_STRING = re.compile(r"""^[ \t]*(?:"([^"]*)"|'([^']*)')[ \t]*(?:#.*)?\r?$""")
-TOML_INHERITED = re.compile(r"^[ \t]*\{[ \t]*workspace[ \t]*=[ \t]*true[ \t]*\}[ \t]*\r?$")
+TOML_MENTION = re.compile(
+    r"""(?:^|[\[{,.])[ \t]*["']?[\w-]*licen[sc]e[\w-]*["']?[ \t]*(?=[.=\]])|license ::""",
+    re.IGNORECASE,
+)
+TOML_CONSUMED = re.compile(
+    r"""^[ \t]*license(?:[ \t]*=[ \t]*(?:"([^"]*)"|'([^']*)'"""
+    r"""|\{[ \t]*workspace[ \t]*=[ \t]*true[ \t]*\})|\.workspace[ \t]*=[ \t]*true)"""
+    r"""[ \t]*(?:#.*)?$"""
+)
+SPDX = re.compile(r"SPDX-License-Identifier[ \t]*:?([^\r\n]*)", re.IGNORECASE)
+COMMENT_END = re.compile(r"[ \t]*(\*/|-->|\*\)|#\}|-\})[ \t]*$")
+RESTRICTED_USE = re.compile(
+    r"no[ -]commercial|commercial (use|purposes?) (is |are )?(not|prohibited|forbidden)"
+    r"|(not|never) (be )?(used|sold)\b|(except|excluding) (for )?commercial"
+    r"|personal use only|evaluation (use |purposes )?only"
+    r"|for (educational|academic|research) (use|purposes) only"
+)
 RESTRICTIONS = (
     "general public license",
     "mozilla public license",
@@ -252,7 +266,7 @@ def licence_ok(expression):
 
 def identify_licence(text):
     words = " ".join(text.lower().split())
-    if any(term in words for term in RESTRICTIONS):
+    if any(term in words for term in RESTRICTIONS) or RESTRICTED_USE.search(words):
         return None
     found = []
     if (
@@ -280,25 +294,64 @@ def identify_licence(text):
     return found[0] if len(found) == 1 else None
 
 
+class Pairs(list):
+    pass
+
+
 def declared_licences(name, text):
+    declared = []
     if name == "package.json":
         try:
-            package = json.loads(text)
-            if "licenses" in package:
-                return [None]
-            value = package.get("license")
-        except (ValueError, TypeError, AttributeError):
+            package = json.loads(text, object_pairs_hook=Pairs)
+        except ValueError:
             return [None]
-        if value is None:
-            return []
-        return [value if isinstance(value, str) else None]
-    declared = []
-    for value in TOML_LICENCE.findall(text):
-        if TOML_INHERITED.match(value):
+        if not isinstance(package, Pairs):
+            return [None]
+        for key, value in package:
+            if LICENCE_NAMED.search(key):
+                understood = key == "license" and isinstance(value, str)
+                declared.append(value if understood else None)
+        return declared
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if line.lstrip().startswith("#") or not TOML_MENTION.search(line):
             continue
-        string = TOML_STRING.match(value)
-        declared.append(string and (string.group(1) or string.group(2) or ""))
+        consumed = TOML_CONSUMED.match(line)
+        if consumed is None:
+            declared.append(None)
+            continue
+        strings = [value for value in consumed.groups() if value is not None]
+        declared.extend(strings)
     return declared
+
+
+def spdx_ok(text):
+    return all(
+        licence_ok(COMMENT_END.sub("", found).strip()) for found in SPDX.findall(text)
+    )
+
+
+def licence_entries(repo, merge, directories):
+    for directory in sorted(directories):
+        revision = merge + ":" + directory if directory else merge
+        _, out = git(repo, "ls-tree", "-z", revision)
+        for record in out.split(b"\0"):
+            meta, _, raw = record.partition(b"\t")
+            fields = meta.split()
+            if len(fields) != 3:
+                continue
+            name = raw.decode(errors="replace")
+            mode, kind, oid = (field.decode() for field in fields)
+            if kind == "tree" and LICENCE_NAMED.search(name):
+                _, nested = git(repo, "ls-tree", "-r", "-z", oid)
+                for item in nested.split(b"\0"):
+                    meta, _, inner = item.partition(b"\t")
+                    if meta:
+                        mode, kind, inner_oid = meta.decode().split()
+                        path = name + "/" + inner.decode(errors="replace")
+                        yield directory, path, mode, kind, inner_oid
+            elif kind != "tree":
+                yield directory, name, mode, kind, oid
 
 
 def tree_licence(repo, merge, paths):
@@ -308,41 +361,34 @@ def tree_licence(repo, merge, paths):
         directories.update("/".join(parts[:end]) for end in range(1, len(parts) + 1))
     declared, identified, notices = [], {}, {}
     acceptable = True
-    for directory in sorted(directories):
-        revision = merge + ":" + directory if directory else merge
-        _, out = git(repo, "ls-tree", "-z", revision)
-        for record in out.split(b"\0"):
-            meta, _, raw = record.partition(b"\t")
-            name = raw.decode(errors="replace")
-            fields = meta.split()
-            manifest = name in ("Cargo.toml", "package.json", "pyproject.toml")
-            licence = bool(LICENSE_FILE.match(name))
-            notice = bool(NOTICE_FILE.match(name))
-            if len(fields) != 3 or not (manifest or licence or notice):
-                continue
-            if fields[1] != b"blob":
-                continue
-            if fields[0].decode() not in REGULAR:
-                acceptable = acceptable and notice
-                continue
-            data = git(repo, "cat-file", "blob", fields[2].decode())[1]
-            if notice and not directory:
-                notices[name] = data
-            if manifest:
-                found = declared_licences(name, data.decode(errors="replace"))
-                acceptable = acceptable and all(
-                    value is not None and licence_ok(value) for value in found
-                )
-                if not directory and name == "Cargo.toml":
-                    declared = found
-            if licence:
-                kind = identify_licence(data.decode(errors="replace"))
-                acceptable = acceptable and kind is not None
-                if not directory:
-                    identified[name] = (kind, data)
+    for directory, name, mode, kind, oid in licence_entries(repo, merge, directories):
+        manifest = name in ("Cargo.toml", "package.json", "pyproject.toml")
+        licence = bool(LICENCE_NAMED.search(name))
+        notice = not licence and bool(NOTICE_FILE.match(name))
+        if not (manifest or licence or notice):
+            continue
+        if kind != "blob" or mode not in REGULAR:
+            acceptable = acceptable and notice
+            continue
+        data = git(repo, "cat-file", "blob", oid)[1]
+        if notice and not directory:
+            notices[name] = data
+        if manifest:
+            found = declared_licences(name, data.decode(errors="replace"))
+            acceptable = acceptable and all(
+                value is not None and licence_ok(value) for value in found
+            )
+            if not directory and name == "Cargo.toml":
+                declared = found
+        if licence:
+            identity = identify_licence(data.decode(errors="replace"))
+            acceptable = acceptable and identity is not None
+            if not directory:
+                identified[name] = (identity, data)
     if not identified:
-        return "no_licence_at_merge", None, {}
-    kinds = {kind for kind, _ in identified.values()}
+        status = "no_licence_at_merge" if acceptable else "licence_not_permissive"
+        return status, None, {}
+    kinds = {identity for identity, _ in identified.values()}
     expression = None
     if declared:
         expression = declared[0]
@@ -1004,6 +1050,12 @@ def replay_case(local_dir, case):
         licence = tree_licence(
             repo, case["source"]["merge"], [item["path"] for item in result["files"]]
         )
+        if licence[0] is None and not all(
+            spdx_ok(item["blobs"][version].decode())
+            for item in result["files"]
+            for version in VERSIONS
+        ):
+            licence = ("licence_not_permissive", None, {})
     expected = {k: case[k] for k in manifest_of(result)}
     if manifest_of(result) != expected:
         raise Refused("the replay does not match the manifest")
@@ -1190,6 +1242,7 @@ class Publisher:
             notices = candidate / "evals" / "conflict-licenses" / slug.replace("/", "__")
             notices.mkdir(parents=True)
             for name, data in notices_kept.items():
+                (notices / name).parent.mkdir(parents=True, exist_ok=True)
                 (notices / name).write_bytes(data)
             if leak_scan(candidate, self.local_dir):
                 self.counts["withheld_for_leaks"] += 1

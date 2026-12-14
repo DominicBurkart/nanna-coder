@@ -70,13 +70,18 @@ if all of these hold when it runs:
 The licence is read from the merge's tree only, never from what the host reports
 today. It looks at the root and every directory above a conflicted file.
 
-- A licence file is a regular file named `LICENSE`, `LICENCE`, `UNLICENSE` or
-  `COPYING`, with any suffix. `NOTICE` files are copied but are not licences.
-- Every licence file must be recognised by its text as one of 0BSD, Apache-2.0,
-  BSD-2-Clause, BSD-3-Clause, CC0-1.0, ISC, MIT or Unlicense. The root must have
-  at least one.
-- Every `license` declared in `Cargo.toml`, `package.json` or `pyproject.toml`
-  must be an allowed identifier, or several joined by `OR`.
+- Every file or directory whose name contains `license`, `licence` or `copying`
+  counts as a licence, and so does every file inside such a directory. `NOTICE`
+  files are copied but are not licences.
+- Every one of them must be a regular file recognised by its text as one of 0BSD,
+  Apache-2.0, BSD-2-Clause, BSD-3-Clause, CC0-1.0, ISC, MIT or Unlicense, with no
+  known restriction clause. The root must have at least one.
+- In `Cargo.toml`, `package.json` and `pyproject.toml`, the only accepted forms
+  are a `license` string of one allowed identifier, or several joined by `OR`,
+  and the inherited `license.workspace = true`. Any other licence key, table,
+  `license-file` field or licence classifier rejects the case.
+- Every `SPDX-License-Identifier` in the base, ours, theirs or gold content must
+  be an allowed expression.
 - The recorded expression is the root `Cargo.toml` declaration. Without one it is
   the single licence of the root files, or `MIT OR Apache-2.0` for a
   `LICENSE-MIT` and `LICENSE-APACHE` pair. Any other mix is rejected.
