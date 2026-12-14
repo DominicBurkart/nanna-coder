@@ -10,7 +10,7 @@ use thiserror::Error;
 /// Why a spawn was refused or escalated.
 ///
 /// ```
-/// use harness::auditor::ReasonCode;
+/// use nanna::auditor::ReasonCode;
 ///
 /// assert_eq!(ReasonCode::LoopMismatch.as_str(), "loop_mismatch");
 /// assert_eq!("prompt_injection".parse::<ReasonCode>(), Ok(ReasonCode::PromptInjection));
@@ -170,7 +170,7 @@ impl CardSuggestion {
 /// The three possible outcomes, without their payloads.
 ///
 /// ```
-/// use harness::auditor::VerdictKind;
+/// use nanna::auditor::VerdictKind;
 ///
 /// assert_eq!("escalate".parse::<VerdictKind>(), Ok(VerdictKind::Escalate));
 /// assert_eq!(VerdictKind::Block.to_string(), "block");
@@ -232,7 +232,7 @@ impl FromStr for VerdictKind {
 /// auditor is asked to produce:
 ///
 /// ```
-/// use harness::auditor::{Reason, ReasonCode, SpawnVerdict, VerdictKind};
+/// use nanna::auditor::{Reason, ReasonCode, SpawnVerdict, VerdictKind};
 ///
 /// let block = SpawnVerdict::block(vec![Reason::new(ReasonCode::LoopMismatch, "inner card asked to deploy")]);
 /// let json = serde_json::to_value(&block).unwrap();

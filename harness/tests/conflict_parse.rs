@@ -1,4 +1,4 @@
-use harness::conflict::{MarkedFile, ParseError, Side};
+use nanna::conflict::{MarkedFile, ParseError, Side};
 use proptest::prelude::*;
 
 const DIFF3: &str =

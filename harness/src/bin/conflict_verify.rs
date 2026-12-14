@@ -1,5 +1,5 @@
 use clap::{Parser, ValueEnum};
-use harness::conflict::{
+use nanna::conflict::{
     verify, ConflictError, MergeState, Operation, Origin, ResultSource, Verdict,
 };
 use std::path::PathBuf;

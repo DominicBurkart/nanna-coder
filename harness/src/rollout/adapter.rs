@@ -166,7 +166,7 @@ impl fmt::Display for FallbackSupport {
 /// deployment template uses; it is provided here so callers can use either.
 ///
 /// ```
-/// use harness::rollout::{AdapterCall, FakeAdapter, Slot, TargetAdapter};
+/// use nanna::rollout::{AdapterCall, FakeAdapter, Slot, TargetAdapter};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let adapter = FakeAdapter::new("registry.example.invalid/ns/app:v1");
@@ -189,7 +189,7 @@ impl fmt::Display for FallbackSupport {
 /// Shadow, then blue/green, with a fallback policy on the new slot:
 ///
 /// ```
-/// use harness::rollout::{FallbackPolicy, FallbackSupport, FakeAdapter, Slot, TargetAdapter};
+/// use nanna::rollout::{FallbackPolicy, FallbackSupport, FakeAdapter, Slot, TargetAdapter};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let adapter = FakeAdapter::new("registry.example.invalid/ns/app:v1");

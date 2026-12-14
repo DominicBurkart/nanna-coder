@@ -1,17 +1,17 @@
 use async_trait::async_trait;
-use harness::action_auditor::{
+use nanna::action_auditor::{
     ActionAuditError, ActionAuditLog, ActionAuditor, ActionContext, ActionGate, ActionReview,
     ActionVerdict,
 };
-use harness::backlog::{GithubClient, ReqwestGithubClient};
-use harness::effects::EffectClass;
-use harness::identity::AgentIdentity;
-use harness::marker::{parse_identity_from_text, render_html_marker, render_trailer};
-use harness::task::TaskId;
-use harness::tools::{
+use nanna::backlog::{GithubClient, ReqwestGithubClient};
+use nanna::effects::EffectClass;
+use nanna::identity::AgentIdentity;
+use nanna::marker::{parse_identity_from_text, render_html_marker, render_trailer};
+use nanna::task::TaskId;
+use nanna::tools::{
     create_tool_registry, create_tool_registry_for, ActionSubject, ToolError, ToolRegistry,
 };
-use harness::{
+use nanna::{
     DenialReason, GithubPrCloseTool, GithubPrCommentsTool, GithubPrOpenTool, GithubPrPromoteTool,
 };
 use serde_json::{json, Value};
@@ -627,7 +627,7 @@ async fn an_unscoped_registry_denies_the_same_calls_and_sends_no_request() {
     let denials = registry.denials();
     assert_eq!(denials.len(), 4);
     for (denial, (name, _)) in denials.iter().zip(lifecycle_calls()) {
-        assert_eq!(denial.identity, harness::scope::UNSCOPED_IDENTITY);
+        assert_eq!(denial.identity, nanna::scope::UNSCOPED_IDENTITY);
         assert_eq!(denial.tool, name);
         assert_eq!(denial.reason, DenialReason::ToolNotInScope);
     }
@@ -756,7 +756,7 @@ async fn a_failing_reviews_endpoint_fails_the_comments_tool_without_leaking_the_
         Some(TOKEN.to_string()),
     ));
     let tool = GithubPrCommentsTool::new(repo.path().to_path_buf(), broken, vec!["alice".into()]);
-    let err = harness::tools::Tool::execute(&tool, json!({ "pr_number": PR_NUMBER }))
+    let err = nanna::tools::Tool::execute(&tool, json!({ "pr_number": PR_NUMBER }))
         .await
         .unwrap_err();
     assert!(!err.to_string().contains(TOKEN));

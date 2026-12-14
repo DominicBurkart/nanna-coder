@@ -8,14 +8,14 @@
 //!
 //! [`TelemetryEntity::new`] and its [`Default`] impl are preserved from the
 //! original placeholder so existing call sites (notably
-//! `harness::agent::eval`) keep compiling. New fields are given sensible
+//! `nanna::agent::eval`) keep compiling. New fields are given sensible
 //! defaults: a [`TelemetrySignalKind::SystemEvent`] signal kind, an empty
 //! name, `Utc::now()` timestamp, `0.0` value, and an empty attribute map.
 //!
-//! # Not to be confused with `harness::telemetry`
+//! # Not to be confused with `nanna::telemetry`
 //!
 //! The top-level [`crate::telemetry`] module is the runtime observability
-//! subsystem. This module (`harness::entities::telemetry`) is an entity
+//! subsystem. This module (`nanna::entities::telemetry`) is an entity
 //! representation that records telemetry samples as first-class entities
 //! in the entity store.
 
@@ -97,7 +97,7 @@ impl TelemetryEntity {
     /// Create a new placeholder telemetry entity.
     ///
     /// This constructor takes no arguments for backwards compatibility with
-    /// `harness::agent::eval`, which uses it to seed a representative
+    /// `nanna::agent::eval`, which uses it to seed a representative
     /// telemetry entity. All new fields receive sensible defaults:
     ///
     /// - `signal_kind`: [`TelemetrySignalKind::SystemEvent`]
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn test_telemetry_entity_default_preserves_placeholder_behavior() {
         // `TelemetryEntity::new()` must remain a zero-arg constructor so
-        // `harness::agent::eval::...` keeps compiling. All fields should be
+        // `nanna::agent::eval::...` keeps compiling. All fields should be
         // filled with sensible defaults.
         let entity = TelemetryEntity::new();
 

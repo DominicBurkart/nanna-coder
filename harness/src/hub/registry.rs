@@ -19,7 +19,7 @@ pub const MAX_PATH_BYTES: usize = 1024;
 /// Why a registry operation failed. No variant carries agent-authored text.
 ///
 /// ```
-/// use harness::hub::registry::RegistryError;
+/// use nanna::hub::registry::RegistryError;
 ///
 /// assert_eq!(RegistryError::Unknown.to_string(), "no such session");
 /// assert_eq!(RegistryError::Duplicate.to_string(), "session already registered");
@@ -70,12 +70,12 @@ fn illegal(from: SessionStatus, to: SessionStatus) -> RegistryError {
 /// stored. On a hit the field is stored as `[withheld: <code>]` and the session is not blocked.
 ///
 /// ```
-/// use harness::hub::registry::SessionRegistry;
-/// use harness::hub::store::InMemorySessionStore;
+/// use nanna::hub::registry::SessionRegistry;
+/// use nanna::hub::store::InMemorySessionStore;
 /// use std::sync::Arc;
 ///
 /// let registry = SessionRegistry::new(Arc::new(InMemorySessionStore::new()));
-/// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("t".into()));
+/// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("t".into()));
 /// assert!(!registry.tracks(&id));
 /// ```
 pub struct SessionRegistry {
@@ -270,13 +270,13 @@ impl SessionRegistry {
     /// leaves `last_activity` alone, so an idle waiter does not look recently active.
     ///
     /// ```
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::session::SessionStatus;
-    /// use harness::hub::store::InMemorySessionStore;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::session::SessionStatus;
+    /// use nanna::hub::store::InMemorySessionStore;
     /// use std::sync::Arc;
     ///
     /// let registry = SessionRegistry::new(Arc::new(InMemorySessionStore::new()));
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("t".into()));
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("t".into()));
     /// let at = chrono::Utc::now();
     /// assert!(registry.set_status(&id, SessionStatus::Running, at).is_err());
     /// assert!(registry.set_status(&id, SessionStatus::Completed, at).is_err());
@@ -320,12 +320,12 @@ impl SessionRegistry {
     /// `last_activity` becomes `at`.
     ///
     /// ```
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::store::InMemorySessionStore;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::store::InMemorySessionStore;
     /// use std::sync::Arc;
     ///
     /// let registry = SessionRegistry::new(Arc::new(InMemorySessionStore::new()));
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("t".into()));
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("t".into()));
     /// assert!(registry.leave_waiting(&id, chrono::Utc::now()).is_err());
     /// ```
     pub fn leave_waiting(&self, id: &SessionId, at: DateTime<Utc>) -> Result<bool, RegistryError> {

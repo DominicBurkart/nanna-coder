@@ -2,7 +2,7 @@
 mod conflict_repo;
 
 use conflict_repo::Repo;
-use harness::conflict::{
+use nanna::conflict::{
     verify, ConflictKind, Level, Merge, MergeState, Operation, Origin, ResultSource, Status, Take,
     Verdict,
 };

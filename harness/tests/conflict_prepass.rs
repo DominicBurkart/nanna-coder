@@ -1,4 +1,4 @@
-use harness::conflict::{pre_resolve, MarkedFile, PreResolution, Rule};
+use nanna::conflict::{pre_resolve, MarkedFile, PreResolution, Rule};
 
 fn region(ours: &str, base: &str, theirs: &str) -> String {
     format!("<<<<<<< o\n{ours}||||||| b\n{base}=======\n{theirs}>>>>>>> t\n")

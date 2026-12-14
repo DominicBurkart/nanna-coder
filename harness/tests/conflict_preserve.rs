@@ -1,10 +1,10 @@
-use harness::conflict::{preservation_check, Contributor, Language, LostChange};
+use nanna::conflict::{preservation_check, Contributor, Language, LostChange};
 
 const BASE: &str = "fn keep() {}\n\nfn old() {}\n";
 const OURS: &str = "fn keep() {}\n\nfn old() {}\n\nfn ours() {}\n";
 const THEIRS: &str = "fn keep() {}\n\nfn theirs() {}\n";
 
-fn check(result: &str) -> Vec<harness::conflict::Dropped> {
+fn check(result: &str) -> Vec<nanna::conflict::Dropped> {
     preservation_check(Language::Rust, Some(BASE), OURS, THEIRS, result)
 }
 

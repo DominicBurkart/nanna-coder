@@ -1,4 +1,4 @@
-use harness::conflict::{parse_check, Language};
+use nanna::conflict::{parse_check, Language};
 
 const BOUND: u64 = 15;
 

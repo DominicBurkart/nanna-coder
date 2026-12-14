@@ -71,7 +71,7 @@ struct State {
 /// they are considered as soon as their `not_before` passes.
 ///
 /// ```
-/// use harness::scheduler::{
+/// use nanna::scheduler::{
 ///     BoxFuture, Dispatcher, HybridPolicy, InMemoryQueueStore, Launcher, QueuedTask, Side,
 /// };
 /// use std::path::PathBuf;

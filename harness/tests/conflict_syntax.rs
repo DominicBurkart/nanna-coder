@@ -1,4 +1,4 @@
-use harness::conflict::{definitions, enclosing_unit, parse_check, syntax_errors, Language};
+use nanna::conflict::{definitions, enclosing_unit, parse_check, syntax_errors, Language};
 
 struct Fixture {
     path: &'static str,

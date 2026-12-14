@@ -1,4 +1,4 @@
-use harness::onboarding::{DeterministicOnboarder, Onboarder};
+use nanna::onboarding::{DeterministicOnboarder, Onboarder};
 use std::fs;
 use tempfile::TempDir;
 
@@ -77,7 +77,7 @@ openssl = "0.10"
 
 #[tokio::test]
 async fn onboard_fails_when_flake_already_exists() {
-    use harness::onboarding::OnboardingError;
+    use nanna::onboarding::OnboardingError;
 
     let dir = TempDir::new().unwrap();
     write_file(&dir, "flake.nix", "{}");
@@ -90,7 +90,7 @@ async fn onboard_fails_when_flake_already_exists() {
 
 #[tokio::test]
 async fn onboard_fails_without_cargo_toml() {
-    use harness::onboarding::OnboardingError;
+    use nanna::onboarding::OnboardingError;
 
     let dir = TempDir::new().unwrap();
     let onboarder = DeterministicOnboarder;
@@ -100,7 +100,7 @@ async fn onboard_fails_without_cargo_toml() {
 
 #[tokio::test]
 async fn onboard_fails_with_ambiguous_build_system() {
-    use harness::onboarding::OnboardingError;
+    use nanna::onboarding::OnboardingError;
 
     let dir = TempDir::new().unwrap();
     write_file(&dir, "Cargo.toml", &minimal_cargo_toml("mixed"));

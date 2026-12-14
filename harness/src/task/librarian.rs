@@ -361,8 +361,8 @@ impl Librarian for TaskLibrarian {
 /// fallback run of any kind.
 ///
 /// ```
-/// use harness::hub::librarian::Librarian;
-/// use harness::task::UnavailableLibrarian;
+/// use nanna::hub::librarian::Librarian;
+/// use nanna::task::UnavailableLibrarian;
 ///
 /// assert!(!UnavailableLibrarian.ready());
 /// ```
@@ -386,8 +386,8 @@ impl Librarian for UnavailableLibrarian {
 /// and once the manager is gone, it is not ready.
 ///
 /// ```
-/// use harness::hub::librarian::Librarian;
-/// use harness::task::{ManagerLibrarian, TaskManager};
+/// use nanna::hub::librarian::Librarian;
+/// use nanna::task::{ManagerLibrarian, TaskManager};
 /// use std::sync::Arc;
 ///
 /// let seam = ManagerLibrarian::new();
@@ -436,7 +436,7 @@ impl Librarian for ManagerLibrarian {
 /// [`UnavailableLibrarian`] and [`LibrarianSeam::attach`] binds nothing.
 ///
 /// ```
-/// use harness::task::{LibrarianSeam, TaskManager};
+/// use nanna::task::{LibrarianSeam, TaskManager};
 /// use std::sync::Arc;
 ///
 /// let manager = Arc::new(TaskManager::new(1));

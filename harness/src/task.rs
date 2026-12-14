@@ -1245,7 +1245,7 @@ impl TaskManager {
     #[doc = r#"The accountant every dispatched task's budgeted actions are charged against.
 
 ```
-use harness::task::TaskManager;
+use nanna::task::TaskManager;
 
 let manager = TaskManager::new(1);
 assert_eq!(manager.cost_accountant().task_summary("id", "t1").ci.count, 0);
@@ -1269,8 +1269,8 @@ route never starts a pi container, and a task that is not audited fails
 closed once a route is set.
 
 ```
-use harness::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
-use harness::task::TaskManager;
+use nanna::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
+use nanna::task::TaskManager;
 use std::sync::Arc;
 
 let route = PiRoute::new(
