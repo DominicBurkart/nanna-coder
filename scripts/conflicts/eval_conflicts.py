@@ -19,6 +19,7 @@ RUNNER_VERSION = "1"
 PROMPT_VERSION = "hunk-v1"
 IDENTITY = "none"
 CONTEXT_LINES = 30
+MAX_COMPLETION_TOKENS = 16384
 DEFAULT_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_VERIFIER = "/var/tmp/nanna-conflict/target/debug/conflict-verify"
 LEVEL_NAMES = {"unresolved": "1", "parse": "2", "preservation": "3", "scope": "4", "oracles": "5"}
@@ -357,7 +358,7 @@ class ModelClient:
                 "model": self.model,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"num_ctx": self.num_ctx, "temperature": 0},
+                "options": {"num_ctx": self.num_ctx, "temperature": 0, "num_predict": MAX_COMPLETION_TOKENS},
             }
         ).encode()
         request = urllib.request.Request(
@@ -915,6 +916,8 @@ def main(argv=None):
     ap.add_argument("--sample-n", type=int)
     ap.add_argument("--plan", action="store_true")
     ap.add_argument("--cached-only", action="store_true")
+    ap.add_argument("--case-budget-seconds", type=float)
+    ap.add_argument("--turn-cases", type=int)
     ap.add_argument("--private-rows-jsonl")
     ap.add_argument("--private-rows-strategy", default="prepass_py")
     ap.add_argument("--labels", default=str(root / "evals" / "conflict-eval-labels.json"))
@@ -962,6 +965,7 @@ def main(argv=None):
     client = ModelClient(args.endpoint, args.model, args.num_ctx) if uses_model else None
     deadline = time.monotonic() + args.budget_seconds
     stopped = False
+    fresh = 0
     collected = {s: [] for s in strategies}
     for strategy in strategies:
         for index, (case_path, _) in enumerate(found):
@@ -975,12 +979,20 @@ def main(argv=None):
                 stopped = True
                 continue
             case = get_case(index)
-            result = with_hunk_matches(run_case(case, strategy, verifier, client, deadline))
-            if strategy == "model" and result["model"]["errors"] and time.monotonic() >= deadline:
+            case_deadline = deadline
+            if strategy == "model" and args.case_budget_seconds is not None:
+                case_deadline = time.monotonic() + args.case_budget_seconds
+            result = with_hunk_matches(run_case(case, strategy, verifier, client, case_deadline))
+            if strategy == "model" and args.case_budget_seconds is None and result["model"]["errors"] and time.monotonic() >= deadline:
                 stopped = True
                 continue
             write_private(path, result)
             collected[strategy].append(result)
+            if strategy == "model":
+                fresh += 1
+                if args.turn_cases is not None and fresh >= args.turn_cases and index + 1 < len(found):
+                    stopped = True
+                    break
             if strategy == "model" and should_stop(collected[strategy]):
                 print("early stop: " + EARLY_STOP_TEXT)
                 stopped = True
