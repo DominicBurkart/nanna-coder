@@ -1,36 +1,80 @@
 # Installation
 
-You need Linux or macOS, `git`, `jq`, a
-[Rust toolchain](https://rustup.rs) and [Ollama](https://ollama.ai) serving a
-model on `localhost:11434`. Building also needs a C compiler, `pkg-config` and
-the OpenSSL headers. These pages were tested on Linux only.
+You need Linux or macOS and `git`. These pages were tested on Linux only.
 
-## Get Ollama and a model
+## Install in your repository
 
-If you already run Ollama, pull the model:
-
-```console
-$ ollama pull gemma4:e4b
-```
-
-Otherwise the installer sets up Podman, runs Ollama in a pod and pulls the same
-model:
+Run the installer from inside the repository you want help with. For an
+existing Rust project. It needs an `origin` remote, which is how nanna names the
+repository:
 
 ```console
-$ curl -fsSL https://dominic.computer/nanna-install.sh | bash -s -- --no-claude-mcp
+$ cd ~/code/your-project
+$ curl -fsSL https://dominic.computer/nanna-install.sh | bash
 ```
 
-It may ask for `sudo`, and it replaces an existing `nanna-coder-pod`.
+It shows what it found and its plan, then goes ahead without asking:
 
-> Note: keep `--no-claude-mcp`. Without it the installer registers an MCP server
-> that runs inside a container with no identity cards and no access to your
-> repository. That server exits at startup with ``the identity catalog has no
-> `auditor` identity``. Re-running with the flag does not remove an earlier
-> entry; `claude mcp remove nanna-coder` does.
+```text
+Nanna Coder installer
+  detected:       linux/x86_64
+  registry:       ghcr.io/dominicburkart/nanna-coder
+  tag:            latest
+  model:          gemma4:e4b
+  pod name:       nanna-coder-pod
 
-## Build the `nanna` command
+Current state:
+  ✓ podman version 5.6.0
 
-The installer does not put `nanna` on your `PATH`. Build it from a clone:
+Plan:
+  · podman already installed — skipping install
+  1. Pull harness + ollama images from ghcr.io/dominicburkart/nanna-coder
+  2. Create pod nanna-coder-pod publishing :8080 and :11434
+  3. Run ollama-service inside the pod
+  4. Wait for ollama API at http://localhost:11434/api/tags (120s timeout)
+  5. Pull model gemma4:e4b (multi-GB, the slow step)
+  · write the nanna command to /home/you/.local/bin/nanna and run nanna init
+```
+
+Add `-s -- --dry-run` after `bash` to see the plan and stop there. The install
+may ask for `sudo`, and it replaces an existing `nanna-coder-pod`. It needs
+ports 8080 and 11434, so stop an Ollama you already run on your host.
+
+If you use Claude Code and have `jq`, it also registers `nanna-coder` as an
+MCP server. `--no-claude-mcp` skips that.
+
+## What you get
+
+- A `nanna` command in `~/.local/bin`. It runs nanna in a container, with the
+  repository you are in mounted. Add the directory to your `PATH` if the
+  installer says so. It does not overwrite a `nanna` you installed yourself.
+- Two identity cards in `~/.config/nanna/agents`: `auditor` and `implementer`.
+- Permission for tasks to run in the repository you installed from.
+
+For another repository, run `nanna init` inside it. Nanna names a repository by
+its `origin` remote, so it needs one.
+
+```console
+$ cd ~/code/another-project
+$ nanna init
+```
+
+Then delegate a first task:
+
+```console
+$ nanna delegate --identity implementer --repo-path "$PWD" \
+    --description "Add a doc comment to each public function in src/lib.rs." \
+    > ../result.json
+```
+
+[Read the result](ch02-00-quickstart.md#read-the-result) before applying it.
+
+## Build from source instead
+
+The containerized `nanna` cannot build a repository's
+[dev container](ch03-05-containers-and-checks.md). For that, and on Windows,
+build it with a [Rust toolchain](https://rustup.rs), a C compiler, `pkg-config`
+and the OpenSSL headers:
 
 ```console
 $ git clone https://github.com/DominicBurkart/nanna-coder.git
@@ -38,20 +82,8 @@ $ cd nanna-coder
 $ cargo install --locked --path harness
 ```
 
-Check it:
-
-```console
-$ nanna models
-```
-
-The list should include `gemma4:e4b`. Keep the clone: the quickstart copies the
-auditor card from it.
-
 ## Update
 
-```console
-$ git pull
-$ cargo install --locked --path harness
-```
+Run the installer again. It pulls the newest images and keeps your cards.
 
 Next: [Quickstart: delegate a change](ch02-00-quickstart.md)

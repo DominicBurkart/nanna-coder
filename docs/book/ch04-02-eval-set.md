@@ -42,7 +42,7 @@ for case in "$cases"/*/; do
   name=$(basename "$case")
   base=$(cat "$case/base")
   verdict=error
-  if nanna delegate --identity "$identity" --audit-model gemma4:e4b --repo-path "$repo" --branch "$base" \
+  if nanna delegate --identity "$identity" --repo-path "$repo" --branch "$base" \
     --description "$(cat "$case/task")" >"$out/$name.json" 2>"$out/$name.log"; then
     verdict=fail
     jq -r '.content[0].text | fromjson? | .changes_patch // empty' \
@@ -80,7 +80,7 @@ and set `NANNA_CONFIG_DIR` to the copy. `--model` cannot override a card.
 
 ## Evaluate the auditor
 
-From a nanna-coder clone, this scores a model on the shipped spawn cases. It
+From a nanna-coder clone, with a `nanna` built from source, this scores a model on the shipped spawn cases. It
 exits 1 if the model allows something it should refuse.
 
 ```console

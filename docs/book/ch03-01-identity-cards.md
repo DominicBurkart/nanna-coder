@@ -2,8 +2,7 @@
 
 Cards are the `*.toml` files directly inside the global catalog:
 `$NANNA_CONFIG_DIR/agents`, else `$XDG_CONFIG_HOME/nanna/agents`, else
-`~/.config/nanna/agents`. The [quickstart](ch02-00-quickstart.md) has a
-complete card, and [Identity card fields](appendix-02-card-fields.md) lists
+`~/.config/nanna/agents`. `nanna init` writes two to start from, and [Identity card fields](appendix-02-card-fields.md) lists
 every field.
 
 Two cards matter from the start:

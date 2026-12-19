@@ -36,8 +36,7 @@ models. You are comfortable with git, TOML and a terminal.
 
 ## How to read it
 
-Read [Hardware and models](ch01-01-hardware-and-models.md) first, because it
-may rule your machine out today. Then install and do the
+[Install](ch01-02-installation.md) and do the
 [quickstart](ch02-00-quickstart.md). You can stop there. Chapters 3 to 5 cover
 configuring a real repository, measuring whether a configuration works, and
 running many sessions.

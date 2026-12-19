@@ -21,3 +21,5 @@ State sits next to the queue file unless a variable says otherwise:
 | `NANNA_ESCALATION_PATH` | Escalation log |
 | `NANNA_DELEGATIONS_PATH` | Finished-task records (default in `~/.local/share/nanna/`) |
 | `NANNA_MODEL`, `NANNA_PLANNER_MODEL` | Models |
+| `NANNA_AUDIT_TIMEOUT_SECS` | Seconds to wait for a model audit (1 to 3600, default 300) |
+| `NANNA_BIN_DIR` | Where the installer writes the `nanna` command |

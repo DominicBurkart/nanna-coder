@@ -2,7 +2,8 @@
 
 | What you see | What to do |
 | --- | --- |
-| `auditor model unavailable: no reply within 60s` | The model is too slow here. See [Hardware and models](ch01-01-hardware-and-models.md). Loading the model first does not help if generation itself is slow. |
+| `auditor model unavailable: no reply within ...` | The model is slower than the audit wait. Raise `NANNA_AUDIT_TIMEOUT_SECS`, as in [Hardware and models](ch01-01-hardware-and-models.md#the-audit-wait). |
+| `is not in scope.repos` or a refusal naming the repository | Run `nanna init` in the repository. |
 | ``no `auditor` identity`` | Add `auditor.toml` to the global catalog. Check what loads with `nanna agents list --repo .` |
 | `spawn refused: block: ...` | Read the reason in `audit.jsonl`. Check that the task fits the card's `description`, `loop` and `repos`. Small auditors also refuse for wrong reasons. |
 | `widens ... of its global base` | The repository card asks for more than the global card. See [Narrowing cards](ch03-03-per-repository.md). |

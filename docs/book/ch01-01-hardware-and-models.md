@@ -1,43 +1,34 @@
 # Hardware and models
 
-**In short:** on a CPU alone, released nanna does not work yet. With a GPU it
-is untested: install, then [time one audit](#time-one-audit).
+A GPU is not required. On a CPU, expect a small change to take minutes.
 
-**Your model must answer an audit in under 60 seconds.** Before a task starts,
-a model reviews whether the identity may do it. If no answer arrives in 60
-seconds, nanna refuses the task. The same limit applies to audits of later
-actions. It cannot be configured
-([#1241](https://github.com/DominicBurkart/nanna-coder/issues/1241)).
+What has been measured, with `gemma4:e4b` (8B) on a 16-thread CPU with no GPU
+offload: the audit before a task took 60 to 90 seconds, and a one-function
+change finished in 10 minutes on a quiet machine and 25 on a busy one. No GPU
+setup has been measured for this book.
 
-What has been measured, with `gemma4:e4b` (8B) on a CPU with no GPU offload:
+## The audit wait
 
-| Setup | Outcome |
-| --- | --- |
-| `main` at `efd102dc` | Every task refused: `no reply within 60s` |
-| Local build with a 20 minute audit wait | A one-function change completed in 10 minutes |
-
-No GPU setup has been measured for this book. A smaller auditor is not a safe
-shortcut: `qwen3:0.6b` answered in seconds and refused a trivial task for a
-reason it made up.
-
-## Time one audit
-
-After [installing](ch01-02-installation.md), you can time a single audit case
-from the root of your nanna-coder clone:
+Before a task starts, a model reviews whether the identity may do it. Nanna
+waits up to 300 seconds for the answer, and the same for audits of later
+actions. If your machine is slower than that, the task is refused and the error
+names the setting to raise:
 
 ```console
-$ time nanna auditor eval --model gemma4:e4b --max-cases 1 --runs 1
+$ export NANNA_AUDIT_TIMEOUT_SECS=900
 ```
 
-On the CPU machine above this took 83 seconds. If yours takes more than 60,
-expect refusals. It is a rough check: audit prompts differ in length.
+A smaller auditor is not a safe shortcut: `qwen3:0.6b` answered in seconds and
+refused a trivial task for a reason it made up.
 
 ## Which model is used
 
 - A task runs on the `model` named in its identity card.
 - The auditor is `--audit-model` if given. Otherwise it is `--model` or
-  `NANNA_MODEL`. With neither, nanna picks the largest Gemma 4 variant that fits
-  your machine, and asks you to pull it if it is missing.
+  `NANNA_MODEL`. The `nanna` command the installer writes sets `NANNA_MODEL` to
+  the model it pulled, unless you set it yourself. A `nanna` built from source
+  with neither picks the largest Gemma 4 variant that fits your machine, and
+  asks you to pull it if it is missing.
 
 Other commands have their own defaults, listed in
 [Commands](appendix-01-commands.md).

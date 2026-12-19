@@ -10,9 +10,9 @@ flowchart LR
     I["AGENTS.md"] -- "instructions, no permissions" --> T["task prompt"]
 ```
 
-To move from the quickstart to your own repository, run
-`unset NANNA_CONFIG_DIR`, copy the quickstart's `agents/` directory into
-`~/.config/nanna/`, and put your repository in `scope.repos` of both cards.
+Run `nanna init` in each repository you want tasks to run in. It allows that
+repository on the `auditor` and `implementer` cards, writing them if missing, and
+keeps your edits.
 
 - [Writing identity cards](ch03-01-identity-cards.md)
 - [Limiting what a task can do](ch03-02-limiting-a-task.md)

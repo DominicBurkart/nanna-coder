@@ -4,9 +4,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const FAKE_PODMAN: &str = r#"#!/usr/bin/env bash
+const FAKE_PODMAN: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >>"$PODMAN_LOG"
-[[ "$1 $2" == "pod exists" ]] && exit "${POD_EXISTS_EXIT:-1}"
+[ "$1 $2" = "pod exists" ] && exit "${POD_EXISTS_EXIT:-1}"
 exit 0
 "#;
 
@@ -107,7 +107,8 @@ fn the_command_mounts_a_repository_named_by_argument_and_forwards_settings() {
     assert!(host.install(&here).status.success());
 
     let status = host
-        .command(&host.path("home/.local/bin/nanna"), &here)
+        .command(Path::new("bash"), &here)
+        .arg(host.path("home/.local/bin/nanna"))
         .args(["delegate", "--repo-path"])
         .arg(&other)
         .env("NANNA_AUDIT_TIMEOUT_SECS", "900")

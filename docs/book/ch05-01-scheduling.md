@@ -13,6 +13,7 @@ What you can set, for every task a server runs:
 | --- | --- | --- |
 | Default and auditor model | `--model`, `NANNA_MODEL` | largest Gemma 4 that fits |
 | Auditor model only | `--audit-model` | the default model |
+| Audit wait in seconds | `NANNA_AUDIT_TIMEOUT_SECS` | 300 |
 | Iterations per task | `--max-iterations` | 100 |
 | Task splitting (`plan_task`) | `--planner-model`, `NANNA_PLANNER_MODEL` | off |
 | Catalog location | `NANNA_CONFIG_DIR` | `~/.config/nanna` |

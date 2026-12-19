@@ -8,7 +8,9 @@ one when the repository has both:
 
 For a pure Cargo project without a flake, the `onboard_repo` MCP tool writes
 one. You create `.devcontainer/` yourself. Building the image needs Nix and
-Podman.
+Podman, and a `nanna`
+[built from source](ch01-02-installation.md#build-from-source-instead): the
+installed command runs in a container and cannot build one.
 
 With a container, add the tools your card needs, such as `cargo_check` and
 `cargo_test`. The container has no network at a `workspace` ceiling, so
@@ -17,8 +19,7 @@ dependencies must already be in the image.
 ## A verifier that consults no model
 
 A card whose only tool is `run_checks` runs the commands your repository
-declares. No model runs the checks, but the spawn audit still uses one, so the
-60 second limit applies.
+declares. No model runs the checks, but the spawn audit still uses one.
 
 Filename: .nanna/verify.toml
 

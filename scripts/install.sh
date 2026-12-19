@@ -696,7 +696,7 @@ for arg in "$@"; do
 done
 
 forwarded=()
-for name in $(compgen -e); do
+for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
   case "$name" in
     NANNA_CONFIG_DIR | NANNA_MODEL) ;;
     NANNA_*_PATH)
@@ -704,12 +704,11 @@ for name in $(compgen -e); do
       mount_dir "$(dirname "${!name}")"
       forwarded+=(-e "$name")
       ;;
-    NANNA_*) forwarded+=(-e "$name") ;;
+    NANNA_* | GITHUB_TOKEN) forwarded+=(-e "$name") ;;
   esac
 done
 
-if podman pod exists "$pod"; then
-  podman pod start "$pod" >/dev/null 2>&1 || true
+if podman pod exists "$pod" && podman pod start "$pod" >/dev/null 2>&1; then
   network=(--pod "$pod")
 else
   network=(--network=host)
@@ -733,7 +732,7 @@ WRAPPER
 init_cards() {
   [[ $WRAPPER_WRITTEN -eq 1 ]] || return 0
   log "writing identity cards (nanna init)"
-  "$NANNA_CMD" init \
+  bash "$NANNA_CMD" init \
     || warn "nanna init failed; this image may predate it. Re-run with a newer --tag."
 }
 
