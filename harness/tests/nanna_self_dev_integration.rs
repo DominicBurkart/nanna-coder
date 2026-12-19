@@ -194,15 +194,15 @@ async fn run_single_attempt(runtime: &ContainerRuntime, image_ref: &str) -> Resu
 
     let help_result = exec_in_container(
         &handle,
-        &["cargo", "run", "--bin", "harness", "--", "--help"],
+        &["cargo", "run", "--bin", "nanna", "--", "--help"],
         Some("/workspace"),
     )
-    .map_err(|e| format!("exec harness --help failed: {}", e))?;
+    .map_err(|e| format!("exec nanna --help failed: {}", e))?;
 
     let help_output = format!("{}{}", help_result.stdout, help_result.stderr);
     if help_output.contains(ORIGINAL_HELP_STRING) {
         return Err(format!(
-            "harness --help still contains original English string {:?}.\nOutput: {}",
+            "nanna --help still contains original English string {:?}.\nOutput: {}",
             ORIGINAL_HELP_STRING, help_output
         ));
     }
