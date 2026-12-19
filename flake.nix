@@ -12,7 +12,7 @@
     # version of. This input is consumed via an overlay that replaces
     # `pkgs.ollama` only; everything else stays on the main pin.
     # Pinned to a commit until nixos-unstable ships a fixed ollama.
-    nixpkgs-ollama.url = "github:NixOS/nixpkgs/ea7ecb9ae7f766b19041ab0a366144949796907c";
+    nixpkgs-ollama.url = "github:NixOS/nixpkgs/15c528c82ac37ef32130759e3119aa0e4b8bc36e";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -37,11 +37,25 @@
   };
 
   outputs = { self, nixpkgs, nixpkgs-ollama, flake-utils, rust-overlay, crane, nix2container, cachix }:
+    let
+      ollamaFor = system:
+        let
+          ollamaPkgs = import nixpkgs-ollama { inherit system; config.allowUnfree = false; };
+        in
+        ollamaPkgs.ollama.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [
+            (ollamaPkgs.fetchpatch {
+              url = "https://github.com/ollama/ollama/commit/d285a1ceff6d10dab9b15e8a795f8822a43edc9c.patch";
+              hash = "sha256-vYdJWLai6o0qIGXj7XYT0Ji9l/76GCj8DCyLs+rbvYU=";
+            })
+          ];
+          vendorHash = "sha256-UHzfIaiEKZJ2woVBxlrk6fr9jtYO5oziC3ZObU2k1aQ=";
+        });
+    in
     # Support multiple systems for cross-platform CI
     nixpkgs.lib.recursiveUpdate (flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ] (system:
       let
         # Reproducible overlays with pinned versions
-        ollamaPkgs = import nixpkgs-ollama { inherit system; config.allowUnfree = false; };
         overlays = [
           (import rust-overlay)
           # Replace the main nixpkgs ollama with the version from
@@ -49,7 +63,7 @@
           # ~6 months old (see input docstring); ollama on that pin is
           # 0.11.10 which predates Gemma 4 support and returns HTTP
           # 412 on any pull of the project's default `gemma4:e4b`.
-          (final: prev: { ollama = ollamaPkgs.ollama; })
+          (final: prev: { ollama = ollamaFor system; })
           # Pin security tools to versions with CVSS 4.0 support
           (final: prev: {
             cargo-audit = prev.rustPlatform.buildRustPackage rec {
@@ -296,7 +310,7 @@
             inherit system;
             overlays = [
               (import rust-overlay)
-              (final: prev: { ollama = (import nixpkgs-ollama { inherit system; config.allowUnfree = false; }).ollama; })
+              (final: prev: { ollama = ollamaFor system; })
             ];
             config.allowUnfree = false;
           };
