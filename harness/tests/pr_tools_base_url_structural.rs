@@ -438,8 +438,8 @@ fn production_registration_can_only_ever_target_the_github_api() {
 
 #[test]
 fn the_default_base_url_is_the_public_github_api() {
-    assert_eq!(harness::backlog::GITHUB_API_URL, "https://api.github.com");
-    let client = harness::backlog::ReqwestGithubClient::github(None);
+    assert_eq!(nanna::backlog::GITHUB_API_URL, "https://api.github.com");
+    let client = nanna::backlog::ReqwestGithubClient::github(None);
     assert!(format!("{client:?}").contains("base_url: \"https://api.github.com\""));
 }
 

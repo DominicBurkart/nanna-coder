@@ -48,7 +48,7 @@ const FILTER_ARGS: &[&str] = &[
 /// check accepts and the only names an activity summary may record.
 ///
 /// ```
-/// use harness::hub::tools::declared_parameters;
+/// use nanna::hub::tools::declared_parameters;
 /// assert_eq!(declared_parameters("msg_recv"), ["max", "wait_secs", "ack_through"]);
 /// assert!(declared_parameters("write_file").is_empty());
 /// ```

@@ -7,12 +7,10 @@ authors.workspace = true
 description = "AI-powered coding assistant: the nanna executable and its agent, tool and orchestration library"
 repository.workspace = true
 
-[lib]
-name = "harness"
-
 [[bin]]
 name = "nanna"
 path = "src/main.rs"
+doc = false
 
 [[bin]]
 name = "harness-eval"
@@ -49,6 +47,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 rand = "0.9"
+hmac = "0.12"
+sha2 = "0.10"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 git2 = "0.20"
 glob = "0.3"

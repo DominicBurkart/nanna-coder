@@ -78,11 +78,11 @@ impl fmt::Display for ActionDenied {
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// use harness::action_auditor::{ActionAuditLog, ActionContext, ActionGate, ActionReview, RuleActionAuditor};
-/// use harness::effects::EffectClass;
-/// use harness::leases::{InMemoryLeaseStore, LeaseContext};
-/// use harness::task::TaskId;
-/// use harness::windows::WindowSet;
+/// use nanna::action_auditor::{ActionAuditLog, ActionContext, ActionGate, ActionReview, RuleActionAuditor};
+/// use nanna::effects::EffectClass;
+/// use nanna::leases::{InMemoryLeaseStore, LeaseContext};
+/// use nanna::task::TaskId;
+/// use nanna::windows::WindowSet;
 /// use std::sync::Arc;
 ///
 /// let auditor = RuleActionAuditor::new(
@@ -129,9 +129,9 @@ impl ActionGate {
     }
 
     /// ```
-    /// use harness::action_auditor::{ActionAuditLog, ActionGate, NullSink, RuleActionAuditor};
-    /// use harness::leases::InMemoryLeaseStore;
-    /// use harness::windows::WindowSet;
+    /// use nanna::action_auditor::{ActionAuditLog, ActionGate, NullSink, RuleActionAuditor};
+    /// use nanna::leases::InMemoryLeaseStore;
+    /// use nanna::windows::WindowSet;
     /// use std::sync::Arc;
     ///
     /// let auditor = RuleActionAuditor::new(

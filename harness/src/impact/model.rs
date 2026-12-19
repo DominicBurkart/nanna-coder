@@ -12,7 +12,7 @@ pub type Weight = u32;
 /// kept as evidence but does not modify state.
 ///
 /// ```
-/// use harness::impact::Access;
+/// use nanna::impact::Access;
 ///
 /// assert!(Access::Write > Access::Read);
 /// assert_eq!(Access::Write.to_string(), "write");
@@ -36,7 +36,7 @@ impl fmt::Display for Access {
 /// Why an asset appears in a [`BlastRadius`].
 ///
 /// ```
-/// use harness::impact::{Access, Evidence};
+/// use nanna::impact::{Access, Evidence};
 ///
 /// let evidence = Evidence::new("sql", "migrations/1.sql", "db.orders", Access::Write, "INSERT INTO orders");
 /// assert_eq!(evidence.to_string(), "[sql] migrations/1.sql write db.orders: INSERT INTO orders");
@@ -85,7 +85,7 @@ impl fmt::Display for Evidence {
 /// the [scoring rules](crate::impact#scoring).
 ///
 /// ```
-/// use harness::impact::BlastRadius;
+/// use nanna::impact::BlastRadius;
 ///
 /// let empty = BlastRadius::default();
 /// assert_eq!(empty.score, 0);
@@ -109,7 +109,7 @@ impl BlastRadius {
     /// Human-readable multi-line rendering.
     ///
     /// ```
-    /// use harness::impact::BlastRadius;
+    /// use nanna::impact::BlastRadius;
     ///
     /// let text = BlastRadius::default().render_text();
     /// assert!(text.starts_with("score: 0\n"));

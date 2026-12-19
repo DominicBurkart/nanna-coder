@@ -190,8 +190,8 @@ impl RolloutRecord {
     ///
     /// ```
     /// use chrono::Utc;
-    /// use harness::deploy::DeployTemplate;
-    /// use harness::rollout::{RolloutError, RolloutRecord, RolloutState};
+    /// use nanna::deploy::DeployTemplate;
+    /// use nanna::rollout::{RolloutError, RolloutRecord, RolloutState};
     ///
     /// let plan = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n",

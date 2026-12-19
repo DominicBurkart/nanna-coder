@@ -20,7 +20,7 @@ pub const BROWSER_REPORT_FILE: &str = "report.json";
 /// The QA artefact directory of one workspace.
 ///
 /// ```
-/// use harness::qa::artifacts::QaArtifacts;
+/// use nanna::qa::artifacts::QaArtifacts;
 /// use std::path::Path;
 ///
 /// let artifacts = QaArtifacts::new(Path::new("/work/task"));
@@ -119,7 +119,7 @@ impl QaArtifacts {
 /// One more than the highest `<prefix><n><suffix>` among `names`, or 1.
 ///
 /// ```
-/// use harness::qa::artifacts::next_index;
+/// use nanna::qa::artifacts::next_index;
 ///
 /// let names = ["endpoints-1.json", "endpoints-7.json", "endpoints-x.json", "browser-3"];
 /// let names: Vec<String> = names.iter().map(|s| s.to_string()).collect();

@@ -4,9 +4,9 @@
 //! These tests verify the full lifecycle: store, exists, update, delete,
 //! query filtering, and relationship integrity.
 
-use harness::entities::context::types::ContextEntity;
-use harness::entities::git::types::GitRepository;
-use harness::entities::{
+use nanna::entities::context::types::ContextEntity;
+use nanna::entities::git::types::GitRepository;
+use nanna::entities::{
     Entity, EntityError, EntityQuery, EntityRelationship, EntityStore, EntityType,
     InMemoryEntityStore, RelationshipType, TimeRange,
 };

@@ -6,8 +6,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::eval::report::EvalReport;
-//! use harness::eval::BatchEvaluationResult;
+//! use nanna::eval::report::EvalReport;
+//! use nanna::eval::BatchEvaluationResult;
 //!
 //! # fn example(batch: BatchEvaluationResult) {
 //! let report = EvalReport::new("Nightly Eval Run", batch);

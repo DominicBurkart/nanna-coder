@@ -64,7 +64,7 @@ const BM25_B: f64 = 0.75;
 /// a refusal cannot be used to read or probe anything.
 ///
 /// ```
-/// use harness::hub::index::IndexError;
+/// use nanna::hub::index::IndexError;
 ///
 /// assert_eq!(IndexError::NotFound.to_string(), "session not in the index");
 /// ```
@@ -122,7 +122,7 @@ impl IndexedSession {
 /// a message body or file content, and only `IndexView::freeze` builds one.
 ///
 /// ```
-/// use harness::hub::index::IndexView;
+/// use nanna::hub::index::IndexView;
 ///
 /// fn how_many(view: &IndexView) -> usize {
 ///     view.len()
@@ -366,7 +366,7 @@ fn bm25<'v>(view: &'v IndexView, query: &BTreeSet<String>) -> Vec<(f64, &'v Inde
 /// `considered`, `omitted` and a notice. The call reads only the view: no I/O, no state.
 ///
 /// ```
-/// use harness::hub::index::{index_search, IndexError, IndexView};
+/// use nanna::hub::index::{index_search, IndexError, IndexView};
 /// use serde_json::{json, Value};
 ///
 /// fn search(view: &IndexView, terms: &str) -> Result<Value, IndexError> {
@@ -440,7 +440,7 @@ fn render(session: &IndexedSession) -> Value {
 /// [`IndexError::NotFound`], so the answer cannot be used to probe what exists.
 ///
 /// ```
-/// use harness::hub::index::{index_read, IndexError, IndexView};
+/// use nanna::hub::index::{index_read, IndexError, IndexView};
 /// use serde_json::{json, Value};
 ///
 /// fn read(view: &IndexView, id: &str) -> Result<Value, IndexError> {

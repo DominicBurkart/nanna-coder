@@ -16,7 +16,7 @@ const MATCH_OPTIONS: MatchOptions = MatchOptions {
 /// A place in code that declared it touches an asset with `touches!`.
 ///
 /// ```
-/// use harness::assets::CodeSite;
+/// use nanna::assets::CodeSite;
 ///
 /// let site = CodeSite { module_path: "api::orders".into(), file: "api/src/orders.rs".into(), line: 7 };
 /// assert_eq!(site.to_string(), "api/src/orders.rs:7 (api::orders)");
@@ -37,7 +37,7 @@ impl fmt::Display for CodeSite {
 /// A non-fatal finding from [`AssetGraph::warnings`].
 ///
 /// ```
-/// use harness::assets::AssetGraph;
+/// use nanna::assets::AssetGraph;
 ///
 /// let graph = AssetGraph::parse("[concern.c]\nweight = 1\n[asset.\"db.lonely\"]\nkind = \"table\"\nconcerns = [\"c\"]\n").unwrap();
 /// let warnings = graph.warnings(None);
@@ -121,7 +121,7 @@ struct RawAsset {
 /// The loaded state-asset manifest: concerns, assets, who reads what.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
+/// use nanna::assets::AssetGraph;
 ///
 /// let graph = AssetGraph::parse(r#"
 /// [concern.revenue]
@@ -169,7 +169,7 @@ impl AssetGraph {
     /// Parse manifest text; errors name `effects.toml`.
     ///
     /// ```
-    /// use harness::assets::{AssetError, AssetGraph};
+    /// use nanna::assets::{AssetError, AssetGraph};
     ///
     /// let err = AssetGraph::parse("[asset.\"db.x\"]\nkind = \"table\"\nconcerns = [\"ghost\"]\n").unwrap_err();
     /// assert!(matches!(err, AssetError::InvalidField { ref field, .. } if field == "asset.\"db.x\".concerns"));
@@ -229,7 +229,7 @@ impl AssetGraph {
     /// Read and parse `<repo>/.nanna/effects.toml`.
     ///
     /// ```
-    /// use harness::assets::{AssetError, AssetGraph};
+    /// use nanna::assets::{AssetError, AssetGraph};
     ///
     /// let repo = tempfile::tempdir().unwrap();
     /// assert!(matches!(AssetGraph::load_from_repo(repo.path()), Err(AssetError::Io { .. })));
@@ -253,7 +253,7 @@ impl AssetGraph {
     /// Add a concern; a repeated name is an error.
     ///
     /// ```
-    /// use harness::assets::{AssetGraph, Concern};
+    /// use nanna::assets::{AssetGraph, Concern};
     ///
     /// let mut graph = AssetGraph::new();
     /// let concern = Concern { name: "pii".into(), weight: 8, description: None };
@@ -278,7 +278,7 @@ impl AssetGraph {
     /// may be added in any order.
     ///
     /// ```
-    /// use harness::assets::{Asset, AssetError, AssetGraph, AssetKind};
+    /// use nanna::assets::{Asset, AssetError, AssetGraph, AssetKind};
     ///
     /// let mut graph = AssetGraph::new();
     /// graph.insert_asset(Asset::new("db.a", AssetKind::Table)).unwrap();
@@ -379,7 +379,7 @@ impl AssetGraph {
     /// Cycles in `reads` are allowed; the closure always terminates.
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
+    /// use nanna::assets::AssetGraph;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [asset."db.a"]
@@ -426,7 +426,7 @@ impl AssetGraph {
     /// The union of concerns on `assets`, heaviest first. Unknown names are ignored.
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
+    /// use nanna::assets::AssetGraph;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [concern.auth]
@@ -469,7 +469,7 @@ impl AssetGraph {
     /// separators are normalised.
     ///
     /// ```
-    /// use harness::assets::AssetGraph;
+    /// use nanna::assets::AssetGraph;
     ///
     /// let graph = AssetGraph::parse(r#"
     /// [asset."db.users"]
@@ -508,7 +508,7 @@ impl AssetGraph {
     /// declaration is a no-op.
     ///
     /// ```
-    /// use harness::assets::{AssetError, AssetGraph};
+    /// use nanna::assets::{AssetError, AssetGraph};
     /// use nanna_effects::Touch;
     ///
     /// let mut graph = AssetGraph::parse("[asset.\"db.orders\"]\nkind = \"table\"\n").unwrap();

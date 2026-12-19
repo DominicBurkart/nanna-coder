@@ -25,7 +25,7 @@
 //!
 //! ```
 //! use chrono::{TimeZone, Utc};
-//! use harness::windows::WindowSet;
+//! use nanna::windows::WindowSet;
 //!
 //! let set = WindowSet::parse(
 //!     r#"
@@ -130,7 +130,7 @@ pub enum WindowError {
 /// [`FromStr`].
 ///
 /// ```
-/// use harness::windows::EffectLevel;
+/// use nanna::windows::EffectLevel;
 ///
 /// let level: EffectLevel = "Production".parse().unwrap();
 /// assert_eq!(level, EffectLevel::Production);
@@ -188,7 +188,7 @@ impl FromStr for EffectLevel {
 /// deployment template may opt sandbox in. Local effects are never gated.
 ///
 /// ```
-/// use harness::windows::{EffectLevel, WindowGating};
+/// use nanna::windows::{EffectLevel, WindowGating};
 ///
 /// let default = WindowGating::default();
 /// assert!(default.requires_window(EffectLevel::Production));
@@ -235,7 +235,7 @@ impl WindowGating {
 ///
 /// ```
 /// use chrono::Duration;
-/// use harness::windows::parse_duration;
+/// use nanna::windows::parse_duration;
 ///
 /// assert_eq!(parse_duration("2h").unwrap(), Duration::hours(2));
 /// assert!(parse_duration("soon").is_err());
@@ -498,7 +498,7 @@ impl WindowSet {
     /// Parse `windows.toml` content, validating every entry.
     ///
     /// ```
-    /// use harness::windows::{WindowError, WindowSet};
+    /// use nanna::windows::{WindowError, WindowSet};
     ///
     /// let err = WindowSet::parse(
     ///     "[[window]]\nname = \"w\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"09:00\"\nend = \"08:00\"\napplies_to = [\"production\"]\n",
@@ -562,7 +562,7 @@ impl WindowSet {
     ///
     /// ```
     /// use chrono::{TimeZone, Utc};
-    /// use harness::windows::WindowSet;
+    /// use nanna::windows::WindowSet;
     ///
     /// let set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",
@@ -584,7 +584,7 @@ impl WindowSet {
     ///
     /// ```
     /// use chrono::{TimeZone, Utc};
-    /// use harness::windows::WindowSet;
+    /// use nanna::windows::WindowSet;
     ///
     /// let set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",
@@ -622,7 +622,7 @@ impl WindowSet {
     ///
     /// ```
     /// use chrono::{Duration, TimeZone, Utc};
-    /// use harness::windows::WindowSet;
+    /// use nanna::windows::WindowSet;
     ///
     /// let mut set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",

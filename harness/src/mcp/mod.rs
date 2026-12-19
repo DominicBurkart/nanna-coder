@@ -47,10 +47,10 @@ impl NannaMcpServer {
     }
 
     /// ```
-    /// use harness::mcp::NannaMcpServer;
-    /// # use harness::task::TaskManager;
+    /// use nanna::mcp::NannaMcpServer;
+    /// # use nanna::task::TaskManager;
     /// # use std::sync::Arc;
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let server = NannaMcpServer::new(Arc::new(TaskManager::default()), provider, gate, 10)
     ///     .with_planner("planner-model");
     /// # let _ = server;
@@ -74,14 +74,14 @@ impl NannaMcpServer {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
-    /// use harness::mcp::NannaMcpServer;
-    /// use harness::task::TaskManager;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
+    /// use nanna::mcp::NannaMcpServer;
+    /// use nanna::task::TaskManager;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {
@@ -90,7 +90,7 @@ impl NannaMcpServer {
     ///     }
     /// }
     ///
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let sessions = Arc::new(InMemorySessionStore::new());
     /// let registry = Arc::new(SessionRegistry::new(sessions.clone()));
     /// let auditor: Arc<dyn MessageAuditor> = Arc::new(RuleMessageAuditor::new());
@@ -117,10 +117,10 @@ impl NannaMcpServer {
     /// without one (locked stores, no hub runtime) leaves the server exactly as it was.
     ///
     /// ```
-    /// use harness::mcp::NannaMcpServer;
-    /// use harness::task::TaskManager;
+    /// use nanna::mcp::NannaMcpServer;
+    /// use nanna::task::TaskManager;
     /// use std::sync::Arc;
-    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: harness::auditor::SpawnGate) {
+    /// # fn build(provider: Arc<dyn model::ModelProvider>, gate: nanna::auditor::SpawnGate) {
     /// let server = NannaMcpServer::new(Arc::new(TaskManager::default()), provider, gate, 10)
     ///     .with_manager_hub();
     /// # let _ = server;
@@ -148,6 +148,8 @@ impl NannaMcpServer {
         R: tokio::io::AsyncBufRead + Unpin,
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        self.task_manager
+            .record_delegations(crate::task::delegation::process_log_path());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let writer_task = tokio::spawn(async move {
             // Drain and write responses in order. Write errors mean the client
@@ -301,6 +303,30 @@ impl NannaMcpServer {
                         "identity": {
                             "type": "string",
                             "description": "Name of a registered agent identity. The task runs under that identity's scope (tools, effect ceiling, paths, repos); an unregistered identity, or a repository outside scope.repos, fails the task."
+                        },
+                        "episode_id": {
+                            "type": "string",
+                            "description": "Optional correlation id (1-128 characters from letters, digits and ._:-) recorded in the delegation log; it never changes how the task runs."
+                        },
+                        "orchestrator_session_id": {
+                            "type": "string",
+                            "description": "Optional id of the orchestrating session (same format as episode_id), recorded in the delegation log only."
+                        },
+                        "merge_base_sha": {
+                            "type": "string",
+                            "description": "Optional merge base commit (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "merge_ours_sha": {
+                            "type": "string",
+                            "description": "Optional commit of our side of a merge (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "merge_theirs_sha": {
+                            "type": "string",
+                            "description": "Optional commit of their side of a merge (7 to 64 hexadecimal characters), recorded in the delegation log only."
+                        },
+                        "shadow": {
+                            "type": "boolean",
+                            "description": "Optional marker that the task is a shadow run, recorded in the delegation log only."
                         }
                     },
                     "required": ["description", "repo_path", "identity"]
@@ -502,7 +528,11 @@ impl NannaMcpServer {
         match self.task_manager.wait_terminal(&task_id).await {
             Some(status) => JsonRpcResponse::success(
                 id,
-                handlers::task_result_to_call_tool_result(&task_id.0, &status),
+                handlers::task_result_with_metrics(
+                    &task_id.0,
+                    &status,
+                    self.task_manager.run_metrics(&task_id).as_ref(),
+                ),
             ),
             None => JsonRpcResponse::error(
                 id,
@@ -650,6 +680,19 @@ mod tests {
             .collect();
         assert!(required.contains(&"identity"));
         assert!(assign["inputSchema"]["properties"]["identity"].is_object());
+        let properties = &assign["inputSchema"]["properties"];
+        for name in [
+            "episode_id",
+            "orchestrator_session_id",
+            "merge_base_sha",
+            "merge_ours_sha",
+            "merge_theirs_sha",
+            "shadow",
+        ] {
+            assert!(properties[name].is_object(), "{name}");
+            assert!(!required.contains(&name), "{name}");
+        }
+        assert_eq!(properties["shadow"]["type"], "boolean");
         // onboard_repo does not declare task support (forbidden by default).
         let onboard = arr
             .iter()
