@@ -1,6 +1,6 @@
 # Agent Control Flow
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the harness control flow diagram.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for how the harness runs a task.
 
 
 ## Rules for every agent and developer
