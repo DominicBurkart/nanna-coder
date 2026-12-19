@@ -1,5 +1,22 @@
 # Nanna architecture
 
+**Contents**
+
+- [Overview](#overview)
+- [Stack](#stack)
+- [Model serving](#model-serving)
+  - [Which model runs](#which-model-runs)
+  - [GPU](#gpu)
+- [Usage](#usage)
+  - [Connect a calling agent](#connect-a-calling-agent)
+  - [Identities](#identities)
+  - [Logs and state](#logs-and-state)
+- [Running a task](#running-a-task)
+- [Harness Control Flow](#harness-control-flow)
+- [Dev containers](#dev-containers)
+- [Key Invariants](#key-invariants)
+- [Known gaps](#known-gaps)
+
 ## Overview
 
 Nanna runs software engineering tasks that a coding agent hands off. A calling agent submits a task over the Model Context Protocol (MCP). Nanna runs it on a model served by Ollama, in its own git worktree, with the tools and permissions of a named identity, and returns a summary and a patch. The calling agent decides what to delegate and whether to accept the result.
@@ -146,6 +163,42 @@ flowchart TB
 
 The agent loop, file tools and git operations run in the `nanna` process, against the worktree. `run_command` and the cargo tools run inside the dev container. An identity whose only tool is `run_checks` runs no model: it executes the checks in the repository's `.nanna/verify.toml`.
 
+## Harness Control Flow
+
+This state machine is `AgentLoop::run`, used for tasks delegated over MCP when the pi route is off (verifier tasks run no loop). `nanna agent` and the eval runner use `run_tool_loop`, a plain model and tool-call loop that skips these states, and `nanna chat` has its own loop. The entity steps are placeholders: a delegated task starts with an empty in-memory store, Query Entities (keyword search) discards its results, and Update Entities does nothing.
+
+```mermaid
+---
+config:
+  theme: redux-dark
+  layout: dagre
+---
+flowchart TD
+    A(["Application State 1"]) --> n6["Entity Enrichment"]
+    n10(["User Prompt"]) --> n4["Plan Entity Modification"]
+    B{"Task Complete?"} --> C["Yes"] & D["No"]
+    D --> n1["Entity Modification Decision"]
+    n1 --> n3["Query Entities (RAG)"] & n4
+    n4 --> n7["Perform Entity Modification"]
+    C --> n9(["Application State 2"])
+    n3 --> n1
+    n7 --> n11["Update Entities"]
+    n11 --> B
+    n6 --> n4
+    n6@{ shape: rect}
+    n4@{ shape: rect}
+    n1@{ shape: diam}
+    n3@{ shape: rect}
+    n7@{ shape: rect}
+    n11@{ shape: rect}
+     A:::Rose
+     A:::Aqua
+     n10:::Aqua
+     n9:::Aqua
+    classDef Rose stroke-width:1px, stroke-dasharray:none, stroke:#FF5978, fill:#FFDFE5, color:#8E2236
+    classDef Aqua stroke-width:1px, stroke-dasharray:none, stroke:#46EDC8, fill:#DEFFF8, color:#378E7A
+```
+
 ## Dev containers
 
 A repository opts in by having both:
@@ -169,11 +222,18 @@ Without both, a delegated task has no way to execute commands. `onboard_repo` ge
 
 ## Key Invariants
 
-- **Entry point.** Calling agents reach Nanna only through the MCP interface served by `mcp-serve`. The calling agent stays responsible for completing the overall task; if Nanna is unavailable, its calls fail and it falls back to its own subagents. Tested in `harness/src/mcp/`.
-- **Effect classes.** Every tool call is classified by blast radius: `none` (pure read), `workspace`, `repository`, `ci`, `sandbox`, `production`. Scope checks, auditing and container network policy compare against this one order. Defined in `harness/src/effects.rs`.
-- **Protected paths.** Writes to Nanna's own configuration (`.nanna/**` at any depth, and its configuration directory when that lies inside the repository) and to `.git/**` are refused to every agent. No identity can override this. Enforced by write tools, container mounts and patch extraction (`harness/src/protected.rs`).
-- **Audited actions fail closed.** Actions that leave the workspace pass through the action auditor (`harness/src/action_auditor/`). A failure to review is a refusal.
-- **Command execution.** Delegated tasks run commands in a dev container or not at all. `nanna chat`, `nanna agent` and the eval runner work directly in the checkout.
+- **One entry point.** External orchestrators reach Nanna only through the MCP interface served by `mcp-serve` (see [Usage](#usage)). The orchestrator keeps responsibility for global task completion; if Nanna is unavailable its calls fail and the orchestrator falls back to its own subagents.
+  - Base tool list pinned by `test_tools_list_returns_two_tools` (`harness/src/mcp/mod.rs`).
+  - Optional additions pinned by `with_a_hub_tools_list_is_the_base_tools_plus_exactly_hub_inbox_and_hub_send` (`harness/src/mcp/hub_tools.rs`), `plan_task_is_listed_and_requires_task_augmentation_with_a_planner_model` (`harness/src/mcp/plan.rs`).
+- **Effects have a total order.** Every tool call is classified by blast radius (`EffectClass`, `harness/src/effects.rs`), from `None` (pure read) up to `Production`. A tool declares the maximum class it can reach, and role-based access, auditing and container network policy all compare against a single ceiling.
+  - Ordering and network policy tested by `ordering_matches_position_in_all` (`harness/src/effects.rs`), `network_policy_follows_the_effect_ceiling` (`harness/src/container.rs`).
+  - Audit threshold tested by `calls_at_or_above_repository_are_reviewed_exactly_once_and_refused_on_a_block` (`harness/src/tools.rs`).
+- **Protected paths sit above identities.** Writes to Nanna's own configuration (`.nanna/**` at any depth, and its configuration directory when that lies inside the repository) and to `.git/**` are refused to every agent. No identity can override this set, and write-capable tools, dev container mounts and patch extraction all consult it (`harness/src/protected.rs`).
+  - Tested by `every_fixed_pattern_protects_its_example_path` (`harness/src/protected.rs`), `every_write_capable_tool_refuses_every_protected_pattern_under_a_catch_all_scope` (`harness/src/tools.rs`), `test_create_with_container_using_mounts_protected_roots_read_only` (`harness/src/workspace.rs`), `test_extract_changes_refuses_a_short_name_of_a_protected_file` (`harness/src/workspace.rs`).
+- **Repository-level actions are audited, fail closed.** Actions that leave the workspace pass through the action auditor (`harness/src/action_auditor/`), and a failure to review is a refusal, not an approval.
+  - Tested by `auditor_error_becomes_a_logged_block` (`harness/src/action_auditor/gate.rs`), `a_log_write_failure_downgrades_even_an_allow_to_a_block` (`harness/src/action_auditor/gate.rs`), `calls_at_or_above_repository_are_reviewed_exactly_once_and_refused_on_a_block` (`harness/src/tools.rs`), `an_effectful_call_with_no_action_gate_attached_is_refused_by_default` (`harness/src/tools.rs`).
+- **Commands run in a dev container or not at all.** For delegated tasks on repositories with `flake.nix` and `.devcontainer/`, `run_command` and the cargo tools execute in a per-task dev container, while the agent loop and file tools run in the harness process on a per-task git worktree (see [Dev containers](#dev-containers)). Without that opt-in a delegated task has no command execution tool. `nanna chat`, `nanna agent` and the eval runner work directly in the checkout.
+  - Tested by `test_build_tool_registry_for_identity_without_container` (`harness/src/workspace.rs`), `test_build_tool_registry_container_path` (`harness/src/workspace.rs`).
 
 ## Known gaps
 
