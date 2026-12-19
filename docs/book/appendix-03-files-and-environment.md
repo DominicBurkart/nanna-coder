@@ -1,0 +1,23 @@
+# Files and environment variables
+
+In your repository:
+
+| File | Purpose |
+| --- | --- |
+| `.nanna/agents/*.toml` | Narrow global cards |
+| `.nanna/verify.toml` | Checks a verifier runs |
+| `AGENTS.md`, `CLAUDE.md` | Task instructions |
+| `flake.nix`, `.devcontainer/` | Dev container |
+
+State sits next to the queue file unless a variable says otherwise:
+
+| Variable | Sets |
+| --- | --- |
+| `NANNA_CONFIG_DIR` | Config directory holding `agents/` |
+| `NANNA_QUEUE_PATH` | Queue file |
+| `NANNA_LEASE_PATH` | Leases |
+| `NANNA_SESSIONS_PATH`, `NANNA_MESSAGES_PATH`, `NANNA_ACTIVITY_PATH` | Message hub journals |
+| `NANNA_BUDGET_PATH` | Budget counts |
+| `NANNA_ESCALATION_PATH` | Escalation log |
+| `NANNA_DELEGATIONS_PATH` | Finished-task records (default in `~/.local/share/nanna/`) |
+| `NANNA_MODEL`, `NANNA_PLANNER_MODEL` | Models |
