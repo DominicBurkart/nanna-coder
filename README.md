@@ -4,6 +4,7 @@ A coding agent for coding agents. Designed to let background agents delegate str
 
 ## Documentation
 
+- [The nanna book](docs/book/README.md) — install, quickstart, configuration, evaluation
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system architecture and entity management
 - [AGENTS.md](AGENTS.md) — instructions for agents building Nanna
 - [TESTING.md](TESTING.md) — testing strategy and guidelines
