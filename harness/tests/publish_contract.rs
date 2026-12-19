@@ -257,6 +257,7 @@ fn instruction_files() -> Vec<PathBuf> {
     .collect();
     for (dir, extension) in [
         (".github/workflows", "yml"),
+        ("docs", "md"),
         ("scripts", "sh"),
         ("nix", "nix"),
         ("harness/examples", "rs"),
