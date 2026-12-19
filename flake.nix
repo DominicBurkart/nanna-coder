@@ -11,7 +11,8 @@
     # cadence is too much churn for a server we just need a recent
     # version of. This input is consumed via an overlay that replaces
     # `pkgs.ollama` only; everything else stays on the main pin.
-    nixpkgs-ollama.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Pinned to a commit until nixos-unstable ships a fixed ollama.
+    nixpkgs-ollama.url = "github:NixOS/nixpkgs/ea7ecb9ae7f766b19041ab0a366144949796907c";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -293,7 +294,10 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import rust-overlay) ];
+            overlays = [
+              (import rust-overlay)
+              (final: prev: { ollama = (import nixpkgs-ollama { inherit system; config.allowUnfree = false; }).ollama; })
+            ];
             config.allowUnfree = false;
           };
           rustToolchain = pkgs.rust-bin.stable."1.87.0".default.override {
@@ -346,15 +350,11 @@
           harness = craneLib.buildPackage {
             inherit src cargoArtifacts;
             buildInputs = commonBuildInputs;
-            nativeBuildInputs = commonNativeBuildInputs;
+            nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
             nativeCheckInputs = [ pkgs.jq ];
-            cargoBuildCommand = "cargo build --release --bin nanna";
+            cargoBuildCommand = "cargo auditable build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
             cargoTestCommand = "cargo test --package nanna";
-            installPhase = ''
-              mkdir -p $out/bin
-              cp target/release/nanna $out/bin/
-            '';
           };
 
           # Container images (Linux only)
@@ -368,13 +368,9 @@
                   (craneLib.buildPackage {
                     inherit src cargoArtifacts;
                     buildInputs = commonBuildInputs;
-                    nativeBuildInputs = commonNativeBuildInputs;
+                    nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
                     nativeCheckInputs = [ pkgs.jq ];
-                    cargoBuildCommand = "cargo build --release --bin nanna";
-                    installPhase = ''
-                      mkdir -p $out/bin
-                      cp target/release/nanna $out/bin/
-                    '';
+                    cargoBuildCommand = "cargo auditable build --release --bin nanna";
                   })
                   pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils
                 ];
@@ -425,13 +421,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { };
 
@@ -441,13 +433,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { model = "XiaomiMiMo/MiMo-V2-Flash"; };
 
@@ -457,13 +445,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { model = "Qwen/Qwen3-Coder-30B-A3B-Instruct"; };
 

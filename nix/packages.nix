@@ -58,18 +58,12 @@ let
   nanna = craneLib.buildPackage {
     inherit src cargoArtifacts;
     buildInputs = commonBuildInputs;
-    nativeBuildInputs = commonNativeBuildInputs;
+    nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
     nativeCheckInputs = [ pkgs.jq ];
 
-    cargoBuildCommand = "cargo build --release --bin nanna";
+    cargoBuildCommand = "cargo auditable build --release --bin nanna";
     cargoCheckCommand = "cargo check --bin nanna";
     cargoTestCommand = "cargo test --package nanna";
-
-    # Install only the nanna binary
-    installPhase = ''
-      mkdir -p $out/bin
-      cp target/release/nanna $out/bin/
-    '';
   };
 
   # Backwards-compat alias so anyone calling `nix build .#harness` still
