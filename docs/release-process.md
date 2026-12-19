@@ -102,8 +102,8 @@ Not on `main` yet. The script, `scripts/bench/lite.sh <40-hex-sha>`, is in draft
 that PR, no `main` commit can be benchmarked until
 [#1243](https://github.com/DominicBurkart/nanna-coder/pull/1243) merges.
 
-- Each regular release runs the whole of SWE-bench Lite (300 instances) on the
-  candidate commit. Call the result "SWE-bench Lite", never "Verified".
+- `0.1.0` runs the whole of SWE-bench Lite (300 instances) on the candidate
+  commit. Call the result "SWE-bench Lite", never "Verified".
 - `xtask` never starts a run unattended.
 - For `0.1.0`, set `BENCH_CPU_PERCENT=50` and `BENCH_MEM_PERCENT=50`. The
   script defaults to 100.
@@ -141,8 +141,9 @@ Statistics:
   excludes zero. The first release is the baseline, with one bar per chart.
 - If the two runs used different hosts, the time caption says the timings are
   not comparable.
-- The `audit_flagged` field of `summary.json`, which marks instances that the
-  scorer's tamper audit flagged, stays in the data and is not shown.
+- The `audit_flagged` field of `summary.json` marks instances where the
+  scorer's audit found the patch or test output suspicious. It stays in the
+  data and is not shown.
 
 `check` rejects a page with a missing section, more than 10 highlights, a
 caption longer than one sentence or at odds with its interval, a private
@@ -172,7 +173,8 @@ still has the approved sha256. Any mismatch aborts.
 3. Check packaging for the whole workspace. Checking `nanna` on its own fails
    until the other three are on crates.io.
 4. Create the signed tag `v<version>` locally and verify it. Do not push it. A
-   signing failure here leaves nothing published.
+   signing failure here leaves nothing published. (Tag first, push last was
+   decided on 2026-12-19.)
 5. Ask the maintainer to confirm.
 6. For each crate in order: skip it if that version is already on crates.io,
    otherwise `cargo publish -p <crate>`. Poll the index until the version
@@ -221,6 +223,7 @@ scanning).
   prerequisites, the release tool or the M1.1 backlog?
 - Does `start` push the `-rc.N` tag, or keep it local?
 - How are task times kept comparable when other work loads the benchmark host?
+- Which benchmark do releases after `0.1.0` run?
 - `state.toml` is committed on the release branch, but `publish` requires `HEAD`
   to be the candidate commit. Where does `publish` read and write state?
 - A version bump has to be on `main` before the candidate is tagged. Does
