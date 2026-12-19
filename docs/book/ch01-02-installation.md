@@ -2,7 +2,8 @@
 
 You need Linux or macOS, `git`, `jq`, a
 [Rust toolchain](https://rustup.rs) and [Ollama](https://ollama.ai) serving a
-model on `localhost:11434`. These pages were tested on Linux only.
+model on `localhost:11434`. Building also needs a C compiler, `pkg-config` and
+the OpenSSL headers. These pages were tested on Linux only.
 
 ## Get Ollama and a model
 

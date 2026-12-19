@@ -13,7 +13,7 @@ What has been measured, with `gemma4:e4b` (8B) on a CPU with no GPU offload:
 
 | Setup | Outcome |
 | --- | --- |
-| Released code | Every task refused: `no reply within 60s` |
+| `main` at `efd102dc` | Every task refused: `no reply within 60s` |
 | Local build with a 20 minute audit wait | A one-function change completed in 10 minutes |
 
 No GPU setup has been measured for this book. A smaller auditor is not a safe
