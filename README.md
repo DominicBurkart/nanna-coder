@@ -4,6 +4,7 @@ A coding agent for coding agents. Designed to let background agents delegate str
 
 ## Documentation
 
+- [The nanna book](docs/book/README.md) — install, quickstart, configuration, evaluation
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system architecture and entity management
 - [AGENTS.md](AGENTS.md) — instructions for agents building Nanna
 - [TESTING.md](TESTING.md) — testing strategy and guidelines
@@ -84,16 +85,16 @@ ollama serve
 nix develop
 
 # Run the agent with tools enabled (recommended)
-cargo run --bin harness -- agent --prompt "Your task description" --tools
+cargo run --bin nanna -- agent --prompt "Your task description" --tools
 
 # Run with a specific model and verbose output
-cargo run --bin harness -- agent --prompt "Your task" --model qwen3:0.6b --tools --verbose
+cargo run --bin nanna -- agent --prompt "Your task" --model qwen3:0.6b --tools --verbose
 ```
 
 ### Using as an MCP Server (Claude Code)
 
 ```bash
-nix develop --command cargo build --release --bin harness && claude mcp add nanna -- "$(pwd)/target/release/harness" mcp-serve --model gemma4:e4b
+nix develop --command cargo build --release --bin nanna && claude mcp add nanna -- "$(pwd)/target/release/nanna" mcp-serve --model gemma4:e4b
 ```
 
 ### Running Tests and Evals
