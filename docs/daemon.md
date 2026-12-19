@@ -78,7 +78,7 @@ All sessions share one daemon, one queue and one identity catalog. A session's w
 
 The costs: the proxy stops being a pass-through, private code is stored in the daemon where every session's tasks can reach it, and the bundles need a volume that is already mounted, since adding one restarts the daemon and fails running tasks.
 
-Sessions are not isolated from each other:
+**In #1246**, sessions are not isolated from each other:
 
 - `list_tasks` shows every session's tasks, and any session can cancel any task.
 - A retry key (`client_ref`) is matched per identity, not per session or repository. Two sessions that use the same identity and key get the same task.
@@ -110,7 +110,7 @@ After a reboot the daemon returns on the next call, or at boot if `nanna daemon 
 | The daemon cannot start model containers | A broker on the host connects to the daemon with `podman exec`, and accepts only catalog model names and fixed images |
 | The daemon cannot start dev containers | The same broker. Until then the only repository code that runs is `cargo`, sandboxed inside the daemon, after `nanna daemon cargo vendor` |
 | `nanna agent`, `chat`, `delegate` and `backlog-sync` are separate processes | Until they go through the daemon, they are outside the one-model limit ([#1206](https://github.com/DominicBurkart/nanna-coder/issues/1206)) |
-| #1246 builds on [#1243](https://github.com/DominicBurkart/nanna-coder/pull/1243) and conflicts with `main` | Land #1243, then rebase |
+| #1246 builds on [#1243](https://github.com/DominicBurkart/nanna-coder/pull/1243) and conflicts with `main` | Land #1243, then merge `main` into #1246 |
 
 ## Decisions needed
 
