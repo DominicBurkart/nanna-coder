@@ -4,7 +4,7 @@ A coding agent for coding agents. Designed to let background agents delegate str
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — system architecture and entity management
+- [ARCHITECTURE.md](ARCHITECTURE.md) — how tasks run, the stack and the interfaces
 - [AGENTS.md](AGENTS.md) — instructions for agents building Nanna
 - [TESTING.md](TESTING.md) — testing strategy and guidelines
 - [CONTRIBUTING.md](CONTRIBUTING.md) — contributor workflow
