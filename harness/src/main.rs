@@ -50,6 +50,15 @@ enum Commands {
         #[command(subcommand)]
         action: AuditorAction,
     },
+    /// Write the starter identity cards and allow tasks in this repository
+    Init {
+        /// Repository to allow (default: the current directory, if it has an origin remote)
+        #[arg(long)]
+        repo_path: Option<std::path::PathBuf>,
+        /// Model for newly written cards (falls back to NANNA_MODEL, then gemma4:e4b)
+        #[arg(short, long)]
+        model: Option<String>,
+    },
     /// Inspect the agent identity catalog
     Agents {
         #[command(subcommand)]
@@ -505,6 +514,40 @@ fn run_to_completion<F: std::future::Future>(
     outcome
 }
 
+const STARTER_CARD_MODEL: &str = "gemma4:e4b";
+
+fn run_init(
+    repo_path: Option<&std::path::Path>,
+    model: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repo = repo_path.unwrap_or(std::path::Path::new("."));
+    let slug = nanna::scope::origin_slug(repo);
+    if slug.is_none() && repo_path.is_some() {
+        return Err(format!(
+            "{} has no origin remote naming it; add one with `git remote add origin git@github.com:you/name.git`",
+            repo.display()
+        )
+        .into());
+    }
+    let agents = IdentityCatalog::default_global_dir()
+        .ok_or("no config directory: set NANNA_CONFIG_DIR or HOME")?;
+    let model = configured_model(model)
+        .map(|config| config.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| STARTER_CARD_MODEL.to_string());
+    for path in nanna::identity::init_catalog(&agents, slug.as_deref(), &model)? {
+        println!("wrote {}", path.display());
+    }
+    IdentityCatalog::load(&agents)?;
+    match slug {
+        Some(slug) => println!(
+            "tasks may run in {slug}. Try:\n  nanna delegate --identity implementer --repo-path \"$PWD\" --description \"...\""
+        ),
+        None => println!("run `nanna init` inside a repository with an origin remote to allow tasks in it"),
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     run_to_completion(runtime, run(), RUNTIME_SHUTDOWN_LIMIT)
@@ -513,9 +556,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
+    nanna::auditor::audit_timeout_from(&|key| std::env::var_os(key))?;
 
     match cli.command {
         Commands::Chat {
@@ -561,6 +606,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
             list_tools(&tool_registry);
+        }
+        Commands::Init { repo_path, model } => {
+            run_init(repo_path.as_deref(), model)?;
         }
         Commands::Agents {
             action: AgentsAction::List { dir, repo },

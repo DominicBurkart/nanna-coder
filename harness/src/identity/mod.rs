@@ -37,6 +37,7 @@
 mod builtin;
 mod catalog;
 mod dev_loop;
+mod init;
 mod pattern;
 
 pub use builtin::{librarian_identity, LIBRARIAN_CARD, LIBRARIAN_IDENTITY};
@@ -45,6 +46,7 @@ pub use catalog::{
     REPO_AGENTS_DIR,
 };
 pub use dev_loop::{DevLoop, UnknownDevLoop};
+pub use init::{init_catalog, InitError, IMPLEMENTER_IDENTITY};
 pub use pattern::{ToolPattern, ToolPatternError};
 mod narrowing;
 mod schema;

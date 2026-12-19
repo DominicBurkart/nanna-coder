@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use std::time::Duration;
 
 /// Default time an inner auditor gets before the review fails closed.
-pub const ACTION_AUDIT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const ACTION_AUDIT_TIMEOUT: Duration = crate::auditor::MODEL_AUDIT_TIMEOUT;
 
 /// Wraps an [`ActionAuditor`] so that no review can hang or silently pass.
 ///
@@ -44,7 +44,7 @@ impl<A: ActionAuditor> FailClosedActionAuditor<A> {
     pub fn new(inner: A) -> Self {
         Self {
             inner,
-            timeout: ACTION_AUDIT_TIMEOUT,
+            timeout: crate::auditor::configured_audit_timeout(ACTION_AUDIT_TIMEOUT),
         }
     }
 
@@ -151,8 +151,8 @@ mod tests {
     #[test]
     fn default_timeout_is_sixty_seconds_and_overridable() {
         let a = FailClosedActionAuditor::new(Scripted(Behaviour::Error));
-        assert_eq!(a.timeout(), Duration::from_secs(60));
-        assert_eq!(ACTION_AUDIT_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(a.timeout(), Duration::from_secs(300));
+        assert_eq!(ACTION_AUDIT_TIMEOUT, Duration::from_secs(300));
         let a = a.with_timeout(Duration::from_secs(3));
         assert_eq!(a.timeout(), Duration::from_secs(3));
     }
@@ -228,7 +228,7 @@ mod tests {
         let a = FailClosedActionAuditor::new(Scripted(Behaviour::Hang));
         let started = tokio::time::Instant::now();
         assert!(bounded(&a).await.is_err());
-        assert_eq!(started.elapsed(), Duration::from_secs(60));
+        assert_eq!(started.elapsed(), ACTION_AUDIT_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]
