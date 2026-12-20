@@ -312,7 +312,7 @@ fn parse_zone(name: &str) -> Result<TimeZone, String> {
     let zone = TimeZoneDatabase::bundled()
         .get(name)
         .map_err(|e| e.to_string())?;
-    if zone.iana_name() != Some(name) {
+    if zone.is_unknown() || zone.iana_name() != Some(name) {
         return Err("not an exact IANA timezone name".to_string());
     }
     Ok(zone)
@@ -734,8 +734,10 @@ applies_to = ["production"]
 
     #[test]
     fn timezone_names_must_match_the_iana_spelling() {
-        assert!(parse_zone("Europe/Paris").is_ok());
-        for name in ["europe/paris", "Mars/Olympus"] {
+        for name in ["Europe/Paris", "US/Eastern", "Etc/UTC", "UTC", "GMT"] {
+            assert!(parse_zone(name).is_ok(), "{name}");
+        }
+        for name in ["europe/paris", "utc", "Etc/Unknown", "Mars/Olympus"] {
             assert!(parse_zone(name).is_err(), "{name}");
         }
     }

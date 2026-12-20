@@ -267,6 +267,7 @@ pub struct Health {
     /// p99 latency ceiling in milliseconds.
     pub latency_p99_max_ms: u32,
     /// Observation period after each step.
+    #[serde(with = "crate::timestamps::seconds_nanos")]
     pub bake_time: SignedDuration,
 }
 
@@ -320,6 +321,7 @@ pub struct Rollback {
     /// Response to a health breach.
     pub on_breach: OnBreach,
     /// How long the previous version is kept deployable after completion.
+    #[serde(with = "crate::timestamps::seconds_nanos")]
     pub retain_for: SignedDuration,
 }
 

@@ -180,8 +180,10 @@ pub struct DeployStep {
     /// Share of live traffic served by the new version once the step is applied.
     pub traffic_percent: u8,
     /// Minimum time to hold the step before advancing.
+    #[serde(with = "crate::timestamps::seconds_nanos")]
     pub min_duration: SignedDuration,
     /// Observation period during which health is polled after the step is applied.
+    #[serde(with = "crate::timestamps::seconds_nanos")]
     pub bake_time: SignedDuration,
     /// Conditions that must hold before the step starts.
     pub preconditions: Vec<Precondition>,
