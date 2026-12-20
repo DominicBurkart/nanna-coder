@@ -36,6 +36,9 @@ jobs:
         echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check -
         tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
 
+    - name: Test secret scan
+      run: GITLEAKS_BIN="$RUNNER_TEMP/gitleaks" python3 -I scripts/ci/secret_scan_test.py
+
     - name: Scan commits introduced by this change
       env:
         EVENT_NAME: ${{ github.event_name }}
@@ -47,20 +50,26 @@ jobs:
         set -euo pipefail
         case "$EVENT_NAME" in
           pull_request)
-            range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            range="${PR_BASE_SHA:?}..${PR_HEAD_SHA:?}"
             ;;
           push)
             if [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
-              range="-1 ${PUSH_AFTER}"
+              range="-1 ${PUSH_AFTER:?}"
             else
-              range="${PUSH_BEFORE}..${PUSH_AFTER}"
+              range="${PUSH_BEFORE:?}..${PUSH_AFTER:?}"
             fi
             ;;
           *)
-            range="-1 ${PUSH_AFTER}"
+            range="-1 ${PUSH_AFTER:?}"
             ;;
         esac
-        "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 --log-opts="$range" .
+        read -r -a revs <<< "$range"
+        commits="$(git rev-list --parents "${revs[@]}")"
+        if awk 'NF > 3 { found = 1 } END { exit !found }' <<< "$commits"; then
+          echo "::error::octopus merges have no remerge diff and cannot be scanned"
+          exit 1
+        fi
+        "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 --log-opts="--diff-merges=remerge $range" .
 
   test-matrix:
     name: ${{ matrix.test-type }} (${{ matrix.os }})
