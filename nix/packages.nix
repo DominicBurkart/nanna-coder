@@ -36,7 +36,7 @@ let
     inherit src cargoArtifacts;
     buildInputs = commonBuildInputs;
     nativeBuildInputs = commonNativeBuildInputs;
-    nativeCheckInputs = [ pkgs.jq ];
+    nativeCheckInputs = [ pkgs.jq pkgs.git ];
 
     # Ensure all workspace members are built
     cargoBuildCommand = "cargo build --workspace --release";
@@ -59,7 +59,7 @@ let
     inherit src cargoArtifacts;
     buildInputs = commonBuildInputs;
     nativeBuildInputs = commonNativeBuildInputs;
-    nativeCheckInputs = [ pkgs.jq ];
+    nativeCheckInputs = [ pkgs.jq pkgs.git ];
 
     cargoBuildCommand = "cargo build --release --bin nanna";
     cargoCheckCommand = "cargo check --bin nanna";
