@@ -684,9 +684,9 @@ mount_dir "$config"
 mount_dir "$state"
 mount_dir "$data/nanna"
 
-mount_repo "$PWD"
 workdir=()
-[[ ${#mounts[@]} -gt 6 ]] && workdir=(-w "$PWD")
+git -C "$PWD" rev-parse --show-toplevel >/dev/null 2>&1 && workdir=(-w "$PWD")
+mount_repo "$PWD"
 
 previous=
 for arg in "$@"; do

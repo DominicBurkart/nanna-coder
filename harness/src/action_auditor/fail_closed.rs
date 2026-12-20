@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn default_timeout_is_sixty_seconds_and_overridable() {
+    fn default_timeout_is_the_model_audit_timeout_and_overridable() {
         let a = FailClosedActionAuditor::new(Scripted(Behaviour::Error));
         assert_eq!(a.timeout(), Duration::from_secs(300));
         assert_eq!(ACTION_AUDIT_TIMEOUT, Duration::from_secs(300));
