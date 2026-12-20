@@ -542,7 +542,8 @@ dioxus = { version = "0.7", features = ["web"] }
         )
         .await
         .unwrap();
-        assert!(set.is_none());
+        let network = set.as_ref().map(SidecarSet::network_name);
+        assert!(set.is_none(), "{:?}: {network:?}", dir.path());
         assert!(runner.0.lock().unwrap().is_empty());
     }
 

@@ -65,7 +65,7 @@ type Waiting = JoinHandle<Result<ModelPermit, GateError>>;
 
 fn key(n: u64) -> RequestKey {
     RequestKey {
-        at: chrono::DateTime::from_timestamp(n as i64, 0).unwrap(),
+        at: jiff::Timestamp::from_second(n as i64).unwrap(),
         seq: n,
     }
 }

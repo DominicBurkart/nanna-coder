@@ -183,7 +183,7 @@ pub async fn handle_assign_task(
 /// Build the MCP Tasks `Task` object returned inside a `CreateTaskResult` for a
 /// just-submitted task (always initial `working` state).
 pub fn initial_task_wire(task_id: &str, ttl_ms: Option<u64>) -> Value {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::timestamps::rfc3339(jiff::Timestamp::now());
     serde_json::json!({
         "taskId": task_id,
         "status": "working",
@@ -256,8 +256,8 @@ pub fn task_to_wire(task: &Task) -> Value {
     let mut obj = serde_json::json!({
         "taskId": task.id.0,
         "status": status,
-        "createdAt": task.created_at.to_rfc3339(),
-        "lastUpdatedAt": task.last_updated_at.to_rfc3339(),
+        "createdAt": crate::timestamps::rfc3339(task.created_at),
+        "lastUpdatedAt": crate::timestamps::rfc3339(task.last_updated_at),
         "ttl": task.ttl_ms,
         "pollInterval": POLL_INTERVAL_MS,
     });
@@ -363,7 +363,7 @@ mod tests {
     };
     use crate::task::{FailureDiagnostics, TaskId, TaskManager, TaskResult};
     use async_trait::async_trait;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use model::provider::{ModelError, ModelResult};
     use model::types::{
         ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, MessageRole, ModelInfo,
@@ -423,7 +423,7 @@ mod tests {
     }
 
     fn task_with_status(status: TaskStatus) -> Task {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Task {
             id: TaskId("wire-test".to_string()),
             description: "d".to_string(),
@@ -1160,7 +1160,7 @@ max_concurrent = 1
         assert!(w["statusMessage"].is_string());
 
         let running = task_to_wire(&task_with_status(TaskStatus::Running {
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             iterations: 2,
         }));
         assert_eq!(running["status"], "working");
@@ -1173,14 +1173,14 @@ max_concurrent = 1
     #[test]
     fn test_task_to_wire_terminal_statuses() {
         let completed = task_to_wire(&task_with_status(TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: sample_result(),
         }));
         assert_eq!(completed["status"], "completed");
         assert!(completed.get("statusMessage").is_none());
 
         let failed = task_to_wire(&task_with_status(TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics: sample_diagnostics(),
         }));
@@ -1188,7 +1188,7 @@ max_concurrent = 1
         assert_eq!(failed["statusMessage"], "boom");
 
         let cancelled = task_to_wire(&task_with_status(TaskStatus::Cancelled {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             iterations_completed: 1,
         }));
         assert_eq!(cancelled["status"], "cancelled");
@@ -1199,7 +1199,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Completed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 result: sample_result(),
             },
         );
@@ -1219,7 +1219,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "boom".to_string(),
                 diagnostics: sample_diagnostics(),
             },
@@ -1233,7 +1233,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "boom".to_string(),
                 diagnostics: sample_diagnostics(),
             },
@@ -1252,7 +1252,7 @@ max_concurrent = 1
     #[test]
     fn test_structured_content_does_not_carry_unbounded_diagnostics() {
         let failed = |diagnostics| TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics,
         };
@@ -1292,7 +1292,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "x".to_string(),
                 diagnostics,
             },
@@ -1306,7 +1306,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Cancelled {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 iterations_completed: 4,
             },
         );
@@ -1440,7 +1440,7 @@ max_concurrent = 4
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Cancelled {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 iterations_completed: 4,
             },
         );

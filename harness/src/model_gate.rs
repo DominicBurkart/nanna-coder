@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
@@ -15,7 +15,7 @@ const STOP_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RequestKey {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub seq: u64,
 }
 
@@ -97,7 +97,7 @@ enum Message {
 /// }
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let gate = ModelGate::new(Arc::new(Local), NonZeroUsize::MIN);
-/// let key = RequestKey { at: chrono::Utc::now(), seq: 0 };
+/// let key = RequestKey { at: jiff::Timestamp::now(), seq: 0 };
 /// let permit = gate.reserve("gemma4:e4b", key).admit().await.unwrap();
 /// assert_eq!(permit.base_url(), "http://gemma4:e4b");
 /// # });
