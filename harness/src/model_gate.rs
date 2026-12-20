@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 pub const MAX_CONTAINERS_ENV: &str = "NANNA_MAX_MODEL_CONTAINERS";
 pub const START_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -64,6 +65,14 @@ enum Message {
         model: String,
     },
     Retry,
+    Started {
+        model: String,
+        outcome: Option<Result<String, String>>,
+    },
+    Stopped {
+        model: String,
+        outcome: Result<(), String>,
+    },
     Admit {
         id: u64,
         grant: Grant,
@@ -118,6 +127,7 @@ impl ModelGate {
             ids: Arc::new(AtomicU64::new(0)),
             queue: VecDeque::new(),
             residents: BTreeMap::new(),
+            busy: None,
             closed: false,
         };
         let ids = actor.ids.clone();
@@ -225,8 +235,14 @@ struct Entry {
     grant: Option<Grant>,
 }
 
+enum State {
+    Starting,
+    Up(String),
+    Broken,
+}
+
 struct Resident {
-    base_url: Option<String>,
+    state: State,
     holders: usize,
 }
 
@@ -237,6 +253,7 @@ struct Actor {
     ids: Arc<AtomicU64>,
     queue: VecDeque<Entry>,
     residents: BTreeMap<String, Resident>,
+    busy: Option<JoinHandle<()>>,
     closed: bool,
 }
 
@@ -244,6 +261,7 @@ impl Actor {
     async fn run(mut self, mut inbox: mpsc::UnboundedReceiver<Message>) {
         while let Some(message) = inbox.recv().await {
             match message {
+                Message::Reserve { .. } if self.closed => {}
                 Message::Reserve { id, key, model } => {
                     let entry = Entry {
                         id,
@@ -257,6 +275,12 @@ impl Actor {
                     self.queue.insert(place, entry);
                 }
                 Message::Retry => {}
+                Message::Started { model, outcome } => self.started(model, outcome),
+                Message::Stopped { model, outcome } => {
+                    if self.stopped(model, outcome) {
+                        continue;
+                    }
+                }
                 Message::Admit { id, grant } => {
                     if self.closed {
                         let _ = grant.send(Err(GateError::Closed));
@@ -281,64 +305,105 @@ impl Actor {
                 }
             }
             if !self.closed {
-                self.serve().await;
-                self.reap().await;
+                self.serve();
+                self.reap();
             }
         }
         self.close().await;
     }
 
-    async fn serve(&mut self) {
-        while self.queue.front().is_some_and(|e| e.grant.is_some()) {
+    fn serve(&mut self) {
+        while self.busy.is_none() && self.queue.front().is_some_and(|e| e.grant.is_some()) {
             let model = self.queue[0].model.clone();
-            let ready = self.residents.get(&model).map(|r| r.base_url.is_some());
-            if ready == Some(true) {
-                self.grant_head(model);
-                continue;
-            }
-            let in_the_way = match ready {
-                Some(_) => Some(model.clone()),
-                None if self.residents.len() < self.cap => None,
-                None => match self.idle_models().next() {
-                    Some(idle) => Some(idle),
-                    None => return,
-                },
-            };
-            match in_the_way {
-                Some(victim) => {
-                    if let Err(error) = self.stop(&victim).await {
-                        self.refuse_head(error);
-                        self.retry_later();
-                        return;
+            match self.residents.get(&model).map(|r| &r.state) {
+                Some(State::Up(_)) => self.grant_head(model),
+                Some(State::Broken) => self.begin_stop(model),
+                Some(State::Starting) => return,
+                None if self.residents.len() < self.cap => self.begin_start(model),
+                None => {
+                    let idle = self.idle_models().next();
+                    match idle {
+                        Some(idle) => self.begin_stop(idle),
+                        None => return,
                     }
                 }
-                None => self.start(model).await,
             }
         }
     }
 
-    async fn start(&mut self, model: String) {
-        let outcome = tokio::time::timeout(START_TIMEOUT, self.backend.start(&model)).await;
-        let (base_url, failure) = match outcome {
-            Ok(Ok(base_url)) => (Some(base_url), None),
-            Ok(Err(reason)) => return self.refuse_head(GateError::Start { model, reason }),
-            Err(_) => (None, Some("timed out".to_string())),
+    fn begin_start(&mut self, model: String) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
         };
         let resident = Resident {
-            base_url,
+            state: State::Starting,
             holders: 0,
         };
         self.residents.insert(model.clone(), resident);
-        if let Some(reason) = failure {
-            self.refuse_head(GateError::Start {
-                model: model.clone(),
-                reason,
-            });
-            if let Err(error) = self.stop(&model).await {
-                tracing::error!("{error}");
-                self.retry_later();
+        let backend = self.backend.clone();
+        self.busy = Some(tokio::spawn(async move {
+            let outcome = tokio::time::timeout(START_TIMEOUT, backend.start(&model))
+                .await
+                .ok();
+            let _ = sender.send(Message::Started { model, outcome });
+        }));
+    }
+
+    fn started(&mut self, model: String, outcome: Option<Result<String, String>>) {
+        self.busy = None;
+        let (state, failure) = match outcome {
+            Some(Ok(base_url)) => (Some(State::Up(base_url)), None),
+            Some(Err(reason)) => (None, Some(reason)),
+            None => (Some(State::Broken), Some("timed out".to_string())),
+        };
+        match state {
+            Some(state) => {
+                if let Some(resident) = self.residents.get_mut(&model) {
+                    resident.state = state;
+                }
+            }
+            None => {
+                self.residents.remove(&model);
             }
         }
+        if let Some(reason) = failure {
+            if self.queue.front().is_some_and(|e| e.model == model) {
+                self.refuse_head(GateError::Start { model, reason });
+            }
+        }
+    }
+
+    fn begin_stop(&mut self, model: String) {
+        let Some(sender) = self.sender.upgrade() else {
+            return;
+        };
+        let backend = self.backend.clone();
+        self.busy = Some(tokio::spawn(async move {
+            let outcome = stop_within(&*backend, &model).await;
+            let _ = sender.send(Message::Stopped { model, outcome });
+        }));
+    }
+
+    fn stopped(&mut self, model: String, outcome: Result<(), String>) -> bool {
+        self.busy = None;
+        let Err(reason) = outcome else {
+            self.residents.remove(&model);
+            return false;
+        };
+        let error = GateError::Stop {
+            model: model.clone(),
+            reason,
+        };
+        tracing::error!("{error}");
+        let slot_wanted = self.queue.front().is_some_and(|head| {
+            head.model == model
+                || !self.residents.contains_key(&head.model) && self.residents.len() >= self.cap
+        });
+        if slot_wanted {
+            self.refuse_head(error);
+        }
+        self.retry_later();
+        true
     }
 
     fn retry_later(&self) {
@@ -358,9 +423,10 @@ impl Actor {
         let (Some(grant), Some(resident)) = (entry.grant, self.residents.get_mut(&model)) else {
             return;
         };
-        let Some(base_url) = resident.base_url.clone() else {
+        let State::Up(base_url) = &resident.state else {
             return;
         };
+        let base_url = base_url.clone();
         resident.holders += 1;
         let permit = ModelPermit {
             model,
@@ -383,33 +449,21 @@ impl Actor {
     fn idle_models(&self) -> impl Iterator<Item = String> + '_ {
         self.residents
             .iter()
-            .filter(|(_, r)| r.holders == 0)
+            .filter(|(_, r)| r.holders == 0 && !matches!(r.state, State::Starting))
             .map(|(model, _)| model.clone())
     }
 
-    async fn reap(&mut self) {
-        let unwanted: Vec<String> = self
-            .idle_models()
-            .filter(|model| !self.queue.iter().any(|e| &e.model == model))
-            .collect();
-        for model in unwanted {
-            if let Err(error) = self.stop(&model).await {
-                tracing::error!("{error}");
-                self.retry_later();
-            }
+    fn reap(&mut self) {
+        if self.busy.is_some() {
+            return;
         }
-    }
-
-    async fn stop(&mut self, model: &str) -> Result<(), GateError> {
-        tokio::time::timeout(STOP_TIMEOUT, self.backend.stop(model))
-            .await
-            .unwrap_or_else(|_| Err("timed out".to_string()))
-            .map_err(|reason| GateError::Stop {
-                model: model.to_string(),
-                reason,
-            })?;
-        self.residents.remove(model);
-        Ok(())
+        let unwanted = self.idle_models().find(|model| {
+            matches!(self.residents[model].state, State::Broken)
+                || !self.queue.iter().any(|e| &e.model == model)
+        });
+        if let Some(model) = unwanted {
+            self.begin_stop(model);
+        }
     }
 
     async fn close(&mut self) {
@@ -419,11 +473,21 @@ impl Actor {
                 let _ = grant.send(Err(GateError::Closed));
             }
         }
-        let up: Vec<String> = self.residents.keys().cloned().collect();
-        for model in up {
-            if let Err(error) = self.stop(&model).await {
+        if let Some(operation) = self.busy.take() {
+            operation.abort();
+            let _ = operation.await;
+        }
+        for model in std::mem::take(&mut self.residents).into_keys() {
+            if let Err(reason) = stop_within(&*self.backend, &model).await {
+                let error = GateError::Stop { model, reason };
                 tracing::error!("{error}");
             }
         }
     }
+}
+
+async fn stop_within(backend: &dyn ModelBackend, model: &str) -> Result<(), String> {
+    tokio::time::timeout(STOP_TIMEOUT, backend.stop(model))
+        .await
+        .unwrap_or_else(|_| Err("timed out".to_string()))
 }

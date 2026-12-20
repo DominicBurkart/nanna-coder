@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use nanna::model_gate::{
-    max_containers_from, GateError, ModelBackend, ModelGate, ModelPermit, RequestKey, START_TIMEOUT,
+    max_containers_from, GateError, ModelBackend, ModelGate, ModelPermit, RequestKey,
+    START_TIMEOUT, STOP_TIMEOUT,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -18,6 +19,9 @@ struct Fake {
     fail_start: Mutex<BTreeSet<String>>,
     fail_stop: Mutex<BTreeSet<String>>,
     hang_start: Mutex<BTreeSet<String>>,
+    hang_stop: Mutex<BTreeSet<String>>,
+    slow_start: Mutex<BTreeSet<String>>,
+    ready: tokio::sync::Notify,
 }
 
 impl Fake {
@@ -37,11 +41,17 @@ impl ModelBackend for Fake {
         if self.fail_start.lock().unwrap().contains(model) {
             return Err(format!("cannot start {model}"));
         }
-        let mut live = self.live.lock().unwrap();
-        assert!(live.insert(model.to_string()), "{model} started twice");
-        let mut peak = self.peak.lock().unwrap();
-        *peak = (*peak).max(live.len());
-        self.log.lock().unwrap().push(format!("start {model}"));
+        {
+            let mut live = self.live.lock().unwrap();
+            assert!(live.insert(model.to_string()), "{model} started twice");
+            let mut peak = self.peak.lock().unwrap();
+            *peak = (*peak).max(live.len());
+            self.log.lock().unwrap().push(format!("start {model}"));
+        }
+        let slow = self.slow_start.lock().unwrap().contains(model);
+        if slow {
+            self.ready.notified().await;
+        }
         Ok(format!("http://{model}"))
     }
 
@@ -49,8 +59,13 @@ impl ModelBackend for Fake {
         if self.fail_stop.lock().unwrap().contains(model) {
             return Err(format!("cannot stop {model}"));
         }
-        assert!(self.live.lock().unwrap().remove(model), "{model} not up");
-        self.log.lock().unwrap().push(format!("stop {model}"));
+        let hangs = self.hang_stop.lock().unwrap().contains(model);
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        if self.live.lock().unwrap().remove(model) {
+            self.log.lock().unwrap().push(format!("stop {model}"));
+        }
         Ok(())
     }
 }
@@ -75,12 +90,11 @@ fn wait(gate: &ModelGate, model: &str, at: u64) -> Waiting {
 }
 
 async fn idle(gate: &ModelGate) {
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
-    gate.settle().await;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
+    for _ in 0..8 {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        gate.settle().await;
     }
 }
 
@@ -346,6 +360,46 @@ async fn a_start_that_never_returns_is_abandoned_and_cleaned_up() {
     idle(&gate).await;
     assert!(fake.live.lock().unwrap().is_empty());
     drop(gate.reserve("b", key(2)).admit().await.unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_does_not_wait_for_a_slow_start() {
+    let (fake, gate) = gate(1);
+    fake.hang_start.lock().unwrap().insert("a".into());
+    let stuck = wait(&gate, "a", 1);
+    idle(&gate).await;
+    tokio::time::timeout(Duration::from_secs(1), gate.shutdown())
+        .await
+        .expect("shutdown waited for the start");
+    assert_eq!(stuck.await.unwrap().err(), Some(GateError::Closed));
+    assert!(fake.live.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_cancelled_while_its_model_starts_leaves_nothing_running() {
+    let (fake, gate) = gate(1);
+    fake.slow_start.lock().unwrap().insert("a".into());
+    let abandoned = wait(&gate, "a", 1);
+    idle(&gate).await;
+    abandoned.abort();
+    idle(&gate).await;
+    fake.ready.notify_one();
+    idle(&gate).await;
+    assert_eq!(fake.log(), ["start a", "stop a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_never_returns_refuses_the_head_and_keeps_the_limit() {
+    let (fake, gate) = gate(1);
+    fake.hang_stop.lock().unwrap().insert("a".into());
+    drop(gate.reserve("a", key(1)).admit().await.unwrap());
+    let blocked = wait(&gate, "b", 2);
+    tokio::time::sleep(STOP_TIMEOUT * 3).await;
+    assert!(matches!(
+        blocked.await.unwrap(),
+        Err(GateError::Stop { .. })
+    ));
+    assert_eq!(*fake.peak.lock().unwrap(), 1);
 }
 
 proptest! {
