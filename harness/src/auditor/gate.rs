@@ -351,6 +351,7 @@ impl<A: Auditor, H: SpawnEscalationHook> Gate<A, H> {
 pub struct SpawnGate {
     gate: Gate<Box<dyn Auditor>, Box<dyn SpawnEscalationHook>>,
     context: AuditContext,
+    models: std::sync::OnceLock<(std::sync::Arc<crate::managed_models::ManagedModels>, String)>,
 }
 
 impl SpawnGate {
@@ -368,6 +369,7 @@ impl SpawnGate {
         Self {
             gate: Gate::with_hook(auditor, log, hook),
             context,
+            models: std::sync::OnceLock::new(),
         }
     }
 
@@ -402,9 +404,36 @@ impl SpawnGate {
         self.gate.log()
     }
 
+    pub fn set_models(
+        &self,
+        models: std::sync::Arc<crate::managed_models::ManagedModels>,
+        audit_model: &str,
+    ) -> bool {
+        self.models.set((models, audit_model.to_string())).is_ok()
+    }
+
+    async fn check_in(
+        &self,
+        request: SpawnRequest,
+        context: &AuditContext,
+    ) -> Result<Allowed, Refused> {
+        let check = self.gate.check(request, context);
+        let Some((models, audit_model)) = self.models.get() else {
+            return check.await;
+        };
+        match models.with_model(audit_model, check).await {
+            Ok(outcome) => outcome,
+            Err(error) => Err(Refused::AuditFailed(AuditError::Model(
+                model::provider::ModelError::Unknown {
+                    message: error.to_string(),
+                },
+            ))),
+        }
+    }
+
     /// [`Gate::check`] against this gate's own context.
     pub async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.check(request, &self.context).await
+        self.check_in(request, &self.context).await
     }
 
     pub(crate) fn for_repo(
@@ -447,7 +476,7 @@ impl RepoSpawnGate<'_> {
     }
 
     pub(crate) async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.gate.check(request, &self.context).await
+        self.gate.check_in(request, &self.context).await
     }
 }
 

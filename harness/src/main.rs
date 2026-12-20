@@ -1925,7 +1925,11 @@ fn serve_spawn_gate(
     catalog: &IdentityCatalog,
     plane: nanna::escalation::EscalationPlane,
 ) -> Result<nanna::auditor::SpawnGate, Box<dyn std::error::Error>> {
-    queue_spawn_gate(Some(model), provider, queue_path, catalog, plane)
+    let gate = queue_spawn_gate(Some(model), provider, queue_path, catalog, plane)?;
+    if let Some(models) = MANAGED_MODELS.get() {
+        gate.set_models(models.clone(), model);
+    }
+    Ok(gate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1981,6 +1985,11 @@ async fn build_mcp_task_manager_with_budget(
         spawn_escalation_hook(&plane),
         Some((provider.clone(), model.to_string())),
     )?;
+    let mut newest_share = HybridPolicy::default().newest_share();
+    if let Some(models) = MANAGED_MODELS.get() {
+        spawn_gate.set_models(models.clone(), model);
+        newest_share = 0.0;
+    }
     let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path);
     let mut opening = nanna::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
     if let Some(bell) = bell {
@@ -1999,20 +2008,26 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    Ok(hub
-        .restore(nanna::task::RestoreParts {
-            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            policy: Box::new(HybridPolicy::default()),
-            store: Box::new(JsonlQueueStore::open(queue_path)?),
-            leases,
-            provider,
-            identities: catalog,
-            escalations: plane,
-            action_gate,
-            spawn_gate: &spawn_gate,
-        })
-        .await?
-        .with_durable_budget(budget_path))
+    if let Some(models) = MANAGED_MODELS.get() {
+        action_gate.set_models(models.clone(), model);
+    }
+    let restoring = std::fs::metadata(queue_path).is_ok_and(|queue| queue.len() > 0);
+    let restore = hub.restore(nanna::task::RestoreParts {
+        max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+        policy: Box::new(HybridPolicy::new(newest_share)?),
+        store: Box::new(JsonlQueueStore::open(queue_path)?),
+        leases,
+        provider,
+        identities: catalog,
+        escalations: plane,
+        action_gate,
+        spawn_gate: &spawn_gate,
+    });
+    let manager = match MANAGED_MODELS.get().filter(|_| restoring) {
+        Some(models) => models.with_model(model, restore).await??,
+        None => restore.await?,
+    };
+    Ok(manager.with_durable_budget(budget_path))
 }
 
 fn build_delegate_task_manager(
@@ -2238,6 +2253,46 @@ async fn shutdown_signal() {
     shutdown_on([SignalKind::interrupt(), SignalKind::terminate()]).await;
 }
 
+static MANAGED_MODELS: std::sync::OnceLock<std::sync::Arc<nanna::managed_models::ManagedModels>> =
+    std::sync::OnceLock::new();
+
+async fn start_managed_models() -> Result<
+    (
+        std::sync::Arc<nanna::managed_models::ManagedModels>,
+        std::fs::File,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use nanna::managed_models::{lock_host, ManagedModels};
+    use nanna::model_gate::{max_containers_from, ModelGate, MAX_CONTAINERS_ENV};
+    use nanna::podman_backend as podman;
+    use std::sync::Arc;
+
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or("managed model containers need XDG_RUNTIME_DIR")?;
+    let lock = lock_host(&runtime_dir.join("nanna-models.lock"))?;
+    let limit = max_containers_from(std::env::var_os(MAX_CONTAINERS_ENV).as_deref())?;
+    let setting =
+        |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let backend = podman::PodmanOllama {
+        runner: Arc::new(nanna::sidecar::SystemRunner),
+        probe: Arc::new(podman::HttpProbe::default()),
+        image: setting(podman::OLLAMA_IMAGE_ENV, podman::DEFAULT_OLLAMA_IMAGE),
+        volume: setting(podman::OLLAMA_VOLUME_ENV, podman::DEFAULT_OLLAMA_VOLUME),
+    };
+    backend.sweep().await?;
+    let models = ManagedModels::new(
+        ModelGate::new(Arc::new(backend), limit),
+        Box::new(|url| {
+            let config = OllamaConfig::default().with_base_url(url);
+            Ok(Arc::new(OllamaProvider::new(config)?) as Arc<dyn model::ModelProvider>)
+        }),
+    );
+    let _ = MANAGED_MODELS.set(models.clone());
+    Ok((models, lock))
+}
+
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     match tokio::signal::ctrl_c().await {
@@ -2288,9 +2343,31 @@ async fn run_mcp_server(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
-    let provider = Arc::new(OllamaProvider::new(config)?);
+    let managed = nanna::managed_models::managed_requested(
+        std::env::var_os(nanna::managed_models::MANAGED_MODELS_ENV).as_deref(),
+    );
     let configured = configured_model(model.clone()).map(|config| config.name);
+    let managed = if managed {
+        if pi_route || planner_model.is_some() {
+            return Err(
+                "managed model containers do not support --pi-route or a planner model yet".into(),
+            );
+        }
+        if configured.is_none() && audit_model.is_none() {
+            return Err(
+                "managed model containers need --model, NANNA_MODEL or --audit-model".into(),
+            );
+        }
+        Some(start_managed_models().await?)
+    } else {
+        None
+    };
+    let provider: Arc<dyn model::ModelProvider> = match &managed {
+        Some((models, _lock)) => {
+            Arc::new(nanna::managed_models::GatedProvider::new(models.clone()))
+        }
+        None => Arc::new(OllamaProvider::new(OllamaConfig::default())?),
+    };
     let auditor_name = startup_auditor_model(
         audit_model,
         configured_model(model),
@@ -2367,7 +2444,11 @@ async fn run_mcp_server(
             _ = shutdown_signal() => Ok(()),
         }
     };
-    finish_with_flush(&telemetry, Some(flush), serving).await?;
+    let served = finish_with_flush(&telemetry, Some(flush), serving).await;
+    if let Some((models, _lock)) = &managed {
+        models.shutdown().await;
+    }
+    served?;
     Ok(())
 }
 

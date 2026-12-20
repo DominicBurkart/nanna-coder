@@ -61,7 +61,7 @@ impl FailureKind {
             "ScopeError" => FailureKind::ScopeError,
             "LineageInconsistent" => FailureKind::SpawnRefused,
             "IdentityUnavailable" => FailureKind::IdentityUnavailable,
-            "NoProvider" => FailureKind::ModelUnavailable,
+            "NoProvider" | "ModelUnavailable" => FailureKind::ModelUnavailable,
             "ContainerSetupFailed"
             | "SidecarSetupFailed"
             | "VerifierRequiresContainer"
@@ -101,6 +101,7 @@ mod tests {
         ("LineageInconsistent", FailureKind::SpawnRefused),
         ("IdentityUnavailable", FailureKind::IdentityUnavailable),
         ("NoProvider", FailureKind::ModelUnavailable),
+        ("ModelUnavailable", FailureKind::ModelUnavailable),
         ("ContainerSetupFailed", FailureKind::ContainerSetupFailed),
         ("SidecarSetupFailed", FailureKind::ContainerSetupFailed),
         ("VerificationFailed", FailureKind::TaskCheckFailed),

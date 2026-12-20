@@ -6,8 +6,9 @@ use super::{
     ActionVerdict,
 };
 use crate::auditor::{Reason, ReasonCode};
+use crate::managed_models::ManagedModels;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 fn join_reasons(reasons: &[Reason]) -> String {
     reasons
@@ -116,6 +117,7 @@ pub struct ActionGate {
     auditor: Arc<dyn ActionAuditor>,
     log: ActionAuditLog,
     sink: OnceLock<Arc<dyn ActionAuditSink>>,
+    models: RwLock<Option<(Arc<ManagedModels>, String)>>,
 }
 
 impl ActionGate {
@@ -125,6 +127,7 @@ impl ActionGate {
             auditor,
             log,
             sink: OnceLock::new(),
+            models: RwLock::new(None),
         }
     }
 
@@ -145,6 +148,20 @@ impl ActionGate {
     /// ```
     pub fn set_sink(&self, sink: Arc<dyn ActionAuditSink>) -> bool {
         self.sink.set(sink).is_ok()
+    }
+
+    pub fn set_models(&self, models: Arc<ManagedModels>, audit_model: &str) {
+        let mut slot = self.models.write().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some((models, audit_model.to_string()));
+    }
+
+    fn managed(&self) -> Option<(Arc<ManagedModels>, String)> {
+        let slot = self.models.read().unwrap_or_else(PoisonError::into_inner);
+        slot.clone()
+    }
+
+    pub(crate) fn models(&self) -> Option<Arc<ManagedModels>> {
+        self.managed().map(|(models, _)| models)
     }
 
     /// Name of the auditor behind this gate: the model for a
@@ -177,6 +194,11 @@ impl ActionGate {
     }
 
     async fn decide(&self, review: &ActionReview, context: &ActionContext<'_>) -> ActionVerdict {
+        if let Some((models, audit_model)) = self.managed() {
+            if let Err(error) = models.prepare(&audit_model).await {
+                tracing::error!("the audit model is not available: {error}");
+            }
+        }
         let verdict = match self.auditor.review_action(review, context).await {
             Ok(verdict) => verdict,
             Err(e) => {
@@ -253,6 +275,45 @@ mod tests {
                 },
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn a_managed_gate_brings_up_the_audit_model_before_reviewing() {
+        use crate::model_gate::{ModelBackend, ModelGate, RequestKey};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Starts(Mutex<Vec<String>>);
+
+        #[async_trait]
+        impl ModelBackend for Starts {
+            async fn start(&self, model: &str) -> Result<String, String> {
+                self.0.lock().unwrap().push(model.to_string());
+                Ok(model.to_string())
+            }
+            async fn stop(&self, _model: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let starts = Arc::new(Starts::default());
+        let models = ManagedModels::new(
+            ModelGate::new(starts.clone(), std::num::NonZeroUsize::MIN),
+            Box::new(|_| unreachable!("a rule auditor asks no model")),
+        );
+        let gate = ActionGate::new(Arc::new(AlwaysAllows), ActionAuditLog::in_memory());
+        gate.set_models(models.clone(), "auditor");
+        let key = RequestKey {
+            at: jiff::Timestamp::now(),
+            seq: 0,
+        };
+        let permit = models.reserve("worker", key).admit().await.unwrap();
+        let review = sample_review("github_pr_status", EffectClass::Repository);
+        let verdict = models
+            .hold(permit, key, gate.run_gate(&review, &ctx()))
+            .await;
+        assert!(verdict.is_allow());
+        assert_eq!(*starts.0.lock().unwrap(), ["worker", "auditor"]);
     }
 
     #[tokio::test]
