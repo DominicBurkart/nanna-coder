@@ -30,7 +30,7 @@ struct Entry {
 /// entry. An entry lives exactly as long as its [`BindingGuard`].
 ///
 /// ```
-/// use harness::hub::router::BindingTable;
+/// use nanna::hub::router::BindingTable;
 ///
 /// assert!(BindingTable::new().is_empty());
 /// ```
@@ -211,8 +211,8 @@ fn refuse(detail: &str) -> ActionVerdict {
 /// registry delivers to the human plane. `None` for every other error.
 ///
 /// ```
-/// use harness::hub::error::HubError;
-/// use harness::hub::router::halting_denial;
+/// use nanna::hub::error::HubError;
+/// use nanna::hub::router::halting_denial;
 ///
 /// assert!(halting_denial(&HubError::Quarantined { recipients: 1 }).unwrap().is_escalation());
 /// assert!(halting_denial(&HubError::NotVisible).is_none());
@@ -416,7 +416,7 @@ pub(crate) mod tests {
     use crate::leases::SimulatedClock;
     use crate::task::TaskId;
     use crate::tools::{ActionSubject, Tool, ToolError, ToolRegistry, ToolResult};
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
     use serde_json::{json, Value};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -426,8 +426,8 @@ pub(crate) mod tests {
         format!("{}_{}", "ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
     }
 
-    fn at() -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn at() -> jiff::Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     pub(crate) struct Scripted {
@@ -1073,7 +1073,7 @@ pub(crate) mod tests {
             max_effect: EffectClass::None,
             window: None,
             lease: crate::leases::LeaseContext::default(),
-            now: Utc::now(),
+            now: Timestamp::now(),
             task: "",
         }
     }

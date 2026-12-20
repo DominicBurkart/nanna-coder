@@ -1,6 +1,6 @@
-use harness::container::{detect_runtime, ContainerHandle};
-use harness::tools::Tool;
-use harness::verify::{CheckOutcome, CheckStatus, CheckTool, ProcessCheckRunner, VerifyConfig};
+use nanna::container::{detect_runtime, ContainerHandle};
+use nanna::tools::Tool;
+use nanna::verify::{CheckOutcome, CheckStatus, CheckTool, ProcessCheckRunner, VerifyConfig};
 use std::process::Command;
 use std::sync::Arc;
 

@@ -14,7 +14,7 @@ pub struct AddedLine {
 /// post-change content for extractors that need surrounding context.
 ///
 /// ```
-/// use harness::impact::ChangedFile;
+/// use nanna::impact::ChangedFile;
 ///
 /// let file = ChangedFile::new("api/src/lib.rs");
 /// assert_eq!(file.path, "api/src/lib.rs");
@@ -41,7 +41,7 @@ impl ChangedFile {
     /// A file that was written whole: every line of `content` is added.
     ///
     /// ```
-    /// use harness::impact::ChangedFile;
+    /// use nanna::impact::ChangedFile;
     ///
     /// let file = ChangedFile::whole("a.sql", "one\ntwo\n");
     /// assert_eq!(file.added.len(), 2);
@@ -91,7 +91,7 @@ pub enum ActionError {
 /// A side-effecting step, as opposed to a code change.
 ///
 /// ```
-/// use harness::impact::Action;
+/// use nanna::impact::Action;
 /// use serde_json::json;
 ///
 /// let action = Action::from_tool_call("sandbox_deploy", &json!({"environment": "staging"}));
@@ -164,7 +164,7 @@ pub enum DiffError {
 /// A proposed change: modified files and actions to run.
 ///
 /// ```
-/// use harness::impact::Change;
+/// use nanna::impact::Change;
 ///
 /// let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n keep\n-old\n+new\n";
 /// let change = Change::from_unified_diff(diff).unwrap();
@@ -206,7 +206,7 @@ impl Change {
     /// are understood. Anything that is not a well-formed diff is an error.
     ///
     /// ```
-    /// use harness::impact::Change;
+    /// use nanna::impact::Change;
     ///
     /// let diff = "diff --git a/gone.sql b/gone.sql\ndeleted file mode 100644\n--- a/gone.sql\n+++ /dev/null\n@@ -1 +0,0 @@\n-DROP TABLE x;\n";
     /// let change = Change::from_unified_diff(diff).unwrap();
@@ -230,7 +230,7 @@ impl Change {
     /// an error.
     ///
     /// ```
-    /// use harness::impact::Change;
+    /// use nanna::impact::Change;
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// std::fs::write(dir.path().join("a.txt"), "hi").unwrap();

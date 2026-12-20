@@ -14,7 +14,7 @@ use crate::pr_tools::{
 };
 use crate::tools::{Tool, ToolError, ToolRegistry, ToolResult};
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use model::types::{SchemaType, ToolDefinition};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -172,7 +172,7 @@ async fn record_run_minutes(ctx: &BudgetContext, repo: &str, run: &WorkflowRun) 
             repo,
             BudgetClass::Ci,
             raw.min(MAX_RUN_MINUTES),
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
     {
@@ -275,7 +275,7 @@ impl CiTriggerTool {
                 &ctx.task_id,
                 repo,
                 BudgetClass::Ci,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await?;
         Ok(())
@@ -291,7 +291,7 @@ impl CiTriggerTool {
                 repo,
                 BudgetClass::Ci,
                 UNCORRELATED_RUN_MINUTES,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
         {
@@ -666,10 +666,10 @@ pub(crate) fn github_actions_client() -> Arc<dyn GithubActionsClient> {
 #[doc = r#"Registers the CI tools an identity names exactly in `scope.tools`; a glob grants nothing.
 
 ```
-use harness::budget::{CostAccountant, InMemoryBudgetStore};
-use harness::ci_tools::{register, CiContext, TOOL_NAMES};
-use harness::identity::AgentIdentity;
-use harness::tools::ToolRegistry;
+use nanna::budget::{CostAccountant, InMemoryBudgetStore};
+use nanna::ci_tools::{register, CiContext, TOOL_NAMES};
+use nanna::identity::AgentIdentity;
+use nanna::tools::ToolRegistry;
 use std::sync::Arc;
 
 let identity = AgentIdentity::from_toml_str(
@@ -997,8 +997,9 @@ mod tests {
 
     fn finished_run(id: u64, minutes: i64) -> WorkflowRun {
         let mut finished = run(id, "completed", Some("success"));
-        finished.run_started_at = Some(chrono::Utc::now());
-        finished.updated_at = Some(chrono::Utc::now() + chrono::Duration::minutes(minutes));
+        finished.run_started_at = Some(jiff::Timestamp::now());
+        finished.updated_at =
+            Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(minutes));
         finished
     }
 
@@ -1697,8 +1698,8 @@ mod tests {
         let dir = fixture();
         let mock = Arc::new(MockGithubActions::default());
         let mut completed = run(9, "completed", Some("success"));
-        completed.run_started_at = Some(chrono::Utc::now());
-        completed.updated_at = Some(chrono::Utc::now() + chrono::Duration::minutes(4));
+        completed.run_started_at = Some(jiff::Timestamp::now());
+        completed.updated_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(4));
         mock.set_run(completed);
         let tool = CiStatusTool::new(dir.path().to_path_buf(), mock);
         let result = tool.execute(json!({"run_id": 9})).await.unwrap();
@@ -1712,8 +1713,8 @@ mod tests {
         let dir = fixture();
         let mock = Arc::new(MockGithubActions::default());
         let mut completed = run(9, "completed", Some("success"));
-        completed.run_started_at = Some(chrono::Utc::now());
-        completed.updated_at = Some(chrono::Utc::now() + chrono::Duration::minutes(7));
+        completed.run_started_at = Some(jiff::Timestamp::now());
+        completed.updated_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(7));
         mock.set_run(completed);
         let accountant = Arc::new(CostAccountant::new(
             Arc::new(InMemoryBudgetStore::new()),
@@ -2284,8 +2285,8 @@ mod tests {
         let dir = fixture();
         let mock = Arc::new(MockGithubActions::default());
         let mut long = run(9, "completed", Some("success"));
-        long.run_started_at = Some(chrono::Utc::now());
-        long.updated_at = Some(chrono::Utc::now() + chrono::Duration::days(300));
+        long.run_started_at = Some(jiff::Timestamp::now());
+        long.updated_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(300 * 24));
         mock.set_run(long);
         let accountant = unlimited_accountant();
         let tool = CiStatusTool::new(dir.path().to_path_buf(), mock).with_budget(
@@ -2486,7 +2487,7 @@ mod tests {
             &self,
             identity: &str,
             class: BudgetClass,
-            day: chrono::NaiveDate,
+            day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             self.inner.day_usage(identity, class, day)
         }
@@ -2495,7 +2496,7 @@ mod tests {
             &self,
             repo: &str,
             class: BudgetClass,
-            day: chrono::NaiveDate,
+            day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             self.inner.repo_day_usage(repo, class, day)
         }
@@ -2547,8 +2548,8 @@ mod tests {
 
     fn finished_in(minutes: i64, id: u64) -> WorkflowRun {
         let mut done = run(id, "completed", Some("success"));
-        done.run_started_at = Some(chrono::Utc::now());
-        done.updated_at = Some(chrono::Utc::now() + chrono::Duration::minutes(minutes));
+        done.run_started_at = Some(jiff::Timestamp::now());
+        done.updated_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(minutes));
         done
     }
 

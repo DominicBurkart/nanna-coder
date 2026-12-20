@@ -10,14 +10,14 @@
 //! the test asserts the reported text. These tests run locally and are not a
 //! required CI job.
 
-use harness::apprun::{Limits, APP_START_TOOL};
-use harness::container::{detect_runtime, ContainerRuntime};
-use harness::qa::{QA_BROWSER_TOOL, QA_ENDPOINTS_TOOL};
-use harness::sidecar::{
+use nanna::apprun::{Limits, APP_START_TOOL};
+use nanna::container::{detect_runtime, ContainerRuntime};
+use nanna::qa::{QA_BROWSER_TOOL, QA_ENDPOINTS_TOOL};
+use nanna::sidecar::{
     build_image_from_containerfile, CommandRunner, RunOutput, SidecarError, SystemRunner,
 };
-use harness::tools::ToolRegistry;
-use harness::workspace::TaskWorkspace;
+use nanna::tools::ToolRegistry;
+use nanna::workspace::TaskWorkspace;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -459,7 +459,7 @@ struct StubTool {
 }
 
 #[async_trait::async_trait]
-impl harness::tools::Tool for StubTool {
+impl nanna::tools::Tool for StubTool {
     fn definition(&self) -> model::types::ToolDefinition {
         model::types::ToolDefinition {
             function: model::types::FunctionDefinition {
@@ -474,7 +474,7 @@ impl harness::tools::Tool for StubTool {
         }
     }
 
-    async fn execute(&self, args: Value) -> harness::tools::ToolResult<Value> {
+    async fn execute(&self, args: Value) -> nanna::tools::ToolResult<Value> {
         self.seen.lock().unwrap().push(args);
         Ok(self.reply.clone())
     }
@@ -483,8 +483,8 @@ impl harness::tools::Tool for StubTool {
         self.name
     }
 
-    fn effect_class(&self) -> harness::effects::EffectClass {
-        harness::effects::EffectClass::Workspace
+    fn effect_class(&self) -> nanna::effects::EffectClass {
+        nanna::effects::EffectClass::Workspace
     }
 }
 

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::outcome::{first_failure, passed_summary, CheckOutcome, CheckStatus, ExecError};
 use crate::action_auditor::ActionAuditLogEntry;
@@ -34,8 +34,8 @@ it has no model-facing capability and the harness runs the repository's
 declared checks itself.
 
 ```
-use harness::identity::AgentIdentity;
-use harness::verify::is_verifier;
+use nanna::identity::AgentIdentity;
+use nanna::verify::is_verifier;
 
 let card = |tools: &str| format!(r#"
 [identity]
@@ -72,9 +72,9 @@ effects, and any higher ceiling would give its dev container network access
 other identity is not this function's concern.
 
 ```
-use harness::effects::EffectClass;
-use harness::identity::AgentIdentity;
-use harness::verify::ceiling_violation;
+use nanna::effects::EffectClass;
+use nanna::identity::AgentIdentity;
+use nanna::verify::ceiling_violation;
 
 let card = |effect: &str| format!(r#"
 [identity]
@@ -148,7 +148,7 @@ pub fn status_from_outcomes(
     model: String,
     budget: BudgetReport,
     action_audit: Vec<ActionAuditLogEntry>,
-    finished_at: DateTime<Utc>,
+    finished_at: Timestamp,
 ) -> TaskStatus {
     let history = records(&outcomes);
     let iterations = outcomes
@@ -194,7 +194,7 @@ pub fn status_from_outcomes(
     }
 }
 
-pub fn status_requires_container(finished_at: DateTime<Utc>) -> TaskStatus {
+pub fn status_requires_container(finished_at: Timestamp) -> TaskStatus {
     TaskStatus::Failed {
         finished_at,
         error: REQUIRES_CONTAINER_MESSAGE.to_string(),
@@ -205,7 +205,7 @@ pub fn status_requires_container(finished_at: DateTime<Utc>) -> TaskStatus {
 pub fn status_from_exec_error(
     error: ExecError,
     action_audit: Vec<ActionAuditLogEntry>,
-    finished_at: DateTime<Utc>,
+    finished_at: Timestamp,
 ) -> TaskStatus {
     let history = records(&error.completed);
     let label = if error.denied {
@@ -270,8 +270,8 @@ max_concurrent = 1
         AgentIdentity::from_toml_str(&toml, "verifier.toml").unwrap()
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> Timestamp {
+        Timestamp::now()
     }
 
     #[test]

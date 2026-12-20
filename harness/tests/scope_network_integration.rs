@@ -9,14 +9,14 @@
 //! It skips (loudly) when no container runtime is available and fails when
 //! the runtime cannot start the image.
 
-use harness::container::{
+use nanna::container::{
     detect_runtime, start_container_with_fallback, ContainerConfig, ContainerHandle, NetworkPolicy,
 };
-use harness::effects::EffectClass;
-use harness::identity::AgentIdentity;
+use nanna::effects::EffectClass;
+use nanna::identity::AgentIdentity;
 mod support;
 
-use harness::tools::create_container_tool_registry_for;
+use nanna::tools::create_container_tool_registry_for;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,7 +68,7 @@ async fn start(network: NetworkPolicy) -> Arc<ContainerHandle> {
     Arc::new(handle)
 }
 
-async fn interfaces(registry: &harness::tools::ToolRegistry) -> Vec<String> {
+async fn interfaces(registry: &nanna::tools::ToolRegistry) -> Vec<String> {
     let listing = registry
         .execute("run_command", json!({ "command": "ls /sys/class/net" }))
         .await

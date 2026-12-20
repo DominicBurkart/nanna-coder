@@ -1,7 +1,7 @@
 use super::template::{DeployTemplate, Health, RiskClass, Strategy};
 use super::{is_production_env, DeployError};
 use crate::windows::WindowSet;
-use chrono::Duration;
+use jiff::SignedDuration;
 use std::path::Path;
 
 /// Whether a risk class permits a rollout strategy at all.
@@ -10,7 +10,7 @@ use std::path::Path;
 /// `edge` and `core` insist on a stepped strategy.
 ///
 /// ```
-/// use harness::deploy::{strategy_allowed, RiskClass, Strategy};
+/// use nanna::deploy::{strategy_allowed, RiskClass, Strategy};
 ///
 /// assert!(strategy_allowed(RiskClass::Unused, Strategy::Instant));
 /// assert!(!strategy_allowed(RiskClass::Internal, Strategy::Instant));
@@ -40,16 +40,16 @@ pub const fn min_steps(class: RiskClass) -> usize {
 }
 
 /// Minimum rollout span (`steps × min_step_duration`) a class requires.
-pub fn min_span(class: RiskClass) -> Duration {
+pub fn min_span(class: RiskClass) -> SignedDuration {
     match class {
-        RiskClass::Unused | RiskClass::Internal => Duration::zero(),
-        RiskClass::Edge => Duration::days(1),
-        RiskClass::Core => Duration::days(7),
+        RiskClass::Unused | RiskClass::Internal => SignedDuration::ZERO,
+        RiskClass::Edge => SignedDuration::from_hours(24),
+        RiskClass::Core => SignedDuration::from_hours(7 * 24),
     }
 }
 
-fn describe(duration: Duration) -> String {
-    let hours = duration.num_hours();
+fn describe(duration: SignedDuration) -> String {
+    let hours = duration.as_hours();
     if hours % 24 == 0 {
         format!("{}d", hours / 24)
     } else {
@@ -66,7 +66,7 @@ fn invalid(file: &Path, field: &'static str, reason: String) -> DeployError {
 }
 
 fn lacks_observation_window(health: Option<&Health>) -> bool {
-    health.is_none_or(|h| h.bake_time <= Duration::zero())
+    health.is_none_or(|h| h.bake_time <= SignedDuration::ZERO)
 }
 
 impl DeployTemplate {
@@ -158,7 +158,7 @@ impl DeployTemplate {
                 "section with a positive bake_time is required when shadow.enabled is true: it is the Shadow step's observation window".to_string(),
             ));
         }
-        if strategy == Strategy::BlueGreen && self.rollback.retain_for <= Duration::zero() {
+        if strategy == Strategy::BlueGreen && self.rollback.retain_for <= SignedDuration::ZERO {
             return Err(invalid(file, "rollback.retain_for", format!("must be positive for strategy `{}`: the previous slot is retained before retirement", Strategy::BlueGreen)));
         }
         Ok(())
@@ -167,8 +167,8 @@ impl DeployTemplate {
     /// Check that the template's `rollout.windows` names a window in `windows`.
     ///
     /// ```
-    /// use harness::deploy::{DeployError, DeployTemplate};
-    /// use harness::windows::WindowSet;
+    /// use nanna::deploy::{DeployError, DeployTemplate};
+    /// use nanna::windows::WindowSet;
     ///
     /// let template = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"production\"]\n[risk]\nclass = \"internal\"\n[rollout]\nstrategy = \"gradual\"\nsteps = [100]\nwindows = \"business-hours\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"30m\"\n",

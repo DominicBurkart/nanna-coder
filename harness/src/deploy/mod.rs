@@ -90,7 +90,7 @@ use thiserror::Error;
 /// is gated by. The repository's `deploy.toml` may only name a window.
 ///
 /// ```
-/// use harness::deploy::host_windows_path_from;
+/// use nanna::deploy::host_windows_path_from;
 /// use std::path::PathBuf;
 ///
 /// let lookup = |key: &str| (key == "NANNA_CONFIG_DIR").then(|| "/etc/nanna".into());
@@ -123,7 +123,7 @@ pub fn host_windows() -> Result<Option<WindowSet>, DeployError> {
 /// and scp-style `git@host:owner/name.git`.
 ///
 /// ```
-/// use harness::deploy::repo_slug_from_remote;
+/// use nanna::deploy::repo_slug_from_remote;
 ///
 /// assert_eq!(repo_slug_from_remote("git@github.com:Org/repo.git").as_deref(), Some("Org/repo"));
 /// assert_eq!(repo_slug_from_remote("https://github.com/Org/repo/").as_deref(), Some("Org/repo"));
@@ -187,7 +187,7 @@ pub const NON_PRODUCTION_ENVS: &[&str] = &[
 /// [`PRODUCTION_ENV`] exists to enforce.
 ///
 /// ```
-/// use harness::deploy::is_production_env;
+/// use nanna::deploy::is_production_env;
 ///
 /// assert!(is_production_env("production"));
 /// assert!(is_production_env("Production"));

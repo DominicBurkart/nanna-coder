@@ -1,7 +1,7 @@
 use super::state::{RolloutRecord, RolloutState};
 use super::RolloutError;
 use crate::scheduler::default_queue_path;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -21,7 +21,7 @@ pub fn default_rollout_path() -> Option<PathBuf> {
 /// Pure form of [`default_rollout_path`].
 ///
 /// ```
-/// use harness::rollout::rollout_path_from;
+/// use nanna::rollout::rollout_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(
@@ -47,7 +47,7 @@ pub fn rollout_path_from(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RolloutTransition {
     /// When the transition was recorded.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// State before, `None` for the record's creation.
     pub from: Option<RolloutState>,
     /// The record after the transition.
@@ -78,9 +78,9 @@ impl RolloutTransition {
 /// current record, which is what a restarted executor resumes from.
 ///
 /// ```
-/// use chrono::Utc;
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{RolloutLog, RolloutRecord, RolloutState};
+/// use jiff::Timestamp;
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{RolloutLog, RolloutRecord, RolloutState};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let log = RolloutLog::open(&dir.path().join("rollouts.jsonl")).unwrap();
@@ -90,7 +90,7 @@ impl RolloutTransition {
 /// .unwrap()
 /// .plan("sandbox")
 /// .unwrap();
-/// let now = Utc::now();
+/// let now = Timestamp::now();
 /// let mut record = RolloutRecord::new("rollout-1", plan, "app:v2", "app:v1", now);
 /// log.append(None, &mut record).unwrap();
 /// record.transition(RolloutState::Step(0), now).unwrap();
@@ -234,7 +234,7 @@ impl RolloutLog {
     /// Kill switch: record rollout `id` as `Halted` at `now`, holding its
     /// traffic split. Needs no adapter, so the CLI can do it from any
     /// process; a running executor notices at its next poll.
-    pub fn halt(&self, id: &str, now: DateTime<Utc>) -> Result<RolloutRecord, RolloutError> {
+    pub fn halt(&self, id: &str, now: Timestamp) -> Result<RolloutRecord, RolloutError> {
         loop {
             let mut record = self.load(id)?;
             let from = record.state.clone();
@@ -299,7 +299,7 @@ mod tests {
         r.state = RolloutState::Step(1);
         r.traffic_percent = 10;
         log.append(None, &mut r).unwrap();
-        let later = t0() + chrono::Duration::minutes(5);
+        let later = t0() + jiff::SignedDuration::from_mins(5);
         let halted = log.halt("rollout-1", later).unwrap();
         assert_eq!(halted.state, RolloutState::Halted);
         assert_eq!(halted.traffic_percent, 10);

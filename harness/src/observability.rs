@@ -15,7 +15,7 @@
 //! # Examples
 //!
 //! ```rust
-//! use harness::observability::{ObservabilitySystem, AlertPolicy, HealthThreshold};
+//! use nanna::observability::{ObservabilitySystem, AlertPolicy, HealthThreshold};
 //! use std::time::Duration;
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,7 +41,7 @@ use crate::monitoring::{
     AlertSeverity, HealthStatus, MonitoringError, MonitoringSystem, SystemMetrics,
 };
 use crate::telemetry::{TelemetryError, TelemetrySystem};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -106,7 +106,7 @@ pub struct ComprehensiveStatus {
     /// System uptime and availability
     pub availability_metrics: AvailabilityMetrics,
     /// Status timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 /// Individual component health details
@@ -119,7 +119,7 @@ pub struct ComponentHealth {
     /// Status message
     pub message: String,
     /// Last check timestamp
-    pub last_check: DateTime<Utc>,
+    pub last_check: Timestamp,
     /// Check duration
     pub check_duration: Duration,
     /// Health history (last 10 checks)
@@ -132,7 +132,7 @@ pub struct ComponentHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthHistoryEntry {
     /// Timestamp of the check
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Health status at that time
     pub status: HealthStatus,
     /// Check duration
@@ -265,7 +265,7 @@ pub struct AlertInfo {
     /// Component that triggered the alert
     pub component: String,
     /// When the alert was created
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Alert category
     pub category: AlertCategory,
     /// Alert priority score
@@ -673,7 +673,7 @@ impl ObservabilitySystem {
             container_summary,
             model_summary,
             availability_metrics,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         };
 
         self.telemetry.finish_trace(trace);
@@ -960,7 +960,7 @@ impl ObservabilitySystem {
 
         // Add a mock health check entry
         let entry = HealthHistoryEntry {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             status: HealthStatus::Healthy,
             duration: Duration::from_millis(50),
         };
@@ -1025,6 +1025,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_health_check_records_when_it_ran() {
+        let history = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let thresholds = HealthThreshold::default();
+        let before = Timestamp::now();
+
+        ObservabilitySystem::perform_health_checks(&history, &thresholds, &ContainerRuntime::None)
+            .await
+            .unwrap();
+
+        assert!(history.lock().unwrap()["system"][0].timestamp >= before);
+    }
+
+    #[tokio::test]
     async fn test_comprehensive_status() {
         let mut system = ObservabilitySystem::new();
 
@@ -1064,7 +1077,7 @@ mod tests {
     async fn test_performance_trends() {
         let system = ObservabilitySystem::new();
         let metrics = SystemMetrics {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_latencies: HashMap::new(),
             cache_metrics: crate::monitoring::CacheMetrics {
                 hits: 80,

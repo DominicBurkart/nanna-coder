@@ -1,17 +1,15 @@
-use chrono::Utc;
-use harness::auditor::ReasonCode;
-use harness::effects::EffectClass;
-use harness::escalation::AGENT_SESSION_ENV;
-use harness::hub::lineage::{Lineage, RootId, SessionId};
-use harness::hub::message::{
-    DeliveryState, MessageId, MessageKind, Seq, StoredMessage, VerdictRef,
-};
-use harness::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
-use harness::hub::store::{
+use jiff::Timestamp;
+use nanna::auditor::ReasonCode;
+use nanna::effects::EffectClass;
+use nanna::escalation::AGENT_SESSION_ENV;
+use nanna::hub::lineage::{Lineage, RootId, SessionId};
+use nanna::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMessage, VerdictRef};
+use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
+use nanna::hub::store::{
     HubLock, JsonlMessageStore, JsonlSessionStore, MessageStore, SessionStore,
 };
-use harness::identity::DevLoop;
-use harness::task::TaskId;
+use nanna::identity::DevLoop;
+use nanna::task::TaskId;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,14 +48,14 @@ fn held(n: u128, identity: &str, subject: &str, body: &str) -> StoredMessage {
             content_hash: 7,
         },
         state: DeliveryState::Quarantined,
-        sent_at: Utc::now(),
+        sent_at: Timestamp::now(),
         held: vec![ReasonCode::PromptInjection],
         released: None,
     }
 }
 
 fn session(task: &str, identity: &str, root: RootId) -> SessionRecord {
-    let now = Utc::now();
+    let now = Timestamp::now();
     SessionRecord {
         id: SessionId::from_task(TaskId(task.into())),
         lineage: Lineage::root_child(root),

@@ -7,7 +7,7 @@ use crate::planner::{
     audit_plan, NodeFailure, PlanAuditError, PlanError, PlanRefusal, Planner, Spawn,
 };
 use crate::task::TaskManager;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::ModelProvider;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -62,8 +62,8 @@ pub enum RegistryError {
 #[derive(Debug, Clone)]
 pub struct PlanView {
     pub status: PlanStatus,
-    pub created: DateTime<Utc>,
-    pub updated: DateTime<Utc>,
+    pub created: Timestamp,
+    pub updated: Timestamp,
 }
 
 #[derive(Debug)]
@@ -81,8 +81,8 @@ enum Slot {
 #[derive(Debug)]
 struct Entry {
     slot: Slot,
-    created: DateTime<Utc>,
-    updated: DateTime<Utc>,
+    created: Timestamp,
+    updated: Timestamp,
 }
 
 #[derive(Debug, Default)]
@@ -92,7 +92,7 @@ struct Inner {
 }
 
 /// ```
-/// use harness::mcp::plan::{PlanRegistry, PlanStatus};
+/// use nanna::mcp::plan::{PlanRegistry, PlanStatus};
 ///
 /// let registry = PlanRegistry::default();
 /// let id = PlanRegistry::new_id();
@@ -149,7 +149,7 @@ impl PlanRegistry {
             return Err(RegistryError::TooManyRunning(running));
         }
         let (cancel, receiver) = watch::channel(false);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let slot = Slot::Running {
             cancel,
             cancel_requested: false,
@@ -180,7 +180,7 @@ impl PlanRegistry {
             status,
             result: capped(result),
         };
-        entry.updated = Utc::now();
+        entry.updated = Timestamp::now();
         inner.finished.push_back(id.to_string());
         while inner.finished.len() > MAX_RETAINED_PLANS {
             if let Some(oldest) = inner.finished.pop_front() {
@@ -298,7 +298,7 @@ pub fn is_plan_id(id: &str) -> bool {
 }
 
 /// ```
-/// use harness::mcp::plan::{view_to_wire, PlanRegistry};
+/// use nanna::mcp::plan::{view_to_wire, PlanRegistry};
 ///
 /// let registry = PlanRegistry::default();
 /// let id = PlanRegistry::new_id();
@@ -311,15 +311,15 @@ pub fn view_to_wire(id: &str, view: &PlanView) -> Value {
     json!({
         "taskId": id,
         "status": view.status.wire(),
-        "createdAt": view.created.to_rfc3339(),
-        "lastUpdatedAt": view.updated.to_rfc3339(),
+        "createdAt": crate::timestamps::rfc3339(view.created),
+        "lastUpdatedAt": crate::timestamps::rfc3339(view.updated),
         "ttl": Value::Null,
         "pollInterval": super::handlers::POLL_INTERVAL_MS,
     })
 }
 
 /// ```
-/// use harness::mcp::plan::{result_to_call_tool_result, PlanStatus};
+/// use nanna::mcp::plan::{result_to_call_tool_result, PlanStatus};
 ///
 /// let result = serde_json::json!({ "end": "finished" });
 /// let wire = result_to_call_tool_result("plan-1", PlanStatus::Failed, &result);
@@ -337,7 +337,7 @@ pub fn result_to_call_tool_result(id: &str, status: PlanStatus, result: &Value) 
 }
 
 /// ```
-/// let definition = harness::mcp::plan::tool_definition();
+/// let definition = nanna::mcp::plan::tool_definition();
 /// assert_eq!(definition["name"], "plan_task");
 /// assert_eq!(definition["execution"]["taskSupport"], "required");
 /// ```
@@ -538,9 +538,9 @@ fn end_name(end: RunEnd) -> &'static str {
 }
 
 /// ```
-/// use harness::mcp::plan::run_status;
-/// use harness::mcp::plan::PlanStatus;
-/// use harness::plan_dispatch::RunEnd;
+/// use nanna::mcp::plan::run_status;
+/// use nanna::mcp::plan::PlanStatus;
+/// use nanna::plan_dispatch::RunEnd;
 ///
 /// assert_eq!(run_status(RunEnd::Cancelled, true), PlanStatus::Cancelled);
 /// assert_eq!(run_status(RunEnd::Finished, true), PlanStatus::Completed);

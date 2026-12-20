@@ -1,5 +1,5 @@
 use super::{Lease, LeaseError, LeaseName, LeaseStore};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Acquire every name in `names` for `holder`, in the global order
 /// (`deploy < branch < sandbox < paths`, then lexically), releasing whatever
@@ -11,18 +11,18 @@ use chrono::{DateTime, Duration, Utc};
 /// order they were taken.
 ///
 /// ```
-/// use chrono::{Duration, Utc};
-/// use harness::leases::{acquire_all, InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{acquire_all, InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
-/// let now = Utc::now();
+/// let now = Timestamp::now();
 /// let names = [LeaseName::branch("example/repo", "main"), LeaseName::deploy("example/repo", "prod")];
 ///
-/// let leases = acquire_all(&store, &names, "task-a", Duration::minutes(5), now).unwrap();
+/// let leases = acquire_all(&store, &names, "task-a", SignedDuration::from_mins(5), now).unwrap();
 /// assert_eq!(leases[0].name, names[1]);
 /// assert_eq!(leases[1].name, names[0]);
 ///
-/// let refused = acquire_all(&store, &names, "task-b", Duration::minutes(5), now).unwrap_err();
+/// let refused = acquire_all(&store, &names, "task-b", SignedDuration::from_mins(5), now).unwrap_err();
 /// assert!(matches!(refused, LeaseError::Held { .. }));
 /// assert!(store.snapshot().unwrap().iter().all(|l| l.holder == "task-a"));
 /// ```
@@ -30,8 +30,8 @@ pub fn acquire_all(
     store: &dyn LeaseStore,
     names: &[LeaseName],
     holder: &str,
-    ttl: Duration,
-    now: DateTime<Utc>,
+    ttl: SignedDuration,
+    now: Timestamp,
 ) -> Result<Vec<Lease>, LeaseError> {
     let mut ordered = names.to_vec();
     ordered.sort();
@@ -61,14 +61,13 @@ fn roll_back(store: &dyn LeaseStore, taken: &[Lease]) {
 mod tests {
     use super::*;
     use crate::leases::InMemoryLeaseStore;
-    use chrono::TimeZone;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
-    fn ttl() -> Duration {
-        Duration::minutes(10)
+    fn ttl() -> SignedDuration {
+        SignedDuration::from_mins(10)
     }
 
     #[test]
@@ -125,16 +124,16 @@ mod tests {
             &self,
             name: &LeaseName,
             holder: &str,
-            ttl: Duration,
-            now: DateTime<Utc>,
+            ttl: SignedDuration,
+            now: Timestamp,
         ) -> Result<Lease, LeaseError> {
             self.0.acquire(name, holder, ttl, now)
         }
         fn renew(
             &self,
             lease: &Lease,
-            ttl: Duration,
-            now: DateTime<Utc>,
+            ttl: SignedDuration,
+            now: Timestamp,
         ) -> Result<Lease, LeaseError> {
             self.0.renew(lease, ttl, now)
         }
@@ -144,7 +143,7 @@ mod tests {
         fn release_all(&self, holder: &str) -> Result<Vec<Lease>, LeaseError> {
             self.0.release_all(holder)
         }
-        fn expired(&self, now: DateTime<Utc>) -> Result<Vec<Lease>, LeaseError> {
+        fn expired(&self, now: Timestamp) -> Result<Vec<Lease>, LeaseError> {
             self.0.expired(now)
         }
         fn snapshot(&self) -> Result<Vec<Lease>, LeaseError> {
@@ -167,8 +166,8 @@ mod tests {
     fn non_held_errors_propagate_after_rollback() {
         let store = InMemoryLeaseStore::default();
         let names = [LeaseName::deploy("r", "prod")];
-        let err = acquire_all(&store, &names, "h", Duration::zero(), t0()).unwrap_err();
-        assert_eq!(err, LeaseError::NonPositiveTtl(Duration::zero()));
+        let err = acquire_all(&store, &names, "h", SignedDuration::ZERO, t0()).unwrap_err();
+        assert_eq!(err, LeaseError::NonPositiveTtl(SignedDuration::ZERO));
         assert!(store.snapshot().unwrap().is_empty());
     }
 }
