@@ -780,7 +780,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 },
         } => {
             let path = out.unwrap_or_else(nanna::auditor::eval::default_scorecard_path);
-            let date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let date = jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
             match nanna::auditor::eval::record_rule_auditor_row(
                 &path,
                 &commit,
@@ -1072,7 +1074,7 @@ async fn run_deploy(command: DeployCommands) -> Result<(), Box<dyn std::error::E
             }
         }
         DeployCommands::Halt { id } => {
-            let record = rollout_log()?.halt(&id, chrono::Utc::now())?;
+            let record = rollout_log()?.halt(&id, jiff::Timestamp::now())?;
             println!("halted   {}", record.summary());
         }
         DeployCommands::Release { id } => {
@@ -1494,7 +1496,7 @@ fn report_escalation_health() -> Result<(), Box<dyn std::error::Error>> {
         println!("- Escalations: none (no log at {})", path.display());
         return Ok(());
     }
-    let snapshot = EscalationLog::open(&path)?.snapshot(chrono::Utc::now());
+    let snapshot = EscalationLog::open(&path)?.snapshot(jiff::Timestamp::now());
     println!("- Escalations ({}): {}", path.display(), snapshot);
     for hold in &snapshot.holds {
         println!(
@@ -1526,7 +1528,7 @@ fn run_escalation_resolve(
         None => resolve_escalation_path(&resolve_queue_path(None)?),
     };
     let grant = nanna::escalation::ResolveGrant::from_environment()?;
-    let hold = EscalationLog::open(&path)?.resolve(&grant, id, chrono::Utc::now())?;
+    let hold = EscalationLog::open(&path)?.resolve(&grant, id, jiff::Timestamp::now())?;
     println!(
         "Resolved incident hold {} on {} (held since {}): {}",
         hold.escalation_id, hold.repo, hold.since, hold.summary
@@ -1579,7 +1581,7 @@ fn report_lease_health() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let store = JsonlLeaseStore::open(&path)?;
-    let snapshot = LeaseSnapshot::from_store(&store, chrono::Utc::now())?;
+    let snapshot = LeaseSnapshot::from_store(&store, jiff::Timestamp::now())?;
     println!("- Leases ({}): {}", path.display(), snapshot);
     for lease in &snapshot.leases {
         let state = if lease.is_expired(snapshot.at) {
@@ -1609,7 +1611,7 @@ fn report_queue_health() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let store = JsonlQueueStore::open(&path)?;
-    let metrics = QueueMetrics::from_store(&store, chrono::Utc::now())?;
+    let metrics = QueueMetrics::from_store(&store, jiff::Timestamp::now())?;
     println!("- Task queue ({}): {}", path.display(), metrics);
     Ok(())
 }
@@ -2942,7 +2944,7 @@ mod tests {
             max_effect: EffectClass::Workspace,
             window: None,
             lease: nanna::leases::LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         };
         manager.action_gate().run_gate(&review, &context).await;
@@ -2965,7 +2967,13 @@ mod tests {
         export_budget(&accountant, &telemetry);
         let class = nanna::budget::BudgetClass::Ci;
         let _ = accountant
-            .charge_count("rust-implementer", "t1", "o/n", class, chrono::Utc::now())
+            .charge_count(
+                "rust-implementer",
+                "t1",
+                "o/n",
+                class,
+                jiff::Timestamp::now(),
+            )
             .await;
         telemetry.export_all().await.unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -3454,7 +3462,7 @@ mod tests {
                 "t1",
                 "example/repo",
                 nanna::budget::BudgetClass::Ci,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await
     }
@@ -3958,7 +3966,7 @@ mod tests {
                     "task-1",
                     "example/repo",
                     nanna::budget::BudgetClass::Sandbox,
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 )
                 .await;
         }
@@ -3976,7 +3984,7 @@ mod tests {
                 "task-1",
                 "example/repo",
                 nanna::budget::BudgetClass::Ci,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await;
         assert!(denied.is_err());
@@ -4458,7 +4466,7 @@ mod tests {
                 bench_name: "swebench_verified".to_string(),
                 scenario: scenario.to_string(),
                 model_name: Some("gemma4:e4b".to_string()),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             },
             instances: vec![SweBenchInstanceResult {
                 instance_id: "django__django-11099".to_string(),
@@ -4623,18 +4631,21 @@ mod tests {
             plan,
             "registry.example.invalid/ns/app:v2",
             "registry.example.invalid/ns/app:v1",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         let log = nanna::rollout::RolloutLog::open(&real_path).unwrap();
         log.append(None, &mut record).unwrap();
         let pending = record.state.clone();
         record
-            .transition(nanna::rollout::RolloutState::Step(0), chrono::Utc::now())
+            .transition(
+                nanna::rollout::RolloutState::Step(0),
+                jiff::Timestamp::now(),
+            )
             .unwrap();
         log.append(Some(&pending), &mut record).unwrap();
         let stepping = record.state.clone();
         record
-            .transition(nanna::rollout::RolloutState::Halted, chrono::Utc::now())
+            .transition(nanna::rollout::RolloutState::Halted, jiff::Timestamp::now())
             .unwrap();
         log.append(Some(&stepping), &mut record).unwrap();
         let before = std::fs::read_to_string(&real_path).unwrap();

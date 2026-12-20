@@ -26,7 +26,7 @@ pub struct EvalReport {
     /// Report title
     pub title: String,
     /// When the report was generated
-    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub generated_at: jiff::Timestamp,
     /// The evaluation results to report on
     pub batch_result: BatchEvaluationResult,
 }
@@ -36,7 +36,7 @@ impl EvalReport {
     pub fn new(title: impl Into<String>, batch_result: BatchEvaluationResult) -> Self {
         Self {
             title: title.into(),
-            generated_at: chrono::Utc::now(),
+            generated_at: jiff::Timestamp::now(),
             batch_result,
         }
     }
@@ -60,7 +60,7 @@ impl EvalReport {
         let _ = writeln!(
             out,
             "**Generated:** {}\n",
-            self.generated_at.format("%Y-%m-%d %H:%M:%S UTC")
+            self.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         let _ = writeln!(
             out,
@@ -387,7 +387,7 @@ mod tests {
             failures,
             warnings: vec![],
             system_metrics: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 

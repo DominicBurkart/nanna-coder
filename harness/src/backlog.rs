@@ -16,7 +16,7 @@ use crate::hub::lineage::{derive_lineage, reconcile, Lineage, LineageError, Root
 use crate::scheduler::{QueueStore, QueueStoreError, QueuedTask, TaskOrigin, TaskQueue};
 use crate::task::TaskManager;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::provider::ModelProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -264,9 +264,9 @@ pub struct WorkflowRun {
     #[serde(default)]
     pub head_repository: Option<RunRepository>,
     #[serde(default)]
-    pub run_started_at: Option<DateTime<Utc>>,
+    pub run_started_at: Option<Timestamp>,
     #[serde(default)]
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +287,7 @@ impl WorkflowRun {
         if self.status != "completed" || ended < started {
             return None;
         }
-        Some((ended - started).num_seconds() as f64 / 60.0)
+        Some(ended.duration_since(started).as_secs() as f64 / 60.0)
     }
 
     pub fn is_rerunnable_failure_on(&self, branch: &str) -> bool {
@@ -887,7 +887,7 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok());
     match reset {
-        Some(reset) => Some((reset - Utc::now().timestamp()).max(0) as u64),
+        Some(reset) => Some((reset - Timestamp::now().as_second()).max(0) as u64),
         None => Some(0),
     }
 }
@@ -1870,7 +1870,6 @@ mod tests {
     use crate::auditor::test_support::{fixture_gate, gate_over};
     use crate::auditor::{SpawnEscalation, SpawnEscalationHook, VerdictKind};
     use crate::scheduler::InMemoryQueueStore;
-    use chrono::TimeZone;
     use std::sync::Mutex as StdMutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -3766,8 +3765,8 @@ mod tests {
 
     #[test]
     fn duration_minutes_is_none_unless_completed_with_both_timestamps_in_order() {
-        let started = Utc.with_ymd_and_hms(2026, 9, 26, 10, 0, 0).unwrap();
-        let ended = started + chrono::Duration::minutes(9);
+        let started = "2026-09-26T10:00:00Z".parse::<Timestamp>().unwrap();
+        let ended = started + jiff::SignedDuration::from_mins(9);
         let mut completed = run(1, "completed", Some("success"));
         completed.run_started_at = Some(started);
         completed.updated_at = Some(ended);
