@@ -1117,6 +1117,7 @@ dependencies = [
  "async-trait",
  "futures",
  "ollama-rs",
+ "proptest",
  "rand",
  "reqwest 0.13.5",
  "serde",
