@@ -20,7 +20,8 @@ What you can set, for every task a server runs:
 | State location | `NANNA_QUEUE_PATH` | `~/.local/state/nanna/queue.jsonl` |
 
 Queued tasks are saved to the queue file and picked up when `mcp-serve` next
-starts.
+starts. Each is audited again, with 20 seconds for all of them unless
+`NANNA_AUDIT_TIMEOUT_SECS` is set. On a CPU, set it, or they stay queued.
 
 ## Feed the queue from GitHub issues
 

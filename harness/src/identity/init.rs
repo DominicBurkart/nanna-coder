@@ -174,6 +174,37 @@ mod tests {
         assert!(card.allows_tool("write_file"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_and_syntax_failures_name_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let blocked = init_catalog(&file, None, "m").unwrap_err();
+        assert!(matches!(blocked, InitError::Io { .. }));
+
+        let unreadable = dir.path().join("unreadable");
+        std::fs::create_dir_all(unreadable.join("auditor.toml")).unwrap();
+        let refused = init_catalog(&unreadable, None, "m").unwrap_err();
+        assert!(matches!(refused, InitError::Io { .. }));
+
+        let unwritable = dir.path().join("unwritable");
+        std::fs::create_dir(&unwritable).unwrap();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing/card"),
+            unwritable.join("auditor.toml"),
+        )
+        .unwrap();
+        let refused = init_catalog(&unwritable, None, "m").unwrap_err();
+        assert!(matches!(refused, InitError::Io { .. }));
+
+        let garbled = dir.path().join("garbled");
+        std::fs::create_dir(&garbled).unwrap();
+        std::fs::write(garbled.join("auditor.toml"), "[scope").unwrap();
+        let refused = init_catalog(&garbled, None, "m").unwrap_err();
+        assert!(matches!(refused, InitError::Uneditable { .. }));
+    }
+
     #[test]
     fn a_card_without_a_repos_array_is_reported_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();

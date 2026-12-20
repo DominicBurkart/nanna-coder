@@ -563,16 +563,16 @@ impl HubRuntime {
 
     /// Restore a manager over `parts`, sharing this runtime's registry with the hub.
     pub async fn restore(&self, parts: RestoreParts<'_>) -> Result<TaskManager, QueueStoreError> {
+        let deadline = crate::auditor::configured_audit_timeout(RESTORE_AUDIT_DEADLINE);
         match &self.parts {
             Some(hub_parts) => {
                 let registry = Arc::clone(&hub_parts.registry);
                 let manager =
-                    TaskManager::restore_within_sessions(parts, RESTORE_AUDIT_DEADLINE, registry)
-                        .await?;
+                    TaskManager::restore_within_sessions(parts, deadline, registry).await?;
                 hub_parts.close_orphans();
                 Ok(manager.with_hub(Arc::clone(&hub_parts.router)))
             }
-            None => TaskManager::restore_without_sessions(parts, RESTORE_AUDIT_DEADLINE).await,
+            None => TaskManager::restore_without_sessions(parts, deadline).await,
         }
     }
 }

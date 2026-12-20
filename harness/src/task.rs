@@ -857,7 +857,7 @@ impl TaskManager {
             escalations,
             action_gate,
             spawn_gate,
-            RESTORE_AUDIT_DEADLINE,
+            crate::auditor::configured_audit_timeout(RESTORE_AUDIT_DEADLINE),
         )
         .await
     }
