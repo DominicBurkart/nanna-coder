@@ -10,6 +10,10 @@ See [README.md](./README.md#quick-start). Detailed contributor setup is tracked 
 
 See [TESTING.md](./TESTING.md).
 
+## Releases
+
+See [docs/release-process.md](./docs/release-process.md).
+
 ## License
 
 All contributions fall under the [project license](./LICENSE).
