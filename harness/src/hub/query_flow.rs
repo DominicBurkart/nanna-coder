@@ -454,7 +454,7 @@ mod tests {
     use crate::leases::SimulatedClock;
     use crate::task::TaskId;
     use async_trait::async_trait;
-    use chrono::{Duration as Span, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -485,8 +485,8 @@ mod tests {
     const MODEL: &str = "configured-model";
     const SECRET: &str = "ghp_a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
 
-    fn start() -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> jiff::Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn auditor_card() -> crate::identity::AgentIdentity {
@@ -1080,7 +1080,7 @@ mod tests {
         let refused = hub.query(&me, &ask("q")).await.unwrap_err();
         assert!(matches!(refused, HubError::RateLimited(_)), "{refused:?}");
         assert_eq!(script.runs(), 6);
-        rig.clock.advance(Span::seconds(600));
+        rig.clock.advance(SignedDuration::from_secs(600));
         hub.query(&me, &ask("q")).await.unwrap();
         assert_eq!(script.runs(), 7);
     }
@@ -1402,7 +1402,7 @@ mod tests {
 
         fn prune(
             &self,
-            _now: chrono::DateTime<Utc>,
+            _now: jiff::Timestamp,
             _policy: &crate::hub::store::Retention,
         ) -> Result<usize, crate::hub::store::StoreError> {
             Err(crate::hub::store::StoreError::Locked)

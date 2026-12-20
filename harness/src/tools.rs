@@ -16,7 +16,7 @@ use crate::scope::{
 };
 use crate::task::TaskId;
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use model::types::{FunctionDefinition, JsonSchema, PropertySchema, SchemaType, ToolDefinition};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -494,7 +494,7 @@ impl ToolRegistry {
                         image: None,
                         paths: &subject.paths,
                     },
-                    now: Utc::now(),
+                    now: Timestamp::now(),
                     task: &subject.description,
                 };
                 gate.run_gate(&review, &ctx).await
@@ -770,7 +770,7 @@ impl Tool for EchoTool {
 
         Ok(json!({
             "echoed": message,
-            "timestamp": chrono::Utc::now().to_rfc3339()
+            "timestamp": crate::timestamps::rfc3339(jiff::Timestamp::now())
         }))
     }
 
@@ -3115,10 +3115,10 @@ fn fetch_github_pr_data(
 
     // Staleness
     if let Some(updated_at) = pr_json.get("updated_at").and_then(|v| v.as_str()) {
-        if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) {
-            let now = chrono::Utc::now();
-            let duration = now.signed_duration_since(updated);
-            gh_data.staleness_days = Some(duration.num_days() as u64);
+        if let Ok(updated) = updated_at.parse::<jiff::Timestamp>() {
+            let now = jiff::Timestamp::now();
+            let duration = now.duration_since(updated);
+            gh_data.staleness_days = Some((duration.as_hours() / 24) as u64);
         }
     }
 
@@ -3595,7 +3595,7 @@ mod tests {
             "p99 breached",
         )
         .with_id("inc-1");
-        log.hold(&incident, chrono::Utc::now()).unwrap();
+        log.hold(&incident, jiff::Timestamp::now()).unwrap();
         log
     }
 
@@ -3658,7 +3658,8 @@ mod tests {
         let registry = gated(log.clone(), Some("example/repo"));
         assert!(registry.execute("deploy", json!({})).await.is_err());
         let grant = crate::escalation::ResolveGrant::check(true, None).unwrap();
-        log.resolve(&grant, "inc-1", chrono::Utc::now()).unwrap();
+        log.resolve(&grant, "inc-1", jiff::Timestamp::now())
+            .unwrap();
         assert!(registry.execute("deploy", json!({})).await.is_ok());
         let mut ungated =
             ToolRegistry::new().with_action_gate(allow_gate(), subject(EffectClass::Production));
@@ -5983,7 +5984,7 @@ mod tests {
             .any(|line| line.contains("needs a human")));
         assert!(!escalation.suggested_action.is_empty());
         assert!(!log.production_held("example/repo"));
-        assert_eq!(log.snapshot(chrono::Utc::now()).tracked, 1);
+        assert_eq!(log.snapshot(jiff::Timestamp::now()).tracked, 1);
     }
 
     #[tokio::test]
@@ -6097,7 +6098,7 @@ mod tests {
         let rules = crate::action_auditor::RuleActionAuditor::new(
             Arc::new(crate::windows::WindowSet::default()),
             Arc::new(crate::leases::InMemoryLeaseStore::default()),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         )
         .with_inspector(inspector);
         let gate = Arc::new(ActionGate::new(

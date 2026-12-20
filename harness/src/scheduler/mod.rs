@@ -13,7 +13,7 @@
 //! human-availability window waits without occupying a slot.
 //!
 //! ```
-//! use chrono::Utc;
+//! use jiff::Timestamp;
 //! use nanna::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState, TaskQueue};
 //! use std::path::PathBuf;
 //!
@@ -23,7 +23,7 @@
 //!     queue.push(QueuedTask::new(format!("task {n}"), PathBuf::from("/repo"), "HEAD", "model", 10));
 //! }
 //! let mut slots = SlotState::new(2);
-//! let now = Utc::now();
+//! let now = Timestamp::now();
 //!
 //! let first = policy.next(queue.entries(), &slots, now).unwrap();
 //! assert_eq!(first.side, Side::Oldest);
@@ -53,7 +53,7 @@ pub use store::{
 };
 
 use crate::task::TaskId;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -121,11 +121,11 @@ pub struct QueuedTask {
     pub branch: String,
     pub model: String,
     pub max_iterations: usize,
-    pub submitted_at: DateTime<Utc>,
+    pub submitted_at: Timestamp,
     pub seq: u64,
     /// Earliest instant the task may be dispatched. `None` means immediately.
     #[serde(default)]
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// Agent identity the task should run under, when known.
     #[serde(default)]
     pub identity_hint: Option<String>,
@@ -158,7 +158,7 @@ impl QueuedTask {
             branch: branch.into(),
             model: model.into(),
             max_iterations,
-            submitted_at: Utc::now(),
+            submitted_at: Timestamp::now(),
             seq: 0,
             not_before: None,
             identity_hint: None,
@@ -181,7 +181,7 @@ impl QueuedTask {
     }
 
     /// Park the entry until `not_before`.
-    pub fn with_not_before(mut self, not_before: Option<DateTime<Utc>>) -> Self {
+    pub fn with_not_before(mut self, not_before: Option<Timestamp>) -> Self {
         self.not_before = not_before;
         self
     }
@@ -199,11 +199,11 @@ impl QueuedTask {
     }
 
     /// Whether the entry may be dispatched at `now`.
-    pub fn is_ready(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_ready(&self, now: Timestamp) -> bool {
         self.not_before.is_none_or(|t| t <= now)
     }
 
-    fn order_key(&self) -> (DateTime<Utc>, u64) {
+    fn order_key(&self) -> (Timestamp, u64) {
         (self.submitted_at, self.seq)
     }
 }
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn builders_set_optional_fields() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let origin = TaskOrigin {
             repo: "o/n".to_string(),
             issue: 1,
@@ -242,14 +242,14 @@ mod tests {
 
     #[test]
     fn readiness_follows_not_before() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let ready = QueuedTask::new("d", PathBuf::from("/r"), "HEAD", "m", 1);
         assert!(ready.is_ready(now));
         let parked = ready
             .clone()
-            .with_not_before(Some(now + chrono::Duration::seconds(1)));
+            .with_not_before(Some(now + jiff::SignedDuration::from_secs(1)));
         assert!(!parked.is_ready(now));
-        assert!(parked.is_ready(now + chrono::Duration::seconds(1)));
+        assert!(parked.is_ready(now + jiff::SignedDuration::from_secs(1)));
     }
 
     #[test]

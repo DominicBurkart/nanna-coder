@@ -418,7 +418,7 @@ pub struct AgentEvaluationResult {
     pub system_metrics: Option<SystemMetrics>,
 
     /// Timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 /// Main agent evaluator
@@ -504,7 +504,7 @@ impl AgentEvaluator {
                     failures,
                     warnings,
                     system_metrics: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
             Err(_) => {
@@ -521,7 +521,7 @@ impl AgentEvaluator {
                     failures,
                     warnings,
                     system_metrics: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
         };
@@ -583,7 +583,7 @@ impl AgentEvaluator {
             failures,
             warnings,
             system_metrics,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         })
     }
 

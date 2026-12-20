@@ -8,7 +8,7 @@ use crate::auditor::{Reason, ReasonCode};
 use crate::leases::LeaseStore;
 use crate::windows::WindowSet;
 use async_trait::async_trait;
-use chrono::Duration;
+use jiff::SignedDuration;
 use model::types::{ChatMessage, ChatRequest};
 use model::ModelProvider;
 use std::fmt::Write as _;
@@ -115,7 +115,7 @@ impl ModelActionAuditor {
         model: impl Into<String>,
         windows: Arc<WindowSet>,
         leases: Arc<dyn LeaseStore>,
-        lease_ttl: Duration,
+        lease_ttl: SignedDuration,
     ) -> Self {
         Self {
             provider,
@@ -288,7 +288,6 @@ mod tests {
     use crate::action_auditor::rules::tests::{review, windows};
     use crate::effects::EffectClass;
     use crate::leases::{InMemoryLeaseStore, LeaseContext};
-    use chrono::TimeZone;
     use model::types::{ChatResponse, Choice, FinishReason, MessageRole, ModelInfo};
     use model::{ModelError, ModelResult};
     use std::sync::Mutex;
@@ -351,8 +350,8 @@ mod tests {
 
     const MODEL: &str = "mock-action-auditor";
 
-    fn open_monday() -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, 0).unwrap()
+    fn open_monday() -> jiff::Timestamp {
+        "2026-09-28T10:00:00Z".parse::<jiff::Timestamp>().unwrap()
     }
 
     fn deploy_ctx<'a>(window: Option<&'a str>, lease: LeaseContext<'a>) -> ActionContext<'a> {
@@ -372,7 +371,7 @@ mod tests {
             MODEL,
             windows(),
             Arc::new(InMemoryLeaseStore::default()),
-            Duration::minutes(10),
+            SignedDuration::from_mins(10),
         );
         (auditor, provider)
     }
@@ -478,7 +477,7 @@ mod tests {
             MODEL,
             windows(),
             store.clone(),
-            Duration::minutes(10),
+            SignedDuration::from_mins(10),
         );
         (auditor, provider, store)
     }
@@ -522,7 +521,7 @@ mod tests {
             MODEL,
             windows(),
             store.clone(),
-            Duration::minutes(10),
+            SignedDuration::from_mins(10),
         );
         let review = review("sandbox_deploy", EffectClass::Sandbox);
         let ctx = deploy_ctx(Some("business-hours"), sandbox_lease());
@@ -583,7 +582,7 @@ mod tests {
             ..LeaseContext::default()
         };
         let mut ctx = deploy_ctx(None, lease);
-        ctx.now = chrono::Utc.with_ymd_and_hms(2026, 10, 3, 10, 0, 0).unwrap();
+        ctx.now = "2026-10-03T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
         let verdict = auditor.review_action(&review, &ctx).await.unwrap();
         assert_eq!(verdict.kind(), crate::auditor::VerdictKind::Block);
         assert_eq!(provider.calls(), 0);

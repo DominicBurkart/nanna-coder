@@ -1,7 +1,7 @@
 use super::lineage::SessionId;
 use super::message::MessageId;
 use crate::auditor::ReasonCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -27,7 +27,7 @@ pub const NOTICES_PER_SESSION: usize = 16;
 pub struct SenderNotice {
     pub message_id: MessageId,
     pub codes: Vec<ReasonCode>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     rendered: String,
 }
 
@@ -43,7 +43,7 @@ impl SenderNotice {
         &self.rendered
     }
 
-    pub(super) fn new(message_id: MessageId, codes: &[ReasonCode], at: DateTime<Utc>) -> Self {
+    pub(super) fn new(message_id: MessageId, codes: &[ReasonCode], at: Timestamp) -> Self {
         let codes = if codes.is_empty() {
             vec![ReasonCode::Other]
         } else {
@@ -67,7 +67,7 @@ impl SenderNotice {
     #[doc(hidden)]
     pub fn example() -> Self {
         let id = MessageId::from_uuid(uuid::Uuid::nil());
-        Self::new(id, &[ReasonCode::SecretLeak], DateTime::<Utc>::UNIX_EPOCH)
+        Self::new(id, &[ReasonCode::SecretLeak], Timestamp::UNIX_EPOCH)
     }
 }
 
@@ -147,12 +147,11 @@ impl NoticeTable {
 mod tests {
     use super::*;
     use crate::task::TaskId;
-    use chrono::TimeZone;
     use proptest::prelude::*;
     use std::sync::Arc;
 
-    fn at() -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn at() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn session(name: &str) -> SessionId {

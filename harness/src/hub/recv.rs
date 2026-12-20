@@ -16,7 +16,7 @@ use crate::action_auditor::{
 use crate::auditor::ReasonCode;
 use crate::effects::EffectClass;
 use crate::pr_tools::{fenced_untrusted_as, untrusted_notice_as, Budget, FenceLabel};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt;
@@ -88,7 +88,7 @@ pub struct RenderedMessage {
     pub relation: Relation,
     pub kind: MessageKind,
     pub in_reply_to: Option<MessageId>,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     pub subject: String,
     pub body: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -232,7 +232,7 @@ impl MessageHub {
                 waiting = Some(self.enter_wait(to.session()));
             }
             self.clock
-                .sleep(Duration::milliseconds(RECV_POLL_MILLIS))
+                .sleep(SignedDuration::from_millis(RECV_POLL_MILLIS))
                 .await;
             left -= RECV_POLL_MILLIS;
         }
@@ -277,10 +277,10 @@ impl MessageHub {
         let queue = self.pending(to)?;
         let total = queue.len();
         let started = self.clock.now();
-        let budget = Duration::seconds(RECV_REVIEW_BUDGET_SECS);
+        let budget = SignedDuration::from_secs(RECV_REVIEW_BUDGET_SECS);
         for message in queue.into_iter().take(max) {
             bytes = bytes.saturating_add(message.subject.len() + message.body.len());
-            let spent = self.clock.now() - started >= budget;
+            let spent = self.clock.now().duration_since(started) >= budget;
             if !judged.is_empty() && (bytes > RECV_PAGE_BYTES || spent) {
                 break;
             }
@@ -514,7 +514,6 @@ mod tests {
     use crate::leases::{Clock, SimulatedClock, SleepFuture};
     use crate::task::TaskId;
     use async_trait::async_trait;
-    use chrono::TimeZone;
     use futures::FutureExt;
     use model::types::{ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, MessageRole};
     use model::{ModelProvider, ModelResult};
@@ -530,8 +529,8 @@ mod tests {
         format!("{}_{}", "ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
     }
 
-    fn start() -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     #[derive(Clone)]
@@ -550,7 +549,7 @@ mod tests {
     struct Recorder {
         say: Say,
         seen: Mutex<Vec<Seen>>,
-        tick: Option<(SimulatedClock, Duration)>,
+        tick: Option<(SimulatedClock, SignedDuration)>,
     }
 
     impl Recorder {
@@ -563,7 +562,7 @@ mod tests {
         }
 
         fn ticking(say: Say, clock: &SimulatedClock, secs: i64) -> Arc<Self> {
-            let tick = Some((clock.clone(), Duration::seconds(secs)));
+            let tick = Some((clock.clone(), SignedDuration::from_secs(secs)));
             Arc::new(Self {
                 tick,
                 ..Self::bare(say)
@@ -775,7 +774,7 @@ mod tests {
 
         fn prune(
             &self,
-            now: DateTime<Utc>,
+            now: Timestamp,
             policy: &crate::hub::store::Retention,
         ) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
@@ -817,7 +816,7 @@ mod tests {
             &self,
             id: SessionId,
             s: SessionStatus,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), StoreError> {
             self.inner.set_status(id, s, at)
         }
@@ -832,7 +831,7 @@ mod tests {
 
         fn prune(
             &self,
-            now: DateTime<Utc>,
+            now: Timestamp,
             policy: &crate::hub::store::Retention,
         ) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
@@ -911,7 +910,7 @@ mod tests {
             &self,
             id: SessionId,
             s: SessionStatus,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), StoreError> {
             self.inner.set_status(id, s, at)
         }
@@ -926,7 +925,7 @@ mod tests {
 
         fn prune(
             &self,
-            now: DateTime<Utc>,
+            now: Timestamp,
             policy: &crate::hub::store::Retention,
         ) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
@@ -956,11 +955,11 @@ mod tests {
     }
 
     impl Clock for GateClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.inner.now()
         }
 
-        fn sleep(&self, duration: Duration) -> SleepFuture<'_> {
+        fn sleep(&self, duration: SignedDuration) -> SleepFuture<'_> {
             Box::pin(async move {
                 self.gate.acquire().await.unwrap().forget();
                 self.inner.advance(duration);
@@ -995,11 +994,11 @@ mod tests {
     struct StuckClock(SimulatedClock);
 
     impl Clock for StuckClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.0.now()
         }
 
-        fn sleep(&self, _duration: Duration) -> SleepFuture<'_> {
+        fn sleep(&self, _duration: SignedDuration) -> SleepFuture<'_> {
             Box::pin(std::future::pending())
         }
     }
@@ -1946,7 +1945,7 @@ mod tests {
         assert_eq!(bodies(&page), ["late"]);
         assert_eq!(
             world.clock.sleeps(),
-            [Duration::milliseconds(RECV_POLL_MILLIS); 2]
+            [SignedDuration::from_millis(RECV_POLL_MILLIS); 2]
         );
     }
 
@@ -1966,14 +1965,14 @@ mod tests {
                 .clock
                 .sleeps()
                 .iter()
-                .map(|d| d.num_milliseconds())
+                .map(|d| d.as_millis() as i64)
                 .sum();
             assert_eq!(slept, total, "asked {asked}");
             assert!(world
                 .clock
                 .sleeps()
                 .iter()
-                .all(|d| d.num_milliseconds() <= RECV_POLL_MILLIS));
+                .all(|d| d.as_millis() <= i128::from(RECV_POLL_MILLIS)));
         }
     }
 
@@ -2350,7 +2349,7 @@ mod tests {
     fn a_blocking_recv_enters_waiting_without_touching_activity_and_leaves_on_arrival() {
         let (world, a, b, gate) = waiting_world();
         let hub = world.gated(&gate);
-        world.clock.advance(Duration::seconds(5));
+        world.clock.advance(SignedDuration::from_secs(5));
         let before = world.record(&b);
         let mut waiting = call(&hub, &b, 30);
         assert!(parked(&mut waiting));
@@ -2816,7 +2815,7 @@ mod tests {
 
         fn slept_millis(&self) -> i64 {
             let sleeps = self.clock.sleeps();
-            sleeps.iter().map(|each| each.num_milliseconds()).sum()
+            sleeps.iter().map(|each| each.as_millis() as i64).sum()
         }
     }
 
@@ -2967,7 +2966,10 @@ mod tests {
         let started = world.clock.now();
         gate.release(10);
         let page = finished(call(&hub, &b, 30)).unwrap();
-        assert_eq!(world.clock.now() - started, Duration::seconds(2));
+        assert_eq!(
+            world.clock.now().duration_since(started),
+            SignedDuration::from_secs(2)
+        );
         assert!(page.idle_limit);
     }
 
@@ -2983,7 +2985,10 @@ mod tests {
         let one = finished(first).unwrap();
         let two = finished(second).unwrap();
         assert!(one.idle_limit && two.idle_limit);
-        assert_eq!(world.clock.now() - started, Duration::seconds(3));
+        assert_eq!(
+            world.clock.now().duration_since(started),
+            SignedDuration::from_secs(3)
+        );
     }
 
     #[tokio::test]

@@ -24,7 +24,7 @@
 //! earlier of the two instants.
 //!
 //! ```
-//! use chrono::{TimeZone, Utc};
+//! use jiff::Timestamp;
 //! use nanna::windows::WindowSet;
 //!
 //! let set = WindowSet::parse(
@@ -40,9 +40,9 @@
 //! )
 //! .unwrap();
 //!
-//! let saturday = Utc.with_ymd_and_hms(2026, 9, 26, 10, 0, 0).unwrap();
+//! let saturday = "2026-09-26T10:00:00Z".parse::<Timestamp>().unwrap();
 //! assert!(!set.is_open("business-hours", saturday).unwrap());
-//! let monday_0930_paris = Utc.with_ymd_and_hms(2026, 9, 28, 7, 30, 0).unwrap();
+//! let monday_0930_paris = "2026-09-28T07:30:00Z".parse::<Timestamp>().unwrap();
 //! assert_eq!(set.next_open("business-hours", saturday).unwrap(), monday_0930_paris);
 //! ```
 //!
@@ -50,11 +50,9 @@
 //! answered by [`WindowGating`]. The scheduler integration that parks a task
 //! until [`WindowSet::next_open`] is out of scope for this module.
 
-use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Timelike, Utc,
-    Weekday,
-};
-use chrono_tz::Tz;
+use jiff::civil::{Date, Time, Weekday};
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -107,14 +105,14 @@ pub enum WindowError {
     UnknownEffectLevel(String),
     /// [`WindowSet::open_adhoc`] was given a zero or negative duration.
     #[error("ad-hoc window duration must be positive, got {0}")]
-    NonPositiveDuration(Duration),
+    NonPositiveDuration(SignedDuration),
     /// No opening exists within [`NEXT_OPEN_HORIZON_DAYS`] of the query.
     #[error("window `{name}` has no opening within {horizon_days} days of {from}")]
     NoUpcomingOpening {
         /// Window that was queried.
         name: String,
         /// Instant the search started from.
-        from: DateTime<Utc>,
+        from: Timestamp,
         /// Search horizon in days.
         horizon_days: i64,
     },
@@ -234,21 +232,21 @@ impl WindowGating {
 /// Parse a human-entered duration such as `30m`, `2h` or `1d`.
 ///
 /// ```
-/// use chrono::Duration;
+/// use jiff::SignedDuration;
 /// use nanna::windows::parse_duration;
 ///
-/// assert_eq!(parse_duration("2h").unwrap(), Duration::hours(2));
+/// assert_eq!(parse_duration("2h").unwrap(), SignedDuration::from_hours(2));
 /// assert!(parse_duration("soon").is_err());
 /// ```
-pub fn parse_duration(input: &str) -> Result<Duration, WindowError> {
+pub fn parse_duration(input: &str) -> Result<SignedDuration, WindowError> {
     let invalid = || WindowError::InvalidDuration(input.to_string());
     let unit = input.chars().last().ok_or_else(invalid)?;
     let digits = &input[..input.len() - unit.len_utf8()];
     let value = i64::from(digits.parse::<u32>().map_err(|_| invalid())?);
     match unit {
-        'm' => Ok(Duration::minutes(value)),
-        'h' => Ok(Duration::hours(value)),
-        'd' => Ok(Duration::days(value)),
+        'm' => Ok(SignedDuration::from_mins(value)),
+        'h' => Ok(SignedDuration::from_hours(value)),
+        'd' => Ok(SignedDuration::from_hours(value * 24)),
         _ => Err(invalid()),
     }
 }
@@ -277,12 +275,12 @@ struct RawWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     name: String,
-    timezone: Tz,
+    timezone: TimeZone,
     days: [bool; 7],
-    start: NaiveTime,
-    end: NaiveTime,
+    start: Time,
+    end: Time,
     applies_to: BTreeSet<EffectLevel>,
-    holidays: BTreeSet<NaiveDate>,
+    holidays: BTreeSet<Date>,
 }
 
 fn invalid(window: &str, field: &'static str, reason: impl Into<String>) -> WindowError {
@@ -293,8 +291,35 @@ fn invalid(window: &str, field: &'static str, reason: impl Into<String>) -> Wind
     }
 }
 
-fn parse_time(window: &str, field: &'static str, value: &str) -> Result<NaiveTime, WindowError> {
-    NaiveTime::parse_from_str(value, "%H:%M")
+const WEEKDAYS: [(Weekday, &str); 7] = [
+    (Weekday::Monday, "monday"),
+    (Weekday::Tuesday, "tuesday"),
+    (Weekday::Wednesday, "wednesday"),
+    (Weekday::Thursday, "thursday"),
+    (Weekday::Friday, "friday"),
+    (Weekday::Saturday, "saturday"),
+    (Weekday::Sunday, "sunday"),
+];
+
+fn parse_weekday(day: &str) -> Option<Weekday> {
+    WEEKDAYS
+        .iter()
+        .find(|(_, name)| day.eq_ignore_ascii_case(name) || day.eq_ignore_ascii_case(&name[..3]))
+        .map(|(weekday, _)| *weekday)
+}
+
+fn parse_zone(name: &str) -> Result<TimeZone, String> {
+    let zone = TimeZoneDatabase::bundled()
+        .get(name)
+        .map_err(|e| e.to_string())?;
+    if zone.iana_name() != Some(name) {
+        return Err("not an exact IANA timezone name".to_string());
+    }
+    Ok(zone)
+}
+
+fn parse_time(window: &str, field: &'static str, value: &str) -> Result<Time, WindowError> {
+    Time::strptime("%H:%M", value)
         .map_err(|e| invalid(window, field, format!("`{value}` is not HH:MM ({e})")))
 }
 
@@ -306,16 +331,16 @@ impl TryFrom<RawWindow> for Window {
         if name.is_empty() {
             return Err(invalid(&name, "name", "must not be empty"));
         }
-        let timezone = Tz::from_str(&raw.timezone)
+        let timezone = parse_zone(&raw.timezone)
             .map_err(|e| invalid(&name, "timezone", format!("`{}`: {e}", raw.timezone)))?;
         if raw.days.is_empty() {
             return Err(invalid(&name, "days", "must list at least one day"));
         }
         let mut days = [false; 7];
         for day in &raw.days {
-            let weekday = Weekday::from_str(day)
-                .map_err(|_| invalid(&name, "days", format!("unrecognised day `{day}`")))?;
-            let slot = &mut days[weekday.num_days_from_monday() as usize];
+            let weekday = parse_weekday(day)
+                .ok_or_else(|| invalid(&name, "days", format!("unrecognised day `{day}`")))?;
+            let slot = &mut days[weekday.to_monday_zero_offset() as usize];
             if *slot {
                 return Err(invalid(&name, "days", format!("duplicate day `{day}`")));
             }
@@ -350,7 +375,7 @@ impl TryFrom<RawWindow> for Window {
             .holidays
             .iter()
             .map(|date| {
-                NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(|e| {
+                Date::strptime("%Y-%m-%d", date).map_err(|e| {
                     invalid(
                         &name,
                         "holidays",
@@ -358,7 +383,7 @@ impl TryFrom<RawWindow> for Window {
                     )
                 })
             })
-            .collect::<Result<BTreeSet<NaiveDate>, WindowError>>()?;
+            .collect::<Result<BTreeSet<Date>, WindowError>>()?;
         Ok(Window {
             name,
             timezone,
@@ -382,20 +407,23 @@ impl TryFrom<RawWindow> for Window {
 /// Empty when `time` falls inside a spring-forward gap and no later local
 /// minute on `date` resolves either (vanishingly rare: only the last local
 /// minute of a date whose very last hour is skipped).
-fn candidates_at_or_after(tz: &Tz, date: NaiveDate, time: NaiveTime) -> Vec<DateTime<Utc>> {
-    let first_minute = time.num_seconds_from_midnight() / 60;
+fn candidates_at_or_after(zone: &TimeZone, date: Date, start: Time) -> Vec<Timestamp> {
+    let first_minute = start.hour() as u32 * 60 + start.minute() as u32;
     (first_minute..MINUTES_PER_DAY)
-        .filter_map(|minute| NaiveTime::from_hms_opt(minute / 60, minute % 60, 0))
-        .find_map(
-            |candidate| match tz.from_local_datetime(&date.and_time(candidate)) {
-                LocalResult::None => None,
-                LocalResult::Single(instant) => Some(vec![instant.with_timezone(&Utc)]),
-                LocalResult::Ambiguous(earliest, latest) => Some(vec![
-                    earliest.with_timezone(&Utc),
-                    latest.with_timezone(&Utc),
-                ]),
-            },
-        )
+        .find_map(|minute| {
+            let local = date.at((minute / 60) as i8, (minute % 60) as i8, 0, 0);
+            let offsets = match zone.to_ambiguous_timestamp(local).offset() {
+                AmbiguousOffset::Gap { .. } => return None,
+                AmbiguousOffset::Unambiguous { offset } => vec![offset],
+                AmbiguousOffset::Fold { before, after } => vec![before, after],
+            };
+            Some(
+                offsets
+                    .into_iter()
+                    .filter_map(|offset| offset.to_timestamp(local).ok())
+                    .collect(),
+            )
+        })
         .unwrap_or_default()
 }
 
@@ -406,17 +434,17 @@ impl Window {
     }
 
     /// IANA timezone the window's wall-clock times are expressed in.
-    pub fn timezone(&self) -> Tz {
-        self.timezone
+    pub fn timezone(&self) -> TimeZone {
+        self.timezone.clone()
     }
 
     /// Inclusive local start time.
-    pub fn start(&self) -> NaiveTime {
+    pub fn start(&self) -> Time {
         self.start
     }
 
     /// Exclusive local end time.
-    pub fn end(&self) -> NaiveTime {
+    pub fn end(&self) -> Time {
         self.end
     }
 
@@ -426,7 +454,7 @@ impl Window {
             .iter()
             .enumerate()
             .filter(|(_, enabled)| **enabled)
-            .filter_map(|(index, _)| Weekday::try_from(index as u8).ok())
+            .filter_map(|(index, _)| Weekday::from_monday_zero_offset(index as i8).ok())
             .collect()
     }
 
@@ -436,30 +464,34 @@ impl Window {
     }
 
     /// Local dates on which the window is closed regardless of weekday.
-    pub fn holidays(&self) -> Vec<NaiveDate> {
+    pub fn holidays(&self) -> Vec<Date> {
         self.holidays.iter().copied().collect()
     }
 
-    fn day_eligible(&self, date: NaiveDate) -> bool {
-        self.days[date.weekday().num_days_from_monday() as usize] && !self.holidays.contains(&date)
+    fn day_eligible(&self, date: Date) -> bool {
+        self.days[date.weekday().to_monday_zero_offset() as usize] && !self.holidays.contains(&date)
     }
 
     /// Whether the recurring schedule is open at `now`.
-    pub fn is_open_at(&self, now: DateTime<Utc>) -> bool {
-        let local = now.with_timezone(&self.timezone);
+    pub fn is_open_at(&self, now: Timestamp) -> bool {
+        let local = self.timezone.to_datetime(now);
         let time = local.time();
-        self.day_eligible(local.date_naive()) && self.start <= time && time < self.end
+        self.day_eligible(local.date()) && self.start <= time && time < self.end
     }
 
     /// Earliest instant at or after `now` when the recurring schedule is open,
     /// or `None` if there is none within [`NEXT_OPEN_HORIZON_DAYS`].
-    pub fn next_open(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn next_open(&self, now: Timestamp) -> Option<Timestamp> {
         if self.is_open_at(now) {
             return Some(now);
         }
-        let today = now.with_timezone(&self.timezone).date_naive();
+        let today = self.timezone.to_datetime(now).date();
         (0..=NEXT_OPEN_HORIZON_DAYS)
-            .map(|offset| today + Duration::days(offset))
+            .filter_map(|offset| {
+                today
+                    .checked_add(SignedDuration::from_hours(offset * 24))
+                    .ok()
+            })
             .filter(|date| self.day_eligible(*date))
             .find_map(|date| {
                 candidates_at_or_after(&self.timezone, date, self.start)
@@ -476,13 +508,13 @@ pub struct AdhocWindow {
     /// Name of the recurring window being temporarily opened.
     pub name: String,
     /// Inclusive instant the override starts.
-    pub from: DateTime<Utc>,
+    pub from: Timestamp,
     /// Exclusive instant the override ends.
-    pub until: DateTime<Utc>,
+    pub until: Timestamp,
 }
 
 impl AdhocWindow {
-    fn covers(&self, name: &str, now: DateTime<Utc>) -> bool {
+    fn covers(&self, name: &str, now: Timestamp) -> bool {
         self.name == name && self.from <= now && now < self.until
     }
 }
@@ -561,18 +593,18 @@ impl WindowSet {
     /// schedule or an ad-hoc override.
     ///
     /// ```
-    /// use chrono::{TimeZone, Utc};
+    /// use jiff::Timestamp;
     /// use nanna::windows::WindowSet;
     ///
     /// let set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",
     /// )
     /// .unwrap();
-    /// let monday_1100_paris = Utc.with_ymd_and_hms(2026, 9, 28, 9, 0, 0).unwrap();
+    /// let monday_1100_paris = "2026-09-28T09:00:00Z".parse::<Timestamp>().unwrap();
     /// assert!(set.is_open("oncall", monday_1100_paris).unwrap());
     /// assert!(set.is_open("missing", monday_1100_paris).is_err());
     /// ```
-    pub fn is_open(&self, name: &str, now: DateTime<Utc>) -> Result<bool, WindowError> {
+    pub fn is_open(&self, name: &str, now: Timestamp) -> Result<bool, WindowError> {
         let window = self.get(name)?;
         Ok(window.is_open_at(now) || self.adhoc.iter().any(|adhoc| adhoc.covers(name, now)))
     }
@@ -583,18 +615,18 @@ impl WindowSet {
     /// result is `now` itself when the window is already open.
     ///
     /// ```
-    /// use chrono::{TimeZone, Utc};
+    /// use jiff::Timestamp;
     /// use nanna::windows::WindowSet;
     ///
     /// let set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",
     /// )
     /// .unwrap();
-    /// let sunday = Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0).unwrap();
-    /// let monday_1000_paris = Utc.with_ymd_and_hms(2026, 9, 28, 8, 0, 0).unwrap();
+    /// let sunday = "2026-09-27T12:00:00Z".parse::<Timestamp>().unwrap();
+    /// let monday_1000_paris = "2026-09-28T08:00:00Z".parse::<Timestamp>().unwrap();
     /// assert_eq!(set.next_open("oncall", sunday).unwrap(), monday_1000_paris);
     /// ```
-    pub fn next_open(&self, name: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, WindowError> {
+    pub fn next_open(&self, name: &str, now: Timestamp) -> Result<Timestamp, WindowError> {
         let window = self.get(name)?;
         if self.is_open(name, now)? {
             return Ok(now);
@@ -621,27 +653,27 @@ impl WindowSet {
     /// override that was recorded.
     ///
     /// ```
-    /// use chrono::{Duration, TimeZone, Utc};
+    /// use jiff::{SignedDuration, Timestamp};
     /// use nanna::windows::WindowSet;
     ///
     /// let mut set = WindowSet::parse(
     ///     "[[window]]\nname = \"oncall\"\ntimezone = \"Europe/Paris\"\ndays = [\"mon\"]\nstart = \"10:00\"\nend = \"12:00\"\napplies_to = [\"production\"]\n",
     /// )
     /// .unwrap();
-    /// let sunday = Utc.with_ymd_and_hms(2026, 9, 27, 12, 0, 0).unwrap();
+    /// let sunday = "2026-09-27T12:00:00Z".parse::<Timestamp>().unwrap();
     /// assert!(!set.is_open("oncall", sunday).unwrap());
-    /// set.open_adhoc("oncall", Duration::hours(2), sunday).unwrap();
+    /// set.open_adhoc("oncall", SignedDuration::from_hours(2), sunday).unwrap();
     /// assert!(set.is_open("oncall", sunday).unwrap());
-    /// assert!(!set.is_open("oncall", sunday + Duration::hours(2)).unwrap());
+    /// assert!(!set.is_open("oncall", sunday + SignedDuration::from_hours(2)).unwrap());
     /// ```
     pub fn open_adhoc(
         &mut self,
         name: &str,
-        duration: Duration,
-        now: DateTime<Utc>,
+        duration: SignedDuration,
+        now: Timestamp,
     ) -> Result<AdhocWindow, WindowError> {
         let window = self.get(name)?;
-        if duration <= Duration::zero() {
+        if duration <= SignedDuration::ZERO {
             return Err(WindowError::NonPositiveDuration(duration));
         }
         let adhoc = AdhocWindow {
@@ -665,7 +697,7 @@ impl FromStr for WindowSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::time;
     use proptest::prelude::*;
 
     const EXAMPLE: &str = r#"
@@ -687,8 +719,34 @@ end = "12:00"
 applies_to = ["production"]
 "#;
 
-    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
+    #[test]
+    fn day_names_accept_short_and_long_forms_in_any_case() {
+        let set = single("\"Monday\", \"TUE\"", "9:05", "17:00");
+        assert_eq!(
+            set.window("w").unwrap().days(),
+            vec![Weekday::Monday, Weekday::Tuesday]
+        );
+        assert_eq!(set.window("w").unwrap().start(), time(9, 5, 0, 0));
+        for day in ["mo", "mond", ""] {
+            assert!(parse_weekday(day).is_none(), "{day}");
+        }
+    }
+
+    #[test]
+    fn timezone_names_must_match_the_iana_spelling() {
+        assert!(parse_zone("Europe/Paris").is_ok());
+        for name in ["europe/paris", "Mars/Olympus"] {
+            assert!(parse_zone(name).is_err(), "{name}");
+        }
+    }
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> Timestamp {
+        Date::new(y as i16, mo as i8, d as i8)
+            .unwrap()
+            .at(h as i8, mi as i8, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
     }
 
     fn example() -> WindowSet {
@@ -708,24 +766,21 @@ applies_to = ["production"]
         let names: Vec<&str> = set.windows().map(Window::name).collect();
         assert_eq!(names, vec!["business-hours", "oncall"]);
         let bh = set.window("business-hours").unwrap();
-        assert_eq!(bh.timezone(), chrono_tz::Europe::Paris);
-        assert_eq!(bh.start(), NaiveTime::from_hms_opt(9, 30, 0).unwrap());
-        assert_eq!(bh.end(), NaiveTime::from_hms_opt(17, 0, 0).unwrap());
+        assert_eq!(bh.timezone().iana_name(), Some("Europe/Paris"));
+        assert_eq!(bh.start(), time(9, 30, 0, 0));
+        assert_eq!(bh.end(), time(17, 0, 0, 0));
         assert_eq!(
             bh.days(),
             vec![
-                Weekday::Mon,
-                Weekday::Tue,
-                Weekday::Wed,
-                Weekday::Thu,
-                Weekday::Fri
+                Weekday::Monday,
+                Weekday::Tuesday,
+                Weekday::Wednesday,
+                Weekday::Thursday,
+                Weekday::Friday
             ]
         );
         assert!(bh.applies_to().contains(&EffectLevel::Production));
-        assert_eq!(
-            bh.holidays(),
-            vec![NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()]
-        );
+        assert_eq!(bh.holidays(), vec![Date::new(2026, 12, 25).unwrap()]);
         assert!(set.window("nope").is_none());
         assert!(set.adhoc_windows().is_empty());
     }
@@ -902,9 +957,9 @@ applies_to = ["production"]
 
     #[test]
     fn no_upcoming_opening_when_every_eligible_day_is_a_holiday() {
-        let first = NaiveDate::from_ymd_opt(2026, 9, 28).unwrap();
+        let first = Date::new(2026, 9, 28).unwrap();
         let holidays: Vec<String> = (0..=NEXT_OPEN_HORIZON_DAYS / 7 + 2)
-            .map(|week| format!("\"{}\"", first + Duration::weeks(week)))
+            .map(|week| format!("\"{}\"", first + SignedDuration::from_hours(week * 7 * 24)))
             .collect();
         let src = format!(
             "[[window]]\nname = \"w\"\ntimezone = \"UTC\"\ndays = [\"mon\"]\nstart = \"09:00\"\nend = \"17:00\"\napplies_to = [\"production\"]\nholidays = [{}]\n",
@@ -929,7 +984,7 @@ applies_to = ["production"]
             Err(WindowError::UnknownWindow(_))
         ));
         assert!(matches!(
-            set.open_adhoc("nope", Duration::hours(1), now),
+            set.open_adhoc("nope", SignedDuration::from_hours(1), now),
             Err(WindowError::UnknownWindow(_))
         ));
     }
@@ -939,7 +994,11 @@ applies_to = ["production"]
         let mut set = example();
         let saturday_noon = utc(2026, 9, 26, 10, 0);
         let adhoc = set
-            .open_adhoc("business-hours", Duration::hours(2), saturday_noon)
+            .open_adhoc(
+                "business-hours",
+                SignedDuration::from_hours(2),
+                saturday_noon,
+            )
             .unwrap();
         assert_eq!(adhoc.name, "business-hours");
         assert_eq!(adhoc.from, saturday_noon);
@@ -970,11 +1029,11 @@ applies_to = ["production"]
         let mut set = example();
         let now = utc(2026, 9, 26, 10, 0);
         assert!(matches!(
-            set.open_adhoc("business-hours", Duration::zero(), now),
+            set.open_adhoc("business-hours", SignedDuration::ZERO, now),
             Err(WindowError::NonPositiveDuration(_))
         ));
         assert!(matches!(
-            set.open_adhoc("business-hours", Duration::minutes(-5), now),
+            set.open_adhoc("business-hours", SignedDuration::from_mins(-5), now),
             Err(WindowError::NonPositiveDuration(_))
         ));
         assert!(set.adhoc_windows().is_empty());
@@ -1067,7 +1126,7 @@ applies_to = ["production"]
         let set = single("\"Monday\", \"TUE\"", "09:00", "10:00");
         assert_eq!(
             set.window("w").unwrap().days(),
-            vec![Weekday::Mon, Weekday::Tue]
+            vec![Weekday::Monday, Weekday::Tuesday]
         );
     }
 
@@ -1135,10 +1194,16 @@ applies_to = ["production"]
 
     #[test]
     fn parse_duration_accepts_minutes_hours_days() {
-        assert_eq!(parse_duration("30m").unwrap(), Duration::minutes(30));
-        assert_eq!(parse_duration("2h").unwrap(), Duration::hours(2));
-        assert_eq!(parse_duration("1d").unwrap(), Duration::days(1));
-        assert_eq!(parse_duration("0h").unwrap(), Duration::zero());
+        assert_eq!(
+            parse_duration("30m").unwrap(),
+            SignedDuration::from_mins(30)
+        );
+        assert_eq!(parse_duration("2h").unwrap(), SignedDuration::from_hours(2));
+        assert_eq!(
+            parse_duration("1d").unwrap(),
+            SignedDuration::from_hours(24)
+        );
+        assert_eq!(parse_duration("0h").unwrap(), SignedDuration::ZERO);
     }
 
     #[test]
@@ -1172,12 +1237,12 @@ applies_to = ["production"]
                 ((start + 1)..1440).prop_map(move |end| {
                     let days: Vec<String> = (0u8..7)
                         .filter(|bit| day_mask & (1 << bit) != 0)
-                        .map(|bit| format!("\"{}\"", Weekday::try_from(bit).unwrap()))
+                        .map(|bit| format!("\"{}\"", WEEKDAYS[usize::from(bit)].1))
                         .collect();
-                    let base = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+                    let base = Date::new(2026, 1, 1).unwrap();
                     let holidays: Vec<String> = holiday_offsets
                         .iter()
-                        .map(|off| format!("\"{}\"", base + Duration::days(i64::from(*off))))
+                        .map(|off| format!("\"{}\"", base + SignedDuration::from_hours(i64::from(*off) * 24)))
                         .collect();
                     format!(
                         "[[window]]\nname = \"w\"\ntimezone = \"{}\"\ndays = [{}]\nstart = \"{:02}:{:02}\"\nend = \"{:02}:{:02}\"\napplies_to = [\"production\"]\nholidays = [{}]\n",
@@ -1193,8 +1258,8 @@ applies_to = ["production"]
             })
     }
 
-    fn arb_now() -> impl Strategy<Value = DateTime<Utc>> {
-        (1_735_689_600i64..1_798_761_600).prop_map(|secs| Utc.timestamp_opt(secs, 0).unwrap())
+    fn arb_now() -> impl Strategy<Value = Timestamp> {
+        (1_735_689_600i64..1_798_761_600).prop_map(|secs| Timestamp::from_second(secs).unwrap())
     }
 
     proptest! {
@@ -1214,8 +1279,8 @@ applies_to = ["production"]
             minutes in 1i64..(24 * 60),
         ) {
             let mut set = WindowSet::parse(&src).unwrap();
-            let opened_at = now - Duration::minutes(opened_ago);
-            set.open_adhoc("w", Duration::minutes(minutes), opened_at).unwrap();
+            let opened_at = now - SignedDuration::from_mins(opened_ago);
+            set.open_adhoc("w", SignedDuration::from_mins(minutes), opened_at).unwrap();
             let next = set.next_open("w", now).unwrap();
             prop_assert!(next >= now);
             prop_assert!(set.is_open("w", next).unwrap());

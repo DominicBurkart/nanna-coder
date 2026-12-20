@@ -145,8 +145,8 @@ fn read_commit(repo: &Repository, oid: git2::Oid) -> GitOperationResult<GitCommi
         .to_string();
 
     let timestamp_seconds = commit_obj.time().seconds();
-    let timestamp = chrono::DateTime::from_timestamp(timestamp_seconds, 0)
-        .ok_or_else(|| GitOperationError::InvalidUtf8("timestamp".to_string()))?;
+    let timestamp = jiff::Timestamp::from_second(timestamp_seconds)
+        .map_err(|_| GitOperationError::InvalidUtf8("timestamp".to_string()))?;
 
     let mut git_commit =
         GitCommit::new(oid.to_string(), title, author_name, author_email, timestamp);

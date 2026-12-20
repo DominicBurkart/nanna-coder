@@ -15,7 +15,7 @@ use crate::hub::store::InMemoryActivityStore;
 use crate::identity::{IdentityCatalog, LIBRARIAN_IDENTITY};
 use crate::task::{TaskId, UnavailableLibrarian};
 use crate::test_support::escalation::{plane, CapturingSink};
-use chrono::Utc;
+use jiff::Timestamp;
 use model::ModelProvider;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -140,7 +140,7 @@ fn agent(rig: &Rig, root: &RootId, name: &str) -> SessionBinding {
     let binding = bound(&card, TaskId(name.to_string()), lineage);
     let registry = rig.runtime.registry().unwrap();
     registry
-        .register(&binding, "work on the parser", Utc::now())
+        .register(&binding, "work on the parser", Timestamp::now())
         .unwrap();
     binding
 }
@@ -151,7 +151,7 @@ fn with_librarian_record(rig: &Rig, caller: &SessionBinding) {
     let binding = bound(&card, TaskId("lib-task".to_string()), lineage);
     let registry = rig.runtime.registry().unwrap();
     registry
-        .register_librarian_session(&binding, 1, Utc::now())
+        .register_librarian_session(&binding, 1, Timestamp::now())
         .unwrap();
 }
 
