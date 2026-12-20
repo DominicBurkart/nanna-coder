@@ -7,7 +7,7 @@ use crate::hub::message::{
 use crate::hub::session::{SessionKind, SessionRecord, SessionStatus};
 use crate::identity::DevLoop;
 use crate::task::TaskId;
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,8 @@ pub(super) fn root(n: u128) -> RootId {
     RootId::mcp(Uuid::from_u128(n))
 }
 
-pub(super) fn at(secs: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+pub(super) fn at(secs: i64) -> Timestamp {
+    Timestamp::from_second(1_700_000_000 + secs).unwrap()
 }
 
 pub(super) fn session(
@@ -93,9 +93,9 @@ pub(super) fn mid(n: u128) -> MessageId {
 
 pub(super) fn policy() -> Retention {
     Retention {
-        completed_session_ttl: chrono::Duration::seconds(1000),
-        acked_message_ttl: chrono::Duration::seconds(100),
-        unacked_message_ttl: chrono::Duration::seconds(1000),
+        completed_session_ttl: jiff::SignedDuration::from_secs(1000),
+        acked_message_ttl: jiff::SignedDuration::from_secs(100),
+        unacked_message_ttl: jiff::SignedDuration::from_secs(1000),
     }
 }
 
@@ -275,7 +275,7 @@ pub(super) fn active_lists_exactly_the_non_terminal_records_in_id_order<S: Sessi
     assert_eq!(listed[0].status, SessionStatus::Running);
     assert_eq!(listed[1].status, SessionStatus::WaitingOnMessages);
     assert_eq!(listed[2].status, SessionStatus::Pending);
-    let last: Vec<DateTime<Utc>> = listed.iter().map(|a| a.last_activity).collect();
+    let last: Vec<Timestamp> = listed.iter().map(|a| a.last_activity).collect();
     assert_eq!(last, [at(2), at(3), at(5)]);
     s.set_status(sid("b"), SessionStatus::Completed, at(9))
         .unwrap();

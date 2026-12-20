@@ -48,7 +48,7 @@
 
 use crate::monitoring::SystemMetrics;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -77,7 +77,7 @@ fn dropped_metric(dropped: u64) -> MetricPoint {
         name: "nanna_telemetry_dropped_total".to_string(),
         metric_type: MetricType::Counter,
         value: dropped as f64,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         labels: HashMap::new(),
         unit: None,
         description: Some("Buffered points dropped because a buffer was full".to_string()),
@@ -202,9 +202,9 @@ pub struct TraceContext {
     /// Operation name
     pub operation_name: String,
     /// Start timestamp
-    pub start_time: DateTime<Utc>,
+    pub start_time: Timestamp,
     /// End timestamp
-    pub end_time: Option<DateTime<Utc>>,
+    pub end_time: Option<Timestamp>,
     /// Span attributes
     pub attributes: HashMap<String, String>,
     /// Span status
@@ -236,7 +236,7 @@ impl TraceContext {
             span_id: uuid::Uuid::new_v4().to_string(),
             parent_span_id: None,
             operation_name: operation_name.to_string(),
-            start_time: Utc::now(),
+            start_time: Timestamp::now(),
             end_time: None,
             attributes: HashMap::new(),
             status: SpanStatus::InProgress,
@@ -251,7 +251,7 @@ impl TraceContext {
             span_id: uuid::Uuid::new_v4().to_string(),
             parent_span_id: Some(self.span_id.clone()),
             operation_name: operation_name.to_string(),
-            start_time: Utc::now(),
+            start_time: Timestamp::now(),
             end_time: None,
             attributes: HashMap::new(),
             status: SpanStatus::InProgress,
@@ -279,13 +279,10 @@ impl TraceContext {
 
     /// Finish the span
     pub fn finish(&mut self) {
-        let end_time = Utc::now();
+        let end_time = Timestamp::now();
         self.end_time = Some(end_time);
         self.duration = Some(
-            end_time
-                .signed_duration_since(self.start_time)
-                .to_std()
-                .unwrap_or(Duration::ZERO),
+            Duration::try_from(end_time.duration_since(self.start_time)).unwrap_or(Duration::ZERO),
         );
 
         if self.status == SpanStatus::InProgress {
@@ -300,7 +297,7 @@ pub struct CustomEvent {
     /// Event name
     pub name: String,
     /// Event timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Event category
     pub category: String,
     /// Event attributes
@@ -321,7 +318,7 @@ pub struct MetricPoint {
     /// Metric value
     pub value: f64,
     /// Timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Labels/tags
     pub labels: HashMap<String, String>,
     /// Unit of measurement
@@ -862,7 +859,7 @@ impl TelemetrySystem {
             name: name.to_string(),
             metric_type: MetricType::Counter,
             value,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             labels: label_map,
             unit: None,
             description: None,
@@ -887,7 +884,7 @@ impl TelemetrySystem {
             name: name.to_string(),
             metric_type: MetricType::Gauge,
             value,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             labels: label_map,
             unit: None,
             description: None,
@@ -907,7 +904,7 @@ impl TelemetrySystem {
             name: name.to_string(),
             metric_type: MetricType::Histogram,
             value: duration.as_secs_f64(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             labels: HashMap::new(),
             unit: Some("seconds".to_string()),
             description: None,
@@ -925,7 +922,7 @@ impl TelemetrySystem {
     pub fn record_event(&self, name: &str, category: &str, data: serde_json::Value) {
         let event = CustomEvent {
             name: name.to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             category: category.to_string(),
             attributes: self.config.global_attributes.clone(),
             data,
@@ -1228,7 +1225,7 @@ mod tests {
         assert!(exporter.export_traces(vec![]).await.is_ok());
         assert!(exporter.health_check().await.unwrap());
         let system = crate::monitoring::SystemMetrics {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_latencies: HashMap::new(),
             cache_metrics: crate::monitoring::CacheMetrics {
                 hits: 0,
@@ -1268,7 +1265,7 @@ mod tests {
         let exporter = JsonlExporter::new(blocker.join("telemetry.jsonl"), 1024);
         let events = vec![CustomEvent {
             name: "e".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             category: "c".to_string(),
             attributes: HashMap::new(),
             data: serde_json::json!({}),
@@ -1392,7 +1389,7 @@ mod tests {
         let events: Vec<CustomEvent> = (0..40)
             .map(|n| CustomEvent {
                 name: format!("event-{n}"),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 category: "c".to_string(),
                 attributes: HashMap::new(),
                 data: serde_json::json!({ "n": n }),
@@ -1438,7 +1435,7 @@ mod tests {
             name: "test_metric".to_string(),
             metric_type: MetricType::Counter,
             value: 42.0,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             labels: HashMap::from([("env".to_string(), "test".to_string())]),
             unit: None,
             description: Some("Test metric".to_string()),

@@ -12,7 +12,7 @@ use super::adapter::Slot;
 use super::health::{HealthError, HealthSample, HealthSource};
 use crate::leases::Clock;
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +38,7 @@ pub trait HttpProbe: Send + Sync {
 /// A single entry in [`EndpointHealthSource`]'s rolling buffer.
 #[derive(Debug, Clone)]
 struct ProbeRecord {
-    at: DateTime<Utc>,
+    at: Timestamp,
     endpoint: String,
     status: Option<u16>,
     latency_ms: u32,
@@ -61,7 +61,7 @@ struct ProbeRecord {
 /// downstream rather than inventing a status code).
 ///
 /// ```
-/// use chrono::Duration;
+/// use jiff::SignedDuration;
 /// use nanna::leases::SystemClock;
 /// use nanna::rollout::{EndpointHealthSource, FakeHttpProbe, HealthSource, Slot};
 /// use std::sync::Arc;
@@ -74,7 +74,7 @@ struct ProbeRecord {
 ///     probe.clone(),
 ///     Arc::new(SystemClock),
 /// );
-/// let sample = source.sample(&Slot::new("slot-0"), Duration::minutes(1)).await.unwrap();
+/// let sample = source.sample(&Slot::new("slot-0"), SignedDuration::from_mins(1)).await.unwrap();
 /// assert_eq!(sample.endpoint_statuses["/health/v1"], 200);
 /// assert_eq!(sample.error_rate, 0.0);
 /// assert_eq!(probe.calls(), vec!["http://localhost:8080/health/v1".to_string()]);
@@ -109,7 +109,11 @@ impl EndpointHealthSource {
 
 #[async_trait]
 impl HealthSource for EndpointHealthSource {
-    async fn sample(&self, _slot: &Slot, window: Duration) -> Result<HealthSample, HealthError> {
+    async fn sample(
+        &self,
+        _slot: &Slot,
+        window: SignedDuration,
+    ) -> Result<HealthSample, HealthError> {
         let now = self.clock.now();
         for endpoint in &self.endpoints {
             let url = format!("{}{endpoint}", self.base_url);
@@ -315,10 +319,13 @@ mod tests {
 
     #[tokio::test]
     async fn healthy_probe_reports_zero_error_rate_and_every_status() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1", "/ready"]);
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.error_rate, 0.0);
         assert_eq!(sample.p99_latency_ms, 5);
         assert_eq!(sample.endpoint_statuses.len(), 2);
@@ -335,10 +342,13 @@ mod tests {
 
     #[tokio::test]
     async fn degraded_latency_raises_the_windowed_p99() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1"]);
-        source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         probe.push(
             "http://fixture.invalid/health/v1",
             ProbeResponse {
@@ -346,14 +356,17 @@ mod tests {
                 latency_ms: 900,
             },
         );
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.p99_latency_ms, 900);
         assert_eq!(sample.error_rate, 0.0);
     }
 
     #[tokio::test]
     async fn one_endpoint_returning_500_is_isolated_in_the_statuses_and_error_rate() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1", "/ready"]);
         probe.push(
@@ -363,7 +376,10 @@ mod tests {
                 latency_ms: 12,
             },
         );
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.endpoint_statuses["/health/v1"], 500);
         assert_eq!(sample.endpoint_statuses["/ready"], 200);
         assert_eq!(sample.error_rate, 0.5);
@@ -371,11 +387,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_transport_failure_counts_as_an_error_and_is_left_out_of_statuses() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1"]);
         probe.push_failure("http://fixture.invalid/health/v1");
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert!(!sample.endpoint_statuses.contains_key("/health/v1"));
         assert_eq!(sample.error_rate, 1.0);
         assert_eq!(sample.p99_latency_ms, 0);
@@ -383,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn entries_older_than_the_window_are_pruned() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1"]);
         probe.push(
@@ -393,19 +412,25 @@ mod tests {
                 latency_ms: 1,
             },
         );
-        source.sample(&slot(), Duration::minutes(1)).await.unwrap();
-        clock.advance(Duration::minutes(5));
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
+        clock.advance(SignedDuration::from_mins(5));
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.endpoint_statuses["/health/v1"], 200);
         assert_eq!(sample.error_rate, 0.0);
     }
 
     #[tokio::test]
     async fn a_step_change_to_broken_is_not_diluted_by_the_previous_healthy_poll() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe.clone(), clock.clone(), &["/health/v1"]);
-        let window = Duration::minutes(1);
+        let window = SignedDuration::from_mins(1);
         let healthy = source.sample(&slot(), window).await.unwrap();
         assert_eq!(healthy.error_rate, 0.0);
         clock.advance(window);
@@ -432,10 +457,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_endpoints_configured_reports_a_healthy_empty_sample() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(FakeHttpProbe::healthy());
         let source = source(probe, clock, &[]);
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.error_rate, 0.0);
         assert_eq!(sample.p99_latency_ms, 0);
         assert!(sample.endpoint_statuses.is_empty());
@@ -518,7 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn unbuildable_client_is_reported_by_the_health_source_as_total_failure() {
-        let clock = Arc::new(SimulatedClock::new(Utc::now()));
+        let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
         let probe = Arc::new(RecordingProbe {
             inner: unbuildable_probe(),
             errors: std::sync::Mutex::new(Vec::new()),
@@ -529,7 +557,10 @@ mod tests {
             probe.clone(),
             clock,
         );
-        let sample = source.sample(&slot(), Duration::minutes(1)).await.unwrap();
+        let sample = source
+            .sample(&slot(), SignedDuration::from_mins(1))
+            .await
+            .unwrap();
         assert_eq!(sample.error_rate, 1.0);
         assert!(sample.endpoint_statuses.is_empty());
         let errors = probe.errors.lock().unwrap();

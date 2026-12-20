@@ -2,7 +2,7 @@ use super::{DeployError, DEPLOY_DIR, DEPLOY_FILE_NAME};
 use crate::ci_policy::CiPolicy;
 use crate::impact::BlastRadius;
 use crate::windows;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -245,14 +245,14 @@ pub struct Rollout {
     /// Traffic percentages, strictly increasing and ending at 100.
     pub steps: Vec<u8>,
     /// Minimum time spent on each step before advancing.
-    pub min_step_duration: Duration,
+    pub min_step_duration: SignedDuration,
     /// Availability window (by name) that gates production steps.
     pub windows: Option<String>,
 }
 
 impl Rollout {
     /// Total minimum span of the rollout: `steps × min_step_duration`.
-    pub fn span(&self) -> Duration {
+    pub fn span(&self) -> SignedDuration {
         self.min_step_duration * i32::try_from(self.steps.len()).expect("at most 100 steps")
     }
 }
@@ -267,7 +267,8 @@ pub struct Health {
     /// p99 latency ceiling in milliseconds.
     pub latency_p99_max_ms: u32,
     /// Observation period after each step.
-    pub bake_time: Duration,
+    #[serde(with = "crate::timestamps::seconds_nanos")]
+    pub bake_time: SignedDuration,
 }
 
 /// What to do when a health gate is breached.
@@ -320,7 +321,8 @@ pub struct Rollback {
     /// Response to a health breach.
     pub on_breach: OnBreach,
     /// How long the previous version is kept deployable after completion.
-    pub retain_for: Duration,
+    #[serde(with = "crate::timestamps::seconds_nanos")]
+    pub retain_for: SignedDuration,
 }
 
 /// Response attribute compared between the live and shadow versions.
@@ -586,7 +588,7 @@ impl DeployTemplate {
                 .unwrap_or(Rollback {
                     automatic: false,
                     on_breach: OnBreach::HaltAndEscalate,
-                    retain_for: Duration::zero(),
+                    retain_for: SignedDuration::ZERO,
                 }),
             shadow: raw.shadow.map(|s| convert_shadow(file, s)).transpose()?,
             ci,
@@ -618,7 +620,7 @@ fn non_blank(file: &Path, field: &'static str, value: String) -> Result<String, 
     Ok(value)
 }
 
-fn duration(file: &Path, field: &'static str, value: &str) -> Result<Duration, DeployError> {
+fn duration(file: &Path, field: &'static str, value: &str) -> Result<SignedDuration, DeployError> {
     windows::parse_duration(value).map_err(|e| invalid(file, field, e.to_string()))
 }
 
@@ -740,7 +742,7 @@ fn convert_rollout(file: &Path, raw: RawRollout) -> Result<Rollout, DeployError>
         .as_deref()
         .map(|d| duration(file, "rollout.min_step_duration", d))
         .transpose()?
-        .unwrap_or_else(Duration::zero);
+        .unwrap_or(SignedDuration::ZERO);
     let windows = raw
         .windows
         .map(|w| non_blank(file, "rollout.windows", w))
@@ -807,7 +809,7 @@ fn convert_rollback(file: &Path, raw: RawRollback) -> Result<Rollback, DeployErr
         .as_deref()
         .map(|d| duration(file, "rollback.retain_for", d))
         .transpose()?
-        .unwrap_or_else(Duration::zero);
+        .unwrap_or(SignedDuration::ZERO);
     Ok(Rollback {
         automatic: raw.automatic,
         on_breach,
@@ -861,7 +863,7 @@ fn convert_shadow(file: &Path, raw: RawShadow) -> Result<Shadow, DeployError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
 
     pub(crate) const FIXTURE: &str = r#"
 [target]
@@ -940,16 +942,16 @@ compare = ["status", "latency"]
         assert_eq!(t.risk, RiskSpec::Static(RiskClass::Edge));
         assert_eq!(t.rollout.strategy, Strategy::Gradual);
         assert_eq!(t.rollout.steps, [10, 50, 100]);
-        assert_eq!(t.rollout.min_step_duration, Duration::hours(8));
+        assert_eq!(t.rollout.min_step_duration, SignedDuration::from_hours(8));
         assert_eq!(t.rollout.windows.as_deref(), Some("business-hours"));
         let health = t.health.as_ref().unwrap();
         assert_eq!(health.endpoints, ["/health/v1"]);
         assert_eq!(health.error_rate_max, 0.01);
         assert_eq!(health.latency_p99_max_ms, 800);
-        assert_eq!(health.bake_time, Duration::minutes(30));
+        assert_eq!(health.bake_time, SignedDuration::from_mins(30));
         assert!(t.rollback.automatic);
         assert_eq!(t.rollback.on_breach, OnBreach::Rollback);
-        assert_eq!(t.rollback.retain_for, Duration::zero());
+        assert_eq!(t.rollback.retain_for, SignedDuration::ZERO);
         let shadow = t.shadow.as_ref().unwrap();
         assert!(!shadow.enabled);
         assert_eq!(shadow.mirror_percent, 0);
@@ -972,7 +974,7 @@ compare = ["status", "latency"]
         )
         .unwrap();
         assert_eq!(t.rollout.steps, [100]);
-        assert_eq!(t.rollout.min_step_duration, Duration::zero());
+        assert_eq!(t.rollout.min_step_duration, SignedDuration::ZERO);
         assert!(t.rollout.windows.is_none());
         assert!(t.health.is_none());
         assert!(t.shadow.is_none());
