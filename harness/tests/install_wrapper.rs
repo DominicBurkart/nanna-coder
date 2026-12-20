@@ -33,7 +33,13 @@ impl Host {
 
     fn command(&self, program: &Path, cwd: &Path) -> Command {
         let mut command = Command::new(program);
-        let path = std::env::var("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .filter(|dir| !dir.join("claude").exists()),
+        )
+        .unwrap()
+        .into_string()
+        .unwrap();
         command
             .current_dir(cwd)
             .env_clear()

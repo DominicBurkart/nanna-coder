@@ -198,7 +198,7 @@ audit_system() {
 
   AUDIT_PORT_8080_HOLDER="$(port_in_use_by 8080)"
   AUDIT_PORT_11434_HOLDER="$(port_in_use_by 11434)"
-  have claude && AUDIT_CLAUDE=yes
+  if have claude; then AUDIT_CLAUDE=yes; fi
 }
 
 print_plan() {
@@ -460,10 +460,33 @@ ensure_krunkit_macos() {
   brew install krunkit
 }
 
+new_machine_memory_mib() {
+  local want=10240 bytes room
+  bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+  if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+    room=$((bytes / 1048576 - 2048))
+    if [[ $room -lt $want ]]; then want=$room; fi
+    if [[ $want -lt 2048 ]]; then want=2048; fi
+  fi
+  echo "$want"
+}
+
+require_machine_memory_for_model() {
+  [[ $NO_START -eq 0 && $SKIP_MODEL_PULL -eq 0 && "$MODEL" == gemma4:e4b ]] || return 0
+  local mib
+  mib="$(podman machine inspect --format '{{.Resources.Memory}}' 2>/dev/null | head -1 || true)"
+  [[ "$mib" =~ ^[0-9]+$ ]] || return 0
+  [[ $mib -lt 8192 ]] || return 0
+  die "the podman machine has $mib MiB of memory; $MODEL needs at least 8192 MiB.
+Give it more, then re-run:
+  podman machine stop; podman machine set --memory 10240; podman machine start
+On a Mac too small for that, re-run with --model <smaller model> or --skip-model-pull."
+}
+
 ensure_podman_machine_macos() {
   if ! podman machine list --format '{{.Name}}' 2>/dev/null | grep -q .; then
     log "initializing podman machine (this can take a few minutes)..."
-    podman machine init
+    podman machine init --memory "$(new_machine_memory_mib)"
   fi
   if ! podman machine list --format '{{.Running}}' 2>/dev/null | grep -qi true; then
     log "starting podman machine..."
@@ -487,6 +510,7 @@ if [[ "$OS" == macos ]]; then
       ensure_krunkit_macos
     fi
     ensure_podman_machine_macos
+    require_machine_memory_for_model
   fi
 fi
 
@@ -553,8 +577,12 @@ fi
 # ---------- 3. start pod ----------
 
 start_pod() {
-  # preflight_port_check() handles teardown of any existing pod before
-  # we get here, so this function can assume a clean slate.
+  # preflight_port_check() only sees an existing pod when podman was already
+  # responsive during the audit, so check again now that it is.
+  if podman pod exists "$POD_NAME" 2>/dev/null; then
+    podman pod stop "$POD_NAME" >/dev/null 2>&1 || true
+    podman pod rm "$POD_NAME" >/dev/null
+  fi
   log "creating pod $POD_NAME (ports 8080, 11434)..."
   podman pod create --name "$POD_NAME" -p 8080:8080 -p 11434:11434
 
@@ -606,27 +634,53 @@ install_wrapper() {
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$WRAPPER_MARK"
     printf 'image=%q\npod=%q\ndefault_model=%q\n' "$HARNESS_IMAGE" "$POD_NAME" "$MODEL"
+    local manage_machine=0
+    if [[ "$OS" == macos && "${NANNA_SKIP_PODMAN_MACHINE:-0}" != "1" ]]; then
+      manage_machine=1
+    fi
+    printf 'os=%q\nmanage_machine=%q\npodman_dir=%q\n' \
+      "$OS" "$manage_machine" "$(dirname "$(command -v podman)")"
     cat <<'WRAPPER'
 
 config=${NANNA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/nanna}
 state=$HOME/.local/state/nanna
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 
+command -v podman >/dev/null 2>&1 || PATH="$PATH:$podman_dir"
+if [[ $manage_machine == 1 ]] && ! podman info >/dev/null 2>&1; then
+  podman machine start </dev/null >&2
+fi
+
 mounted=:
 mounts=()
+mount_at() {
+  case "$mounted" in *":$2:"*) return 0 ;; esac
+  mounted="$mounted$2:"
+  mounts+=(-v "$1:$2")
+}
+
 mount_dir() {
-  case "$mounted" in *":$1:"*) return 0 ;; esac
-  mounted="$mounted$1:"
-  mounts+=(-v "$1:$1")
+  local logical physical
+  logical=$(CDPATH= cd -- "$1" && pwd)
+  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  mount_at "$physical" "$logical"
 }
 
 mount_repo() {
-  local top common
+  local top common logical physical inside
   [[ -d "$1" ]] || return 0
   top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 0
   common=$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
-  mount_dir "$top"
-  [[ "$common" == "$top"/* ]] || mount_dir "$common"
+  mount_at "$top" "$top"
+  [[ "$common" == "$top"/* ]] || mount_at "$common" "$common"
+  logical=$(CDPATH= cd -- "$1" && pwd)
+  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  inside=${physical#"$top"}
+  if [[ "$logical" != "$physical" && "$logical" == *"$inside" ]]; then
+    mount_at "$top" "${logical%"$inside"}"
+  else
+    mount_at "$physical" "$logical"
+  fi
 }
 
 mkdir -p "$config" "$state" "$data/nanna"
@@ -645,6 +699,26 @@ for arg in "$@"; do
   previous=$arg
 done
 
+pod_running=0
+if podman pod exists "$pod" && podman pod start "$pod" >/dev/null 2>&1; then
+  pod_running=1
+  network=(--pod "$pod")
+else
+  network=(--network=host)
+fi
+
+if [[ $os == macos ]]; then
+  url=${NANNA_OLLAMA_URL-}
+  [[ -n $url || $pod_running == 1 ]] || url=http://localhost:11434
+  case "$url" in
+    http://localhost | http://localhost[:/]* | http://127.0.0.1 | http://127.0.0.1[:/]*)
+      url=${url/localhost/host.containers.internal}
+      url=${url/127.0.0.1/host.containers.internal}
+      ;;
+  esac
+  [[ -z $url ]] || export NANNA_OLLAMA_URL="$url"
+fi
+
 forwarded=()
 for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
   case "$name" in
@@ -657,12 +731,6 @@ for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
     NANNA_* | GITHUB_TOKEN) forwarded+=(-e "$name") ;;
   esac
 done
-
-if podman pod exists "$pod" && podman pod start "$pod" >/dev/null 2>&1; then
-  network=(--pod "$pod")
-else
-  network=(--network=host)
-fi
 
 exec podman run --rm -i "${network[@]}" \
   --security-opt label=disable --tmpfs /tmp \
