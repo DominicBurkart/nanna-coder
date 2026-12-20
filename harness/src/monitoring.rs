@@ -15,7 +15,7 @@
 //! # Examples
 //!
 //! ```rust
-//! use harness::monitoring::{
+//! use nanna::monitoring::{
 //!     DefaultMetricsCollector, DefaultHealthMonitor, DefaultAlertManager,
 //!     MetricsCollector, HealthMonitor, AlertManager, AlertSeverity, HealthStatus
 //! };
@@ -45,7 +45,7 @@
 
 use crate::container::{detect_runtime, ContainerRuntime};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -86,7 +86,7 @@ pub enum MonitoringError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMetrics {
     /// Timestamp when metrics were collected
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Request latency metrics by service
     pub request_latencies: HashMap<String, LatencyMetrics>,
     /// Cache performance metrics
@@ -155,7 +155,7 @@ pub struct ContainerMetrics {
     /// Container uptime
     pub uptime: Duration,
     /// Last health check timestamp
-    pub last_health_check: DateTime<Utc>,
+    pub last_health_check: Timestamp,
     /// Health check status
     pub health_status: HealthStatus,
 }
@@ -273,7 +273,7 @@ pub struct ErrorMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorEvent {
     /// When the error occurred
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Error type/category
     pub error_type: String,
     /// Error message
@@ -337,7 +337,7 @@ pub struct HealthCheckResult {
     /// Detailed status message
     pub message: String,
     /// When the check was performed
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Check duration
     pub check_duration: Duration,
     /// Additional diagnostic data
@@ -371,7 +371,7 @@ pub struct Alert {
     /// Component that triggered the alert
     pub component: String,
     /// When the alert was created
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     /// Associated metrics or context
     pub context: HashMap<String, String>,
     /// Whether the alert has been acknowledged
@@ -666,7 +666,7 @@ impl MetricsCollector for DefaultMetricsCollector {
         };
 
         Ok(SystemMetrics {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             request_latencies,
             cache_metrics,
             container_metrics: vec![], // Would be populated by container monitoring
@@ -735,13 +735,13 @@ impl MetricsCollector for DefaultMetricsCollector {
                 for (service, latency) in &metrics.request_latencies {
                     output.push_str(&format!(
                         "{},latency_avg,{},{}\n",
-                        metrics.timestamp.to_rfc3339(),
+                        crate::timestamps::rfc3339(metrics.timestamp),
                         service,
                         latency.avg_latency_ms
                     ));
                     output.push_str(&format!(
                         "{},request_count,{},{}\n",
-                        metrics.timestamp.to_rfc3339(),
+                        crate::timestamps::rfc3339(metrics.timestamp),
                         service,
                         latency.request_count
                     ));
@@ -749,7 +749,7 @@ impl MetricsCollector for DefaultMetricsCollector {
 
                 output.push_str(&format!(
                     "{},cache_hit_rate,system,{}\n",
-                    metrics.timestamp.to_rfc3339(),
+                    crate::timestamps::rfc3339(metrics.timestamp),
                     metrics.cache_metrics.hit_rate
                 ));
 
@@ -842,7 +842,7 @@ impl HealthMonitor for DefaultHealthMonitor {
             component: format!("container:{}", container_name),
             status,
             message,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             check_duration: start_time.elapsed(),
             details,
         })
@@ -863,7 +863,7 @@ impl HealthMonitor for DefaultHealthMonitor {
             component: format!("model:{}", model),
             status,
             message,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             check_duration: start_time.elapsed(),
             details,
         })
@@ -883,7 +883,7 @@ impl HealthMonitor for DefaultHealthMonitor {
             component: "system".to_string(),
             status,
             message,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             check_duration: start_time.elapsed(),
             details,
         })
@@ -970,7 +970,7 @@ impl AlertManager for DefaultAlertManager {
             description: description.to_string(),
             severity: severity.clone(),
             component: "system".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             context: HashMap::new(),
             acknowledged: false,
         };
@@ -1116,7 +1116,7 @@ impl MonitoringSystem {
             metrics,
             health_checks,
             active_alerts,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         })
     }
 }
@@ -1133,7 +1133,7 @@ pub struct SystemStatus {
     /// Active alerts
     pub active_alerts: Vec<Alert>,
     /// Status timestamp
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl Default for MonitoringSystem {

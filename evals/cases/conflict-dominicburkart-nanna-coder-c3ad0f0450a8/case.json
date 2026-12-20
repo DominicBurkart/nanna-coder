@@ -1,0 +1,33 @@
+{
+  "class": "semantic",
+  "files": [
+    {
+      "add_add": false,
+      "dir": "files/0",
+      "hunks": 1,
+      "language": "markdown",
+      "path": "ARCHITECTURE.md"
+    }
+  ],
+  "id": "conflict-dominicburkart-nanna-coder-c3ad0f0450a8",
+  "language": "markdown",
+  "languages": [
+    "markdown"
+  ],
+  "needs_outside_edits": false,
+  "schema": 1,
+  "size": {
+    "files": 1,
+    "hunks": 1
+  },
+  "source": {
+    "license": "MIT OR Apache-2.0",
+    "merge": "c3ad0f0450a80e969e86e94a07e44b33a8e90f67",
+    "parents": [
+      "a153e99c6939c203d89fb7f56aa5c188bdf73e2a",
+      "cc1f3f89807fe7a95f8318a524ec5deb64bc728b"
+    ],
+    "repo": "DominicBurkart/nanna-coder"
+  },
+  "visibility": "public"
+}

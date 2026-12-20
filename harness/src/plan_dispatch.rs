@@ -17,7 +17,7 @@ const BUDGET: &str = "budget";
 const CANCELLED: &str = "cancelled";
 
 /// ```
-/// use harness::plan_dispatch::RunEnd;
+/// use nanna::plan_dispatch::RunEnd;
 ///
 /// assert_ne!(RunEnd::Finished, RunEnd::Cancelled);
 /// assert!(matches!(RunEnd::BudgetExhausted, RunEnd::BudgetExhausted));
@@ -30,7 +30,7 @@ pub enum RunEnd {
 }
 
 /// ```
-/// use harness::plan_dispatch::DispatchTarget;
+/// use nanna::plan_dispatch::DispatchTarget;
 /// use model::{OllamaConfig, OllamaProvider};
 /// use std::sync::Arc;
 ///
@@ -52,9 +52,9 @@ pub struct DispatchTarget {
 
 /// ```
 /// use async_trait::async_trait;
-/// use harness::auditor::Allowed;
-/// use harness::plan_dispatch::{ChildRunner, DispatchTarget};
-/// use harness::task::{SpawnRefused, TaskId, TaskStatus};
+/// use nanna::auditor::Allowed;
+/// use nanna::plan_dispatch::{ChildRunner, DispatchTarget};
+/// use nanna::task::{SpawnRefused, TaskId, TaskStatus};
 ///
 /// struct Refusing;
 ///
@@ -126,7 +126,7 @@ enum ChildState {
 }
 
 /// ```
-/// use harness::plan_dispatch::ChildOutcome;
+/// use nanna::plan_dispatch::ChildOutcome;
 ///
 /// let outcome = ChildOutcome::Skipped { blocked_by: "fix" };
 /// assert!(matches!(outcome, ChildOutcome::Skipped { blocked_by: "fix" }));
@@ -204,7 +204,7 @@ pub enum PlanRunError {
 }
 
 /// ```
-/// use harness::plan_dispatch::PlanSummary;
+/// use nanna::plan_dispatch::PlanSummary;
 ///
 /// let summary = PlanSummary { completed: 2, ..PlanSummary::default() };
 /// assert_eq!(summary.completed, 2);
@@ -229,11 +229,11 @@ pub struct PlanSummary {
 /// # #[tokio::main]
 /// # async fn main() {
 /// use async_trait::async_trait;
-/// use harness::auditor::{Allowed, AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
-/// use harness::identity::{DevLoop, IdentityCatalog};
-/// use harness::plan_dispatch::{ChildOutcome, ChildRunner, DispatchTarget, PlanRun};
-/// use harness::planner::{audit_plan, Plan, Spawn};
-/// use harness::task::{SpawnRefused, TaskId, TaskStatus};
+/// use nanna::auditor::{Allowed, AuditContext, AuditLog, RuleAuditor, SpawnGate, TaskSummary};
+/// use nanna::identity::{DevLoop, IdentityCatalog};
+/// use nanna::plan_dispatch::{ChildOutcome, ChildRunner, DispatchTarget, PlanRun};
+/// use nanna::planner::{audit_plan, Plan, Spawn};
+/// use nanna::task::{SpawnRefused, TaskId, TaskStatus};
 /// use model::{OllamaConfig, OllamaProvider};
 /// use std::sync::Arc;
 /// use std::time::Duration;
@@ -562,7 +562,7 @@ mod tests {
     use crate::identity::DevLoop;
     use crate::planner::audit_plan;
     use crate::scope::{DenialReason, ScopeDenial};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use model::types::{ChatRequest, ChatResponse, ModelInfo};
     use model::{ModelError, ModelResult};
     use std::collections::HashMap;
@@ -772,7 +772,7 @@ mod tests {
 
     fn completed(files: &[&str], effect: Option<EffectClass>) -> TaskStatus {
         TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: result(files, effect),
         }
     }
@@ -781,14 +781,14 @@ mod tests {
         let mut done = result(&[], None);
         done.denials = vec![denial(), denial()];
         TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: done,
         }
     }
 
     fn failed_with(calls: Vec<ToolCallRecord>) -> TaskStatus {
         TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics: FailureDiagnostics {
                 error_type: "E".to_string(),
@@ -810,7 +810,7 @@ mod tests {
 
     fn cancelled() -> TaskStatus {
         TaskStatus::Cancelled {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             iterations_completed: 0,
         }
     }

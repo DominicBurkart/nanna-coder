@@ -1,5 +1,5 @@
 use super::{LeaseKind, LeaseName};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -30,14 +30,14 @@ impl fmt::Display for LeaseToken {
 pub struct Lease {
     pub name: LeaseName,
     pub holder: String,
-    pub acquired_at: DateTime<Utc>,
-    pub until: DateTime<Utc>,
+    pub acquired_at: Timestamp,
+    pub until: Timestamp,
     pub token: LeaseToken,
 }
 
 impl Lease {
     /// Whether the lease has lapsed at `now` and may be reclaimed.
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: Timestamp) -> bool {
         self.until <= now
     }
 
@@ -47,8 +47,8 @@ impl Lease {
         serde_json::json!({
             "name": self.name.to_string(),
             "holder": self.holder,
-            "acquired_at": self.acquired_at.to_rfc3339(),
-            "until": self.until.to_rfc3339(),
+            "acquired_at": crate::timestamps::rfc3339(self.acquired_at),
+            "until": crate::timestamps::rfc3339(self.until),
         })
     }
 }
@@ -65,7 +65,7 @@ pub enum LeaseError {
     Held {
         name: LeaseName,
         by: String,
-        until: DateTime<Utc>,
+        until: Timestamp,
     },
     /// Renew or release of a lease the store no longer holds.
     #[error("lease `{name}` is not held")]
@@ -75,7 +75,7 @@ pub enum LeaseError {
     TokenMismatch { name: LeaseName },
     /// A zero or negative TTL.
     #[error("lease TTL must be positive, got {0}")]
-    NonPositiveTtl(Duration),
+    NonPositiveTtl(SignedDuration),
     /// [`required_leases`](super::required_leases) lacked the context field
     /// an effect needs.
     #[error("{effect} effect needs `{field}` in its lease context")]
@@ -120,25 +120,25 @@ impl From<serde_json::Error> for LeaseError {
 /// [`LeaseError::Held`] naming the lease in the way.
 ///
 /// ```
-/// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{InMemoryLeaseStore, LeaseError, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let prod = LeaseName::deploy("example/repo", "prod");
 ///
-/// let lease = store.acquire(&prod, "task-a", Duration::minutes(10), t0).unwrap();
-/// assert_eq!(lease.until, t0 + Duration::minutes(10));
+/// let lease = store.acquire(&prod, "task-a", SignedDuration::from_mins(10), t0).unwrap();
+/// assert_eq!(lease.until, t0 + SignedDuration::from_mins(10));
 ///
-/// let refused = store.acquire(&prod, "task-b", Duration::minutes(10), t0).unwrap_err();
+/// let refused = store.acquire(&prod, "task-b", SignedDuration::from_mins(10), t0).unwrap_err();
 /// assert_eq!(refused, LeaseError::Held { name: prod.clone(), by: "task-a".into(), until: lease.until });
 ///
-/// let renewed = store.renew(&lease, Duration::minutes(10), t0 + Duration::minutes(5)).unwrap();
-/// assert_eq!(renewed.until, t0 + Duration::minutes(15));
+/// let renewed = store.renew(&lease, SignedDuration::from_mins(10), t0 + SignedDuration::from_mins(5)).unwrap();
+/// assert_eq!(renewed.until, t0 + SignedDuration::from_mins(15));
 /// assert_eq!(renewed.token, lease.token);
 ///
 /// store.release(&renewed).unwrap();
-/// assert!(store.acquire(&prod, "task-b", Duration::minutes(1), t0).is_ok());
+/// assert!(store.acquire(&prod, "task-b", SignedDuration::from_mins(1), t0).is_ok());
 /// assert_eq!(store.snapshot().unwrap().len(), 1);
 /// ```
 pub trait LeaseStore: Send + Sync {
@@ -148,12 +148,17 @@ pub trait LeaseStore: Send + Sync {
         &self,
         name: &LeaseName,
         holder: &str,
-        ttl: Duration,
-        now: DateTime<Utc>,
+        ttl: SignedDuration,
+        now: Timestamp,
     ) -> Result<Lease, LeaseError>;
 
     /// Extend `lease` to `now + ttl`. The token must match the current grant.
-    fn renew(&self, lease: &Lease, ttl: Duration, now: DateTime<Utc>) -> Result<Lease, LeaseError>;
+    fn renew(
+        &self,
+        lease: &Lease,
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Lease, LeaseError>;
 
     /// Give `lease` back. The token must match the current grant.
     fn release(&self, lease: &Lease) -> Result<(), LeaseError>;
@@ -163,7 +168,7 @@ pub trait LeaseStore: Send + Sync {
     fn release_all(&self, holder: &str) -> Result<Vec<Lease>, LeaseError>;
 
     /// Remove and return every lease that has lapsed at `now`.
-    fn expired(&self, now: DateTime<Utc>) -> Result<Vec<Lease>, LeaseError>;
+    fn expired(&self, now: Timestamp) -> Result<Vec<Lease>, LeaseError>;
 
     /// Every lease currently recorded, expired ones included, in name order.
     fn snapshot(&self) -> Result<Vec<Lease>, LeaseError>;
@@ -194,7 +199,7 @@ impl LeaseTable {
         self.leases.remove(name);
     }
 
-    fn blocker(&self, name: &LeaseName, holder: &str, now: DateTime<Utc>) -> Option<&Lease> {
+    fn blocker(&self, name: &LeaseName, holder: &str, now: Timestamp) -> Option<&Lease> {
         let same_name = self.leases.get(name).filter(|l| !l.is_expired(now));
         if let Some(existing) = same_name {
             return (existing.holder != holder).then_some(existing);
@@ -213,8 +218,8 @@ impl LeaseTable {
         &mut self,
         name: &LeaseName,
         holder: &str,
-        ttl: Duration,
-        now: DateTime<Utc>,
+        ttl: SignedDuration,
+        now: Timestamp,
     ) -> Result<Lease, LeaseError> {
         check_ttl(ttl)?;
         if let Some(blocker) = self.blocker(name, holder, now) {
@@ -255,8 +260,8 @@ impl LeaseTable {
     pub(super) fn renew(
         &mut self,
         lease: &Lease,
-        ttl: Duration,
-        now: DateTime<Utc>,
+        ttl: SignedDuration,
+        now: Timestamp,
     ) -> Result<Lease, LeaseError> {
         check_ttl(ttl)?;
         let renewed = Lease {
@@ -276,7 +281,7 @@ impl LeaseTable {
         self.drain(|l| l.holder == holder)
     }
 
-    pub(super) fn expired(&mut self, now: DateTime<Utc>) -> Vec<Lease> {
+    pub(super) fn expired(&mut self, now: Timestamp) -> Vec<Lease> {
         self.drain(|l| l.is_expired(now))
     }
 
@@ -293,8 +298,8 @@ impl LeaseTable {
     }
 }
 
-fn check_ttl(ttl: Duration) -> Result<(), LeaseError> {
-    if ttl <= Duration::zero() {
+fn check_ttl(ttl: SignedDuration) -> Result<(), LeaseError> {
+    if ttl <= SignedDuration::ZERO {
         return Err(LeaseError::NonPositiveTtl(ttl));
     }
     Ok(())
@@ -311,12 +316,12 @@ fn held(lease: &Lease) -> LeaseError {
 /// Store that lives in process memory. Clones share the same table.
 ///
 /// ```
-/// use chrono::{Duration, Utc};
-/// use harness::leases::{InMemoryLeaseStore, LeaseName, LeaseStore};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{InMemoryLeaseStore, LeaseName, LeaseStore};
 ///
 /// let store = InMemoryLeaseStore::default();
-/// let now = Utc::now();
-/// store.acquire(&LeaseName::branch("example/repo", "main"), "task-a", Duration::minutes(1), now).unwrap();
+/// let now = Timestamp::now();
+/// store.acquire(&LeaseName::branch("example/repo", "main"), "task-a", SignedDuration::from_mins(1), now).unwrap();
 /// assert_eq!(store.clone().release_all("task-a").unwrap().len(), 1);
 /// assert!(store.snapshot().unwrap().is_empty());
 /// ```
@@ -330,13 +335,18 @@ impl LeaseStore for InMemoryLeaseStore {
         &self,
         name: &LeaseName,
         holder: &str,
-        ttl: Duration,
-        now: DateTime<Utc>,
+        ttl: SignedDuration,
+        now: Timestamp,
     ) -> Result<Lease, LeaseError> {
         self.table.lock().unwrap().acquire(name, holder, ttl, now)
     }
 
-    fn renew(&self, lease: &Lease, ttl: Duration, now: DateTime<Utc>) -> Result<Lease, LeaseError> {
+    fn renew(
+        &self,
+        lease: &Lease,
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Lease, LeaseError> {
         self.table.lock().unwrap().renew(lease, ttl, now)
     }
 
@@ -348,7 +358,7 @@ impl LeaseStore for InMemoryLeaseStore {
         Ok(self.table.lock().unwrap().release_all(holder))
     }
 
-    fn expired(&self, now: DateTime<Utc>) -> Result<Vec<Lease>, LeaseError> {
+    fn expired(&self, now: Timestamp) -> Result<Vec<Lease>, LeaseError> {
         Ok(self.table.lock().unwrap().expired(now))
     }
 
@@ -360,14 +370,13 @@ impl LeaseStore for InMemoryLeaseStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
-    fn ttl() -> Duration {
-        Duration::minutes(10)
+    fn ttl() -> SignedDuration {
+        SignedDuration::from_mins(10)
     }
 
     #[test]
@@ -391,7 +400,7 @@ mod tests {
         );
         assert_eq!(
             err.to_string(),
-            "lease `branch:example/repo:main` is held by `a` until 2026-09-24 12:10:00 UTC"
+            "lease `branch:example/repo:main` is held by `a` until 2026-09-24T12:10:00Z"
         );
     }
 
@@ -401,11 +410,11 @@ mod tests {
         let name = LeaseName::sandbox("example/repo", 3);
         let first = store.acquire(&name, "a", ttl(), t0()).unwrap();
         let again = store
-            .acquire(&name, "a", ttl(), t0() + Duration::minutes(5))
+            .acquire(&name, "a", ttl(), t0() + SignedDuration::from_mins(5))
             .unwrap();
         assert_eq!(again.token, first.token);
         assert_eq!(again.acquired_at, t0());
-        assert_eq!(again.until, t0() + Duration::minutes(15));
+        assert_eq!(again.until, t0() + SignedDuration::from_mins(15));
         assert_eq!(store.snapshot().unwrap(), vec![again]);
     }
 
@@ -462,13 +471,13 @@ mod tests {
         let store = InMemoryLeaseStore::default();
         let name = LeaseName::branch("r", "main");
         let err = store
-            .acquire(&name, "a", Duration::zero(), t0())
+            .acquire(&name, "a", SignedDuration::ZERO, t0())
             .unwrap_err();
-        assert_eq!(err, LeaseError::NonPositiveTtl(Duration::zero()));
+        assert_eq!(err, LeaseError::NonPositiveTtl(SignedDuration::ZERO));
         assert!(err.to_string().contains("must be positive"));
         let lease = store.acquire(&name, "a", ttl(), t0()).unwrap();
         assert!(matches!(
-            store.renew(&lease, Duration::seconds(-1), t0()),
+            store.renew(&lease, SignedDuration::from_secs(-1), t0()),
             Err(LeaseError::NonPositiveTtl(_))
         ));
     }

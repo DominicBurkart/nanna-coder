@@ -89,7 +89,7 @@ fn parse_dev_container(src: &str) -> Result<DevContainerPaths, WorkspaceError> {
 /// the shared `harness/dev-container.toml`.
 ///
 /// ```
-/// let paths = harness::workspace::dev_container_paths().unwrap();
+/// let paths = nanna::workspace::dev_container_paths().unwrap();
 /// assert_eq!(paths.cargo_home, "/tmp/cargo");
 /// assert_eq!(paths.tmp_dir, "/tmp");
 /// assert!(paths.cargo_home.starts_with(&paths.tmp_dir));
@@ -947,8 +947,8 @@ pub struct ProtectedMounts {
 /// [`ProtectedMounts::placeholders`].
 ///
 /// ```
-/// use harness::protected::ProtectedPaths;
-/// use harness::workspace::protected_mounts;
+/// use nanna::protected::ProtectedPaths;
+/// use nanna::workspace::protected_mounts;
 ///
 /// let workspace = tempfile::tempdir().unwrap();
 /// let protected = ProtectedPaths::with_config_dir(workspace.path(), None);
@@ -1301,7 +1301,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: chrono::Utc::now() - chrono::Duration::minutes(12),
+                deployed_at: jiff::Timestamp::now() - jiff::SignedDuration::from_mins(12),
                 identity: Some("stamped".to_string()),
             },
         );
@@ -1330,7 +1330,7 @@ mod tests {
             repo: "o/n".to_string(),
             pr: 7,
             url: "http://127.0.0.1:1".to_string(),
-            deployed_at: chrono::Utc::now() - chrono::Duration::minutes(3),
+            deployed_at: jiff::Timestamp::now() - jiff::SignedDuration::from_mins(3),
             identity: None,
         };
         ws.sandboxes().insert(&task_id, handle());
@@ -1367,7 +1367,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: chrono::Utc::now(),
+                deployed_at: jiff::Timestamp::now(),
                 identity: None,
             },
         );
@@ -1388,7 +1388,7 @@ mod tests {
                 "t1",
                 "o/n",
                 crate::budget::BudgetClass::Ci,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await;
         assert!(denied.is_err());

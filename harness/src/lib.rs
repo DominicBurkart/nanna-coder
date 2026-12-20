@@ -44,6 +44,7 @@ pub mod task;
 pub mod telemetry;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod timestamps;
 pub mod tools;
 pub mod verify;
 pub mod windows;

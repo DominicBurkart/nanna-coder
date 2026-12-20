@@ -26,7 +26,7 @@ use crate::scheduler::{
 use crate::scope::ScopeDenial;
 use crate::workspace::TaskWorkspace;
 use crate::workspace::WorkspaceError;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::provider::ModelProvider;
 use model::types::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ use std::sync::{Arc, Weak};
 use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
+pub(crate) mod delegation;
 mod librarian;
 pub use librarian::{LibrarianSeam, ManagerLibrarian, UnavailableLibrarian};
 
@@ -271,20 +272,20 @@ pub enum TaskStatus {
     /// Accepted and queued (possibly parked) until the scheduler starts it.
     Pending,
     Running {
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
         iterations: usize,
     },
     Completed {
-        finished_at: DateTime<Utc>,
+        finished_at: Timestamp,
         result: TaskResult,
     },
     Failed {
-        finished_at: DateTime<Utc>,
+        finished_at: Timestamp,
         error: String,
         diagnostics: FailureDiagnostics,
     },
     Cancelled {
-        finished_at: DateTime<Utc>,
+        finished_at: Timestamp,
         iterations_completed: usize,
     },
 }
@@ -311,17 +312,17 @@ pub struct Task {
     pub branch: String,
     pub model: String,
     pub status: TaskStatus,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Timestamp of the most recent status transition. Surfaced as
     /// `lastUpdatedAt` in the MCP Tasks wire representation.
-    pub last_updated_at: DateTime<Utc>,
+    pub last_updated_at: Timestamp,
     /// Requested task lifetime in milliseconds (`None` = unlimited). Surfaced
     /// as `ttl` in the MCP Tasks wire representation.
     pub ttl_ms: Option<u64>,
     /// Earliest instant the scheduler may start the task; `None` when the
     /// task is not parked.
     #[serde(default)]
-    pub not_before: Option<DateTime<Utc>>,
+    pub not_before: Option<Timestamp>,
     /// Agent identity the task should run under, when known.
     #[serde(default)]
     pub identity_hint: Option<String>,
@@ -383,9 +384,10 @@ struct TaskRunner {
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
+    delegations: delegation::Ledger,
 }
 
-const DEFAULT_ACTION_LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
+const DEFAULT_ACTION_LEASE_TTL: jiff::SignedDuration = jiff::SignedDuration::from_mins(10);
 
 /// The host's availability windows read through `lookup`
 /// ([`crate::deploy::host_windows_from`]): the set is empty when the host
@@ -975,7 +977,8 @@ impl TaskManager {
             manager.runner.recover_leases(&queued.id)?;
         }
         manager.admit_restored(&audit).await?;
-        let reclaimed = manager.runner.leases.expired(Utc::now()).map_err(reject)?;
+        let now = Timestamp::now();
+        let reclaimed = manager.runner.leases.expired(now).map_err(reject)?;
         for lease in reclaimed {
             tracing::info!(lease = %lease.name, holder = %lease.holder, "Reclaimed expired lease on restore");
         }
@@ -1104,6 +1107,7 @@ impl TaskManager {
             sessions: std::sync::RwLock::new(None),
             hub: std::sync::RwLock::new(None),
             librarian_tools: std::sync::Mutex::new(HashMap::new()),
+            delegations: delegation::Ledger::default(),
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
@@ -1245,7 +1249,7 @@ impl TaskManager {
     #[doc = r#"The accountant every dispatched task's budgeted actions are charged against.
 
 ```
-use harness::task::TaskManager;
+use nanna::task::TaskManager;
 
 let manager = TaskManager::new(1);
 assert_eq!(manager.cost_accountant().task_summary("id", "t1").ci.count, 0);
@@ -1269,8 +1273,8 @@ route never starts a pi container, and a task that is not audited fails
 closed once a route is set.
 
 ```
-use harness::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
-use harness::task::TaskManager;
+use nanna::harness_adapter::{PiLimits, PiRoute, UnwiredPiExecutor};
+use nanna::task::TaskManager;
 use std::sync::Arc;
 
 let route = PiRoute::new(
@@ -1347,13 +1351,13 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
 
     /// Tracked escalation keys and live incident holds as of now.
     pub fn escalation_snapshot(&self) -> EscalationSnapshot {
-        self.escalations().snapshot(Utc::now())
+        self.escalations().snapshot(Timestamp::now())
     }
 
     /// Backlog depth, parked count, age of the oldest queued task and
     /// per-side dispatch counts.
     pub async fn queue_metrics(&self) -> QueueMetrics {
-        self.dispatcher.metrics(Utc::now()).await
+        self.dispatcher.metrics(Timestamp::now()).await
     }
 
     /// The coordination lease store. Acquire with the task id as holder so
@@ -1364,7 +1368,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
 
     /// Every recorded lease with live and expired counts as of now.
     pub fn lease_snapshot(&self) -> Result<LeaseSnapshot, LeaseError> {
-        LeaseSnapshot::from_store(&*self.runner.leases, Utc::now())
+        LeaseSnapshot::from_store(&*self.runner.leases, Timestamp::now())
     }
 
     async fn get_or_build_image(
@@ -1762,7 +1766,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
                 ));
             }
 
-            let now = Utc::now();
+            let now = Timestamp::now();
             task.status = TaskStatus::Cancelled {
                 finished_at: now,
                 iterations_completed,
@@ -1771,6 +1775,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
             task.clone()
         };
         self.runner.release_leases(task_id);
+        self.runner.delegations.observe(task_id, &cancelled.status);
         self.runner.mirror_session(task_id, &cancelled.status);
         self.runner.take_tools(task_id);
         if dequeued {
@@ -1837,7 +1842,10 @@ impl Launcher for Arc<TaskRunner> {
     fn launch(&self, task: &QueuedTask, side: Side) -> BoxFuture {
         let runner = Arc::clone(self);
         let task = task.clone();
-        Box::pin(async move { runner.run(task, side).await })
+        Box::pin(async move {
+            let _guard = delegation::RunGuard::new(Arc::clone(&runner), task.id.clone());
+            runner.run(task, side).await;
+        })
     }
 }
 
@@ -1884,6 +1892,7 @@ impl TaskRunner {
     /// Record a queued entry as a `Pending` task and open its status watch.
     /// The receiver is retained as a keep-alive (see `StatusSenders`).
     async fn register(&self, queued: &QueuedTask, provider: Option<Arc<dyn ModelProvider>>) {
+        self.delegations.open(queued);
         let task = Task {
             id: queued.id.clone(),
             description: queued.description.clone(),
@@ -1922,9 +1931,10 @@ impl TaskRunner {
             let mut tasks = self.tasks.write().await;
             if let Some(task) = tasks.get_mut(task_id) {
                 task.status = status.clone();
-                task.last_updated_at = Utc::now();
+                task.last_updated_at = Timestamp::now();
             }
         }
+        self.delegations.observe(task_id, &status);
         if status.is_terminal() {
             self.release_leases(task_id);
             self.bound.write().await.remove(task_id);
@@ -1962,7 +1972,7 @@ impl TaskRunner {
             return Ok(());
         };
         let binding = audited.binding(queued.id.clone(), final_lineage(queued));
-        let now = Utc::now();
+        let now = Timestamp::now();
         let librarian = queued.launch == LaunchTarget::Librarian;
         let query_chars = queued.description.chars().count();
         let result = if restored {
@@ -1980,7 +1990,8 @@ impl TaskRunner {
 
     fn abandon_session(&self, task_id: &TaskId) {
         if let Some(registry) = self.session_registry() {
-            if let Err(error) = registry.abandon(&SessionId::from_task(task_id.clone()), Utc::now())
+            if let Err(error) =
+                registry.abandon(&SessionId::from_task(task_id.clone()), Timestamp::now())
             {
                 tracing::error!(task_id = %task_id, %error, "Session registry could not close a stale session");
             }
@@ -1995,7 +2006,7 @@ impl TaskRunner {
         if !registry.tracks(&id) {
             return;
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         let outcome = match status {
             TaskStatus::Pending => Ok(()),
             TaskStatus::Running { .. } => registry.set_status(&id, SessionStatus::Running, now),
@@ -2067,7 +2078,7 @@ impl TaskRunner {
             })
         });
         let Some(runner) = runner else {
-            return crate::verify::status_requires_container(Utc::now());
+            return crate::verify::status_requires_container(Timestamp::now());
         };
         let layers = self.model_facing_layers(task_id, queued, Some(identity));
         let config = Arc::new(config);
@@ -2086,9 +2097,9 @@ impl TaskRunner {
                 self.cost_accountant()
                     .task_summary(identity.name(), &task_id.0),
                 audit,
-                Utc::now(),
+                Timestamp::now(),
             ),
-            Err(e) => crate::verify::status_from_exec_error(e, audit, Utc::now()),
+            Err(e) => crate::verify::status_from_exec_error(e, audit, Timestamp::now()),
         }
     }
 
@@ -2098,7 +2109,7 @@ impl TaskRunner {
         self.set_status(
             task_id,
             TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error,
                 diagnostics: FailureDiagnostics {
                     error_type: error_type.to_string(),
@@ -2159,6 +2170,7 @@ impl TaskRunner {
             .await;
             return;
         };
+        let provider = self.delegations.meter(&task_id, provider);
         let bound = match self
             .resolve_identity(&task_id, queued.identity_hint.as_deref(), &queued.repo_path)
             .await
@@ -2236,7 +2248,7 @@ impl TaskRunner {
         self.set_status(
             &task_id,
             TaskStatus::Running {
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 iterations: 0,
             },
         )
@@ -2468,7 +2480,7 @@ impl TaskRunner {
             let name = identity.as_ref().map(|i| i.name());
             let (error, diagnostics) =
                 protected_failure(violation, name, &run_result, action_audit);
-            let finished_at = Utc::now();
+            let finished_at = Timestamp::now();
             let status = TaskStatus::Failed {
                 finished_at,
                 error,
@@ -2498,7 +2510,7 @@ impl TaskRunner {
                 self.set_status(
                     &task_id,
                     TaskStatus::Completed {
-                        finished_at: Utc::now(),
+                        finished_at: Timestamp::now(),
                         result: task_result,
                     },
                 )
@@ -2526,7 +2538,7 @@ impl TaskRunner {
                 self.set_status(
                     &task_id,
                     TaskStatus::Failed {
-                        finished_at: Utc::now(),
+                        finished_at: Timestamp::now(),
                         error: e.to_string(),
                         diagnostics,
                     },
@@ -3212,11 +3224,11 @@ max_concurrent = 1
             branch: "HEAD".to_string(),
             model: "mock".to_string(),
             status: TaskStatus::Running {
-                started_at: Utc::now(),
+                started_at: Timestamp::now(),
                 iterations: 0,
             },
-            created_at: Utc::now(),
-            last_updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            last_updated_at: Timestamp::now(),
             ttl_ms: None,
             not_before: None,
             identity_hint: None,
@@ -4117,7 +4129,7 @@ mod scheduler_tests {
             "down",
         )
         .with_id("inc-1");
-        log.hold(&incident, Utc::now()).unwrap();
+        log.hold(&incident, Timestamp::now()).unwrap();
         let manager = manager.with_escalations(Arc::clone(&log));
         assert!(manager.escalations().production_held("example/repo"));
         assert_eq!(manager.escalation_snapshot().holds.len(), 1);
@@ -4348,7 +4360,7 @@ mod scheduler_tests {
     async fn test_parked_task_does_not_consume_slot() {
         let manager = TaskManager::new(1);
         let provider: Arc<dyn ModelProvider> = MockProvider::new(vec![]);
-        let later = Utc::now() + chrono::Duration::hours(1);
+        let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let parked = manager
             .submit_task(
                 queued(Path::new("/nonexistent")).with_not_before(Some(later)),
@@ -4455,16 +4467,16 @@ mod scheduler_tests {
             .acquire(
                 &lease("main"),
                 &holder,
-                chrono::Duration::hours(1),
-                Utc::now(),
+                jiff::SignedDuration::from_hours(1),
+                Timestamp::now(),
             )
             .unwrap();
         let other = leases
             .acquire(
                 &lease("dev"),
                 "someone-else",
-                chrono::Duration::hours(1),
-                Utc::now(),
+                jiff::SignedDuration::from_hours(1),
+                Timestamp::now(),
             )
             .unwrap();
         let id = manager.submit_task(entry, provider).await;
@@ -4483,8 +4495,8 @@ mod scheduler_tests {
             .acquire(
                 &lease("main"),
                 &entry.id.0,
-                chrono::Duration::hours(1),
-                Utc::now(),
+                jiff::SignedDuration::from_hours(1),
+                Timestamp::now(),
             )
             .unwrap();
         let id = manager.submit_task(entry, provider).await;
@@ -4505,8 +4517,8 @@ mod scheduler_tests {
             .acquire(
                 &lease("main"),
                 &entry.id.0,
-                chrono::Duration::hours(1),
-                Utc::now(),
+                jiff::SignedDuration::from_hours(1),
+                Timestamp::now(),
             )
             .unwrap();
         let id = manager.submit_task(entry, provider).await;
@@ -4532,21 +4544,31 @@ mod scheduler_tests {
         .unwrap();
         let entry = queued(Path::new("/nonexistent"));
         let crashed = entry.id.0.clone();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let leases = first.leases();
         leases
-            .acquire(&lease("main"), &crashed, chrono::Duration::hours(1), now)
+            .acquire(
+                &lease("main"),
+                &crashed,
+                jiff::SignedDuration::from_hours(1),
+                now,
+            )
             .unwrap();
         leases
             .acquire(
                 &lease("stale"),
                 "gone",
-                chrono::Duration::seconds(1),
-                now - chrono::Duration::hours(1),
+                jiff::SignedDuration::from_secs(1),
+                now - jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
         let live = leases
-            .acquire(&lease("live"), "elsewhere", chrono::Duration::hours(1), now)
+            .acquire(
+                &lease("live"),
+                "elsewhere",
+                jiff::SignedDuration::from_hours(1),
+                now,
+            )
             .unwrap();
         first.submit_task(entry, Arc::clone(&provider)).await;
         drop(first);
@@ -4571,16 +4593,16 @@ mod scheduler_tests {
             &self,
             _name: &LeaseName,
             _holder: &str,
-            _ttl: chrono::Duration,
-            _now: DateTime<Utc>,
+            _ttl: jiff::SignedDuration,
+            _now: Timestamp,
         ) -> Result<Lease, LeaseError> {
             Err(LeaseError::Io("broken".to_string()))
         }
         fn renew(
             &self,
             _lease: &Lease,
-            _ttl: chrono::Duration,
-            _now: DateTime<Utc>,
+            _ttl: jiff::SignedDuration,
+            _now: Timestamp,
         ) -> Result<Lease, LeaseError> {
             Err(LeaseError::Io("broken".to_string()))
         }
@@ -4590,7 +4612,7 @@ mod scheduler_tests {
         fn release_all(&self, _holder: &str) -> Result<Vec<Lease>, LeaseError> {
             Err(LeaseError::Io("broken".to_string()))
         }
-        fn expired(&self, _now: DateTime<Utc>) -> Result<Vec<Lease>, LeaseError> {
+        fn expired(&self, _now: Timestamp) -> Result<Vec<Lease>, LeaseError> {
             Err(LeaseError::Io("broken".to_string()))
         }
         fn snapshot(&self) -> Result<Vec<Lease>, LeaseError> {
@@ -5036,7 +5058,7 @@ mod identity_tests {
                 "down",
             )
             .with_id("inc-1");
-            log.hold(&incident, Utc::now()).unwrap();
+            log.hold(&incident, Timestamp::now()).unwrap();
             let err = build(log)
                 .execute("deploy_prod", serde_json::json!({}))
                 .await
@@ -5772,7 +5794,7 @@ mod identity_tests {
                 .unwrap();
             assert!(out.status.success(), "{args:?}");
         }
-        let started = Utc::now();
+        let started = Timestamp::now();
         let mock = Arc::new(MockGithubActions::default());
         mock.set_run(crate::backlog::WorkflowRun {
             id: 9,
@@ -5787,7 +5809,7 @@ mod identity_tests {
                 full_name: "Example/Repo".to_string(),
             }),
             run_started_at: Some(started),
-            updated_at: Some(started + chrono::Duration::minutes(7)),
+            updated_at: Some(started + jiff::SignedDuration::from_mins(7)),
         });
         let accountant = Arc::new(CostAccountant::new(
             Arc::new(InMemoryBudgetStore::new()),
@@ -6178,8 +6200,8 @@ mod identity_tests {
         assert_eq!(seen[0].task_id, Some(task_id));
         assert_eq!(seen[0].repo, "example/repo");
         assert_eq!(seen[0].identity.as_deref(), Some("rust-implementer"));
-        assert_eq!(log.snapshot(Utc::now()).tracked, 1);
-        assert_eq!(manager.escalations().snapshot(Utc::now()).tracked, 1);
+        assert_eq!(log.snapshot(Timestamp::now()).tracked, 1);
+        assert_eq!(manager.escalations().snapshot(Timestamp::now()).tracked, 1);
     }
 
     fn plane_with(
@@ -6203,7 +6225,7 @@ mod identity_tests {
         assert_eq!(seen[0].task_id, Some(task_id));
         assert_eq!(seen[0].repo, "example/repo");
         assert!(Arc::ptr_eq(&manager.escalations(), &log));
-        assert_eq!(log.snapshot(Utc::now()).tracked, 1);
+        assert_eq!(log.snapshot(Timestamp::now()).tracked, 1);
     }
 
     #[tokio::test]
@@ -6231,7 +6253,7 @@ mod identity_tests {
                 "task-1",
                 "example/repo",
                 crate::budget::BudgetClass::Ci,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await;
         assert!(outcome.is_err());
@@ -6272,7 +6294,7 @@ mod identity_tests {
                     "task-1",
                     "example/repo",
                     crate::budget::BudgetClass::Sandbox,
-                    Utc::now(),
+                    Timestamp::now(),
                 )
                 .await;
             assert_eq!(outcome.is_err(), attempt == 3, "{attempt}");
@@ -6341,7 +6363,7 @@ mod identity_tests {
         let manager =
             TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS).with_action_gate(escalating_gate());
         run_escalating_task(&manager).await;
-        let snapshot = manager.escalations().snapshot(Utc::now());
+        let snapshot = manager.escalations().snapshot(Timestamp::now());
         assert_eq!(snapshot.tracked, 1);
         assert_eq!(snapshot.occurrences, 1);
         assert!(snapshot.holds.is_empty());
@@ -6387,7 +6409,7 @@ mod identity_tests {
         .unwrap();
         wait_for(&manager, &entry.id, terminal).await;
         assert!(Arc::ptr_eq(&manager.escalations(), &log));
-        let snapshot = log.snapshot(Utc::now());
+        let snapshot = log.snapshot(Timestamp::now());
         assert_eq!(snapshot.tracked, 1);
         assert_eq!(snapshot.occurrences, 1);
         let default = TaskManager::restore(
@@ -6427,7 +6449,7 @@ mod identity_tests {
             &self,
             _identity: &str,
             _class: crate::budget::BudgetClass,
-            _day: chrono::NaiveDate,
+            _day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             crate::budget::Usage::default()
         }
@@ -6436,7 +6458,7 @@ mod identity_tests {
             &self,
             _repo: &str,
             _class: crate::budget::BudgetClass,
-            _day: chrono::NaiveDate,
+            _day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             crate::budget::Usage::default()
         }
@@ -6490,7 +6512,13 @@ mod identity_tests {
         let accountant = manager.runner.cost_accountant();
         assert_eq!(manager.escalation_snapshot().tracked, 0);
         let denied = accountant
-            .charge_count("id", "t1", "example/repo", BudgetClass::Sandbox, Utc::now())
+            .charge_count(
+                "id",
+                "t1",
+                "example/repo",
+                BudgetClass::Sandbox,
+                Timestamp::now(),
+            )
             .await;
         assert!(denied.is_err());
         assert_eq!(
@@ -6505,7 +6533,13 @@ mod identity_tests {
         manager
             .runner
             .cost_accountant()
-            .charge_count("id", "t1", "example/repo", BudgetClass::Ci, Utc::now())
+            .charge_count(
+                "id",
+                "t1",
+                "example/repo",
+                BudgetClass::Ci,
+                Timestamp::now(),
+            )
             .await
             .map(|_| ())
     }
@@ -6863,7 +6897,7 @@ mod identity_tests {
     async fn test_a_parked_hostile_store_entry_is_refused_on_restore() {
         let repo = repo_with_origin("git@github.com:example/repo.git");
         let parked = stored_entry(repo.path(), Some("rust-implementer"), HOSTILE)
-            .with_not_before(Some(Utc::now() + chrono::Duration::hours(1)));
+            .with_not_before(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
         let gate = crate::auditor::test_support::fixture_gate();
         let (manager, store) =
             restore_audited(&[&parked], &fixture_catalog(), &gate, untouched_provider()).await;
@@ -7529,7 +7563,7 @@ mod identity_tests {
             max_effect: crate::effects::EffectClass::Production,
             window: None,
             lease: crate::leases::LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         };
         let started = tokio::time::Instant::now();
@@ -7558,7 +7592,7 @@ mod identity_tests {
             "auditor-model",
             Arc::new(crate::windows::WindowSet::default()),
             manager.leases(),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         );
         let manager = manager.with_action_gate(Arc::new(crate::action_auditor::ActionGate::new(
             Arc::new(auditor),
@@ -8097,7 +8131,7 @@ mod identity_tests {
             log,
             Arc::new(slow),
             Arc::new(crate::leases::SystemClock),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         ));
         let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS).with_escalator(escalator);
         let task_id = submit_planting_task(&manager, &repo_dir).await;
@@ -10657,10 +10691,10 @@ mod session_registry_tests {
         let registry = manager.runner.session_registry().unwrap();
         let session_id = SessionId::from_task(id.clone());
         let running = SessionStatus::Running;
-        let started = registry.set_status(&session_id, running, Utc::now());
+        let started = registry.set_status(&session_id, running, Timestamp::now());
         started.unwrap();
         let waiting = SessionStatus::WaitingOnMessages;
-        let parked = registry.set_status(&session_id, waiting, Utc::now());
+        let parked = registry.set_status(&session_id, waiting, Timestamp::now());
         parked.unwrap();
         assert_eq!(session(&store, &id).status, waiting);
         (store, manager, id, repo)
@@ -10690,7 +10724,7 @@ mod session_registry_tests {
         let (store, manager, id, _repo) = waiting_session(0).await;
         let result: TaskResult = serde_json::from_str(RESULT_JSON).unwrap();
         let status = TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result,
         };
         manager.runner.set_status(&id, status).await;
@@ -10777,7 +10811,7 @@ mod session_registry_tests {
     fn normalise(value: &mut serde_json::Value, id: &str, repo: &str) {
         match value {
             serde_json::Value::String(text) => {
-                *text = if DateTime::parse_from_rfc3339(text).is_ok() {
+                *text = if text.parse::<Timestamp>().is_ok() {
                     "TS".to_string()
                 } else if Uuid::parse_str(text).is_ok() && *text != MCP_PARENT[4..] {
                     "ID".to_string()
@@ -10940,7 +10974,11 @@ mod session_registry_tests {
         );
         let scratch = Arc::new(InMemorySessionStore::new());
         SessionRegistry::new(scratch.clone())
-            .register(&binding, "old run", Utc::now() - chrono::Duration::hours(2))
+            .register(
+                &binding,
+                "old run",
+                Timestamp::now() - jiff::SignedDuration::from_hours(2),
+            )
             .unwrap();
         let mut record = scratch.get(binding.session().clone()).unwrap().unwrap();
         record.status = status;
@@ -10972,7 +11010,7 @@ mod session_registry_tests {
         let lineage = Lineage::root_child(RootId::legacy(kept.id.clone()));
         let store = Arc::new(InMemorySessionStore::new());
         let mut ended = session_record_for(&kept, &lineage, SessionStatus::Completed);
-        ended.ended_at = Some(Utc::now());
+        ended.ended_at = Some(Timestamp::now());
         store.upsert(ended.clone()).unwrap();
         let registry = Arc::new(SessionRegistry::new(store.clone()));
         let gate = crate::auditor::test_support::fixture_gate();
@@ -11390,7 +11428,7 @@ mod session_registry_tests {
                 max_effect: EffectClass::None,
                 window: None,
                 lease: crate::leases::LeaseContext::default(),
-                now: Utc::now(),
+                now: Timestamp::now(),
                 task: "",
             }
         }

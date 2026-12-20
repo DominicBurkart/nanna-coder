@@ -16,15 +16,15 @@ const APPEND_FAILED: &str = "activity log append failed; the tool result is unch
 /// session id and the count only.
 ///
 /// ```
-/// use harness::hub::activity_sink::ActivitySink;
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::store::{ActivityStore, InMemoryActivityStore};
-/// use harness::leases::SystemClock;
+/// use nanna::hub::activity_sink::ActivitySink;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
+/// use nanna::leases::SystemClock;
 /// use std::sync::Arc;
 ///
 /// let store = Arc::new(InMemoryActivityStore::new());
-/// let session = SessionId::from_task(harness::task::TaskId("s".into()));
-/// let oracle = Arc::new(harness::action_auditor::NullOracle);
+/// let session = SessionId::from_task(nanna::task::TaskId("s".into()));
+/// let oracle = Arc::new(nanna::action_auditor::NullOracle);
 /// let sink = ActivitySink::new(store.clone(), session.clone(), oracle, Arc::new(SystemClock));
 /// assert!(sink.record("write_file", &serde_json::json!({"path": "a"}), &["path"], true));
 /// assert_eq!(store.for_session(session, 4096).unwrap().len(), 1);
@@ -69,15 +69,15 @@ impl ActivitySink {
     /// Returns whether the entry was appended; a failure is counted and logged, never raised.
     ///
     /// ```
-    /// use harness::hub::activity_sink::ActivitySink;
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
-    /// use harness::leases::SystemClock;
+    /// use nanna::hub::activity_sink::ActivitySink;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::store::{ActivityEntry, ActivityStore, InMemoryActivityStore};
+    /// use nanna::leases::SystemClock;
     /// use std::sync::Arc;
     ///
     /// let store = Arc::new(InMemoryActivityStore::new());
-    /// let session = SessionId::from_task(harness::task::TaskId("s".into()));
-    /// let oracle = Arc::new(harness::action_auditor::NullOracle);
+    /// let session = SessionId::from_task(nanna::task::TaskId("s".into()));
+    /// let oracle = Arc::new(nanna::action_auditor::NullOracle);
     /// let sink = ActivitySink::new(store.clone(), session.clone(), oracle, Arc::new(SystemClock));
     /// sink.record("write_file", &serde_json::json!({"path": "a", "zz": 1}), &["path"], false);
     /// let kept = store.for_session(session, 4096).unwrap();
@@ -98,14 +98,14 @@ impl ActivitySink {
     /// How many appends failed so far.
     ///
     /// ```
-    /// use harness::hub::activity_sink::ActivitySink;
-    /// use harness::hub::lineage::SessionId;
-    /// use harness::hub::store::InMemoryActivityStore;
-    /// use harness::leases::SystemClock;
+    /// use nanna::hub::activity_sink::ActivitySink;
+    /// use nanna::hub::lineage::SessionId;
+    /// use nanna::hub::store::InMemoryActivityStore;
+    /// use nanna::leases::SystemClock;
     /// use std::sync::Arc;
     ///
-    /// let session = SessionId::from_task(harness::task::TaskId("s".into()));
-    /// let oracle = Arc::new(harness::action_auditor::NullOracle);
+    /// let session = SessionId::from_task(nanna::task::TaskId("s".into()));
+    /// let oracle = Arc::new(nanna::action_auditor::NullOracle);
     /// let store = Arc::new(InMemoryActivityStore::new());
     /// assert_eq!(ActivitySink::new(store, session, oracle, Arc::new(SystemClock)).failures(), 0);
     /// ```
@@ -124,7 +124,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::action_auditor::{IdentifierOracle, NullOracle};
     use crate::hub::store::{InMemoryActivityStore, Retention, StoreError};
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use std::sync::Mutex;
 
     pub(crate) struct FailingStore {
@@ -162,7 +162,7 @@ pub(crate) mod tests {
             self.inner.for_session(id, budget)
         }
 
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
 
@@ -282,13 +282,13 @@ pub(crate) mod tests {
         let failing = FailingStore::new();
         let entry = ActivityEntry::StatusChange {
             session: session(),
-            at: Utc::now(),
+            at: Timestamp::now(),
             status: crate::hub::session::SessionStatus::Running,
         };
         assert!(matches!(failing.append(entry), Err(StoreError::Locked)));
         assert!(failing.for_session(session(), 10).unwrap().is_empty());
         let policy = Retention::default();
-        assert_eq!(failing.prune(Utc::now(), &policy).unwrap(), 0);
+        assert_eq!(failing.prune(Timestamp::now(), &policy).unwrap(), 0);
         assert_eq!(failing.forget(&[session()]).unwrap(), 0);
     }
 }

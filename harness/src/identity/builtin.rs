@@ -18,7 +18,7 @@ const LIBRARIAN_SOURCE: &str = "<built-in>/session-librarian.toml";
 /// spawning tool, so it cannot message, query or recurse.
 ///
 /// ```
-/// use harness::identity::{LIBRARIAN_CARD, LIBRARIAN_IDENTITY};
+/// use nanna::identity::{LIBRARIAN_CARD, LIBRARIAN_IDENTITY};
 ///
 /// let card: toml::Table = LIBRARIAN_CARD.parse().unwrap();
 /// assert_eq!(card["identity"]["name"].as_str(), Some(LIBRARIAN_IDENTITY));
@@ -54,8 +54,8 @@ max_concurrent = 2
 /// The parsed librarian card.
 ///
 /// ```
-/// use harness::identity::{librarian_identity, LIBRARIAN_IDENTITY};
-/// use harness::hub::message::MessageReach;
+/// use nanna::identity::{librarian_identity, LIBRARIAN_IDENTITY};
+/// use nanna::hub::message::MessageReach;
 ///
 /// let card = librarian_identity().unwrap();
 /// assert_eq!(card.name(), LIBRARIAN_IDENTITY);

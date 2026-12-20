@@ -505,3 +505,32 @@ fn dependency_review_may_skip_off_pull_request_but_not_on_it() {
     let failed = run_gate(&n.to_string(), "push", "refs/heads/main", None);
     assert!(!failed.ok, "{}", failed.output);
 }
+
+fn supply_chain_deny_job_text() -> String {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let start = ci
+        .find("\n  supply-chain-deny:\n")
+        .expect("supply-chain-deny job");
+    let end = ci.find("\n  all-checks:\n").expect("all-checks job");
+    ci[start..end].to_string()
+}
+
+#[test]
+fn supply_chain_deny_job_stays_blocking() {
+    let job = supply_chain_deny_job_text();
+    for forbidden in ["if:", "continue-on-error"] {
+        assert!(
+            !job.lines().any(|l| l
+                .trim_start()
+                .trim_start_matches("- ")
+                .starts_with(forbidden)),
+            "{forbidden} in: {job}"
+        );
+    }
+    assert!(job.contains("\n        arguments: --locked\n"), "{job}");
+    assert!(
+        job.contains("\n        command-arguments: advisories bans licenses sources\n"),
+        "{job}"
+    );
+    assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
+}

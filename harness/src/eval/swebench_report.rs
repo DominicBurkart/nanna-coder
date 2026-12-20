@@ -6,8 +6,8 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::eval::swebench_results::{SweBenchRunResult, SweBenchRunConfig, TokenUsage};
-//! use harness::eval::swebench_report::SweBenchReport;
+//! use nanna::eval::swebench_results::{SweBenchRunResult, SweBenchRunConfig, TokenUsage};
+//! use nanna::eval::swebench_report::SweBenchReport;
 //!
 //! # fn example(run_result: SweBenchRunResult) {
 //! let report = SweBenchReport::new("SWE-bench Run", run_result);
@@ -26,7 +26,7 @@ pub struct SweBenchReport {
     /// Report title
     pub title: String,
     /// When the report was generated
-    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub generated_at: jiff::Timestamp,
     /// The SWE-bench run result to report on
     pub run_result: SweBenchRunResult,
 }
@@ -36,7 +36,7 @@ impl SweBenchReport {
     pub fn new(title: impl Into<String>, run_result: SweBenchRunResult) -> Self {
         Self {
             title: title.into(),
-            generated_at: chrono::Utc::now(),
+            generated_at: jiff::Timestamp::now(),
             run_result,
         }
     }
@@ -102,7 +102,7 @@ impl SweBenchReport {
         let _ = writeln!(
             out,
             "**Generated:** {}\n",
-            self.generated_at.format("%Y-%m-%d %H:%M:%S UTC")
+            self.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         let _ = writeln!(out, "| Field | Value |");
         let _ = writeln!(out, "|-------|-------|");
@@ -112,7 +112,7 @@ impl SweBenchReport {
         let _ = writeln!(
             out,
             "| Timestamp | {} |",
-            c.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+            c.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
         );
         let _ = writeln!(
             out,
@@ -266,7 +266,7 @@ impl SweBenchReport {
         let _ = writeln!(
             out,
             "**Generated:** {}\n",
-            self.generated_at.format("%Y-%m-%d %H:%M:%S UTC")
+            self.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC")
         );
     }
 
@@ -495,7 +495,7 @@ mod tests {
                 bench_name: "swebench_verified".to_string(),
                 scenario: scenario.to_string(),
                 model_name: Some("claude-sonnet-4-20250514".to_string()),
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
             },
             instances,
         }

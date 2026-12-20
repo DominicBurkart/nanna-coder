@@ -26,7 +26,7 @@ use super::lineage::{RootId, SessionId};
 use super::message::{DeliveryState, MessageId, Recipient, Release, Seq, StoredMessage};
 use super::session::{SessionRecord, SessionStatus};
 use super::summary::Summary;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,7 @@ pub const MESSAGES_PATH_ENV: &str = "NANNA_MESSAGES_PATH";
 /// can reach logs and tool output, and message bodies must not.
 ///
 /// ```
-/// use harness::hub::store::StoreError;
+/// use nanna::hub::store::StoreError;
 ///
 /// assert_eq!(StoreError::Corrupt(3).to_string(), "corrupt record at line 3");
 /// assert_eq!(StoreError::Locked.to_string(), "hub state locked by another nanna process");
@@ -68,27 +68,27 @@ pub enum StoreError {
 /// they stay until a human resolves them.
 ///
 /// ```
-/// use chrono::Duration;
-/// use harness::hub::store::Retention;
+/// use jiff::SignedDuration;
+/// use nanna::hub::store::Retention;
 ///
 /// let policy = Retention::default();
-/// assert_eq!(policy.completed_session_ttl, Duration::days(7));
-/// assert_eq!(policy.acked_message_ttl, Duration::hours(24));
-/// assert_eq!(policy.unacked_message_ttl, Duration::days(7));
+/// assert_eq!(policy.completed_session_ttl, SignedDuration::from_hours(7 * 24));
+/// assert_eq!(policy.acked_message_ttl, SignedDuration::from_hours(24));
+/// assert_eq!(policy.unacked_message_ttl, SignedDuration::from_hours(7 * 24));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retention {
-    pub completed_session_ttl: Duration,
-    pub acked_message_ttl: Duration,
-    pub unacked_message_ttl: Duration,
+    pub completed_session_ttl: SignedDuration,
+    pub acked_message_ttl: SignedDuration,
+    pub unacked_message_ttl: SignedDuration,
 }
 
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            completed_session_ttl: Duration::days(7),
-            acked_message_ttl: Duration::hours(24),
-            unacked_message_ttl: Duration::days(7),
+            completed_session_ttl: SignedDuration::from_hours(7 * 24),
+            acked_message_ttl: SignedDuration::from_hours(24),
+            unacked_message_ttl: SignedDuration::from_hours(7 * 24),
         }
     }
 }
@@ -97,15 +97,15 @@ impl Default for Retention {
 /// text, so it is cheap to copy and safe to log.
 ///
 /// ```
-/// use chrono::Utc;
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::session::SessionStatus;
-/// use harness::hub::store::ActiveSession;
+/// use jiff::Timestamp;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::session::SessionStatus;
+/// use nanna::hub::store::ActiveSession;
 ///
 /// let listed = ActiveSession {
-///     id: SessionId::from_task(harness::task::TaskId("t".into())),
+///     id: SessionId::from_task(nanna::task::TaskId("t".into())),
 ///     status: SessionStatus::Running,
-///     last_activity: Utc::now(),
+///     last_activity: Timestamp::now(),
 /// };
 /// assert!(listed.status.is_active());
 /// assert!(format!("{listed:?}").contains("Running"));
@@ -114,7 +114,7 @@ impl Default for Retention {
 pub struct ActiveSession {
     pub id: SessionId,
     pub status: SessionStatus,
-    pub last_activity: DateTime<Utc>,
+    pub last_activity: Timestamp,
 }
 
 /// Storage for [`SessionRecord`]s. `prune` removes a whole root once every
@@ -122,10 +122,10 @@ pub struct ActiveSession {
 /// than `completed_session_ttl`; it returns the number of sessions removed.
 ///
 /// ```
-/// use harness::hub::store::{InMemorySessionStore, SessionStore};
+/// use nanna::hub::store::{InMemorySessionStore, SessionStore};
 ///
 /// fn count_in_memory(store: &dyn SessionStore) {
-///     let now = chrono::Utc::now();
+///     let now = jiff::Timestamp::now();
 ///     assert_eq!(store.prune(now, &Default::default()).unwrap(), 0);
 /// }
 /// count_in_memory(&InMemorySessionStore::new());
@@ -134,16 +134,16 @@ pub trait SessionStore: Send + Sync {
     /// Insert the record, or replace the one with the same id.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
     /// let store = InMemorySessionStore::new();
-    /// let _ = store.in_root(&harness::hub::lineage::RootId::mcp(uuid::Uuid::nil()));
+    /// let _ = store.in_root(&nanna::hub::lineage::RootId::mcp(uuid::Uuid::nil()));
     /// ```
     fn upsert(&self, rec: SessionRecord) -> Result<(), StoreError>;
     /// The record with this id, if any.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("x".into()));
     /// assert!(InMemorySessionStore::new().get(id).unwrap().is_none());
     /// ```
     fn get(&self, id: SessionId) -> Result<Option<SessionRecord>, StoreError>;
@@ -152,8 +152,8 @@ pub trait SessionStore: Send + Sync {
     /// `None` leaves the record as it was. Unknown id: `NotFound`.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore, StoreError};
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore, StoreError};
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("x".into()));
     /// let store = InMemorySessionStore::new();
     /// assert!(matches!(store.update(id, Box::new(|_| None)), Err(StoreError::NotFound)));
     /// ```
@@ -165,8 +165,8 @@ pub trait SessionStore: Send + Sync {
     /// Every session in `root`, ordered by `created_at` then id.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
-    /// let root = harness::hub::lineage::RootId::mcp(uuid::Uuid::nil());
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
+    /// let root = nanna::hub::lineage::RootId::mcp(uuid::Uuid::nil());
     /// assert!(InMemorySessionStore::new().in_root(&root).unwrap().is_empty());
     /// ```
     fn in_root(&self, root: &RootId) -> Result<Vec<SessionRecord>, StoreError>;
@@ -174,24 +174,19 @@ pub trait SessionStore: Send + Sync {
     /// for a terminal status and `None` otherwise. Unknown id: `NotFound`.
     ///
     /// ```
-    /// use harness::hub::session::SessionStatus;
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore, StoreError};
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
-    /// let result = InMemorySessionStore::new().set_status(id, SessionStatus::Running, chrono::Utc::now());
+    /// use nanna::hub::session::SessionStatus;
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore, StoreError};
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("x".into()));
+    /// let result = InMemorySessionStore::new().set_status(id, SessionStatus::Running, jiff::Timestamp::now());
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
-    fn set_status(
-        &self,
-        id: SessionId,
-        s: SessionStatus,
-        at: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    fn set_status(&self, id: SessionId, s: SessionStatus, at: Timestamp) -> Result<(), StoreError>;
     /// Replace the session's note. Unknown id: `NotFound`.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore, StoreError};
-    /// let id = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("x".into()));
-    /// let note = harness::hub::summary::Summary::compose("a", "running", "n");
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore, StoreError};
+    /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("x".into()));
+    /// let note = nanna::hub::summary::Summary::compose("a", "running", "n");
     /// let result = InMemorySessionStore::new().set_note(id, note);
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
@@ -199,16 +194,16 @@ pub trait SessionStore: Send + Sync {
     /// Remove expired roots; returns the number of sessions removed.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
-    /// let removed = InMemorySessionStore::new().prune(chrono::Utc::now(), &Default::default());
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
+    /// let removed = InMemorySessionStore::new().prune(jiff::Timestamp::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
-    fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError>;
     /// Every record that is not terminal (`Pending`, `Running` or `WaitingOnMessages`), ordered
     /// by id, as `(id, status, last_activity)`. A read failure is an error, never an empty list.
     ///
     /// ```
-    /// use harness::hub::store::{InMemorySessionStore, SessionStore};
+    /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
     /// assert!(InMemorySessionStore::new().active().unwrap().is_empty());
     /// ```
     fn active(&self) -> Result<Vec<ActiveSession>, StoreError>;
@@ -223,10 +218,10 @@ pub trait SessionStore: Send + Sync {
 /// `unacked_message_ttl`.
 ///
 /// ```
-/// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+/// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
 ///
 /// fn prune_empty(store: &dyn MessageStore) {
-///     assert_eq!(store.prune(chrono::Utc::now(), &Default::default()).unwrap(), 0);
+///     assert_eq!(store.prune(jiff::Timestamp::now(), &Default::default()).unwrap(), 0);
 /// }
 /// prune_empty(&InMemoryMessageStore::new());
 /// ```
@@ -235,16 +230,16 @@ pub trait MessageStore: Send + Sync {
     /// `MessageId` is `Duplicate`.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
     /// let store = InMemoryMessageStore::new();
-    /// assert!(store.get(harness::hub::message::MessageId::new()).unwrap().is_none());
+    /// assert!(store.get(nanna::hub::message::MessageId::new()).unwrap().is_none());
     /// ```
     fn append(&self, m: StoredMessage) -> Result<Seq, StoreError>;
     /// The message with this id, in any state.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let found = InMemoryMessageStore::new().get(harness::hub::message::MessageId::new());
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let found = InMemoryMessageStore::new().get(nanna::hub::message::MessageId::new());
     /// assert!(found.unwrap().is_none());
     /// ```
     fn get(&self, id: MessageId) -> Result<Option<StoredMessage>, StoreError>;
@@ -252,8 +247,8 @@ pub trait MessageStore: Send + Sync {
     /// `seq > after`, in ascending `Seq` order.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let to = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("b".into()));
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let to = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("b".into()));
     /// assert!(InMemoryMessageStore::new().inbox(to, None, 10).unwrap().is_empty());
     /// ```
     fn inbox(
@@ -266,17 +261,17 @@ pub trait MessageStore: Send + Sync {
     /// Other states and other recipients are untouched; repeating is a no-op.
     ///
     /// ```
-    /// use harness::hub::message::Seq;
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let to = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("b".into()));
+    /// use nanna::hub::message::Seq;
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let to = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("b".into()));
     /// assert!(InMemoryMessageStore::new().ack(to, Seq::new(5)).is_ok());
     /// ```
     fn ack(&self, to: SessionId, upto: Seq) -> Result<(), StoreError>;
     /// Number of `Pending` or `Delivered` messages for `to`.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let to = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("b".into()));
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let to = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("b".into()));
     /// assert_eq!(InMemoryMessageStore::new().unread(to).unwrap(), 0);
     /// ```
     fn unread(&self, to: SessionId) -> Result<usize, StoreError>;
@@ -287,9 +282,9 @@ pub trait MessageStore: Send + Sync {
     /// they select the sender's whole window.
     ///
     /// ```
-    /// use harness::hub::message::Recipient;
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let from = harness::hub::lineage::SessionId::from_task(harness::task::TaskId("a".into()));
+    /// use nanna::hub::message::Recipient;
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let from = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("a".into()));
     /// assert!(InMemoryMessageStore::new().outbound_window(from, Recipient::Parent, 1024).unwrap().is_empty());
     /// ```
     fn outbound_window(
@@ -301,8 +296,8 @@ pub trait MessageStore: Send + Sync {
     /// Set the delivery state. Unknown id: `NotFound`.
     ///
     /// ```
-    /// use harness::hub::message::{DeliveryState, MessageId};
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore, StoreError};
+    /// use nanna::hub::message::{DeliveryState, MessageId};
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore, StoreError};
     /// let result = InMemoryMessageStore::new().set_state(MessageId::new(), DeliveryState::Acked);
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
@@ -312,7 +307,7 @@ pub trait MessageStore: Send + Sync {
     /// failure is an error, never an empty list.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
     /// assert!(InMemoryMessageStore::new().quarantined().unwrap().is_empty());
     /// ```
     fn quarantined(&self) -> Result<Vec<StoredMessage>, StoreError>;
@@ -325,8 +320,8 @@ pub trait MessageStore: Send + Sync {
     /// transition without `release` keeps the marker the record already has.
     ///
     /// ```
-    /// use harness::hub::message::{DeliveryState, MessageId};
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore, StoreError};
+    /// use nanna::hub::message::{DeliveryState, MessageId};
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore, StoreError};
     /// let result = InMemoryMessageStore::new().transition(
     ///     MessageId::new(),
     ///     DeliveryState::Quarantined,
@@ -345,11 +340,11 @@ pub trait MessageStore: Send + Sync {
     /// Remove expired messages; returns how many.
     ///
     /// ```
-    /// use harness::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let removed = InMemoryMessageStore::new().prune(chrono::Utc::now(), &Default::default());
+    /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
+    /// let removed = InMemoryMessageStore::new().prune(jiff::Timestamp::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
-    fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError>;
 }
 
 fn state_path_from(env: Option<&str>, home: Option<&Path>, file: &str) -> Option<PathBuf> {
@@ -364,7 +359,7 @@ fn state_path_from(env: Option<&str>, home: Option<&Path>, file: &str) -> Option
 /// neither is available.
 ///
 /// ```
-/// use harness::hub::store::sessions_path_from;
+/// use nanna::hub::store::sessions_path_from;
 /// use std::path::{Path, PathBuf};
 ///
 /// assert_eq!(sessions_path_from(Some("/x/s.jsonl"), None), Some(PathBuf::from("/x/s.jsonl")));
@@ -384,7 +379,7 @@ pub fn sessions_path_from(env: Option<&str>, home: Option<&Path>) -> Option<Path
 /// neither is available.
 ///
 /// ```
-/// use harness::hub::store::messages_path_from;
+/// use nanna::hub::store::messages_path_from;
 /// use std::path::{Path, PathBuf};
 ///
 /// assert_eq!(messages_path_from(Some("/x/m.jsonl"), None), Some(PathBuf::from("/x/m.jsonl")));
@@ -444,9 +439,15 @@ mod tests {
     #[test]
     fn default_retention_is_seven_days_one_day_seven_days() {
         let policy = Retention::default();
-        assert_eq!(policy.completed_session_ttl, Duration::days(7));
-        assert_eq!(policy.acked_message_ttl, Duration::hours(24));
-        assert_eq!(policy.unacked_message_ttl, Duration::days(7));
+        assert_eq!(
+            policy.completed_session_ttl,
+            SignedDuration::from_hours(7 * 24)
+        );
+        assert_eq!(policy.acked_message_ttl, SignedDuration::from_hours(24));
+        assert_eq!(
+            policy.unacked_message_ttl,
+            SignedDuration::from_hours(7 * 24)
+        );
     }
 
     #[test]

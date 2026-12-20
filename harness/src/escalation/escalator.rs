@@ -2,12 +2,12 @@ use super::{
     DeliveryReceipt, Escalation, EscalationError, EscalationLog, EscalationSink, Severity,
 };
 use crate::leases::Clock;
-use chrono::Duration;
+use jiff::SignedDuration;
 use std::sync::Arc;
 
 /// Rate-limit window used when none is configured.
-pub fn default_window() -> Duration {
-    Duration::hours(1)
+pub fn default_window() -> SignedDuration {
+    SignedDuration::from_hours(1)
 }
 
 /// How [`Escalator::escalate`] ended.
@@ -29,24 +29,24 @@ pub enum EscalationOutcome {
 /// rest through `sink`.
 ///
 /// ```
-/// use chrono::{Duration, TimeZone, Utc};
-/// use harness::escalation::{Escalation, EscalationLog, EscalationOutcome, EscalationSource, Escalator, FanoutSink, Severity};
-/// use harness::leases::SimulatedClock;
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::escalation::{Escalation, EscalationLog, EscalationOutcome, EscalationSource, Escalator, FanoutSink, Severity};
+/// use nanna::leases::SimulatedClock;
 /// use std::sync::Arc;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let clock = SimulatedClock::new(t0);
 /// let log = Arc::new(EscalationLog::in_memory());
-/// let escalator = Escalator::new(Arc::clone(&log), Arc::new(FanoutSink(vec![])), Arc::new(clock.clone()), Duration::minutes(10));
+/// let escalator = Escalator::new(Arc::clone(&log), Arc::new(FanoutSink(vec![])), Arc::new(clock.clone()), SignedDuration::from_mins(10));
 ///
 /// let incident = Escalation::new(Severity::Incident, EscalationSource::Rollout, "example/repo", "p99 breached");
 /// assert!(matches!(escalator.escalate(incident.clone()).await.unwrap(), EscalationOutcome::Delivered { occurrence: 1, .. }));
 /// assert!(log.production_held("example/repo"));
 ///
-/// clock.advance(Duration::minutes(1));
+/// clock.advance(SignedDuration::from_mins(1));
 /// assert_eq!(escalator.escalate(incident.clone()).await.unwrap(), EscalationOutcome::Collapsed { occurrence: 2 });
-/// clock.advance(Duration::minutes(10));
+/// clock.advance(SignedDuration::from_mins(10));
 /// assert!(matches!(escalator.escalate(incident).await.unwrap(), EscalationOutcome::Delivered { occurrence: 3, .. }));
 /// # });
 /// ```
@@ -54,7 +54,7 @@ pub struct Escalator {
     log: Arc<EscalationLog>,
     sink: Arc<dyn EscalationSink>,
     clock: Arc<dyn Clock>,
-    window: Duration,
+    window: SignedDuration,
 }
 
 impl Escalator {
@@ -62,7 +62,7 @@ impl Escalator {
         log: Arc<EscalationLog>,
         sink: Arc<dyn EscalationSink>,
         clock: Arc<dyn Clock>,
-        window: Duration,
+        window: SignedDuration,
     ) -> Self {
         Self {
             log,
@@ -76,7 +76,7 @@ impl Escalator {
         &self.log
     }
 
-    pub fn window(&self) -> Duration {
+    pub fn window(&self) -> SignedDuration {
         self.window
     }
 
@@ -118,10 +118,10 @@ mod tests {
     use crate::escalation::sink::tests::RecordingSink;
     use crate::escalation::{EscalationSource, FanoutSink};
     use crate::leases::SimulatedClock;
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
 
-    fn t0() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> jiff::Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn setup(fail: bool) -> (Escalator, Arc<RecordingSink>, SimulatedClock) {
@@ -131,7 +131,7 @@ mod tests {
             Arc::new(EscalationLog::in_memory()),
             sink.clone(),
             Arc::new(clock.clone()),
-            Duration::minutes(30),
+            SignedDuration::from_mins(30),
         );
         (escalator, sink, clock)
     }
@@ -148,17 +148,17 @@ mod tests {
     #[tokio::test]
     async fn repeats_inside_the_window_collapse_and_flush_after_it() {
         let (escalator, sink, clock) = setup(false);
-        assert_eq!(escalator.window(), Duration::minutes(30));
+        assert_eq!(escalator.window(), SignedDuration::from_mins(30));
         let first = escalator.escalate(blocked("denied: push")).await.unwrap();
         assert!(
             matches!(&first, EscalationOutcome::Delivered { occurrence: 1, receipt } if receipt.sink == "rec")
         );
-        clock.advance(Duration::minutes(5));
+        clock.advance(SignedDuration::from_mins(5));
         assert_eq!(
             escalator.escalate(blocked("denied: push")).await.unwrap(),
             EscalationOutcome::Collapsed { occurrence: 2 }
         );
-        clock.advance(Duration::minutes(5));
+        clock.advance(SignedDuration::from_mins(5));
         assert_eq!(
             escalator.escalate(blocked("denied: push")).await.unwrap(),
             EscalationOutcome::Collapsed { occurrence: 3 }
@@ -167,7 +167,7 @@ mod tests {
             escalator.escalate(blocked("denied: merge")).await.unwrap(),
             EscalationOutcome::Delivered { occurrence: 1, .. }
         ));
-        clock.advance(Duration::minutes(20));
+        clock.advance(SignedDuration::from_mins(20));
         assert!(matches!(
             escalator.escalate(blocked("denied: push")).await.unwrap(),
             EscalationOutcome::Delivered { occurrence: 4, .. }
@@ -193,7 +193,7 @@ mod tests {
         let (escalator, sink, clock) = setup(true);
         let err = escalator.escalate(blocked("x")).await.unwrap_err();
         assert!(matches!(err, EscalationError::UnknownHold(_)));
-        clock.advance(Duration::seconds(1));
+        clock.advance(SignedDuration::from_secs(1));
         let err = escalator.escalate(blocked("x")).await.unwrap_err();
         assert!(matches!(err, EscalationError::UnknownHold(_)));
         assert_eq!(
@@ -268,6 +268,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, EscalationError::Io(_)));
-        assert_eq!(default_window(), Duration::hours(1));
+        assert_eq!(default_window(), SignedDuration::from_hours(1));
     }
 }

@@ -1,7 +1,7 @@
 use super::store::LeaseTable;
 use super::{Lease, LeaseError, LeaseName, LeaseStore};
 use crate::scheduler::default_queue_path;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +21,7 @@ pub fn default_lease_path() -> Option<PathBuf> {
 /// Pure form of [`default_lease_path`].
 ///
 /// ```
-/// use harness::leases::lease_path_from;
+/// use nanna::leases::lease_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(
@@ -56,14 +56,14 @@ enum Record {
 /// leaves the store unchanged.
 ///
 /// ```
-/// use chrono::{Duration, Utc};
-/// use harness::leases::{JsonlLeaseStore, LeaseName, LeaseStore};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{JsonlLeaseStore, LeaseName, LeaseStore};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let path = dir.path().join("leases.jsonl");
-/// let now = Utc::now();
+/// let now = Timestamp::now();
 /// let name = LeaseName::deploy("example/repo", "prod");
-/// let lease = JsonlLeaseStore::open(&path).unwrap().acquire(&name, "task-a", Duration::hours(1), now).unwrap();
+/// let lease = JsonlLeaseStore::open(&path).unwrap().acquire(&name, "task-a", SignedDuration::from_hours(1), now).unwrap();
 /// let reopened = JsonlLeaseStore::open(&path).unwrap();
 /// assert_eq!(reopened.snapshot().unwrap(), vec![lease.clone()]);
 /// reopened.release(&lease).unwrap();
@@ -152,8 +152,8 @@ impl LeaseStore for JsonlLeaseStore {
         &self,
         name: &LeaseName,
         holder: &str,
-        ttl: Duration,
-        now: DateTime<Utc>,
+        ttl: SignedDuration,
+        now: Timestamp,
     ) -> Result<Lease, LeaseError> {
         self.commit(|table| {
             let lease = table.acquire(name, holder, ttl, now)?;
@@ -164,7 +164,12 @@ impl LeaseStore for JsonlLeaseStore {
         })
     }
 
-    fn renew(&self, lease: &Lease, ttl: Duration, now: DateTime<Utc>) -> Result<Lease, LeaseError> {
+    fn renew(
+        &self,
+        lease: &Lease,
+        ttl: SignedDuration,
+        now: Timestamp,
+    ) -> Result<Lease, LeaseError> {
         self.commit(|table| {
             let renewed = table.renew(lease, ttl, now)?;
             let record = Record::Grant {
@@ -189,7 +194,7 @@ impl LeaseStore for JsonlLeaseStore {
         })
     }
 
-    fn expired(&self, now: DateTime<Utc>) -> Result<Vec<Lease>, LeaseError> {
+    fn expired(&self, now: Timestamp) -> Result<Vec<Lease>, LeaseError> {
         self.commit(|table| {
             let expired = table.expired(now);
             let records = drops(&expired);
@@ -205,14 +210,13 @@ impl LeaseStore for JsonlLeaseStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
-    fn ttl() -> Duration {
-        Duration::minutes(10)
+    fn ttl() -> SignedDuration {
+        SignedDuration::from_mins(10)
     }
 
     #[test]
@@ -228,7 +232,7 @@ mod tests {
         let lease_b = store.acquire(&b, "h1", ttl(), t0()).unwrap();
         let lease_c = store.acquire(&c, "h2", ttl(), t0()).unwrap();
         let renewed_b = store
-            .renew(&lease_b, ttl(), t0() + Duration::minutes(1))
+            .renew(&lease_b, ttl(), t0() + SignedDuration::from_mins(1))
             .unwrap();
         store.release(&lease_a).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 5);

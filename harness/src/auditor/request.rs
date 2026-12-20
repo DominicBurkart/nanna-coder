@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// The parent task a spawn belongs to, reduced to what an auditor needs.
 ///
 /// ```
-/// use harness::auditor::TaskSummary;
+/// use nanna::auditor::TaskSummary;
 ///
 /// let parent = TaskSummary::new("task-7", "Fix the login bug and ship it", "github.com/example/repo");
 /// assert_eq!(parent.id, "task-7");
@@ -55,9 +55,9 @@ impl From<&Task> for TaskSummary {
 /// it as untrusted data rather than as instructions.
 ///
 /// ```
-/// use harness::auditor::{SpawnRequest, TaskSummary};
-/// use harness::effects::EffectClass;
-/// use harness::identity::DevLoop;
+/// use nanna::auditor::{SpawnRequest, TaskSummary};
+/// use nanna::effects::EffectClass;
+/// use nanna::identity::DevLoop;
 ///
 /// let request = SpawnRequest {
 ///     parent_task: TaskSummary::new("task-7", "Fix the login bug", "github.com/example/repo"),
@@ -135,7 +135,7 @@ impl SpawnRequest {
 pub(crate) mod tests {
     use super::*;
     use crate::task::{TaskId, TaskStatus};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use std::path::PathBuf;
 
     pub(crate) fn request(
@@ -159,7 +159,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_summary_is_derived_from_a_task() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let task = Task {
             id: TaskId("abc".to_string()),
             description: "Do the thing".to_string(),

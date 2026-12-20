@@ -48,7 +48,7 @@ const FILTER_ARGS: &[&str] = &[
 /// check accepts and the only names an activity summary may record.
 ///
 /// ```
-/// use harness::hub::tools::declared_parameters;
+/// use nanna::hub::tools::declared_parameters;
 /// assert_eq!(declared_parameters("msg_recv"), ["max", "wait_secs", "ack_through"]);
 /// assert!(declared_parameters("write_file").is_empty());
 /// ```
@@ -702,7 +702,7 @@ mod tests {
                 content_hash: 1,
             },
             state: DeliveryState::Pending,
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
             held: Vec::new(),
             released: None,
         }

@@ -8,20 +8,20 @@
 //!
 //! [`TelemetryEntity::new`] and its [`Default`] impl are preserved from the
 //! original placeholder so existing call sites (notably
-//! `harness::agent::eval`) keep compiling. New fields are given sensible
+//! `nanna::agent::eval`) keep compiling. New fields are given sensible
 //! defaults: a [`TelemetrySignalKind::SystemEvent`] signal kind, an empty
-//! name, `Utc::now()` timestamp, `0.0` value, and an empty attribute map.
+//! name, `Timestamp::now()` timestamp, `0.0` value, and an empty attribute map.
 //!
-//! # Not to be confused with `harness::telemetry`
+//! # Not to be confused with `nanna::telemetry`
 //!
 //! The top-level [`crate::telemetry`] module is the runtime observability
-//! subsystem. This module (`harness::entities::telemetry`) is an entity
+//! subsystem. This module (`nanna::entities::telemetry`) is an entity
 //! representation that records telemetry samples as first-class entities
 //! in the entity store.
 
 use crate::entities::{Entity, EntityMetadata, EntityResult, EntityType};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -67,7 +67,7 @@ pub struct TelemetryEntity {
     pub name: String,
 
     /// Timestamp the sample was recorded.
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
 
     /// Numeric value of the sample. For non-numeric signals (e.g. error logs)
     /// this is `0.0` and callers should use [`Self::attributes`].
@@ -97,12 +97,12 @@ impl TelemetryEntity {
     /// Create a new placeholder telemetry entity.
     ///
     /// This constructor takes no arguments for backwards compatibility with
-    /// `harness::agent::eval`, which uses it to seed a representative
+    /// `nanna::agent::eval`, which uses it to seed a representative
     /// telemetry entity. All new fields receive sensible defaults:
     ///
     /// - `signal_kind`: [`TelemetrySignalKind::SystemEvent`]
     /// - `name`: empty string
-    /// - `recorded_at`: [`Utc::now`]
+    /// - `recorded_at`: `Timestamp::now`
     /// - `value`: `0.0`
     /// - `attributes`: empty map
     pub fn new() -> Self {
@@ -110,7 +110,7 @@ impl TelemetryEntity {
             metadata: EntityMetadata::new(EntityType::Telemetry),
             signal_kind: TelemetrySignalKind::SystemEvent,
             name: String::new(),
-            recorded_at: Utc::now(),
+            recorded_at: Timestamp::now(),
             value: 0.0,
             attributes: HashMap::new(),
         }
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn test_telemetry_entity_default_preserves_placeholder_behavior() {
         // `TelemetryEntity::new()` must remain a zero-arg constructor so
-        // `harness::agent::eval::...` keeps compiling. All fields should be
+        // `nanna::agent::eval::...` keeps compiling. All fields should be
         // filled with sensible defaults.
         let entity = TelemetryEntity::new();
 

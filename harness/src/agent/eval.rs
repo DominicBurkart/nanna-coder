@@ -33,7 +33,7 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use harness::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
+//! use nanna::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //!
 //! let config = EvaluationConfig::default()
@@ -418,7 +418,7 @@ pub struct AgentEvaluationResult {
     pub system_metrics: Option<SystemMetrics>,
 
     /// Timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 /// Main agent evaluator
@@ -491,37 +491,20 @@ impl AgentEvaluator {
         // Run agent with timeout
         let agent_result = tokio::time::timeout(self.config.timeout, agent.run(context)).await;
 
-        let run_result = match agent_result {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => {
-                failures.push(format!("Agent execution failed: {}", e));
+        let run_result = match settle(agent_result, self.config.timeout) {
+            Ok(result) => result,
+            Err((failure, reason)) => {
+                failures.push(failure);
                 metrics.execution_time = start_time.elapsed();
                 return Ok(AgentEvaluationResult {
                     scenario_id: scenario.id,
                     success: false,
                     metrics,
-                    final_state: AgentState::Error(e.to_string()),
+                    final_state: AgentState::Error(reason),
                     failures,
                     warnings,
                     system_metrics: None,
-                    timestamp: chrono::Utc::now(),
-                });
-            }
-            Err(_) => {
-                failures.push(format!(
-                    "Evaluation timed out after {:?}",
-                    self.config.timeout
-                ));
-                metrics.execution_time = start_time.elapsed();
-                return Ok(AgentEvaluationResult {
-                    scenario_id: scenario.id,
-                    success: false,
-                    metrics,
-                    final_state: AgentState::Error("Timeout".to_string()),
-                    failures,
-                    warnings,
-                    system_metrics: None,
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                 });
             }
         };
@@ -583,7 +566,7 @@ impl AgentEvaluator {
             failures,
             warnings,
             system_metrics,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         })
     }
 
@@ -826,6 +809,20 @@ pub struct BatchEvaluationResult {
     pub results: Vec<AgentEvaluationResult>,
 }
 
+fn settle<T, E: std::fmt::Display>(
+    outcome: Result<Result<T, E>, tokio::time::error::Elapsed>,
+    limit: Duration,
+) -> Result<T, (String, String)> {
+    match outcome {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(e)) => Err((format!("Agent execution failed: {}", e), e.to_string())),
+        Err(_) => Err((
+            format!("Evaluation timed out after {:?}", limit),
+            "Timeout".to_string(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +855,35 @@ mod tests {
 
         let evaluator = AgentEvaluator::new(config).await;
         assert!(evaluator.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_aborted_run_is_reported_as_a_failed_evaluation() {
+        let config = EvaluationConfig {
+            collect_observability: false,
+            ..Default::default()
+        };
+        let mut evaluator = AgentEvaluator::new(config).await.unwrap();
+        let mut scenario = EvaluationScenario::simple_entity_creation();
+        scenario.max_iterations = 0;
+
+        let result = evaluator.evaluate(scenario).await.unwrap();
+
+        assert!(!result.success);
+        assert!(result.failures[0].starts_with("Agent execution failed: "));
+        assert!(matches!(result.final_state, AgentState::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn an_elapsed_deadline_settles_as_a_timeout() {
+        let limit = Duration::from_millis(1);
+        let outcome =
+            tokio::time::timeout(limit, std::future::pending::<Result<(), String>>()).await;
+
+        let (failure, reason) = settle(outcome, limit).unwrap_err();
+
+        assert_eq!(failure, "Evaluation timed out after 1ms");
+        assert_eq!(reason, "Timeout");
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ use crate::identity::AgentIdentity;
 use crate::leases::{Clock, SystemClock};
 use crate::scheduler::QueueStoreError;
 use crate::task::{RestoreParts, TaskManager, RESTORE_AUDIT_DEADLINE};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::ModelProvider;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -27,7 +27,7 @@ use std::sync::{Arc, Weak};
 /// Where the session and message journals live.
 ///
 /// ```
-/// use harness::hub::runtime::HubPaths;
+/// use nanna::hub::runtime::HubPaths;
 /// use std::path::Path;
 ///
 /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, Some("/m/messages.jsonl"));
@@ -52,7 +52,7 @@ impl HubPaths {
     /// beside the sessions journal. `HubPaths` itself does not carry it.
     ///
     /// ```
-    /// use harness::hub::runtime::HubPaths;
+    /// use nanna::hub::runtime::HubPaths;
     /// use std::path::Path;
     ///
     /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, None);
@@ -81,8 +81,8 @@ impl HubPaths {
 /// plane that reaches a human.
 ///
 /// ```
-/// use harness::escalation::{EscalationLog, EscalationPlane};
-/// use harness::hub::runtime::HubOpen;
+/// use nanna::escalation::{EscalationLog, EscalationPlane};
+/// use nanna::hub::runtime::HubOpen;
 /// use model::{OllamaConfig, OllamaProvider};
 /// use std::sync::Arc;
 ///
@@ -110,7 +110,7 @@ fn named(name: Option<&str>) -> Option<&str> {
 /// placeholder and is never sent to a provider.
 ///
 /// ```
-/// use harness::hub::runtime::librarian_model;
+/// use nanna::hub::runtime::librarian_model;
 ///
 /// assert_eq!(librarian_model(Some("flag"), Some("default"), "auditor"), "flag");
 /// assert_eq!(librarian_model(None, Some("default"), "auditor"), "default");
@@ -129,9 +129,9 @@ pub fn librarian_model(configured: Option<&str>, resolved: Option<&str>, auditor
 /// that could audit another identity.
 ///
 /// ```
-/// use harness::hub::runtime::LibrarianConfig;
-/// use harness::identity::AgentIdentity;
-/// use harness::task::UnavailableLibrarian;
+/// use nanna::hub::runtime::LibrarianConfig;
+/// use nanna::identity::AgentIdentity;
+/// use nanna::task::UnavailableLibrarian;
 /// use std::sync::Arc;
 ///
 /// let card = AgentIdentity::from_toml_str(
@@ -231,7 +231,7 @@ pub(crate) type AuditorFactory = Box<
 struct Parts {
     registry: Arc<SessionRegistry>,
     clock: Arc<dyn Clock>,
-    started: DateTime<Utc>,
+    started: Timestamp,
     router: Arc<HubRouter>,
     activity: Option<Arc<dyn ActivityStore>>,
     _locks: Vec<Arc<HubLock>>,
@@ -256,7 +256,7 @@ impl Parts {
 /// The hub of one host process, or the fact that it is unavailable.
 ///
 /// ```
-/// use harness::hub::runtime::HubRuntime;
+/// use nanna::hub::runtime::HubRuntime;
 ///
 /// assert!(!HubRuntime::unavailable().is_available());
 /// ```
@@ -511,7 +511,7 @@ impl HubRuntime {
     /// The activity log, when the hub and the log both opened.
     ///
     /// ```
-    /// use harness::hub::runtime::HubRuntime;
+    /// use nanna::hub::runtime::HubRuntime;
     ///
     /// assert!(HubRuntime::unavailable().activity().is_none());
     /// ```
@@ -910,7 +910,9 @@ pub(crate) mod tests {
         let task = crate::task::TaskId(name.to_string());
         let binding = SessionBinding::from_audited(&card, task, lineage);
         let registry = runtime.registry().unwrap();
-        registry.register(&binding, "subtask", Utc::now()).unwrap();
+        registry
+            .register(&binding, "subtask", Timestamp::now())
+            .unwrap();
         binding
     }
 
@@ -1046,10 +1048,10 @@ pub(crate) mod tests {
             let registry = runtime.registry().unwrap();
             let (sender, recipient) = (binding("sender"), binding("recipient"));
             for who in [&sender, &recipient] {
-                registry.register(who, "subtask", Utc::now()).unwrap();
+                registry.register(who, "subtask", Timestamp::now()).unwrap();
                 let running = SessionStatus::Running;
                 registry
-                    .set_status(who.session(), running, Utc::now())
+                    .set_status(who.session(), running, Timestamp::now())
                     .unwrap();
             }
             let message = StoredMessage {
@@ -1069,7 +1071,7 @@ pub(crate) mod tests {
                     content_hash: 1,
                 },
                 state: DeliveryState::Pending,
-                sent_at: Utc::now(),
+                sent_at: Timestamp::now(),
                 held: Vec::new(),
                 released: None,
             };
@@ -1219,7 +1221,7 @@ pub(crate) mod tests {
             Lineage::root_child(RootId::mcp(uuid::Uuid::from_u128(7)))
         }
 
-        fn stale(name: &str, status: SessionStatus, last: DateTime<Utc>) -> SessionRecord {
+        fn stale(name: &str, status: SessionStatus, last: Timestamp) -> SessionRecord {
             let binding = SessionBinding::from_audited(
                 &crate::identity::example(),
                 crate::task::TaskId(name.to_string()),
@@ -1276,8 +1278,8 @@ pub(crate) mod tests {
             runtime.restore(parts).await.unwrap()
         }
 
-        fn later() -> DateTime<Utc> {
-            Utc::now() + chrono::Duration::days(30)
+        fn later() -> Timestamp {
+            Timestamp::now() + jiff::SignedDuration::from_hours(30 * 24)
         }
 
         #[tokio::test]
@@ -1289,7 +1291,7 @@ pub(crate) mod tests {
             let store = Arc::new(InMemorySessionStore::new());
             let clock = Arc::new(SimulatedClock::new(later()));
             let started = clock.now();
-            let old = started - chrono::Duration::hours(2);
+            let old = started - jiff::SignedDuration::from_hours(2);
             let running = SessionStatus::Running;
             store.upsert(stale(&restored.id.0, running, old)).unwrap();
             store.upsert(stale("orphan", running, old)).unwrap();
@@ -1303,10 +1305,10 @@ pub(crate) mod tests {
             store
                 .upsert(stale("done", SessionStatus::Completed, old))
                 .unwrap();
-            let live_at = started + chrono::Duration::minutes(1);
+            let live_at = started + jiff::SignedDuration::from_mins(1);
             store.upsert(stale("live", running, live_at)).unwrap();
             let runtime = assembled(store.clone(), clock.clone());
-            clock.advance(chrono::Duration::hours(1));
+            clock.advance(jiff::SignedDuration::from_hours(1));
             let manager = restore_with(&runtime, &[&restored]).await;
             let registry = runtime.registry().unwrap();
             let kept = store.get(id(&restored.id.0)).unwrap().unwrap();
@@ -1340,12 +1342,12 @@ pub(crate) mod tests {
             let clock = Arc::new(SimulatedClock::new(later()));
             let started = clock.now();
             let running = SessionStatus::Running;
-            let between = started + chrono::Duration::minutes(30);
+            let between = started + jiff::SignedDuration::from_mins(30);
             store.upsert(stale("between", running, between)).unwrap();
-            let before = started - chrono::Duration::seconds(1);
+            let before = started - jiff::SignedDuration::from_secs(1);
             store.upsert(stale("before", running, before)).unwrap();
             let runtime = assembled(store.clone(), clock.clone());
-            clock.advance(chrono::Duration::hours(1));
+            clock.advance(jiff::SignedDuration::from_hours(1));
             let _manager = restore_with(&runtime, &[]).await;
             assert_eq!(store.get(id("between")).unwrap().unwrap().status, running);
             let swept = store.get(id("before")).unwrap().unwrap();
@@ -1357,7 +1359,7 @@ pub(crate) mod tests {
         async fn a_failed_listing_is_logged_without_text_and_the_restore_still_returns() {
             let (buf, _guard) = capture();
             let flaky = Flaky::new();
-            let old = Utc::now() - chrono::Duration::hours(2);
+            let old = Timestamp::now() - jiff::SignedDuration::from_hours(2);
             flaky
                 .inner
                 .upsert(stale("orphan", SessionStatus::Running, old))

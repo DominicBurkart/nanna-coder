@@ -11,14 +11,14 @@
 //!
 //! ```rust,no_run
 //! use std::path::Path;
-//! use harness::eval::swebench::{load_swebench_dataset, adapt_to_eval_case};
+//! use nanna::eval::swebench::{load_swebench_dataset, adapt_to_eval_case};
 //!
 //! let tasks = load_swebench_dataset(Path::new("evals/datasets/swebench-verified-sample.jsonl"))?;
 //! for task in &tasks {
 //!     let case = adapt_to_eval_case(task);
 //!     println!("{}: {}", case.case.id, case.task.prompt.lines().next().unwrap_or(""));
 //! }
-//! # Ok::<(), harness::eval::swebench::SWEBenchError>(())
+//! # Ok::<(), nanna::eval::swebench::SWEBenchError>(())
 //! ```
 
 use std::io::Write;
@@ -279,6 +279,11 @@ mod tests {
     use super::*;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn libgit2_supports_https_clone_urls() {
+        assert!(git2::Version::get().https());
+    }
 
     fn sample_task() -> SWEBenchTask {
         SWEBenchTask {

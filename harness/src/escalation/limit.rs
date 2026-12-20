@@ -1,7 +1,7 @@
 use super::{DeliveryReceipt, Escalation, EscalationError, EscalationSink};
 use crate::leases::Clock;
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -14,12 +14,12 @@ pub const DEFAULT_REMOTE_CAP: usize = 10;
 /// `inner`; a failed attempt still uses budget.
 ///
 /// ```
-/// use harness::escalation::{Escalation, EscalationSink, EscalationSource, FanoutSink, RateLimitedSink, Severity};
-/// use harness::leases::SystemClock;
+/// use nanna::escalation::{Escalation, EscalationSink, EscalationSource, FanoutSink, RateLimitedSink, Severity};
+/// use nanna::leases::SystemClock;
 /// use std::sync::Arc;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-/// let sink = RateLimitedSink::new(Arc::new(FanoutSink(vec![])), Arc::new(SystemClock), 1, chrono::Duration::hours(1));
+/// let sink = RateLimitedSink::new(Arc::new(FanoutSink(vec![])), Arc::new(SystemClock), 1, jiff::SignedDuration::from_hours(1));
 /// let first = Escalation::new(Severity::Blocked, EscalationSource::Auditor, "o/r", "one");
 /// let second = Escalation::new(Severity::Blocked, EscalationSource::Auditor, "o/r", "two");
 /// assert!(sink.deliver(&first).await.is_ok());
@@ -30,8 +30,8 @@ pub struct RateLimitedSink {
     inner: Arc<dyn EscalationSink>,
     clock: Arc<dyn Clock>,
     max: usize,
-    window: Duration,
-    sent: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
+    window: SignedDuration,
+    sent: Mutex<HashMap<String, VecDeque<Timestamp>>>,
 }
 
 impl RateLimitedSink {
@@ -39,7 +39,7 @@ impl RateLimitedSink {
         inner: Arc<dyn EscalationSink>,
         clock: Arc<dyn Clock>,
         max: usize,
-        window: Duration,
+        window: SignedDuration,
     ) -> Self {
         Self {
             inner,
@@ -54,7 +54,7 @@ impl RateLimitedSink {
         self.max
     }
 
-    pub fn window(&self) -> Duration {
+    pub fn window(&self) -> SignedDuration {
         self.window
     }
 
@@ -62,7 +62,10 @@ impl RateLimitedSink {
         let now = self.clock.now();
         let mut sent = self.sent.lock().unwrap_or_else(|p| p.into_inner());
         let bucket = sent.entry(severity.to_string()).or_default();
-        while bucket.front().is_some_and(|t| now - *t >= self.window) {
+        while bucket
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= self.window)
+        {
             bucket.pop_front();
         }
         if bucket.len() >= self.max {
@@ -84,7 +87,7 @@ impl EscalationSink for RateLimitedSink {
             tracing::warn!(severity = %escalation.severity, max = self.max, "remote escalation delivery capped; the escalation is only in the local record");
             return Err(EscalationError::RateLimited {
                 max: self.max,
-                window_secs: self.window.num_seconds(),
+                window_secs: self.window.as_secs(),
             });
         }
         self.inner.deliver(escalation).await
@@ -97,16 +100,15 @@ mod tests {
     use crate::escalation::sink::tests::RecordingSink;
     use crate::escalation::{EscalationSource, Severity};
     use crate::leases::SimulatedClock;
-    use chrono::TimeZone;
 
     fn setup(max: usize, fail: bool) -> (RateLimitedSink, Arc<RecordingSink>, SimulatedClock) {
-        let clock = SimulatedClock::new(Utc.with_ymd_and_hms(2026, 10, 29, 12, 0, 0).unwrap());
+        let clock = SimulatedClock::new("2026-10-29T12:00:00Z".parse::<Timestamp>().unwrap());
         let inner = Arc::new(RecordingSink::new("rec", fail));
         let limited = RateLimitedSink::new(
             inner.clone(),
             Arc::new(clock.clone()),
             max,
-            Duration::minutes(30),
+            SignedDuration::from_mins(30),
         );
         (limited, inner, clock)
     }
@@ -151,12 +153,12 @@ mod tests {
             .deliver(&escalation(Severity::Blocked, "a"))
             .await
             .unwrap();
-        clock.advance(Duration::minutes(29));
+        clock.advance(SignedDuration::from_mins(29));
         assert!(limited
             .deliver(&escalation(Severity::Blocked, "b"))
             .await
             .is_err());
-        clock.advance(Duration::minutes(1));
+        clock.advance(SignedDuration::from_mins(1));
         limited
             .deliver(&escalation(Severity::Blocked, "c"))
             .await
