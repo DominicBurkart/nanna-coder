@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::version::ReleaseKind;
 
@@ -9,14 +9,14 @@ pub const MIN_DAYS_BETWEEN_RELEASES: i64 = 28;
     "the last release was on {last}; the next non-patch release is allowed from {allowed} ({days} days have passed, {MIN_DAYS_BETWEEN_RELEASES} are required)"
 )]
 pub struct TooSoon {
-    pub last: DateTime<Utc>,
-    pub allowed: DateTime<Utc>,
+    pub last: Timestamp,
+    pub allowed: Timestamp,
     pub days: i64,
 }
 
 pub fn check(
-    last_release: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    last_release: Option<Timestamp>,
+    now: Timestamp,
     kind: ReleaseKind,
 ) -> Result<(), TooSoon> {
     let Some(last) = last_release else {
@@ -25,25 +25,24 @@ pub fn check(
     if kind == ReleaseKind::Patch {
         return Ok(());
     }
-    let allowed = last + Duration::days(MIN_DAYS_BETWEEN_RELEASES);
+    let allowed = last + SignedDuration::from_hours(MIN_DAYS_BETWEEN_RELEASES * 24);
     if now >= allowed {
         return Ok(());
     }
     Err(TooSoon {
         last,
         allowed,
-        days: (now - last).num_days(),
+        days: now.duration_since(last).as_hours() / 24,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use proptest::prelude::*;
 
-    fn day(n: i64) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap() + Duration::days(n)
+    fn day(n: i64) -> Timestamp {
+        "2027-01-01T12:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_hours(n * 24)
     }
 
     #[test]

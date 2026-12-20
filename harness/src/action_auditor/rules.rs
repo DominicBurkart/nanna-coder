@@ -7,7 +7,7 @@ use crate::effects::EffectClass;
 use crate::leases::{self, Lease, LeaseStore};
 use crate::windows::{EffectLevel, Window, WindowSet};
 use async_trait::async_trait;
-use chrono::Duration;
+use jiff::SignedDuration;
 use std::sync::Arc;
 
 /// Name the rule action auditor records against its verdicts.
@@ -64,7 +64,7 @@ pub(crate) enum RuleOutcome {
 /// let rules = RuleActionAuditor::new(
 ///     Arc::new(WindowSet::default()),
 ///     Arc::new(InMemoryLeaseStore::default()),
-///     chrono::Duration::minutes(10),
+///     jiff::SignedDuration::from_mins(10),
 /// );
 ///
 /// let review = ActionReview {
@@ -79,7 +79,7 @@ pub(crate) enum RuleOutcome {
 ///     max_effect: EffectClass::Repository,
 ///     window: None,
 ///     lease: LeaseContext::default(),
-///     now: chrono::Utc::now(),
+///     now: jiff::Timestamp::now(),
 ///     task: "",
 /// };
 /// let verdict = rules.review_action(&review, &ctx).await.unwrap();
@@ -94,7 +94,7 @@ pub(crate) enum RuleOutcome {
 pub struct RuleActionAuditor {
     windows: Arc<WindowSet>,
     leases: Arc<dyn LeaseStore>,
-    lease_ttl: Duration,
+    lease_ttl: SignedDuration,
     inspector: Inspector,
 }
 
@@ -109,7 +109,11 @@ impl std::fmt::Debug for RuleActionAuditor {
 impl RuleActionAuditor {
     /// A rule action auditor checking windows in `windows` and acquiring
     /// leases from `leases` with `lease_ttl`.
-    pub fn new(windows: Arc<WindowSet>, leases: Arc<dyn LeaseStore>, lease_ttl: Duration) -> Self {
+    pub fn new(
+        windows: Arc<WindowSet>,
+        leases: Arc<dyn LeaseStore>,
+        lease_ttl: SignedDuration,
+    ) -> Self {
         Self {
             windows,
             leases,
@@ -304,7 +308,7 @@ pub(crate) mod tests {
     use crate::auditor::VerdictKind;
     use crate::leases::{InMemoryLeaseStore, LeaseContext, LeaseName, LeaseStore};
     use crate::task::TaskId;
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
 
     pub(crate) fn windows() -> Arc<WindowSet> {
         Arc::new(
@@ -319,7 +323,7 @@ pub(crate) mod tests {
         RuleActionAuditor::new(
             windows(),
             Arc::new(InMemoryLeaseStore::default()),
-            Duration::minutes(10),
+            SignedDuration::from_mins(10),
         )
     }
 
@@ -335,12 +339,12 @@ pub(crate) mod tests {
     }
 
     /// 2026-09-28 is a Monday.
-    fn open_monday() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, 0).unwrap()
+    fn open_monday() -> jiff::Timestamp {
+        "2026-09-28T10:00:00Z".parse::<Timestamp>().unwrap()
     }
 
-    fn closed_saturday() -> chrono::DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 3, 10, 0, 0).unwrap()
+    fn closed_saturday() -> jiff::Timestamp {
+        "2026-10-03T10:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn ctx<'a>(
@@ -403,7 +407,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_over_ceiling_deploy_takes_no_lease() {
         let store = Arc::new(InMemoryLeaseStore::default());
-        let rules = RuleActionAuditor::new(windows(), store.clone(), Duration::minutes(10));
+        let rules = RuleActionAuditor::new(windows(), store.clone(), SignedDuration::from_mins(10));
         let lease = LeaseContext {
             repo: "example/repo",
             environment: Some("prod"),
@@ -455,7 +459,7 @@ pub(crate) mod tests {
         RuleActionAuditor::new(
             Arc::new(windows),
             Arc::new(InMemoryLeaseStore::default()),
-            Duration::minutes(10),
+            SignedDuration::from_mins(10),
         )
     }
 
@@ -580,11 +584,11 @@ pub(crate) mod tests {
             .acquire(
                 &LeaseName::deploy("example/repo", "prod"),
                 "other-task",
-                Duration::minutes(10),
+                SignedDuration::from_mins(10),
                 open_monday(),
             )
             .unwrap();
-        let rules = RuleActionAuditor::new(windows(), store, Duration::minutes(10));
+        let rules = RuleActionAuditor::new(windows(), store, SignedDuration::from_mins(10));
         let review = review("prod_rollout", EffectClass::Production);
         let lease = LeaseContext {
             repo: "example/repo",
@@ -618,8 +622,8 @@ pub(crate) mod tests {
             &self,
             name: &leases::LeaseName,
             holder: &str,
-            ttl: Duration,
-            now: chrono::DateTime<Utc>,
+            ttl: SignedDuration,
+            now: jiff::Timestamp,
         ) -> Result<leases::Lease, leases::LeaseError> {
             self.0.acquire(name, holder, ttl, now)
         }
@@ -627,8 +631,8 @@ pub(crate) mod tests {
         fn renew(
             &self,
             lease: &leases::Lease,
-            ttl: Duration,
-            now: chrono::DateTime<Utc>,
+            ttl: SignedDuration,
+            now: jiff::Timestamp,
         ) -> Result<leases::Lease, leases::LeaseError> {
             self.0.renew(lease, ttl, now)
         }
@@ -643,10 +647,7 @@ pub(crate) mod tests {
             self.0.release_all(holder)
         }
 
-        fn expired(
-            &self,
-            now: chrono::DateTime<Utc>,
-        ) -> Result<Vec<leases::Lease>, leases::LeaseError> {
+        fn expired(&self, now: jiff::Timestamp) -> Result<Vec<leases::Lease>, leases::LeaseError> {
             self.0.expired(now)
         }
 
@@ -658,7 +659,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_failed_release_does_not_change_the_refusal() {
         let store = Arc::new(UnreleasableStore(InMemoryLeaseStore::default()));
-        let rules = RuleActionAuditor::new(windows(), store.clone(), Duration::minutes(10));
+        let rules = RuleActionAuditor::new(windows(), store.clone(), SignedDuration::from_mins(10));
         let review = review("sandbox_deploy", EffectClass::Sandbox);
         let lease = LeaseContext {
             repo: "example/repo",
@@ -674,7 +675,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_bare_rule_escalation_releases_the_lease_it_took() {
         let store = Arc::new(InMemoryLeaseStore::default());
-        let rules = RuleActionAuditor::new(windows(), store.clone(), Duration::minutes(10));
+        let rules = RuleActionAuditor::new(windows(), store.clone(), SignedDuration::from_mins(10));
         let review = review("sandbox_deploy", EffectClass::Sandbox);
         let lease = LeaseContext {
             repo: "example/repo",

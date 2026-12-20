@@ -212,7 +212,7 @@ fn a_sender_notice_has_no_free_text_field_and_cannot_be_deserialized() {
     let want = [
         ("message_id", "MessageId"),
         ("codes", "Vec"),
-        ("at", "DateTime"),
+        ("at", "Timestamp"),
         ("rendered", "String"),
     ];
     let mut want_owned: Vec<(String, String)> = Vec::new();

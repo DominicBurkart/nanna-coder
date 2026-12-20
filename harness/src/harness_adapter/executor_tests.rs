@@ -2128,8 +2128,8 @@ mod hub_path {
             .unwrap();
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!((reply["ok"].as_bool(), halt), (Some(true), None));
-        let waited = hub.clock.now() - before;
-        assert!(waited >= chrono::Duration::seconds(60), "{waited}");
+        let waited = hub.clock.now().duration_since(before);
+        assert!(waited >= jiff::SignedDuration::from_secs(60), "{waited}");
         assert_eq!(hub.auditor.calls(), 0);
     }
 }
