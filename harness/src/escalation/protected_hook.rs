@@ -237,7 +237,7 @@ mod tests {
             Arc::clone(&log),
             Arc::new(Arc::clone(&sink)),
             Arc::new(crate::leases::SystemClock),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         ));
         let hook = ProtectedPathEscalation::new(escalator, "example/repo");
         hook.on_protected_path_violation("task-1", &violation());
