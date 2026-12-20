@@ -1,11 +1,11 @@
 use super::{
-    LaunchTarget, QueueMetrics, QueueStore, QueueStoreError, QueuedTask, SchedulingPolicy, Side,
-    SlotState, TaskQueue,
+    LaunchTarget, QueueMetrics, QueueStore, QueueStoreError, QueuedTask, SchedulingPolicy,
+    Selection, Side, SlotState, TaskQueue,
 };
 use crate::leases::{Clock, SystemClock};
 use crate::task::TaskId;
 use jiff::Timestamp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,15 +43,17 @@ struct RunningSlot {
     side: Side,
     repo: PathBuf,
     launch: LaunchTarget,
+    identity: Option<String>,
     abort: AbortHandle,
 }
 
 impl RunningSlot {
-    fn new(side: Side, repo: PathBuf, launch: LaunchTarget, abort: AbortHandle) -> Self {
+    fn new(side: Side, task: &QueuedTask, abort: AbortHandle) -> Self {
         Self {
             side,
-            repo,
-            launch,
+            repo: task.repo_path.clone(),
+            launch: task.launch,
+            identity: task.identity_hint.clone(),
             abort,
         }
     }
@@ -61,6 +63,8 @@ struct State {
     queue: TaskQueue,
     slots: SlotState,
     running: HashMap<TaskId, RunningSlot>,
+    caps: HashMap<TaskId, usize>,
+    held: HashSet<TaskId>,
     wake: Option<(Timestamp, AbortHandle)>,
 }
 
@@ -149,6 +153,8 @@ impl<L: Launcher> Dispatcher<L> {
                 queue,
                 slots: SlotState::new(max_concurrent),
                 running: HashMap::new(),
+                caps: HashMap::new(),
+                held: HashSet::new(),
                 wake: None,
             }),
             dispatched_newest: AtomicU64::new(0),
@@ -181,6 +187,39 @@ impl<L: Launcher> Dispatcher<L> {
             self.dispatched_oldest.load(Ordering::Relaxed),
             now,
         )
+    }
+
+    /// Run `id` only while fewer than `cap` tasks of its identity are running. The first
+    /// cap given for an entry stands.
+    pub async fn limit_identity(&self, id: &TaskId, cap: usize) {
+        self.state
+            .lock()
+            .await
+            .caps
+            .entry(id.clone())
+            .or_insert(cap);
+    }
+
+    /// Keep every entry queued now from being dispatched until [`admit`](Self::admit).
+    pub async fn hold_queued(&self) {
+        let mut state = self.state.lock().await;
+        let queued: Vec<TaskId> = state.queue.entries().iter().map(|t| t.id.clone()).collect();
+        state.held.extend(queued);
+    }
+
+    /// The held entries, oldest first.
+    pub async fn held(&self) -> Vec<QueuedTask> {
+        let state = self.state.lock().await;
+        let held = |task: &&QueuedTask| state.held.contains(&task.id);
+        state.queue.entries().iter().filter(held).cloned().collect()
+    }
+
+    /// Release the hold on `id`, if it has one, and dispatch what may start.
+    pub async fn admit(self: &Arc<Self>, id: &TaskId) {
+        let released = self.state.lock().await.held.remove(id);
+        if released {
+            self.dispatch().await;
+        }
     }
 
     /// Persist and queue `task`, then dispatch whatever may start. Returns
@@ -221,8 +260,8 @@ impl<L: Launcher> Dispatcher<L> {
     async fn dispatch_now(self: &Arc<Self>) {
         let now = self.clock.now();
         let mut state = self.state.lock().await;
-        while let Some(selection) = self.policy.next(state.queue.entries(), &state.slots, now) {
-            let task = state.queue.remove_at(selection.index);
+        while let Some((index, selection)) = self.next_eligible(&state, now) {
+            let task = state.queue.remove_at(index);
             let side = selection.side;
             let future = self.launcher.launch(&task, side);
             let this = Arc::clone(self);
@@ -232,8 +271,7 @@ impl<L: Launcher> Dispatcher<L> {
                 this.release(&id).await;
             });
             state.slots.occupy(side, &task.repo_path);
-            let (repo, launch) = (task.repo_path.clone(), task.launch);
-            let slot = RunningSlot::new(side, repo, launch, handle.abort_handle());
+            let slot = RunningSlot::new(side, &task, handle.abort_handle());
             state.running.insert(task.id.clone(), slot);
             match side {
                 Side::Newest => self.dispatched_newest.fetch_add(1, Ordering::Relaxed),
@@ -260,6 +298,23 @@ impl<L: Launcher> Dispatcher<L> {
         }
     }
 
+    fn next_eligible(&self, state: &State, now: Timestamp) -> Option<(usize, Selection)> {
+        let entries = state.queue.entries();
+        let may_run = |task: &QueuedTask| {
+            let same = |slot: &&RunningSlot| slot.identity == task.identity_hint;
+            let under_cap = state
+                .caps
+                .get(&task.id)
+                .is_none_or(|cap| state.running.values().filter(same).count() < *cap);
+            under_cap && !state.held.contains(&task.id)
+        };
+        let eligible: Vec<QueuedTask> = entries.iter().filter(|t| may_run(t)).cloned().collect();
+        let selection = self.policy.next(&eligible, &state.slots, now)?;
+        let chosen = &eligible[selection.index].id;
+        let index = entries.iter().position(|t| &t.id == chosen)?;
+        Some((index, selection))
+    }
+
     /// Free the slot held by `id` (if any), forget it in the store, and
     /// dispatch the next entry.
     pub async fn release(self: &Arc<Self>, id: &TaskId) {
@@ -282,6 +337,7 @@ impl<L: Launcher> Dispatcher<L> {
     async fn take_running(&self, id: &TaskId) -> Option<RunningSlot> {
         let mut state = self.state.lock().await;
         let slot = state.running.remove(id)?;
+        state.caps.remove(id);
         state.slots.release(slot.side, &slot.repo);
         Some(slot)
     }
@@ -291,12 +347,20 @@ impl<L: Launcher> Dispatcher<L> {
     }
 
     pub async fn withhold(&self, id: &TaskId) -> bool {
-        self.state.lock().await.queue.remove(id).is_some()
+        self.remove_queued(id).await.is_some()
+    }
+
+    async fn remove_queued(&self, id: &TaskId) -> Option<QueuedTask> {
+        let mut state = self.state.lock().await;
+        let removed = state.queue.remove(id)?;
+        state.caps.remove(id);
+        state.held.remove(id);
+        Some(removed)
     }
 
     /// Remove `id` from the queue, or abort it if running.
     pub async fn cancel(self: &Arc<Self>, id: &TaskId) -> Result<CancelOutcome, QueueStoreError> {
-        let queued = self.state.lock().await.queue.remove(id);
+        let queued = self.remove_queued(id).await;
         let (outcome, launch) = match queued {
             Some(task) => {
                 let launch = task.launch;
@@ -459,6 +523,61 @@ mod tests {
 
     async fn wait_for_started(launcher: &ManualLauncher, count: usize) {
         wait_until(|| launcher.started().len() == count).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_capped_identity_waits_without_blocking_others() {
+        let (dispatcher, launcher) = dispatcher(4, Box::new(InMemoryQueueStore::default()));
+        let named = |name: &str| task("/r").with_identity_hint(Some(name.to_string()));
+        let (first, second, other) = (named("a"), named("a"), named("b"));
+        for entry in [&first, &second] {
+            dispatcher.limit_identity(&entry.id, 1).await;
+            dispatcher.limit_identity(&entry.id, 3).await;
+        }
+        for entry in [&first, &second, &other] {
+            dispatcher.enqueue(entry.clone()).await.unwrap();
+        }
+        let ids = |started: Vec<(TaskId, Side)>| -> Vec<TaskId> {
+            started.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(
+            ids(launcher.started()),
+            [first.id.clone(), other.id.clone()]
+        );
+        launcher.finish(&first.id);
+        wait_for_started(&launcher, 3).await;
+        assert_eq!(launcher.started()[2].0, second.id);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_entries_wait_for_admission_while_new_ones_run() {
+        let store = InMemoryQueueStore::default();
+        let restored = task("/r");
+        store.insert(&restored).unwrap();
+        let (dispatcher, launcher) = dispatcher(4, Box::new(store.clone()));
+        dispatcher.hold_queued().await;
+        let fresh = dispatcher.enqueue(task("/r")).await.unwrap();
+        assert_eq!(launcher.started().len(), 1);
+        assert_eq!(launcher.started()[0].0, fresh.id);
+        assert_eq!(dispatcher.held().await, vec![restored.clone()]);
+        dispatcher.admit(&fresh.id).await;
+        assert_eq!(launcher.started().len(), 1);
+        dispatcher.admit(&restored.id).await;
+        assert_eq!(launcher.started()[1].0, restored.id);
+        assert!(dispatcher.held().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_held_entry_is_forgotten_and_never_runs() {
+        let store = InMemoryQueueStore::default();
+        let restored = task("/r");
+        store.insert(&restored).unwrap();
+        let (dispatcher, launcher) = dispatcher(4, Box::new(store.clone()));
+        dispatcher.hold_queued().await;
+        dispatcher.cancel(&restored.id).await.unwrap();
+        dispatcher.admit(&restored.id).await;
+        assert!(launcher.started().is_empty());
+        assert!(store.load().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

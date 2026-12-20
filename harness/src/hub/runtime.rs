@@ -262,6 +262,7 @@ impl Parts {
 /// ```
 pub struct HubRuntime {
     parts: Option<Parts>,
+    defers_audit: bool,
 }
 
 impl std::fmt::Debug for HubRuntime {
@@ -363,7 +364,10 @@ impl QuarantineSink for OfflineQuarantineSink {
 impl HubRuntime {
     /// A runtime with no hub: no registry, no tools, and the gate blocks message tools.
     pub fn unavailable() -> Self {
-        Self { parts: None }
+        Self {
+            parts: None,
+            defers_audit: false,
+        }
     }
 
     /// Open the journals at `paths` and build the hub, auditing messages with the model in
@@ -497,6 +501,7 @@ impl HubRuntime {
         );
         let hub = hub.with_doorbell(doorbell);
         Self {
+            defers_audit: false,
             parts: Some(Parts {
                 registry,
                 clock,
@@ -561,17 +566,29 @@ impl HubRuntime {
         }
     }
 
+    /// Make [`restore`](Self::restore) hold the restored entries instead of auditing them,
+    /// so that the caller can serve while
+    /// [`TaskManager::start_restore_audit`] audits them.
+    pub fn with_deferred_audit(mut self) -> Self {
+        self.defers_audit = true;
+        self
+    }
+
     /// Restore a manager over `parts`, sharing this runtime's registry with the hub.
     pub async fn restore(&self, parts: RestoreParts<'_>) -> Result<TaskManager, QueueStoreError> {
         let deadline = crate::auditor::configured_audit_timeout(RESTORE_AUDIT_DEADLINE);
         match &self.parts {
             Some(hub_parts) => {
                 let registry = Arc::clone(&hub_parts.registry);
-                let manager =
-                    TaskManager::restore_within_sessions(parts, deadline, registry).await?;
+                let manager = if self.defers_audit {
+                    TaskManager::restore_held_sessions(parts, Some(registry)).await?
+                } else {
+                    TaskManager::restore_within_sessions(parts, deadline, registry).await?
+                };
                 hub_parts.close_orphans();
                 Ok(manager.with_hub(Arc::clone(&hub_parts.router)))
             }
+            None if self.defers_audit => TaskManager::restore_held_sessions(parts, None).await,
             None => TaskManager::restore_without_sessions(parts, deadline).await,
         }
     }
@@ -1280,6 +1297,43 @@ pub(crate) mod tests {
 
         fn later() -> Timestamp {
             Timestamp::now() + jiff::SignedDuration::from_hours(30 * 24)
+        }
+
+        #[tokio::test]
+        async fn a_deferred_restore_keeps_held_sessions_open_until_they_are_audited() {
+            let repo = tempfile::tempdir().unwrap();
+            let restored = queued(repo.path(), "Check PR status");
+            let store = Arc::new(InMemorySessionStore::new());
+            let clock = Arc::new(SimulatedClock::new(later()));
+            let old = clock.now() - jiff::SignedDuration::from_hours(2);
+            let running = SessionStatus::Running;
+            store.upsert(stale(&restored.id.0, running, old)).unwrap();
+            store.upsert(stale("orphan", running, old)).unwrap();
+            let runtime = assembled(store.clone(), clock.clone()).with_deferred_audit();
+            clock.advance(jiff::SignedDuration::from_hours(1));
+            let manager = restore_with(&runtime, &[&restored]).await;
+            let kept = store.get(id(&restored.id.0)).unwrap().unwrap();
+            assert_eq!(kept.status, SessionStatus::Running);
+            let orphan = store.get(id("orphan")).unwrap().unwrap();
+            assert_eq!(orphan.status, SessionStatus::Failed);
+            manager.defer_restore_audit(crate::auditor::test_support::fixture_gate());
+            manager.start_restore_audit().unwrap().await.unwrap();
+            let audited = store.get(id(&restored.id.0)).unwrap().unwrap();
+            assert_eq!(audited.status, SessionStatus::Pending);
+            let polled = manager.poll(&restored.id).await.unwrap().status;
+            assert!(!matches!(polled, TaskStatus::Failed { .. }), "{polled:?}");
+        }
+
+        #[tokio::test]
+        async fn a_deferred_restore_without_a_hub_holds_its_entries_too() {
+            let repo = tempfile::tempdir().unwrap();
+            let restored = queued(repo.path(), "Check PR status");
+            let runtime = HubRuntime::unavailable().with_deferred_audit();
+            let manager = restore_with(&runtime, &[&restored]).await;
+            assert_eq!(manager.queue_metrics().await.queued, 1);
+            manager.defer_restore_audit(crate::auditor::test_support::fixture_gate());
+            manager.start_restore_audit().unwrap().await.unwrap();
+            assert!(manager.start_restore_audit().is_none());
         }
 
         #[tokio::test]

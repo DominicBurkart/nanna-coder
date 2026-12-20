@@ -34,6 +34,10 @@ fn reply(request: &Value) -> Value {
 
 impl FakeOllama {
     fn start(task_delay: Duration) -> Self {
+        Self::start_slow(task_delay, Duration::ZERO)
+    }
+
+    fn start_slow(task_delay: Duration, audit_delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -61,9 +65,11 @@ impl FakeOllama {
                     let answer = match serde_json::from_slice::<Value>(&body) {
                         Ok(request) => {
                             seen.lock().unwrap().push(request.clone());
-                            if request["tools"].is_array() {
-                                std::thread::sleep(task_delay);
-                            }
+                            std::thread::sleep(if request["tools"].is_array() {
+                                task_delay
+                            } else {
+                                audit_delay
+                            });
                             reply(&request)
                         }
                         Err(_) => json!({ "models": [] }),
@@ -344,6 +350,96 @@ fn cancelling_a_plain_call_cancels_the_task() {
         assert!(message["id"] != 2, "a cancelled request was answered");
     }
     assert_eq!(status, "cancelled");
+}
+
+fn patch_of(session: &mut Session) -> String {
+    let response = loop {
+        let message = session.next();
+        if message["id"] == 2 {
+            break message;
+        }
+    };
+    assert!(response["result"]["isError"] != true, "{response}");
+    let report: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    report["changes_patch"].as_str().unwrap().to_string()
+}
+
+fn list_tasks(session: &mut Session, id: u32) -> Vec<Value> {
+    session.send(json!({"jsonrpc":"2.0","id":id,"method":"tasks/list"}));
+    loop {
+        let message = session.next();
+        if message["id"] == id {
+            return message["result"]["tasks"].as_array().unwrap().clone();
+        }
+    }
+}
+
+#[test]
+fn two_servers_on_one_state_directory_each_run_only_their_own_task() {
+    let ollama = FakeOllama::start(Duration::from_secs(3));
+    let bench = Workbench::new();
+    let mut first = Session::open(&bench, &ollama.url);
+    first.assign(&bench.repo());
+    let mut second = Session::open(&bench, &ollama.url);
+    assert_eq!(list_tasks(&mut second, 7), Vec::<Value>::new());
+    second.assign(&bench.repo());
+
+    for session in [&mut first, &mut second] {
+        assert!(patch_of(session).contains("+pub fn sub() {}"));
+        assert_eq!(list_tasks(session, 8).len(), 1);
+    }
+}
+
+#[test]
+fn a_restored_task_is_audited_after_the_server_answers() {
+    use nanna::scheduler::{JsonlQueueStore, QueueStore, QueuedTask};
+
+    let audit_delay = Duration::from_secs(25);
+    let ollama = FakeOllama::start_slow(Duration::ZERO, audit_delay);
+    let bench = Workbench::new();
+    let restored = QueuedTask::new(
+        "add a sub function to src/lib.rs",
+        bench.repo(),
+        "HEAD",
+        "gemma4:e4b",
+        5,
+    )
+    .with_identity_hint(Some("implementer".to_string()));
+    JsonlQueueStore::open(&bench.path("state/queue.jsonl"))
+        .unwrap()
+        .insert(&restored)
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let mut session = Session::open(&bench, &ollama.url);
+    let tasks = list_tasks(&mut session, 7);
+    assert!(started.elapsed() < audit_delay, "{:?}", started.elapsed());
+    assert_eq!(tasks[0]["status"], "working", "{tasks:?}");
+    let ran_tools = |ollama: &FakeOllama| {
+        let requests = ollama.requests.lock().unwrap();
+        requests.iter().any(|request| request["tools"].is_array())
+    };
+    assert!(!ran_tools(&ollama), "dispatched before the audit");
+
+    while list_tasks(&mut session, 8)[0]["status"] == "working" {
+        assert!(started.elapsed() < Duration::from_secs(120));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(ran_tools(&ollama));
+}
+
+#[test]
+fn an_unusable_scheduling_setting_stops_the_server_at_startup() {
+    let bench = Workbench::new();
+    let out = bench
+        .nanna("http://127.0.0.1:1")
+        .args(["mcp-serve", "--model", "gemma4:e4b"])
+        .env("NANNA_MAX_CONCURRENT_TASKS", "0")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
 }
 
 fn delegate_through_claude_code(task_delay: Duration) {

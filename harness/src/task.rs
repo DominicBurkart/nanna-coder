@@ -761,16 +761,20 @@ pub struct RestoreParts<'a> {
 enum RestoreAudit<'a> {
     Gate(&'a SpawnGate, std::time::Duration),
     Sessions(&'a SpawnGate, std::time::Duration, Arc<SessionRegistry>),
+    Hold(Option<Arc<SessionRegistry>>),
+    Held(&'a SpawnGate),
     #[cfg(test)]
     Skip,
 }
 
 impl<'a> RestoreAudit<'a> {
-    fn parts(&self) -> Option<(&'a SpawnGate, std::time::Duration)> {
+    fn parts(&self) -> Option<(&'a SpawnGate, Option<std::time::Duration>)> {
         match self {
             RestoreAudit::Gate(gate, deadline) | RestoreAudit::Sessions(gate, deadline, _) => {
-                Some((*gate, *deadline))
+                Some((*gate, Some(*deadline)))
             }
+            RestoreAudit::Held(gate) => Some((*gate, None)),
+            RestoreAudit::Hold(_) => None,
             #[cfg(test)]
             RestoreAudit::Skip => None,
         }
@@ -779,6 +783,7 @@ impl<'a> RestoreAudit<'a> {
     fn sessions(&self) -> Option<Arc<SessionRegistry>> {
         match self {
             RestoreAudit::Sessions(_, _, registry) => Some(Arc::clone(registry)),
+            RestoreAudit::Hold(registry) => registry.clone(),
             _ => None,
         }
     }
@@ -791,6 +796,7 @@ impl<'a> RestoreAudit<'a> {
 /// queue is held in a [`QueueStore`]; [`TaskManager::restore`] rebuilds a
 /// manager from a persisted store so queued work survives a restart.
 pub struct TaskManager {
+    restore_gate: std::sync::Mutex<Option<SpawnGate>>,
     runner: Arc<TaskRunner>,
     dispatcher: Arc<Dispatcher<Arc<TaskRunner>>>,
 }
@@ -1032,53 +1038,127 @@ impl TaskManager {
         Ok(manager)
     }
 
+    /// Keep every restored entry from running until
+    /// [`start_restore_audit`](Self::start_restore_audit) has audited it, and keep its
+    /// session from being closed as an orphan meanwhile.
+    async fn hold_restored(&self) {
+        self.dispatcher.hold_queued().await;
+        if let Some(sessions) = self.runner.session_registry() {
+            for queued in self.dispatcher.held().await {
+                sessions.keep(&SessionId::from_task(queued.id));
+            }
+        }
+    }
+
+    pub(crate) async fn restore_held_sessions(
+        parts: RestoreParts<'_>,
+        registry: Option<Arc<SessionRegistry>>,
+    ) -> Result<Self, QueueStoreError> {
+        Self::restore_inner(
+            parts.max_concurrent_tasks,
+            parts.policy,
+            parts.store,
+            parts.leases,
+            parts.provider,
+            parts.identities,
+            parts.escalations,
+            parts.action_gate,
+            RestoreAudit::Hold(registry),
+        )
+        .await
+    }
+
+    /// Give a manager whose restored entries are held the gate that audits them.
+    pub fn defer_restore_audit(&self, gate: SpawnGate) {
+        *self.restore_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// Audit the held entries one at a time in the background, each with the
+    /// auditor's usual wait, and dispatch those it allows. Returns `None` when
+    /// nothing was deferred. Entries stay held until this runs.
+    ///
+    /// ```
+    /// use nanna::task::TaskManager;
+    ///
+    /// assert!(TaskManager::new(1).start_restore_audit().is_none());
+    /// ```
+    pub fn start_restore_audit(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let gate = self.restore_gate.lock().unwrap().take()?;
+        let manager = Self {
+            runner: Arc::clone(&self.runner),
+            dispatcher: Arc::clone(&self.dispatcher),
+            restore_gate: std::sync::Mutex::new(None),
+        };
+        Some(tokio::spawn(async move {
+            if let Err(e) = manager.admit_restored(&RestoreAudit::Held(&gate)).await {
+                tracing::error!(error = %e, "The restore audit stopped early; unaudited entries stay held");
+            }
+        }))
+    }
+
     async fn admit_restored(&self, audit: &RestoreAudit<'_>) -> Result<(), QueueStoreError> {
+        if matches!(audit, RestoreAudit::Hold(_)) {
+            self.hold_restored().await;
+        }
         let Some((gate, deadline)) = audit.parts() else {
             return Ok(());
         };
-        let deadline_at = tokio::time::Instant::now() + deadline;
+        let deadline_at = deadline.map(|wait| tokio::time::Instant::now() + wait);
         let (mut parked, mut deferred) = (0usize, 0usize);
-        for queued in self.dispatcher.queued().await {
-            let audited = tokio::time::timeout_at(deadline_at, audit_restored(gate, &queued)).await;
-            match audited {
-                Err(_) => {
-                    deferred += 1;
-                    self.park(
+        let entries = match audit {
+            RestoreAudit::Held(_) => self.dispatcher.held().await,
+            _ => self.dispatcher.queued().await,
+        };
+        for queued in entries {
+            let audited = match deadline_at {
+                Some(at) => tokio::time::timeout_at(at, audit_restored(gate, &queued)).await,
+                None => Ok(audit_restored(gate, &queued).await),
+            };
+            if self.dispatcher.is_queued(&queued.id).await {
+                match audited {
+                    Err(_) => {
+                        deferred += 1;
+                        self.park(
                         &queued,
                         "restore audit deadline exceeded; the entry stays queued for the next start"
                             .to_string(),
                         "RestoreAuditDeferred",
                     )
                     .await;
-                }
-                Ok(Ok(identity)) => {
-                    if self.runner.enroll(&queued, &identity, true).is_err() {
-                        parked += 1;
-                        self.park(
-                            &queued,
-                            "the session registry could not record the restored task".to_string(),
-                            "RestoreSessionRegistryFailed",
-                        )
-                        .await;
-                        continue;
                     }
-                    self.runner
-                        .bound
-                        .write()
-                        .await
-                        .insert(queued.id, BoundIdentity::Audited(identity));
-                }
-                Ok(Err(refused)) if refused.is_infrastructure() => {
-                    parked += 1;
-                    self.park(&queued, refused.to_string(), refused.error_type())
-                        .await;
-                }
-                Ok(Err(refused)) => {
-                    self.runner.abandon_session(&queued.id);
-                    self.dispatcher.cancel(&queued.id).await?;
-                    self.runner
-                        .fail(&queued.id, refused.to_string(), refused.error_type())
-                        .await;
+                    Ok(Ok(identity)) => {
+                        if self.runner.enroll(&queued, &identity, true).is_err() {
+                            parked += 1;
+                            self.park(
+                                &queued,
+                                "the session registry could not record the restored task"
+                                    .to_string(),
+                                "RestoreSessionRegistryFailed",
+                            )
+                            .await;
+                            continue;
+                        }
+                        let bound = BoundIdentity::Audited(identity);
+                        self.cap_identity(&queued.id, bound.identity()).await;
+                        self.runner
+                            .bound
+                            .write()
+                            .await
+                            .insert(queued.id.clone(), bound);
+                        self.dispatcher.admit(&queued.id).await;
+                    }
+                    Ok(Err(refused)) if refused.is_infrastructure() => {
+                        parked += 1;
+                        self.park(&queued, refused.to_string(), refused.error_type())
+                            .await;
+                    }
+                    Ok(Err(refused)) => {
+                        self.runner.abandon_session(&queued.id);
+                        self.dispatcher.cancel(&queued.id).await?;
+                        self.runner
+                            .fail(&queued.id, refused.to_string(), refused.error_type())
+                            .await;
+                    }
                 }
             }
         }
@@ -1157,7 +1237,11 @@ impl TaskManager {
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
-        Ok(Self { runner, dispatcher })
+        Ok(Self {
+            runner,
+            dispatcher,
+            restore_gate: std::sync::Mutex::new(None),
+        })
     }
 
     /// Record every audited spawn as a hub session in `registry`. Without a registry no
@@ -1630,6 +1714,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
             self.runner.enroll(&queued, audited, false)?;
         }
         if let Some(identity) = identity {
+            self.cap_identity(&queued.id, identity.identity()).await;
             self.runner
                 .bound
                 .write()
@@ -1698,11 +1783,13 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
                 .await;
             return task_id;
         }
+        let bound = BoundIdentity::Audited(identity);
+        self.cap_identity(&queued.id, bound.identity()).await;
         self.runner
             .bound
             .write()
             .await
-            .insert(queued.id.clone(), BoundIdentity::Audited(identity));
+            .insert(queued.id.clone(), bound);
         self.submit_task(queued, provider).await
     }
 
@@ -1729,12 +1816,26 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
     ) -> TaskId {
         let task_id = queued.id.clone();
         self.runner.register(&queued, Some(provider)).await;
+        self.cap_registered_identity(&queued).await;
         if let Err(e) = self.dispatcher.enqueue(queued).await {
             self.runner
                 .fail(&task_id, e.to_string(), "QueuePersistFailed")
                 .await;
         }
         task_id
+    }
+
+    async fn cap_identity(&self, id: &TaskId, identity: &AgentIdentity) {
+        let cap = identity.limits.max_concurrent;
+        self.dispatcher.limit_identity(id, cap).await;
+    }
+
+    async fn cap_registered_identity(&self, queued: &QueuedTask) {
+        let identities = self.runner.identities.read().await;
+        let named = queued.identity_hint.as_ref();
+        if let Some(identity) = named.and_then(|name| identities.get(name)) {
+            self.cap_identity(&queued.id, identity).await;
+        }
     }
 
     pub async fn poll(&self, task_id: &TaskId) -> Option<Task> {
@@ -6823,14 +6924,23 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn a_second_manager_on_the_same_budget_file_is_denied() {
+    async fn two_managers_on_one_budget_file_share_its_ceiling() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("budget.json");
+        let alone = production_manager(Some(dir.path().join("alone.json"))).await;
+        let mut ceiling = 0;
+        while ceiling < 100 && charge_ci(&alone).await.is_ok() {
+            ceiling += 1;
+        }
+        assert!((1..100).contains(&ceiling), "{ceiling}");
+
+        let path = dir.path().join("shared.json");
         let first = production_manager(Some(path.clone())).await;
-        assert!(charge_ci(&first).await.is_ok());
         let second = production_manager(Some(path)).await;
-        assert!(charge_ci(&second).await.is_err());
-        assert!(charge_ci(&first).await.is_ok());
+        let mut allowed = 0;
+        for manager in [&first, &second].into_iter().cycle().take(ceiling * 2) {
+            allowed += usize::from(charge_ci(manager).await.is_ok());
+        }
+        assert_eq!(allowed, ceiling);
     }
 
     #[test]
@@ -7358,6 +7468,137 @@ mod identity_tests {
             tokio::time::sleep(self.0).await;
             Ok(crate::auditor::SpawnVerdict::Allow)
         }
+    }
+
+    #[derive(Default)]
+    struct BlockedAuditor {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::auditor::Auditor for BlockedAuditor {
+        fn name(&self) -> &str {
+            "blocked"
+        }
+
+        async fn review_spawn(
+            &self,
+            _request: &crate::auditor::SpawnRequest,
+            _context: &crate::auditor::AuditContext,
+        ) -> Result<crate::auditor::SpawnVerdict, crate::auditor::AuditError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(crate::auditor::SpawnVerdict::Allow)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_cancelled_while_its_restore_audit_runs_stays_cancelled() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let entry = stored_entry(repo.path(), Some("pr-shepherd"), "Check PR status");
+        let store = InMemoryQueueStore::default();
+        store.insert(&entry).unwrap();
+        let auditor = BlockedAuditor::default();
+        let (started, release) = (auditor.started.clone(), auditor.release.clone());
+        let unused = model_gate(Box::new(BlockedAuditor::default()));
+        let manager = TaskManager::restore_held_sessions(
+            RestoreParts {
+                max_concurrent_tasks: 2,
+                policy: Box::new(HybridPolicy::default()),
+                store: Box::new(store.clone()),
+                leases: Arc::new(InMemoryLeaseStore::default()),
+                provider: untouched_provider(),
+                identities: &fixture_catalog(),
+                escalations: Arc::new(EscalationLog::in_memory()).into(),
+                action_gate: default_action_gate(Arc::new(InMemoryLeaseStore::default())),
+                spawn_gate: &unused,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager.defer_restore_audit(model_gate(Box::new(auditor)));
+        let audit = manager.start_restore_audit().unwrap();
+        started.notified().await;
+        assert!(!manager.dispatcher.is_running(&entry.id).await);
+        manager.cancel(&entry.id).await.unwrap();
+        release.notify_one();
+        audit.await.unwrap();
+        let status = manager.poll(&entry.id).await.unwrap().status;
+        assert!(matches!(status, TaskStatus::Cancelled { .. }), "{status:?}");
+        assert!(!manager.dispatcher.is_running(&entry.id).await);
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    struct KeepsEntries(InMemoryQueueStore);
+
+    impl crate::scheduler::QueueStore for KeepsEntries {
+        fn load(&self) -> Result<Vec<QueuedTask>, QueueStoreError> {
+            self.0.load()
+        }
+        fn insert(&self, task: &QueuedTask) -> Result<(), QueueStoreError> {
+            self.0.insert(task)
+        }
+        fn remove(&self, _id: &TaskId) -> Result<(), QueueStoreError> {
+            Err(QueueStoreError::Rejected("remove".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_audit_that_cannot_drop_a_refusal_runs_nothing() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let refused = stored_entry(repo.path(), Some("nobody"), "Check PR status");
+        let waiting = stored_entry(repo.path(), Some("pr-shepherd"), "Check PR status");
+        let store = InMemoryQueueStore::default();
+        store.insert(&refused).unwrap();
+        store.insert(&waiting).unwrap();
+        let unused = model_gate(Box::new(BlockedAuditor::default()));
+        let manager = TaskManager::restore_held_sessions(
+            RestoreParts {
+                max_concurrent_tasks: 2,
+                policy: Box::new(HybridPolicy::default()),
+                store: Box::new(KeepsEntries(store)),
+                leases: Arc::new(InMemoryLeaseStore::default()),
+                provider: untouched_provider(),
+                identities: &fixture_catalog(),
+                escalations: Arc::new(EscalationLog::in_memory()).into(),
+                action_gate: default_action_gate(Arc::new(InMemoryLeaseStore::default())),
+                spawn_gate: &unused,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager.defer_restore_audit(model_backed(Some(r#"{"verdict":"allow"}"#)));
+        manager.start_restore_audit().unwrap().await.unwrap();
+        assert!(!manager.dispatcher.is_running(&waiting.id).await);
+        assert!(manager.dispatcher.is_queued(&waiting.id).await);
+    }
+
+    #[tokio::test]
+    async fn a_cards_max_concurrent_holds_back_its_second_task() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let manager = TaskManager::new(4);
+        let mut identity = repository_scoped_identity();
+        identity.limits.max_concurrent = 1;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = manager
+                .submit_with_identity(
+                    "Check PR status".to_string(),
+                    repo.path().to_path_buf(),
+                    "HEAD".to_string(),
+                    "mock".to_string(),
+                    5,
+                    Arc::new(HangingProvider),
+                    Some(identity.clone()),
+                )
+                .await;
+            ids.push(id);
+        }
+        assert!(manager.dispatcher.is_running(&ids[0]).await);
+        assert!(manager.dispatcher.is_queued(&ids[1]).await);
     }
 
     #[tokio::test]

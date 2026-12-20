@@ -1,11 +1,10 @@
 # Scheduling and global defaults
 
-One `mcp-serve` runs up to 8 tasks at once and queues the rest. Half the slots
-take the newest tasks and half take the oldest, so new work starts quickly and
-old work is not starved. Neither number can be configured.
-
-Eight tasks on one local model share its throughput. On a slow machine, hand
-over fewer tasks at a time: a card's `max_concurrent` is not enforced.
+One `mcp-serve` runs two tasks at once and queues the rest. Tasks that share one
+local model wait for each other, so raise the number only if your machine can
+keep up. With several slots, half take the newest tasks and half the oldest, so
+new work starts quickly and old work is not starved. A card's `max_concurrent`
+limits how many of its tasks one server runs at once.
 
 What you can set, for every task a server runs:
 
@@ -15,13 +14,16 @@ What you can set, for every task a server runs:
 | Auditor model only | `--audit-model` | the default model |
 | Audit wait in seconds | `NANNA_AUDIT_TIMEOUT_SECS` | 300 |
 | Iterations per task | `--max-iterations` | 100 |
+| Tasks at once | `--max-concurrent-tasks`, `NANNA_MAX_CONCURRENT_TASKS` | 2 |
+| Share of slots for the newest tasks | `--newest-share`, `NANNA_NEWEST_SHARE` | 0.5, or 0 with one slot |
+| Tasks at once per repository | `--max-per-repo`, `NANNA_MAX_PER_REPO` | no cap |
 | Task splitting (`plan_task`) | `--planner-model`, `NANNA_PLANNER_MODEL` | off |
 | Catalog location | `NANNA_CONFIG_DIR` | `~/.config/nanna` |
 | State location | `NANNA_QUEUE_PATH` | `~/.local/state/nanna/queue.jsonl` |
 
 Queued tasks are saved to the queue file and picked up when `mcp-serve` next
-starts. Each is audited again, with 20 seconds for all of them unless
-`NANNA_AUDIT_TIMEOUT_SECS` is set. On a CPU, set it, or they stay queued.
+starts. It answers your agent at once, audits each saved task again in the
+background, and runs none before its audit allows it.
 
 ## Feed the queue from GitHub issues
 
@@ -31,7 +33,7 @@ $ nanna backlog-sync --repo you/demo --repo-path /path/to/demo \
 ```
 
 This queues open issues labelled `nanna`. If your server has its own
-`NANNA_QUEUE_PATH`, pass the same path as `--queue-path`. `--max-per-repo` limits how many wait
-in the queue, not how many run.
+`NANNA_QUEUE_PATH`, pass the same path as `--queue-path`. On `backlog-sync`, `--max-per-repo` limits how
+many wait in the queue, not how many run.
 
 Next: [Several servers at once](ch05-02-several-servers.md)

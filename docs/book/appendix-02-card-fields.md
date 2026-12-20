@@ -15,7 +15,7 @@
 | `scope.message_reach` | no | Whom the task may message |
 | `limits.max_iterations` | yes | Upper bound on agent steps |
 | `limits.max_wall_clock_secs` | yes | Time limit for a run |
-| `limits.max_concurrent` | yes | Not enforced |
+| `limits.max_concurrent` | yes | Tasks of this card one server runs at once |
 | `limits.ci`, `limits.sandbox` | no | Enforced budgets: `max_count_per_task`, `max_count_per_day`, `max_minutes_per_task`, `max_minutes_per_day` |
 
 Next: [Files and environment variables](appendix-03-files-and-environment.md)

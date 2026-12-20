@@ -29,15 +29,27 @@ const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10
 
 fn is_waiting_call(message: &Value) -> bool {
     message["method"] == "tools/call"
-        && message["params"]["name"] == "assign_task"
+        && matches!(
+            message["params"]["name"].as_str(),
+            Some("assign_task" | "plan_task")
+        )
         && message["params"].get("task").is_none()
 }
 
-struct CancelOnDrop(Option<(Arc<TaskManager>, TaskId)>);
+enum Abandon {
+    Task(Arc<TaskManager>, TaskId),
+    Plan(Arc<plan::PlanRegistry>, String),
+}
+
+struct CancelOnDrop(Option<Abandon>);
 
 impl CancelOnDrop {
     fn new(manager: Arc<TaskManager>, task_id: &TaskId) -> Self {
-        Self(Some((manager, task_id.clone())))
+        Self(Some(Abandon::Task(manager, task_id.clone())))
+    }
+
+    fn plan(plans: Arc<plan::PlanRegistry>, id: &str) -> Self {
+        Self(Some(Abandon::Plan(plans, id.to_string())))
     }
 
     fn disarm(mut self) {
@@ -47,12 +59,20 @@ impl CancelOnDrop {
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some((manager, task_id)) = self.0.take() {
-            tokio::spawn(async move {
-                if let Err(e) = manager.cancel(&task_id).await {
-                    tracing::warn!("could not cancel abandoned task {task_id}: {e}");
+        match self.0.take() {
+            Some(Abandon::Task(manager, task_id)) => {
+                tokio::spawn(async move {
+                    if let Err(e) = manager.cancel(&task_id).await {
+                        tracing::warn!("could not cancel abandoned task {task_id}: {e}");
+                    }
+                });
+            }
+            Some(Abandon::Plan(plans, id)) => {
+                if let Err(e) = plans.cancel(&id) {
+                    tracing::warn!("could not cancel abandoned plan: {e}");
                 }
-            });
+            }
+            None => {}
         }
     }
 }
@@ -500,15 +520,6 @@ impl NannaMcpServer {
                         "Tool 'plan_task' is not enabled on this server".to_string(),
                     );
                 };
-                if task_field.is_none() {
-                    return JsonRpcResponse::error(
-                        id,
-                        -32601,
-                        "Tool 'plan_task' requires task augmentation (include a `task` field). \
-                         Retrieve results via tasks/result."
-                            .to_string(),
-                    );
-                }
                 let env = plan::PlanTaskEnv {
                     task_manager: &self.task_manager,
                     provider: &self.provider,
@@ -518,6 +529,14 @@ impl NannaMcpServer {
                     default_max_iterations: self.default_max_iterations,
                 };
                 match plan::handle_plan_task(&tool_params, &env).await {
+                    Ok(task_wire) if task_field.is_none() => {
+                        let plan_id = task_wire["taskId"].as_str().unwrap_or_default();
+                        let guard = CancelOnDrop::plan(Arc::clone(&self.plans), plan_id);
+                        let params = serde_json::json!({ "taskId": plan_id });
+                        let response = self.handle_tasks_result(id, &params).await;
+                        guard.disarm();
+                        response
+                    }
                     Ok(task_wire) => {
                         JsonRpcResponse::success(id, serde_json::json!({ "task": task_wire }))
                     }

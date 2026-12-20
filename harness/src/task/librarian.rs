@@ -90,6 +90,7 @@ impl TaskManager {
             .insert(task_id.clone(), bound);
         self.runner.stash_tools(&task_id, tools);
         self.runner.register(&queued, None).await;
+        self.cap_registered_identity(&queued).await;
         self.dispatcher.enqueue_ephemeral(queued).await;
         Ok(task_id)
     }

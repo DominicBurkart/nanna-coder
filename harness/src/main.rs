@@ -134,6 +134,16 @@ enum Commands {
             help = "Run audited tasks on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+        /// Tasks run at once; the rest queue (NANNA_MAX_CONCURRENT_TASKS, default 2)
+        #[arg(long)]
+        max_concurrent_tasks: Option<usize>,
+        /// Share of the slots, 0 to 1, that takes the newest tasks; the rest take the
+        /// oldest (NANNA_NEWEST_SHARE, default 0.5, or 0 with one slot)
+        #[arg(long)]
+        newest_share: Option<f32>,
+        /// Tasks of one repository run at once (NANNA_MAX_PER_REPO, default no cap)
+        #[arg(long)]
+        max_per_repo: Option<usize>,
     },
     /// Delegate a coding task through the MCP Tasks protocol.
     ///
@@ -706,12 +716,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_iterations,
             planner_model,
             pi_route,
+            max_concurrent_tasks,
+            newest_share,
+            max_per_repo,
         } => {
+            let flags = nanna::scheduler::SchedulingFlags {
+                max_concurrent_tasks,
+                newest_share,
+                max_per_repo,
+            };
+            let scheduling =
+                nanna::scheduler::SchedulingConfig::resolve(flags, &|key| std::env::var_os(key))?;
             let from_env = std::env::var("NANNA_PLANNER_MODEL").ok();
             let planner = planner_model
                 .or(from_env)
                 .filter(|name| !name.trim().is_empty());
-            run_mcp_server(model, audit_model, max_iterations, planner, pi_route).await?;
+            run_mcp_server(
+                model,
+                audit_model,
+                max_iterations,
+                planner,
+                pi_route,
+                scheduling,
+            )
+            .await?;
         }
         Commands::Delegate {
             description,
@@ -2032,6 +2060,7 @@ async fn build_mcp_task_manager(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    scheduling: &nanna::scheduler::SchedulingConfig,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     let budget_path = nanna::budget::budget_path_from(
         std::env::var_os(nanna::budget::BUDGET_PATH_ENV),
@@ -2047,6 +2076,7 @@ async fn build_mcp_task_manager(
         catalog,
         bell,
         librarian,
+        scheduling,
     )
     .await
 }
@@ -2062,10 +2092,11 @@ async fn build_mcp_task_manager_with_budget(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    scheduling: &nanna::scheduler::SchedulingConfig,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     use nanna::leases::JsonlLeaseStore;
-    use nanna::scheduler::{HybridPolicy, JsonlQueueStore};
-    use nanna::task::{TaskManager, DEFAULT_MAX_CONCURRENT_TASKS};
+    use nanna::scheduler::ClaimedQueueStore;
+    use nanna::task::TaskManager;
     use std::sync::Arc;
 
     let leases: Arc<dyn nanna::leases::LeaseStore> = Arc::new(JsonlLeaseStore::open(lease_path)?);
@@ -2083,7 +2114,7 @@ async fn build_mcp_task_manager_with_budget(
     if let Some(librarian) = librarian {
         opening = opening.with_session_librarian(librarian);
     }
-    let hub = nanna::hub::runtime::HubRuntime::open(&hub_paths, opening);
+    let hub = nanna::hub::runtime::HubRuntime::open(&hub_paths, opening).with_deferred_audit();
     let action_gate = TaskManager::action_policy_gate_routed(
         Arc::clone(&leases),
         nanna::task::action_windows_from(&|key| std::env::var_os(key)),
@@ -2093,11 +2124,13 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    Ok(hub
+    let store = ClaimedQueueStore::claim(queue_path)?;
+    info!("Queue journal: {}", store.path().display());
+    let manager = hub
         .restore(nanna::task::RestoreParts {
-            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            policy: Box::new(HybridPolicy::default()),
-            store: Box::new(JsonlQueueStore::open(queue_path)?),
+            max_concurrent_tasks: scheduling.max_concurrent_tasks(),
+            policy: Box::new(scheduling.policy().clone()),
+            store: Box::new(store),
             leases,
             provider,
             identities: catalog,
@@ -2106,7 +2139,9 @@ async fn build_mcp_task_manager_with_budget(
             spawn_gate: &spawn_gate,
         })
         .await?
-        .with_durable_budget(budget_path))
+        .with_durable_budget(budget_path);
+    manager.defer_restore_audit(spawn_gate);
+    Ok(manager)
 }
 
 fn build_delegate_task_manager(
@@ -2391,6 +2426,7 @@ async fn run_mcp_server(
     max_iterations: usize,
     planner_model: Option<String>,
     pi_route: bool,
+    scheduling: nanna::scheduler::SchedulingConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
@@ -2429,6 +2465,7 @@ async fn run_mcp_server(
             &catalog,
             bell.clone(),
             Some(librarian),
+            &scheduling,
         )
         .await?
         .with_pi_route(pi_route_from_env(pi_route, bell)?),
@@ -2441,6 +2478,7 @@ async fn run_mcp_server(
     );
     export_budget(&task_manager.cost_accountant(), &telemetry);
     let flush = spawn_telemetry_flush(Arc::clone(&telemetry), TELEMETRY_FLUSH_EVERY);
+    task_manager.start_restore_audit();
 
     info!(
         "Starting Nanna MCP server (auditor model: {}, max_iterations: {}, queue: {}, leases: {}, escalations: {})",
@@ -2915,6 +2953,16 @@ mod default_model_startup {
 
 #[cfg(test)]
 mod tests {
+    fn default_scheduling() -> nanna::scheduler::SchedulingConfig {
+        nanna::scheduler::SchedulingConfig::resolve(Default::default(), &|_| None).unwrap()
+    }
+
+    async fn audit_held(manager: &nanna::task::TaskManager) {
+        if let Some(audit) = manager.start_restore_audit() {
+            audit.await.unwrap();
+        }
+    }
+
     #[test]
     fn only_the_patch_is_taken_from_a_finished_task() {
         let result = |is_error: bool, text: &str| serde_json::json!({ "isError": is_error, "content": [{ "text": text }] });
@@ -3333,6 +3381,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3369,9 +3418,11 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         let task = manager.poll(&hostile.id).await.unwrap();
         match task.status {
             nanna::task::TaskStatus::Failed { diagnostics, .. } => {
@@ -3430,9 +3481,11 @@ mod tests {
             &catalog,
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         let task = manager.poll(&entry.id).await.unwrap();
         match task.status {
             nanna::task::TaskStatus::Failed { diagnostics, .. } => {
@@ -3463,6 +3516,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3500,6 +3554,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap()
@@ -3539,6 +3594,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3782,9 +3838,11 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         (manager, entry, dir)
     }
 
@@ -3972,6 +4030,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -4386,6 +4445,7 @@ mod tests {
                 &fixture_catalog(),
                 bell,
                 None,
+                &default_scheduling(),
             )
             .await
             .unwrap();

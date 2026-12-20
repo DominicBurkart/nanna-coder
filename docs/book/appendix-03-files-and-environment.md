@@ -22,4 +22,5 @@ State sits next to the queue file unless a variable says otherwise:
 | `NANNA_DELEGATIONS_PATH` | Finished-task records (default in `~/.local/share/nanna/`) |
 | `NANNA_MODEL`, `NANNA_PLANNER_MODEL` | Models |
 | `NANNA_AUDIT_TIMEOUT_SECS` | Seconds to wait for a model audit (1 to 3600, default 300) |
+| `NANNA_MAX_CONCURRENT_TASKS`, `NANNA_NEWEST_SHARE`, `NANNA_MAX_PER_REPO` | Scheduling, see [Scheduling](ch05-01-scheduling.md) |
 | `NANNA_BIN_DIR` | Where the installer writes the `nanna` command |

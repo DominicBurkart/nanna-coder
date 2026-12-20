@@ -1,6 +1,6 @@
 # Installation
 
-You need Linux or macOS and `git`. These pages were tested on Linux only.
+You need Linux or macOS and `git`. The published images cover amd64 and arm64. These pages were tested on Linux only.
 
 ## Install in your repository
 
