@@ -17,6 +17,7 @@ Filename: AGENTS.md
 Instructions grant nothing. Permissions come from the
 [card](ch03-02-limiting-a-task.md).
 
-Nanna also has a loader for `.nanna/prompt.md`, but tasks do not use it yet.
+A committed `.nanna/prompt.md` is added after `AGENTS.md`, for instructions that
+only nanna should see.
 
 Next: [Dev containers and checks](ch03-05-containers-and-checks.md)

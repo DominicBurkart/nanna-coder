@@ -22,9 +22,12 @@ cards or checks.
 **Your checkout is not modified.** A task works in its own worktree and returns
 a patch.
 
-A card with a shell and a `repository` ceiling has network reach that paths do
-not bound
-([#714](https://github.com/DominicBurkart/nanna-coder/issues/714)). The full
-rules are in [Identities](../identities.md).
+**A shell with a network is reviewed command by command.** A card with a
+`repository` or higher ceiling runs in a container with a network, so after the
+command rules pass, the auditor model must also allow each `run_command` call.
+If the call fails or no answer arrives within the audit wait, the command does
+not run. Expect one extra model reply per command. Review is a judgement, not a
+sandbox: `paths` still does not limit what an allowed command can reach. The
+full rules are in [Identities](../identities.md).
 
 Next: [Narrowing cards per repository](ch03-03-per-repository.md)

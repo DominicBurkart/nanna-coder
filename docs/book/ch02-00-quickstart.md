@@ -71,8 +71,7 @@ $ nanna delegate \
     > ../task.patch
 ```
 
-Expect minutes, not seconds. The run behind this page took 25 minutes on a busy CPU with no GPU. You can
-ignore the warning `no human-facing escalation sink is configured`.
+Expect minutes, not seconds. The run behind this page took 25 minutes on a busy CPU with no GPU.
 
 If the command fails with `spawn refused`, see
 [Troubleshooting](ch04-03-troubleshooting.md).

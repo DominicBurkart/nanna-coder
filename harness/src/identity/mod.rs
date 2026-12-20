@@ -56,7 +56,7 @@ pub use schema::{
 };
 
 #[cfg(test)]
-pub(crate) use schema::tests::example;
+pub(crate) use schema::tests::{example, runnable_example};
 
 use std::path::PathBuf;
 use thiserror::Error;

@@ -34,6 +34,7 @@ assert_eq!(FailureKind::from_error_type("SomethingNew"), FailureKind::Unclassifi
 assert!(FailureKind::ALL.contains(&FailureKind::SpawnRefused));
 ```"#]
     MaxIterations => "max_iterations",
+    WallClock => "wall_clock",
     StateError => "state_error",
     TaskCheckFailed => "task_check_failed",
     ProtectedPathViolation => "protected_path_violation",
@@ -55,6 +56,7 @@ impl FailureKind {
     pub fn from_error_type(error_type: &str) -> FailureKind {
         match error_type {
             "MaxIterationsExceeded" => FailureKind::MaxIterations,
+            "WallClockExceeded" => FailureKind::WallClock,
             "StateError" => FailureKind::StateError,
             "TaskCheckFailed" | "VerificationFailed" => FailureKind::TaskCheckFailed,
             "ProtectedPathViolation" => FailureKind::ProtectedPathViolation,
@@ -91,6 +93,7 @@ mod tests {
 
     const KNOWN_LABELS: &[(&str, FailureKind)] = &[
         ("MaxIterationsExceeded", FailureKind::MaxIterations),
+        ("WallClockExceeded", FailureKind::WallClock),
         ("StateError", FailureKind::StateError),
         ("TaskCheckFailed", FailureKind::TaskCheckFailed),
         (

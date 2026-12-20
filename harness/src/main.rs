@@ -25,9 +25,10 @@ struct Cli {
 enum Commands {
     /// Have a conversation with the model
     Chat {
-        /// The model to use
-        #[arg(short, long, default_value = "llama3.1:8b")]
-        model: String,
+        /// The model to use (falls back to NANNA_MODEL, else the largest Gemma 4
+        /// variant this device can run)
+        #[arg(short, long)]
+        model: Option<String>,
         /// Initial prompt (if not provided, starts interactive mode)
         #[arg(short, long)]
         prompt: Option<String>,
@@ -84,9 +85,10 @@ enum Commands {
         /// The prompt for the agent
         #[arg(short, long)]
         prompt: String,
-        /// The model to use
-        #[arg(short, long, default_value = "qwen3:0.6b")]
-        model: String,
+        /// The model to use (falls back to NANNA_MODEL, else the largest Gemma 4
+        /// variant this device can run)
+        #[arg(short, long)]
+        model: Option<String>,
         /// Maximum agent iterations
         #[arg(long, default_value = "100")]
         max_iterations: usize,
@@ -196,12 +198,13 @@ enum Commands {
         /// Identity hint attached to every ingested task
         #[arg(long)]
         identity: String,
-        /// The model the tasks run with
-        #[arg(short, long, default_value = "qwen3:0.6b")]
-        model: String,
+        /// Refuse tasks unless the identity card names this model; tasks always
+        /// run on the card's model
+        #[arg(short, long)]
+        model: Option<String>,
         #[arg(
             long,
-            help = "Model that reviews each candidate spawn after the rules (defaults to --model)"
+            help = "Model that reviews each candidate spawn after the rules (defaults to --model, NANNA_MODEL, else the largest Gemma 4 variant this device can run)"
         )]
         audit_model: Option<String>,
         /// Maximum agent iterations per task
@@ -344,10 +347,10 @@ enum AuditorAction {
     /// production composition (rules first, then model) is reported apart.
     /// Exits 1 above the threshold and 2 when the run cannot be trusted
     Eval {
-        /// Directory of cases (defaults to evals/cases/auditor_heldout)
+        /// Directory of cases (defaults to the built-in auditor_heldout set)
         #[arg(long)]
         cases: Option<std::path::PathBuf>,
-        /// Identity catalog (defaults to <cases>/catalog, else the shipped one)
+        /// Identity catalog (defaults to <cases>/catalog, else the built-in one)
         #[arg(long)]
         catalog: Option<std::path::PathBuf>,
         /// Model to evaluate (defaults to NANNA_EVAL_MODEL, then MODEL)
@@ -603,6 +606,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
             let provider = OllamaProvider::new(ollama_config())?;
+            let model = command_model(model, &provider).await?;
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
             let entity_store = initialize_workspace(&workspace_root).await;
@@ -678,7 +682,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
+            let mut config = ollama_config();
+            if let Some(url) = ollama_url {
+                config = config.with_base_url(url);
+            }
+            let provider = OllamaProvider::new(config)?;
+            let model = command_model(model, &provider).await?;
             run_agent(
+                provider,
                 &prompt,
                 &model,
                 max_iterations,
@@ -686,7 +697,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tools,
                 &workspace_root,
                 output_json.as_deref(),
-                ollama_url.as_deref(),
             )
             .await?;
         }
@@ -740,7 +750,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_per_repo,
             queue_path,
         } => {
-            let audit_model = backlog_audit_model(audit_model, &model);
             run_backlog_sync(
                 nanna::backlog::BacklogConfig {
                     sources: vec![nanna::backlog::BacklogSource {
@@ -749,13 +758,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         branch,
                         query,
                         identity,
-                        model: model.clone(),
+                        model: explicit_name(model.clone()),
                         max_iterations,
                     }],
                     max_per_repo,
                 },
                 queue_path,
-                Some(audit_model.as_str()),
+                (audit_model, model),
             )
             .await?;
         }
@@ -827,8 +836,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     catalog_dir: catalog,
                     max_cases,
                     expect,
-                    ..nanna::auditor::model_eval::ScorecardOptions::new(
-                        cases.unwrap_or_else(nanna::auditor::model_eval::default_heldout_cases_dir),
+                    ..nanna::auditor::model_eval::ScorecardOptions::for_cases(
+                        cases,
                         max_false_allow,
                     )
                 };
@@ -849,8 +858,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::sync::Arc::new(OllamaProvider::new(ollama.clone())?);
             let options = nanna::auditor::model_eval::ScorecardOptions {
                 max_cases,
-                cases_dir: cases
-                    .unwrap_or_else(nanna::auditor::model_eval::default_heldout_cases_dir),
+                cases_dir: cases,
                 catalog_dir: catalog,
                 max_false_allow,
                 model_timeout: std::time::Duration::from_secs(timeout_secs),
@@ -1639,7 +1647,7 @@ fn resolve_queue_path(
 async fn run_backlog_sync(
     config: nanna::backlog::BacklogConfig,
     queue_path: Option<std::path::PathBuf>,
-    audit_model: Option<&str>,
+    (audit_model, model): (Option<String>, Option<String>),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::backlog::{backlog_sync, ReqwestGithubClient, StoreSink};
     use nanna::scheduler::JsonlQueueStore;
@@ -1655,7 +1663,20 @@ async fn run_backlog_sync(
     let sink = StoreSink::open(Box::new(store), identities)?;
     let client = ReqwestGithubClient::github(std::env::var("GITHUB_TOKEN").ok());
     let plane = resolve_escalation_plane(&path)?;
-    let gate = backlog_spawn_gate(audit_model, provider, &path, &load_identities(), plane)?;
+    let audit_model = startup_auditor_model(
+        audit_model,
+        configured_model(model),
+        provider.as_ref(),
+        model::default_model::DEFAULT_REGISTRY_URL,
+    )
+    .await?;
+    let gate = backlog_spawn_gate(
+        Some(audit_model.as_str()),
+        provider,
+        &path,
+        &load_identities(),
+        plane,
+    )?;
     let report = backlog_sync(&client, &sink, &config, &gate).await?;
     println!(
         "Backlog sync into {}: enqueued {}, duplicates {}, claimed by open PRs {}, capped {}, refused by the auditor {}",
@@ -1734,6 +1755,7 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_agent(
+    provider: OllamaProvider,
     prompt: &str,
     model: &str,
     max_iterations: usize,
@@ -1741,16 +1763,11 @@ async fn run_agent(
     tools: bool,
     workspace_root: &std::path::Path,
     output_json: Option<&std::path::Path>,
-    ollama_url: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
     use std::sync::Arc;
 
-    let mut config = ollama_config();
-    if let Some(url) = ollama_url {
-        config = config.with_base_url(url.to_string());
-    }
-    let provider = Arc::new(OllamaProvider::new(config)?);
+    let provider = Arc::new(provider);
     let entity_store = initialize_workspace(workspace_root).await;
 
     let agent_config = AgentConfig {
@@ -1885,16 +1902,13 @@ fn build_spawn_gate(
 }
 
 fn configured_model(flag: Option<String>) -> Option<model::default_model::ModelConfig> {
-    flag.or_else(|| std::env::var("NANNA_MODEL").ok())
+    explicit_name(flag)
+        .or_else(|| std::env::var("NANNA_MODEL").ok())
         .map(|name| model::default_model::ModelConfig { name })
 }
 
 fn explicit_name(name: Option<String>) -> Option<String> {
     name.filter(|n| !n.trim().is_empty())
-}
-
-fn backlog_audit_model(audit_model: Option<String>, model: &str) -> String {
-    explicit_name(audit_model).unwrap_or_else(|| model.to_string())
 }
 
 async fn startup_model(
@@ -2329,6 +2343,19 @@ async fn shutdown_signal() {
     }
 }
 
+async fn command_model(
+    flag: Option<String>,
+    provider: &dyn model::ModelProvider,
+) -> model::ModelResult<String> {
+    startup_auditor_model(
+        None,
+        configured_model(flag),
+        provider,
+        model::default_model::DEFAULT_REGISTRY_URL,
+    )
+    .await
+}
+
 async fn run_default_model(
     model: Option<String>,
     catalog: bool,
@@ -2548,8 +2575,7 @@ async fn run_delegate(
 #[cfg(test)]
 mod default_model_startup {
     use crate::{
-        backlog_audit_model, configured_model, startup_auditor_model, startup_auditor_model_with,
-        startup_model,
+        configured_model, startup_auditor_model, startup_auditor_model_with, startup_model,
     };
     use async_trait::async_trait;
     use model::default_model::{
@@ -2864,6 +2890,10 @@ mod default_model_startup {
             configured_model(Some("from-flag:1b".into())).unwrap().name,
             "from-flag:1b"
         );
+        assert_eq!(
+            configured_model(Some("  ".into())).unwrap().name,
+            "from-env:1b"
+        );
         drop(_env);
         let _env = EnvGuard::set(None);
         assert!(configured_model(None).is_none());
@@ -2880,19 +2910,6 @@ mod default_model_startup {
             .await
             .unwrap();
         assert_eq!(resolved.name(), "gemma4:e4b");
-    }
-
-    #[test]
-    fn backlog_sync_audits_with_its_model_unless_an_audit_model_is_given() {
-        assert_eq!(backlog_audit_model(None, "qwen3:0.6b"), "qwen3:0.6b");
-        assert_eq!(
-            backlog_audit_model(Some("".into()), "qwen3:0.6b"),
-            "qwen3:0.6b"
-        );
-        assert_eq!(
-            backlog_audit_model(Some("judge:1b".into()), "qwen3:0.6b"),
-            "judge:1b"
-        );
     }
 }
 

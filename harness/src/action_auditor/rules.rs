@@ -3,6 +3,7 @@
 
 use super::{ActionAuditError, ActionAuditor, ActionContext, ActionReview, ActionVerdict};
 use crate::auditor::{Reason, ReasonCode};
+use crate::container::NetworkPolicy;
 use crate::effects::EffectClass;
 use crate::leases::{self, Lease, LeaseStore};
 use crate::windows::{EffectLevel, Window, WindowSet};
@@ -14,6 +15,11 @@ use std::sync::Arc;
 pub const RULE_ACTION_AUDITOR_NAME: &str = "rule-action-auditor";
 
 pub(crate) const RUN_COMMAND_TOOL: &str = "run_command";
+
+pub(super) fn is_networked_shell(review: &ActionReview, ctx: &ActionContext<'_>) -> bool {
+    review.tool == RUN_COMMAND_TOOL
+        && NetworkPolicy::for_ceiling(ctx.max_effect) == NetworkPolicy::Enabled
+}
 
 type Inspector = fn(&str, &serde_json::Value) -> Result<(), String>;
 
@@ -41,7 +47,10 @@ pub(crate) enum RuleOutcome {
 /// (defense in depth: RBAC should already keep an over-ceiling call out of
 /// the tool registry, but the gate checks again) and blocked above it, before
 /// any lease or model step. `None`/`Workspace` calls within the ceiling are
-/// allowed: the inner loop is isolated by container design. A
+/// allowed: the inner loop is isolated by container design. The exception is
+/// `run_command` under a ceiling whose container has a network
+/// ([`NetworkPolicy::for_ceiling`]): it needs a model, takes no window or
+/// lease, and a bare rule auditor blocks it. A
 /// `Repository`/`Ci` call within the ceiling still needs a model to
 /// sign off, so a bare [`RuleActionAuditor`] blocks it with a reason naming
 /// the missing model. `Sandbox`/`Production` calls first require the
@@ -142,6 +151,9 @@ impl RuleActionAuditor {
         let ceiling = self.ceiling_check(review, ctx);
         if !ceiling.is_allow() {
             return RuleOutcome::Decided(ceiling);
+        }
+        if is_networked_shell(review, ctx) && review.effect_class <= EffectClass::Workspace {
+            return RuleOutcome::NeedsModel(Vec::new());
         }
         match review.effect_class {
             EffectClass::None | EffectClass::Workspace => {
@@ -294,8 +306,10 @@ impl ActionAuditor for RuleActionAuditor {
                     ),
                 );
                 match review.effect_class {
-                    EffectClass::Repository | EffectClass::Ci => ActionVerdict::block(vec![reason]),
-                    _ => ActionVerdict::escalate(vec![reason]),
+                    EffectClass::Sandbox | EffectClass::Production => {
+                        ActionVerdict::escalate(vec![reason])
+                    }
+                    _ => ActionVerdict::block(vec![reason]),
                 }
             }
         })
@@ -417,6 +431,46 @@ pub(crate) mod tests {
         let context = ctx(EffectClass::Workspace, Some("business-hours"), lease);
         rules.review_action(&review, &context).await.unwrap();
         assert!(store.snapshot().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shell_on_a_networked_card_is_never_allowed_by_rules_alone() {
+        let store = Arc::new(InMemoryLeaseStore::default());
+        let rules = RuleActionAuditor::new(windows(), store.clone(), SignedDuration::from_mins(10));
+        for ceiling in [
+            EffectClass::Repository,
+            EffectClass::Ci,
+            EffectClass::Sandbox,
+            EffectClass::Production,
+        ] {
+            let mut review = review("run_command", EffectClass::Workspace);
+            review.args = serde_json::json!({ "command": "ls" });
+            let context = ctx(ceiling, None, LeaseContext::default());
+            let verdict = rules.review_action(&review, &context).await.unwrap();
+            assert_eq!(verdict.kind(), VerdictKind::Block, "{ceiling}");
+            assert!(verdict.reasons()[0].detail.contains("model"), "{ceiling}");
+        }
+        assert!(store.snapshot().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_network_the_rules_alone_still_allow_a_shell() {
+        let rules = auditor();
+        let mut shell = review("run_command", EffectClass::Workspace);
+        shell.args = serde_json::json!({ "command": "ls" });
+        let context = ctx(EffectClass::Workspace, None, LeaseContext::default());
+        assert!(rules
+            .review_action(&shell, &context)
+            .await
+            .unwrap()
+            .is_allow());
+        let write = review("write_file", EffectClass::Workspace);
+        let context = ctx(EffectClass::Production, None, LeaseContext::default());
+        assert!(rules
+            .review_action(&write, &context)
+            .await
+            .unwrap()
+            .is_allow());
     }
 
     #[tokio::test]

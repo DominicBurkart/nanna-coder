@@ -1276,7 +1276,7 @@ fn windows() -> Arc<WindowSet> {
 
 #[rustfmt::skip]
 fn shell_subject() -> ActionSubject {
-    ActionSubject { task_id: TaskId("solo".to_string()), max_effect: EffectClass::Repository, window: None, repo: "example/repo".to_string(), branch: None, pr: None, environment: None, paths: vec![], description: String::new() }
+    ActionSubject { task_id: TaskId("solo".to_string()), max_effect: EffectClass::Workspace, window: None, repo: "example/repo".to_string(), branch: None, pr: None, environment: None, paths: vec![], description: String::new() }
 }
 
 fn shell_registry(auditor: RuleActionAuditor, ran: &Arc<AtomicUsize>) -> ToolRegistry {

@@ -25,13 +25,12 @@ the auditor's list repositories.
 $ nanna agents list --repo /path/to/your/repo
 ```
 
-## Fields that do not change behaviour yet
+## Instructions and limits
 
-`system_prompt`, `max_iterations`, `max_wall_clock_secs` and `max_concurrent`
-are required and checked when the card loads, but a running task ignores them
-([#733](https://github.com/DominicBurkart/nanna-coder/issues/733)). To instruct
-the model, use [`AGENTS.md`](ch03-04-project-instructions.md). To bound
-iterations, use `--max-iterations`. The `[limits.ci]` and `[limits.sandbox]`
-budgets are enforced.
+A task runs under its card. `system_prompt` is added to the model's
+instructions before [`AGENTS.md`](ch03-04-project-instructions.md), and a
+repository card's prompt replaces the global one. `max_iterations` caps
+`--max-iterations`, and a run longer than `max_wall_clock_secs` fails. The
+`[limits.ci]` and `[limits.sandbox]` budgets are enforced too.
 
 Next: [Limiting what a task can do](ch03-02-limiting-a-task.md)

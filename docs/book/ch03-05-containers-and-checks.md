@@ -6,8 +6,8 @@ one when the repository has both:
 - a `flake.nix` exposing `devContainerImage`, and
 - a `.devcontainer/` directory.
 
-For a pure Cargo project without a flake, the `onboard_repo` MCP tool writes
-one. You create `.devcontainer/` yourself. Building the image needs Nix and
+For a pure Cargo project, the `onboard_repo` MCP tool writes both. If you have
+your own flake that defines `devContainerImage`, it adds only `.devcontainer/`. Building the image needs Nix and
 Podman, and a `nanna`
 [built from source](ch01-02-installation.md#build-from-source-instead): the
 installed command runs in a container and cannot build one.

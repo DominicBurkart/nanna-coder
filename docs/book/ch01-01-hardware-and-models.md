@@ -30,7 +30,6 @@ refused a trivial task for a reason it made up.
   with neither picks the largest Gemma 4 variant that fits your machine, and
   asks you to pull it if it is missing.
 
-Other commands have their own defaults, listed in
-[Commands](appendix-01-commands.md).
+`chat`, `agent` and `backlog-sync` take `--model`, else follow the same rule.
 
 Next: [Installation](ch01-02-installation.md)

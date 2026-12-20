@@ -2,22 +2,10 @@
 //!
 //! Reads an optional `.nanna/prompt.md` file at the workspace root and parses
 //! it into a [`ProjectPromptDoc`] consisting of optional TOML front-matter plus
-//! a Markdown body. This is the first of several phases implementing
-//! domain-specific system prompts (see issue #194, Phase A).
+//! a Markdown body (see issue #194).
 //!
-//! # Relationship to the existing hardcoded system prompt
-//!
-//! The current hardcoded system prompt lives in two call sites that will be
-//! rewritten in Phase D of the issue-194 roll-out:
-//!
-//! - `harness/src/main.rs:425` (`AgentConfig { system_prompt: ... }` in the
-//!   CLI entry point)
-//! - `harness/src/task.rs:369` (same string in the task-dispatch path)
-//!
-//! Phase A (this module) only introduces the loader - neither call site is
-//! modified here. Phases C (assembler) and D (wiring) will replace those
-//! hardcoded strings with the layered, detector-augmented assembly produced
-//! from a [`ProjectPromptDoc`].
+//! Dispatched tasks append the body to their system prompt. The front-matter
+//! is validated but not consumed yet.
 //!
 //! # File format
 //!
@@ -80,6 +68,7 @@ pub struct ProjectPromptFrontMatter {
 }
 
 /// Load and parse `.nanna/prompt.md` from `workspace_root`, if it exists.
+/// A symlink or anything but a regular file is refused.
 ///
 /// Returns `Ok(None)` when the file is absent - a fresh checkout should not
 /// produce warnings. All other errors (oversize file, control chars in body,
@@ -88,11 +77,22 @@ pub struct ProjectPromptFrontMatter {
 pub fn load(workspace_root: &Path) -> io::Result<Option<ProjectPromptDoc>> {
     let path = workspace_root.join(PROMPT_FILE_REL_PATH);
 
-    let metadata = match fs::metadata(&path) {
-        Ok(m) => m,
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
-    };
+    }
+    let expected = workspace_root.canonicalize()?.join(PROMPT_FILE_REL_PATH);
+    let metadata = fs::metadata(&path)?;
+    if path.canonicalize()? != expected || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} must be a regular file reached without symlinks",
+                path.display()
+            ),
+        ));
+    }
 
     if metadata.len() > MAX_PROMPT_FILE_BYTES {
         return Err(io::Error::new(
@@ -575,6 +575,44 @@ mod tests {
         fs::write(dir.path().join("Cargo.toml"), "[workspace\n").unwrap();
         let err = topology_for_workspace(dir.path(), true).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_symlinked_prompt_file_or_directory_is_refused() {
+        let outside = tempdir().unwrap();
+        write_prompt(outside.path(), b"secret");
+        let file = tempdir().unwrap();
+        fs::create_dir_all(file.path().join(".nanna")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join(PROMPT_FILE_REL_PATH),
+            file.path().join(PROMPT_FILE_REL_PATH),
+        )
+        .unwrap();
+        let directory = tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join(".nanna"),
+            directory.path().join(".nanna"),
+        )
+        .unwrap();
+        for root in [file.path(), directory.path()] {
+            let err = load(root).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        }
+    }
+
+    #[test]
+    fn a_prompt_path_under_a_plain_file_is_an_error() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".nanna"), "").unwrap();
+        assert!(load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_prompt_path_that_is_not_a_file_is_refused() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(PROMPT_FILE_REL_PATH)).unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
     }
 
     #[test]

@@ -76,8 +76,8 @@ and set `NANNA_CONFIG_DIR` to the copy. `--model` cannot override a card.
 
 ## Evaluate the auditor
 
-From a nanna-coder clone, with a `nanna` built from source, this scores a model on the shipped spawn cases. It
-exits 1 if the model allows something it should refuse.
+This scores a model on the built-in held-out spawn cases. It exits 1 if the
+model allows something it should refuse.
 
 ```console
 $ nanna auditor eval --model gemma4:e4b

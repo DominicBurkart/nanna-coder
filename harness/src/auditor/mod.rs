@@ -27,6 +27,7 @@ mod record;
 mod request;
 pub(crate) mod rules;
 pub mod shard;
+mod shipped;
 mod verdict;
 
 pub use context::AuditContext;

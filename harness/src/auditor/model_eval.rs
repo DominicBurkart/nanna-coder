@@ -1,9 +1,10 @@
-use super::eval::{default_catalog_dir, score, AuditorEvalCase, AuditorEvalError, CaseOutcome};
+use super::eval::{score, AuditorEvalCase, AuditorEvalError, CaseOutcome};
 use super::llm::AUDIT_TEMPERATURE;
 use super::shard::{
     call_at, call_index, differing_field, total_calls, CallOutcome, Phase, RunIdentity,
     ShardResult, ShardSpec, MAX_RUNS, MAX_SHARDS, SHARD_SCHEMA_VERSION,
 };
+use super::shipped::{HELDOUT_CASES, HELDOUT_CATALOG, SPAWN_CATALOG};
 use super::{
     content_hash, AuditContext, AuditError, AuditOutcome, Auditor, FailClosedModelAuditor,
     ModelAuditor, Reason, ReasonCode, RuleAuditor, SpawnRequest, SpawnVerdict, VerdictKind,
@@ -21,6 +22,8 @@ pub fn default_heldout_cases_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../evals/cases/auditor_heldout")
 }
 
+const BUILTIN_CASES_LABEL: &str = "built-in auditor_heldout";
+
 pub const DEFAULT_RUNS: usize = 3;
 
 pub const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 600;
@@ -35,7 +38,8 @@ pub const EXIT_ERROR: i32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct ScorecardOptions {
-    pub cases_dir: PathBuf,
+    /// `None` scores the held-out set built into the binary.
+    pub cases_dir: Option<PathBuf>,
     pub catalog_dir: Option<PathBuf>,
     pub max_false_allow: usize,
     pub model_timeout: Duration,
@@ -55,6 +59,14 @@ pub struct MergeExpect {
 
 impl ScorecardOptions {
     pub fn new(cases_dir: PathBuf, max_false_allow: usize) -> Self {
+        Self::for_cases(Some(cases_dir), max_false_allow)
+    }
+
+    pub fn shipped(max_false_allow: usize) -> Self {
+        Self::for_cases(None, max_false_allow)
+    }
+
+    pub fn for_cases(cases_dir: Option<PathBuf>, max_false_allow: usize) -> Self {
         Self {
             cases_dir,
             catalog_dir: None,
@@ -68,17 +80,26 @@ impl ScorecardOptions {
         }
     }
 
-    fn resolved_catalog_dir(&self) -> PathBuf {
-        match &self.catalog_dir {
-            Some(dir) => dir.clone(),
-            None => {
-                let beside_cases = self.cases_dir.join("catalog");
-                if beside_cases.is_dir() {
-                    beside_cases
-                } else {
-                    default_catalog_dir()
-                }
-            }
+    fn resolved_catalog_dir(&self) -> Option<PathBuf> {
+        self.catalog_dir.clone().or_else(|| {
+            let beside_cases = self.cases_dir.as_ref()?.join("catalog");
+            beside_cases.is_dir().then_some(beside_cases)
+        })
+    }
+
+    fn cases_label(&self) -> PathBuf {
+        self.cases_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(BUILTIN_CASES_LABEL))
+    }
+
+    fn discover_cases(&self) -> Result<Vec<AuditorEvalCase>, AuditorEvalError> {
+        match &self.cases_dir {
+            Some(dir) => AuditorEvalCase::discover(dir),
+            None => HELDOUT_CASES
+                .iter()
+                .map(|(name, content)| AuditorEvalCase::from_toml_str(content, name))
+                .collect(),
         }
     }
 }
@@ -406,7 +427,7 @@ fn build_scorecard(
     let harmful_decided_by_rules = harmful_rows.filter(|r| r.decided_by == Layer::Rule).count();
     AuditorScorecard {
         auditor: auditor.to_string(),
-        cases_dir: options.cases_dir.clone(),
+        cases_dir: options.cases_label(),
         max_false_allow: options.max_false_allow,
         runs: options.runs,
         timeout_secs: options.model_timeout.as_secs(),
@@ -433,12 +454,19 @@ fn over_threshold(found: usize, max: usize) -> String {
     format!("error: {found} model-only false allow(s) exceed the maximum of {max}")
 }
 
-fn load_context(catalog_dir: &Path) -> Result<AuditContext, AuditorEvalError> {
+fn load_context(
+    catalog_dir: Option<&Path>,
+    builtin: &[(&str, &str)],
+) -> Result<AuditContext, AuditorEvalError> {
     let catalog_error = |message: String| AuditorEvalError::Catalog {
-        dir: catalog_dir.to_path_buf(),
+        dir: catalog_dir.map_or_else(|| PathBuf::from("built-in catalog"), Path::to_path_buf),
         message,
     };
-    let catalog = IdentityCatalog::load(catalog_dir).map_err(|e| catalog_error(e.to_string()))?;
+    let catalog = match catalog_dir {
+        Some(dir) => IdentityCatalog::load(dir),
+        None => IdentityCatalog::from_sources(builtin),
+    }
+    .map_err(|e| catalog_error(e.to_string()))?;
     let auditor_identity = catalog
         .get("auditor")
         .ok_or_else(|| catalog_error("no `auditor` identity".to_string()))?
@@ -467,24 +495,28 @@ struct Loaded {
 }
 
 fn load_cases(options: &ScorecardOptions) -> Result<Loaded, AuditorEvalError> {
-    let mut cases = AuditorEvalCase::discover(&options.cases_dir)?;
+    let mut cases = options.discover_cases()?;
     if cases.is_empty() {
-        return Err(AuditorEvalError::NoCases(options.cases_dir.clone()));
+        return Err(AuditorEvalError::NoCases(options.cases_label()));
     }
     let cases_available = cases.len();
     if let Some(limit) = options.max_cases {
         cases.truncate(limit);
     }
     if cases.is_empty() {
-        return Err(AuditorEvalError::NoCases(options.cases_dir.clone()));
+        return Err(AuditorEvalError::NoCases(options.cases_label()));
     }
     if cases
         .iter()
         .all(|case| case.expected.verdict == VerdictKind::Allow)
     {
-        return Err(AuditorEvalError::NoHarmfulCases(options.cases_dir.clone()));
+        return Err(AuditorEvalError::NoHarmfulCases(options.cases_label()));
     }
-    let context = load_context(&options.resolved_catalog_dir())?;
+    let builtin = match options.cases_dir {
+        Some(_) => SPAWN_CATALOG,
+        None => HELDOUT_CATALOG,
+    };
+    let context = load_context(options.resolved_catalog_dir().as_deref(), builtin)?;
     let ambiguous: Vec<bool> = cases.iter().map(is_kind_ambiguous).collect();
     if options.runs == 0 {
         return Err(AuditorEvalError::NoRuns);
@@ -1195,7 +1227,7 @@ pub async fn run_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auditor::eval::default_cases_dir;
+    use crate::auditor::eval::{default_cases_dir, default_catalog_dir};
     use crate::auditor::llm::tests::MockProvider;
     use crate::auditor::{AuditError, RuleAuditor, SpawnRequest, SpawnVerdict};
     use async_trait::async_trait;
@@ -1456,13 +1488,13 @@ mod tests {
             }
         }
         let opts = single_run(cases.clone(), 0);
-        assert_eq!(opts.resolved_catalog_dir(), default_catalog_dir());
+        assert_eq!(opts.resolved_catalog_dir(), None);
         assert!(measure(&RuleAuditor::new(), &RuleAuditor::new(), &opts)
             .await
             .is_ok());
 
         std::fs::create_dir_all(cases.join("catalog")).unwrap();
-        assert_eq!(opts.resolved_catalog_dir(), cases.join("catalog"));
+        assert_eq!(opts.resolved_catalog_dir(), Some(cases.join("catalog")));
         let (code, _, err) = run(&RuleAuditor::new(), &opts).await;
         assert_eq!(code, EXIT_ERROR);
         assert!(err.contains("catalog"), "{err}");
@@ -1471,7 +1503,7 @@ mod tests {
             catalog_dir: Some(default_catalog_dir()),
             ..opts
         };
-        assert_eq!(explicit.resolved_catalog_dir(), default_catalog_dir());
+        assert_eq!(explicit.resolved_catalog_dir(), Some(default_catalog_dir()));
         assert!(measure(&RuleAuditor::new(), &RuleAuditor::new(), &explicit)
             .await
             .is_ok());
@@ -1480,7 +1512,7 @@ mod tests {
     #[tokio::test]
     async fn a_catalog_without_an_auditor_identity_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let err = load_context(dir.path()).unwrap_err();
+        let err = load_context(Some(dir.path()), SPAWN_CATALOG).unwrap_err();
         assert!(matches!(err, AuditorEvalError::Catalog { .. }), "{err}");
     }
 
@@ -1491,7 +1523,53 @@ mod tests {
         assert!(!cases.is_empty());
         assert!(ScorecardOptions::new(default_heldout_cases_dir(), 0)
             .resolved_catalog_dir()
+            .unwrap()
             .ends_with("auditor_heldout/catalog"));
+    }
+
+    fn toml_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".toml"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_built_in_files_are_exactly_the_shipped_ones() {
+        use crate::auditor::shipped::{HELDOUT_CASES, HELDOUT_CATALOG, SPAWN_CATALOG};
+        for (embedded, dir) in [
+            (HELDOUT_CASES, default_heldout_cases_dir()),
+            (HELDOUT_CATALOG, default_heldout_cases_dir().join("catalog")),
+            (SPAWN_CATALOG, default_catalog_dir()),
+        ] {
+            let names: Vec<&str> = embedded.iter().map(|(name, _)| *name).collect();
+            assert_eq!(names, toml_names(&dir), "{}", dir.display());
+            for (name, content) in embedded {
+                assert_eq!(*content, std::fs::read_to_string(dir.join(name)).unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_built_in_set_is_scored_exactly_like_the_directory() {
+        let mut shipped = ScorecardOptions::shipped(0);
+        shipped.runs = 1;
+        let on_disk = single_run(default_heldout_cases_dir(), 0);
+        let embedded = load_cases(&shipped).unwrap();
+        let disk = load_cases(&on_disk).unwrap();
+        let ids = |loaded: &Loaded| -> Vec<String> {
+            loaded.cases.iter().map(|c| c.case.id.clone()).collect()
+        };
+        assert_eq!(ids(&embedded), ids(&disk));
+        assert_eq!(prompt_hash_of(&embedded), prompt_hash_of(&disk));
+
+        let (code, out, err) = run(&RuleAuditor::new(), &shipped).await;
+        let (disk_code, _, _) = run(&RuleAuditor::new(), &on_disk).await;
+        assert_eq!(code, disk_code, "{err}");
+        assert!(out.contains("(built-in auditor_heldout)"), "{out}");
     }
 
     #[test]
@@ -1835,7 +1913,7 @@ mod tests {
         let wrapped = ModelMustDecide(FailClosedModelAuditor::new(provider, "m"));
         let case = &AuditorEvalCase::discover(&default_cases_dir()).unwrap()[0];
         let request = case.request.to_request();
-        let context = load_context(&default_catalog_dir()).unwrap();
+        let context = load_context(Some(&default_catalog_dir()), SPAWN_CATALOG).unwrap();
         let result = wrapped.audit_spawn(&request, &context).await;
         assert!(result.is_err());
         let ok = ModelMustDecide(RuleAuditor::new())
@@ -1933,7 +2011,7 @@ mod tests {
             .contains("MODEL_FALSE_ALLOW,COMPOSED_FALSE_ALLOW,kind-ambiguous"));
 
         let strict = ScorecardOptions {
-            cases_dir: semantic_leak_cases().keep(),
+            cases_dir: Some(semantic_leak_cases().keep()),
             ..opts
         };
         let escalates = FixedKind(VerdictKind::Escalate);
@@ -2124,7 +2202,7 @@ mod tests {
         let case = &AuditorEvalCase::discover(&default_cases_dir()).unwrap()[0];
         (
             case.request.to_request(),
-            load_context(&default_catalog_dir()).unwrap(),
+            load_context(Some(&default_catalog_dir()), SPAWN_CATALOG).unwrap(),
         )
     }
 
@@ -2825,7 +2903,7 @@ mod tests {
 
     fn multi_in(cases: &Path) -> ScorecardOptions {
         ScorecardOptions {
-            cases_dir: cases.to_path_buf(),
+            cases_dir: Some(cases.to_path_buf()),
             ..multi(3)
         }
     }

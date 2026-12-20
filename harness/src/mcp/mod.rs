@@ -416,7 +416,7 @@ impl NannaMcpServer {
             },
             {
                 "name": "onboard_repo",
-                "description": "Generate a flake.nix for a pure Cargo Rust project that has none",
+                "description": "Generate a flake.nix and .devcontainer/devcontainer.json for a pure Cargo Rust project that lacks them",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

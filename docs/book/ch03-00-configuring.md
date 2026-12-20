@@ -7,7 +7,7 @@ permissions. **Repository cards** can only narrow them.
 flowchart LR
     G["~/.config/nanna/agents<br/>global cards"] --> E["card the task runs under"]
     R[".nanna/agents<br/>in the repository"] -- "narrows only" --> E
-    I["AGENTS.md"] -- "instructions, no permissions" --> T["task prompt"]
+    I["card system_prompt, AGENTS.md, .nanna/prompt.md"] -- "instructions, no permissions" --> T["task prompt"]
 ```
 
 Run `nanna init` in each repository you want tasks to run in. It allows that
