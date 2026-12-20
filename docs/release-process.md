@@ -183,7 +183,6 @@ as `harness-<target>`.
 
 ## Before 0.1.0
 
-- `deny` passes on `main`.
 - #1243 and #1251 are merged.
 - The tool work and website changes below exist.
 - The maintainer approves the benchmark run.
