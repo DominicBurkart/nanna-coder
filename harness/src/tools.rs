@@ -3697,17 +3697,10 @@ mod tests {
         use std::io::{Read, Write};
 
         let dir = tempfile::tempdir().unwrap();
-        for args in [
-            vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://github.com/o/r.git"],
-        ] {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(dir.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
+        git2::Repository::init(dir.path())
+            .unwrap()
+            .remote("origin", "https://github.com/o/r.git")
+            .unwrap();
         let updated = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(49);
         let body = serde_json::json!([{ "number": 7, "updated_at": updated.to_string() }]);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
