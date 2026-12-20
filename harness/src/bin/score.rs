@@ -390,3 +390,19 @@ fn print_summary(card: &Scorecard) {
     println!("commit:             {}", card.commit);
     println!("appended to evals/scorecards/index.jsonl");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_now_is_the_current_utc_time_to_the_second() {
+        let before = jiff::Timestamp::now().as_second();
+
+        let shown = iso_now();
+
+        assert_eq!(shown.len(), "2026-09-24T12:00:00Z".len());
+        let parsed: jiff::Timestamp = shown.parse().unwrap();
+        assert!(parsed.as_second() >= before);
+    }
+}

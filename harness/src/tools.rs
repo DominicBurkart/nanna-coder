@@ -3023,9 +3023,20 @@ pub(crate) fn parse_github_remote(url: &str) -> Option<(String, String)> {
     None
 }
 
+const GITHUB_API_BASE: &str = "https://api.github.com";
+
 /// Fetch PR data from the GitHub REST API. Returns partial data on success,
 /// or an error message string on failure.
 fn fetch_github_pr_data(
+    workspace_root: &Path,
+    local_data: &PrStatusData,
+    token: &str,
+) -> Result<PrStatusData, String> {
+    fetch_github_pr_data_from(GITHUB_API_BASE, workspace_root, local_data, token)
+}
+
+fn fetch_github_pr_data_from(
+    api_base: &str,
     workspace_root: &Path,
     local_data: &PrStatusData,
     token: &str,
@@ -3055,8 +3066,6 @@ fn fetch_github_pr_data(
         .ok_or_else(|| "no branch detected".to_string())?;
 
     let client = reqwest::blocking::Client::new();
-    let api_base = "https://api.github.com";
-
     // Find PR for current branch
     let pr_url = format!(
         "{}/repos/{}/{}/pulls?head={}:{}&state=open",
@@ -3682,6 +3691,40 @@ mod tests {
         ("search", EffectClass::None),
         ("write_file", EffectClass::Workspace),
     ];
+
+    #[test]
+    fn pr_staleness_counts_whole_days_since_the_last_update() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path())
+            .unwrap()
+            .remote("origin", "https://github.com/o/r.git")
+            .unwrap();
+        let updated = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(49);
+        let body = serde_json::json!([{ "number": 7, "updated_at": updated.to_string() }]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let body = body.to_string();
+                let length = body.len();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            }
+        });
+        let local = PrStatusData {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        };
+
+        let data = fetch_github_pr_data_from(&api_base, dir.path(), &local, "token").unwrap();
+
+        assert_eq!(data.pr_number, Some(7));
+        assert_eq!(data.staleness_days, Some(2));
+        let no_remote = tempfile::tempdir().unwrap();
+        assert!(fetch_github_pr_data(no_remote.path(), &local, "token").is_err());
+    }
 
     #[test]
     fn every_default_tool_declares_the_expected_effect_class() {

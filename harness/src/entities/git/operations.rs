@@ -323,6 +323,24 @@ mod tests {
     // when running in CI/local development environment
 
     #[test]
+    fn a_commit_time_beyond_the_calendar_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let signature = "a <a@example.invalid> 400000000000 +0000";
+        let raw = format!("tree {tree}\nauthor {signature}\ncommitter {signature}\n\nfar future\n");
+        let oid = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, raw.as_bytes())
+            .unwrap();
+
+        let error = read_commit(&repo, oid).unwrap_err();
+
+        assert!(error.to_string().contains("timestamp"));
+    }
+
+    #[test]
     fn test_read_repository() {
         // Skip in Nix sandbox where .git is not available
         if !has_git_repo() {

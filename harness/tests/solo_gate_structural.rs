@@ -143,7 +143,7 @@ const LITERAL_SITES: &[(&str, &str, &str, &str)] = &[
     ),
     ("src/pr_tools.rs", "GithubPrOpenTool", "execute", "draft"),
     ("src/tools.rs", "PrStatusData", "to_l0", "draft"),
-    ("src/tools.rs", "", "fetch_github_pr_data", "draft"),
+    ("src/tools.rs", "", "fetch_github_pr_data_from", "draft"),
 ];
 
 const GH_ALLOWED: &[(&str, &str)] = &[

@@ -977,11 +977,8 @@ impl TaskManager {
             manager.runner.recover_leases(&queued.id)?;
         }
         manager.admit_restored(&audit).await?;
-        let reclaimed = manager
-            .runner
-            .leases
-            .expired(Timestamp::now())
-            .map_err(reject)?;
+        let now = Timestamp::now();
+        let reclaimed = manager.runner.leases.expired(now).map_err(reject)?;
         for lease in reclaimed {
             tracing::info!(lease = %lease.name, holder = %lease.holder, "Reclaimed expired lease on restore");
         }
