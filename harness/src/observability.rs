@@ -1025,6 +1025,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_health_check_records_when_it_ran() {
+        let history = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let thresholds = HealthThreshold::default();
+        let before = Timestamp::now();
+
+        ObservabilitySystem::perform_health_checks(&history, &thresholds, &ContainerRuntime::None)
+            .await
+            .unwrap();
+
+        assert!(history.lock().unwrap()["system"][0].timestamp >= before);
+    }
+
+    #[tokio::test]
     async fn test_comprehensive_status() {
         let mut system = ObservabilitySystem::new();
 
