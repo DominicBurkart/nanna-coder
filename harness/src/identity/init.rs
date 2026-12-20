@@ -163,6 +163,21 @@ mod tests {
     use crate::identity::IdentityCatalog;
 
     #[test]
+    fn a_repository_is_added_once_whatever_its_case() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            init_catalog(dir.path(), Some("h/o/n"), "m").unwrap().len(),
+            2
+        );
+        assert!(init_catalog(dir.path(), Some("H/O/N"), "m")
+            .unwrap()
+            .is_empty());
+        let catalog = IdentityCatalog::load(dir.path()).unwrap();
+        let card = catalog.get(IMPLEMENTER_IDENTITY).unwrap();
+        assert_eq!(card.scope.repos, ["h/o/n"]);
+    }
+
+    #[test]
     fn the_starter_implementer_has_no_shell_network_or_remote_tools() {
         let dir = tempfile::tempdir().unwrap();
         init_catalog(dir.path(), None, "m").unwrap();
