@@ -220,10 +220,13 @@ jobs:
     - name: Detect license changes since the last release
       env:
         EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PUSH_BEFORE: ${{ github.event.before }}
       run: |
         set -euo pipefail
-        if [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          python3 -I scripts/license_guard.py --base "${PR_BASE_SHA:?}"
+        elif [ "$EVENT_NAME" = "push" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
           python3 -I scripts/license_guard.py --base "$PUSH_BEFORE"
         else
           python3 -I scripts/license_guard.py

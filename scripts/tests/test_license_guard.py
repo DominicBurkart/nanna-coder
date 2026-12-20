@@ -22,6 +22,21 @@ def run(repo, *args):
     subprocess.run(["git", "-C", repo, *args], check=True, capture_output=True, env=env)
 
 
+WORKFLOW = pathlib.Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+
+
+def workflow_step():
+    lines = WORKFLOW.read_text().splitlines()
+    start = lines.index("    - name: Detect license changes since the last release")
+    run = next(i for i in range(start, len(lines)) if lines[i] == "      run: |")
+    body = []
+    for line in lines[run + 1 :]:
+        if line and not line.startswith(" " * 8):
+            break
+        body.append(line[8:])
+    return "\n".join(body)
+
+
 WORKSPACE = '[workspace]\nmembers = ["a"]\n[workspace.package]\nversion = "0.1.0"\nlicense = "MIT OR Apache-2.0"\n'
 CRATE = '[package]\nname = "a"\nversion.workspace = true\nlicense.workspace = true\n'
 
@@ -169,6 +184,146 @@ class LicenseGuardTests(unittest.TestCase):
         run(self.repo.path, "branch", "-m", "trunk")
         with self.assertRaises(RuntimeError):
             license_guard.default_base(self.repo.path, "HEAD")
+
+    def move_crate(self):
+        self.repo.write("a/LICENSE-MIT", "crate text\n")
+        self.repo.write("a/src/lib.rs", "pub fn a() {}\n")
+        self.repo.commit("crate with its own license file")
+        run(self.repo.path, "mv", "a", "moved")
+
+    def test_corpus_notices_are_not_nanna_license_files(self):
+        notice = "evals/conflict-licenses/owner__repo/LICENSE"
+        self.repo.write(notice, "their text\n")
+        self.repo.commit("add notice")
+        self.assertTrue(self.verdict()[0])
+        self.repo.write(notice, "their new text\n")
+        self.repo.commit("update notice")
+        self.assertTrue(self.verdict()[0])
+        run(self.repo.path, "rm", "-q", notice)
+        self.repo.commit("drop notice")
+        self.assertTrue(self.verdict()[0])
+
+    def test_license_files_elsewhere_are_still_checked(self):
+        for name in (
+            "evals/LICENSE",
+            "evals/conflict-licenses-x/LICENSE",
+            "a/evals/conflict-licenses/LICENSE",
+        ):
+            with self.subTest(name=name):
+                self.repo.write(name, "text\n")
+                self.repo.commit("add")
+                self.assertFalse(self.verdict()[0])
+
+    def test_moving_own_license_into_the_corpus_fails(self):
+        pathlib.Path(self.repo.path, "evals/conflict-licenses/x").mkdir(parents=True)
+        run(self.repo.path, "mv", "LICENSE-MIT", "evals/conflict-licenses/x/LICENSE-MIT")
+        self.repo.commit("hide license")
+        self.assertFalse(self.verdict()[0])
+
+    def test_license_file_referenced_by_a_crate_is_checked_inside_the_corpus(self):
+        notice = "evals/conflict-licenses/x/LICENSE"
+        self.repo.write(notice, "ours\n")
+        self.repo.write(
+            "a/Cargo.toml",
+            CRATE.replace("license.workspace = true", f'license-file = "../{notice}"'),
+        )
+        self.repo.commit("reference")
+        self.repo.write(notice, "changed\n")
+        self.repo.commit("edit")
+        self.assertFalse(self.verdict()[0])
+
+    def test_crate_directory_move_passes(self):
+        self.move_crate()
+        self.repo.commit("move")
+        ok, lines = self.verdict()
+        self.assertTrue(ok, lines)
+
+    def test_crate_move_with_license_change_fails(self):
+        self.move_crate()
+        self.repo.write("moved/Cargo.toml", CRATE.replace("license.workspace = true", 'license = "MIT"'))
+        self.repo.commit("move and relicense")
+        self.assertFalse(self.verdict()[0])
+
+    def test_crate_move_with_edited_license_text_fails(self):
+        self.move_crate()
+        self.repo.write("moved/LICENSE-MIT", "different\n")
+        self.repo.commit("move and edit")
+        self.assertFalse(self.verdict()[0])
+
+    def test_crate_move_that_drops_the_license_file_fails(self):
+        self.move_crate()
+        run(self.repo.path, "rm", "-qf", "moved/LICENSE-MIT")
+        self.repo.commit("move and drop")
+        self.assertFalse(self.verdict()[0])
+
+    def test_crate_replaced_by_a_differently_named_crate_fails(self):
+        self.move_crate()
+        self.repo.write("moved/Cargo.toml", CRATE.replace('name = "a"', 'name = "z"'))
+        self.repo.commit("rename package")
+        self.assertFalse(self.verdict()[0])
+
+    def test_crate_move_that_changes_the_referenced_license_text_fails(self):
+        manifest = CRATE.replace("license.workspace = true", 'license-file = "TERMS"')
+        self.repo.write("a/Cargo.toml", manifest)
+        self.repo.write("a/TERMS", "terms\n")
+        self.repo.commit("custom terms")
+        run(self.repo.path, "mv", "a", "moved")
+        self.repo.commit("plain move")
+        self.assertTrue(self.verdict()[0])
+        run(self.repo.path, "mv", "moved", "again")
+        self.repo.write("again/TERMS", "other terms\n")
+        self.repo.commit("move and edit terms")
+        self.assertFalse(self.verdict()[0])
+
+    def test_explicit_empty_base_is_an_error(self):
+        with self.assertRaises(SystemExit) as raised:
+            license_guard.main(["--repo", self.repo.path, "--base", ""])
+        self.assertEqual(raised.exception.code, 2)
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.cleanup)
+        script = pathlib.Path(license_guard.__file__).read_text()
+        self.repo.write("scripts/license_guard.py", script)
+        self.repo.commit("guard")
+        self.repo.tag("v0.1.0")
+        self.repo.write("LICENSE-MIT", "different\n")
+        self.repo.write("releases/0.2.0/license-change.md", "Updated copyright year.\n")
+        self.repo.commit("justified change")
+
+    def step(self, event, pr_base="", push_before=""):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": self.repo.path,
+            "EVENT_NAME": event,
+            "PR_BASE_SHA": pr_base,
+            "PUSH_BEFORE": push_before,
+        }
+        return subprocess.run(
+            ["bash", "-c", workflow_step()], cwd=self.repo.path, env=env, capture_output=True
+        ).returncode
+
+    def head(self):
+        return subprocess.run(
+            ["git", "-C", self.repo.path, "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_earlier_justification_does_not_excuse_a_later_pull_request(self):
+        base = self.head()
+        self.repo.write("LICENSE-MIT", "different again\n")
+        self.repo.commit("unjustified change")
+        self.assertEqual(self.step("pull_request", pr_base=base), 1)
+        self.assertEqual(self.step("push", push_before=base), 1)
+
+    def test_pull_request_without_a_base_fails(self):
+        self.assertNotEqual(self.step("pull_request"), 0)
+
+    def test_workflow_passes_the_pull_request_base_through_the_environment(self):
+        text = WORKFLOW.read_text()
+        self.assertIn("PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}", text)
+        self.assertNotIn("${{", workflow_step())
 
 
 if __name__ == "__main__":
