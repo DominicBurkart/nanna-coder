@@ -4,7 +4,7 @@ use super::{ActiveSession, Retention, SessionStore, StoreError};
 use crate::hub::lineage::{RootId, SessionId};
 use crate::hub::session::{SessionRecord, SessionStatus};
 use crate::hub::summary::Summary;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -19,7 +19,7 @@ pub(super) enum Record {
     Status {
         id: SessionId,
         status: SessionStatus,
-        at: DateTime<Utc>,
+        at: Timestamp,
     },
     Note {
         id: SessionId,
@@ -101,8 +101,8 @@ impl SessionTable {
         listed
     }
 
-    fn expired_ids(&self, now: DateTime<Utc>, policy: &Retention) -> Vec<SessionId> {
-        let mut roots: HashMap<&RootId, (bool, DateTime<Utc>, Vec<&SessionId>)> = HashMap::new();
+    fn expired_ids(&self, now: Timestamp, policy: &Retention) -> Vec<SessionId> {
+        let mut roots: HashMap<&RootId, (bool, Timestamp, Vec<&SessionId>)> = HashMap::new();
         for record in self.by_id.values() {
             let entry = roots.entry(record.lineage.root()).or_insert((
                 true,
@@ -116,7 +116,7 @@ impl SessionTable {
         roots
             .into_values()
             .filter(|(finished, latest, _)| {
-                *finished && now.signed_duration_since(*latest) > policy.completed_session_ttl
+                *finished && now.duration_since(*latest) > policy.completed_session_ttl
             })
             .flat_map(|(_, _, ids)| ids.into_iter().cloned())
             .collect()
@@ -163,7 +163,7 @@ macro_rules! session_store_impl {
                 &self,
                 id: SessionId,
                 s: SessionStatus,
-                at: DateTime<Utc>,
+                at: Timestamp,
             ) -> Result<(), StoreError> {
                 self.engine
                     .commit(|_| Ok(((), vec![Record::Status { id, status: s, at }])))
@@ -181,7 +181,7 @@ macro_rules! session_store_impl {
                 })
             }
 
-            fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+            fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
                 self.engine.commit(|table| {
                     let ids = table.expired_ids(now, policy);
                     let removed = ids.len();
@@ -202,9 +202,9 @@ macro_rules! session_store_impl {
 /// Volatile [`SessionStore`] for tests and for hubs that do not persist.
 ///
 /// ```
-/// use harness::hub::store::{InMemorySessionStore, SessionStore};
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::store::{InMemorySessionStore, SessionStore};
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let store = InMemorySessionStore::new();
 /// assert!(store.get(SessionId::from_task(TaskId("none".into()))).unwrap().is_none());
@@ -217,8 +217,8 @@ impl InMemorySessionStore {
     /// An empty store.
     ///
     /// ```
-    /// let store = harness::hub::store::InMemorySessionStore::new();
-    /// let _same = harness::hub::store::InMemorySessionStore::default();
+    /// let store = nanna::hub::store::InMemorySessionStore::new();
+    /// let _same = nanna::hub::store::InMemorySessionStore::default();
     /// drop(store);
     /// ```
     pub fn new() -> Self {
@@ -243,18 +243,18 @@ session_store_impl!(InMemorySessionStore);
 /// [`HubLock`] of the directory.
 ///
 /// ```
-/// use chrono::Utc;
-/// use harness::effects::EffectClass;
-/// use harness::hub::lineage::{Lineage, RootId, SessionId};
-/// use harness::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
-/// use harness::hub::store::{HubLock, JsonlSessionStore, SessionStore};
-/// use harness::identity::DevLoop;
-/// use harness::task::TaskId;
+/// use jiff::Timestamp;
+/// use nanna::effects::EffectClass;
+/// use nanna::hub::lineage::{Lineage, RootId, SessionId};
+/// use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
+/// use nanna::hub::store::{HubLock, JsonlSessionStore, SessionStore};
+/// use nanna::identity::DevLoop;
+/// use nanna::task::TaskId;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let lock = HubLock::acquire(dir.path()).unwrap();
 /// let path = dir.path().join("sessions.jsonl");
-/// let now = Utc::now();
+/// let now = Timestamp::now();
 /// let id = SessionId::from_task(TaskId("t-1".into()));
 /// let record = SessionRecord {
 ///     id: id.clone(),
@@ -291,7 +291,7 @@ impl JsonlSessionStore {
     /// `lock` must protect the directory that holds `path`.
     ///
     /// ```
-    /// use harness::hub::store::{HubLock, JsonlSessionStore};
+    /// use nanna::hub::store::{HubLock, JsonlSessionStore};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let lock = HubLock::acquire(dir.path()).unwrap();
@@ -849,7 +849,7 @@ mod tests {
                 .iter()
                 .map(|s| {
                     (
-                        s.created_at.timestamp() - at(0).timestamp(),
+                        s.created_at.as_second() - at(0).as_second(),
                         s.id.to_string(),
                     )
                 })

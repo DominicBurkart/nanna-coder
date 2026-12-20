@@ -3,7 +3,7 @@ use super::health::HealthBreach;
 use super::RolloutError;
 use crate::deploy::{DeployPlan, DeployStep};
 use crate::leases::LeaseName;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -26,7 +26,7 @@ pub enum RolloutState {
         /// Step being observed.
         step: usize,
         /// When the step's traffic was applied.
-        since: DateTime<Utc>,
+        since: Timestamp,
     },
     /// Every step finished; the new image serves 100%.
     Complete,
@@ -39,7 +39,7 @@ pub enum RolloutState {
     /// Waiting for a precondition; resumes at `resume_state` from `until`.
     Parked {
         /// Earliest instant to try again.
-        until: DateTime<Utc>,
+        until: Timestamp,
         /// State to re-enter when resuming, always a `Step`.
         resume_state: Box<RolloutState>,
     },
@@ -134,7 +134,7 @@ pub struct RolloutRecord {
     /// When [`retained_slot`](Self::retained_slot) was set; the `Retire`
     /// step parks until this plus its `min_duration` (`rollback.retain_for`)
     /// elapses, rather than blocking the clock for the hold.
-    pub retained_since: Option<DateTime<Utc>>,
+    pub retained_since: Option<Timestamp>,
     /// How faithfully the target honours the fallback policy installed on
     /// the new slot for the duration of the rollout; `None` before it is
     /// installed. `BestEffort` is worth surfacing to an operator: a `5xx`
@@ -149,9 +149,9 @@ pub struct RolloutRecord {
     /// Breach that ended the last step, if any.
     pub breach: Option<HealthBreach>,
     /// When the record was created.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// When the record last changed.
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// How many transitions of this rollout the log held when this record
     /// was read or last appended; never serialised, so older logs stay valid.
     #[serde(skip)]
@@ -165,7 +165,7 @@ impl RolloutRecord {
         plan: DeployPlan,
         image: &str,
         previous_image: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         Self {
             id: id.into(),
@@ -189,9 +189,9 @@ impl RolloutRecord {
     /// Move to `next`, refusing anything [`RolloutState::allows`] does not.
     ///
     /// ```
-    /// use chrono::Utc;
-    /// use harness::deploy::DeployTemplate;
-    /// use harness::rollout::{RolloutError, RolloutRecord, RolloutState};
+    /// use jiff::Timestamp;
+    /// use nanna::deploy::DeployTemplate;
+    /// use nanna::rollout::{RolloutError, RolloutRecord, RolloutState};
     ///
     /// let plan = DeployTemplate::parse(
     ///     "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\"]\n[risk]\nclass = \"unused\"\n[rollout]\nstrategy = \"instant\"\n",
@@ -199,7 +199,7 @@ impl RolloutRecord {
     /// .unwrap()
     /// .plan("sandbox")
     /// .unwrap();
-    /// let now = Utc::now();
+    /// let now = Timestamp::now();
     /// let mut record = RolloutRecord::new("rollout-1", plan, "registry.example.invalid/ns/app:v2", "registry.example.invalid/ns/app:v1", now);
     /// record.transition(RolloutState::Step(0), now).unwrap();
     /// record.transition(RolloutState::Baking { step: 0, since: now }, now).unwrap();
@@ -208,11 +208,7 @@ impl RolloutRecord {
     /// record.transition(RolloutState::Complete, now).unwrap();
     /// assert!(record.state.is_terminal());
     /// ```
-    pub fn transition(
-        &mut self,
-        next: RolloutState,
-        now: DateTime<Utc>,
-    ) -> Result<(), RolloutError> {
+    pub fn transition(&mut self, next: RolloutState, now: Timestamp) -> Result<(), RolloutError> {
         if !self.state.allows(&next, self.plan.steps.len()) {
             return Err(RolloutError::InvalidTransition {
                 id: self.id.clone(),
@@ -303,13 +299,12 @@ impl RolloutRecord {
 pub(crate) mod tests {
     use super::*;
     use crate::deploy::DeployTemplate;
-    use chrono::TimeZone;
     use proptest::prelude::{any, prop, prop_assert_eq, proptest, Strategy as _};
 
     pub(crate) const GRADUAL: &str = "[target]\nkind = \"container-registry+serverless\"\nregistry = \"registry.example.invalid/ns\"\nimage = \"app\"\nenvironments = [\"sandbox\", \"production\"]\n[risk]\nclass = \"edge\"\n[rollout]\nstrategy = \"gradual\"\nsteps = [10, 50, 100]\nmin_step_duration = \"8h\"\nwindows = \"business-hours\"\n[health]\nendpoints = [\"/health/v1\"]\nerror_rate_max = 0.01\nlatency_p99_max_ms = 800\nbake_time = \"30m\"\n[rollback]\nautomatic = true\non_breach = \"rollback\"\n";
 
-    pub(crate) fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 28, 8, 0, 0).unwrap()
+    pub(crate) fn t0() -> Timestamp {
+        "2026-09-28T08:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     pub(crate) fn plan(env: &str) -> DeployPlan {
@@ -611,8 +606,8 @@ mod kani_proofs {
                 index,
                 kind: StepKind::Traffic,
                 traffic_percent: *p,
-                min_duration: chrono::Duration::zero(),
-                bake_time: chrono::Duration::zero(),
+                min_duration: jiff::SignedDuration::ZERO,
+                bake_time: jiff::SignedDuration::ZERO,
                 preconditions: vec![Precondition::HealthOk],
             })
             .collect();
@@ -626,7 +621,7 @@ mod kani_proofs {
             rollback: crate::deploy::Rollback {
                 automatic: true,
                 on_breach: crate::deploy::OnBreach::Rollback,
-                retain_for: chrono::Duration::zero(),
+                retain_for: jiff::SignedDuration::ZERO,
             },
             shadow: None,
             steps,
@@ -634,13 +629,13 @@ mod kani_proofs {
         let step: usize = kani::any();
         kani::assume(step < 3);
         let percent: u8 = kani::any();
-        let mut record = RolloutRecord::new("r", plan, "app:v2", "app:v1", Utc::now());
+        let mut record = RolloutRecord::new("r", plan, "app:v2", "app:v1", Timestamp::now());
         record.state = if kani::any() {
             RolloutState::Step(step)
         } else {
             RolloutState::Baking {
                 step,
-                since: Utc::now(),
+                since: Timestamp::now(),
             }
         };
         let _ = record.set_traffic(percent);

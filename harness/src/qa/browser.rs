@@ -26,7 +26,7 @@
 //! directory. The first step must be a `goto`.
 //!
 //! ```
-//! use harness::qa::browser::{BrowserScenario, Step};
+//! use nanna::qa::browser::{BrowserScenario, Step};
 //! use serde_json::json;
 //!
 //! let scenario = BrowserScenario::from_value(json!({ "steps": [

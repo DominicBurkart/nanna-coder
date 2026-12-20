@@ -14,7 +14,7 @@ use crate::hub::query::RawLibrarianAnswer;
 use crate::identity::{AgentIdentity, LIBRARIAN_IDENTITY};
 use crate::scheduler::{LaunchTarget, QueuedTask, Side};
 use crate::tools::{ActionSubject, ToolRegistry};
-use chrono::Utc;
+use jiff::Timestamp;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
@@ -208,7 +208,7 @@ impl TaskRunner {
         let task_id = queued.id.clone();
         tracing::info!(task_id = %task_id, side = side.label(), "Starting librarian run");
         let started = TaskStatus::Running {
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             iterations: 0,
         };
         self.set_status(&task_id, started).await;
@@ -242,7 +242,7 @@ impl TaskRunner {
                     budget,
                 };
                 TaskStatus::Completed {
-                    finished_at: Utc::now(),
+                    finished_at: Timestamp::now(),
                     result,
                 }
             }
@@ -260,7 +260,7 @@ impl TaskRunner {
                     action_audit: outcome.action_audit,
                 };
                 TaskStatus::Failed {
-                    finished_at: Utc::now(),
+                    finished_at: Timestamp::now(),
                     error: e.to_string(),
                     diagnostics,
                 }
@@ -361,8 +361,8 @@ impl Librarian for TaskLibrarian {
 /// fallback run of any kind.
 ///
 /// ```
-/// use harness::hub::librarian::Librarian;
-/// use harness::task::UnavailableLibrarian;
+/// use nanna::hub::librarian::Librarian;
+/// use nanna::task::UnavailableLibrarian;
 ///
 /// assert!(!UnavailableLibrarian.ready());
 /// ```
@@ -386,8 +386,8 @@ impl Librarian for UnavailableLibrarian {
 /// and once the manager is gone, it is not ready.
 ///
 /// ```
-/// use harness::hub::librarian::Librarian;
-/// use harness::task::{ManagerLibrarian, TaskManager};
+/// use nanna::hub::librarian::Librarian;
+/// use nanna::task::{ManagerLibrarian, TaskManager};
 /// use std::sync::Arc;
 ///
 /// let seam = ManagerLibrarian::new();
@@ -436,7 +436,7 @@ impl Librarian for ManagerLibrarian {
 /// [`UnavailableLibrarian`] and [`LibrarianSeam::attach`] binds nothing.
 ///
 /// ```
-/// use harness::task::{LibrarianSeam, TaskManager};
+/// use nanna::task::{LibrarianSeam, TaskManager};
 /// use std::sync::Arc;
 ///
 /// let manager = Arc::new(TaskManager::new(1));
@@ -1202,7 +1202,7 @@ mod tests {
         let binding = SessionBinding::from_audited(&card, queued.id.clone(), lineage);
         world
             .registry
-            .register(&binding, "work", Utc::now())
+            .register(&binding, "work", Timestamp::now())
             .unwrap();
         binding
     }
@@ -1213,7 +1213,7 @@ mod tests {
         let binding = SessionBinding::from_audited(&card, TaskId(PEER.into()), lineage);
         world
             .registry
-            .register(&binding, "parser work", Utc::now())
+            .register(&binding, "parser work", Timestamp::now())
             .unwrap();
         binding
     }
@@ -1275,7 +1275,10 @@ mod tests {
         let lineage = Lineage::root_child(root.clone());
         let card = crate::identity::example();
         let me = SessionBinding::from_audited(&card, TaskId("loose".into()), lineage);
-        world.registry.register(&me, "work", Utc::now()).unwrap();
+        world
+            .registry
+            .register(&me, "work", Timestamp::now())
+            .unwrap();
         add_peer(&world, &root);
         let request = QueryRequest::new("who edits the parser", 3);
         let refused = world.hub.query(&me, &request).await.unwrap_err();
@@ -1339,13 +1342,23 @@ mod tests {
         let cursors = crate::hub::view::CursorTable::new();
         let mut request = crate::hub::view::ListRequest::default();
         request.filter.include_completed = true;
-        let page =
-            crate::hub::view::sessions_list(&*world.store, &cursors, &me, &request, Utc::now());
+        let page = crate::hub::view::sessions_list(
+            &*world.store,
+            &cursors,
+            &me,
+            &request,
+            Timestamp::now(),
+        );
         let hidden = page.unwrap().items.iter().any(|item| item.id == id);
         assert!(!hidden, "a librarian is listed by default");
         request.filter.include_librarians = true;
-        let page =
-            crate::hub::view::sessions_list(&*world.store, &cursors, &me, &request, Utc::now());
+        let page = crate::hub::view::sessions_list(
+            &*world.store,
+            &cursors,
+            &me,
+            &request,
+            Timestamp::now(),
+        );
         let shown = page.unwrap().items.iter().any(|item| item.id == id);
         assert!(shown, "include_librarians does not list the librarian");
     }
@@ -1492,10 +1505,12 @@ mod tests {
         let card = crate::identity::example();
         let registry = host.runtime.registry().unwrap();
         let me = SessionBinding::from_audited(&card, queued.id.clone(), lineage);
-        registry.register(&me, "work", Utc::now()).unwrap();
+        registry.register(&me, "work", Timestamp::now()).unwrap();
         let other = Lineage::root_child(root);
         let peer = SessionBinding::from_audited(&card, TaskId(PEER.into()), other);
-        registry.register(&peer, "parser work", Utc::now()).unwrap();
+        registry
+            .register(&peer, "parser work", Timestamp::now())
+            .unwrap();
         me
     }
 
@@ -1572,7 +1587,7 @@ mod tests {
             runtime
                 .registry()
                 .unwrap()
-                .register(&binding, "work", Utc::now())
+                .register(&binding, "work", Timestamp::now())
                 .unwrap();
             binding
         };

@@ -6,7 +6,7 @@
 //! [`parse_identity_from_text`].
 //!
 //! ```
-//! use harness::marker::{parse_identity_from_text, render_html_marker, render_trailer};
+//! use nanna::marker::{parse_identity_from_text, render_html_marker, render_trailer};
 //!
 //! let commit = format!("fix(api): retry\n\n{}\n", render_trailer("rust-implementer"));
 //! assert_eq!(parse_identity_from_text(&commit).as_deref(), Some("rust-implementer"));

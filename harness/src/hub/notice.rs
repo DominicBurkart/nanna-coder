@@ -1,7 +1,7 @@
 use super::lineage::SessionId;
 use super::message::MessageId;
 use crate::auditor::ReasonCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -15,7 +15,7 @@ pub const NOTICES_PER_SESSION: usize = 16;
 /// text and is built in exactly one place, the inbound `Block` path of `recv`.
 ///
 /// ```
-/// use harness::hub::notice::SenderNotice;
+/// use nanna::hub::notice::SenderNotice;
 ///
 /// let notice = serde_json::to_value(SenderNotice::example()).unwrap();
 /// let mut keys: Vec<&str> = notice.as_object().unwrap().keys().map(String::as_str).collect();
@@ -27,7 +27,7 @@ pub const NOTICES_PER_SESSION: usize = 16;
 pub struct SenderNotice {
     pub message_id: MessageId,
     pub codes: Vec<ReasonCode>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     rendered: String,
 }
 
@@ -35,7 +35,7 @@ impl SenderNotice {
     /// The host-authored line the model reads: the message id and the reason code names.
     ///
     /// ```
-    /// use harness::hub::notice::SenderNotice;
+    /// use nanna::hub::notice::SenderNotice;
     ///
     /// assert!(SenderNotice::example().rendered().ends_with("was not delivered: secret_leak"));
     /// ```
@@ -43,7 +43,7 @@ impl SenderNotice {
         &self.rendered
     }
 
-    pub(super) fn new(message_id: MessageId, codes: &[ReasonCode], at: DateTime<Utc>) -> Self {
+    pub(super) fn new(message_id: MessageId, codes: &[ReasonCode], at: Timestamp) -> Self {
         let codes = if codes.is_empty() {
             vec![ReasonCode::Other]
         } else {
@@ -67,7 +67,7 @@ impl SenderNotice {
     #[doc(hidden)]
     pub fn example() -> Self {
         let id = MessageId::from_uuid(uuid::Uuid::nil());
-        Self::new(id, &[ReasonCode::SecretLeak], DateTime::<Utc>::UNIX_EPOCH)
+        Self::new(id, &[ReasonCode::SecretLeak], Timestamp::UNIX_EPOCH)
     }
 }
 
@@ -75,7 +75,7 @@ impl SenderNotice {
 /// dropped because the session had more than [`NOTICES_PER_SESSION`] waiting.
 ///
 /// ```
-/// use harness::hub::notice::Notices;
+/// use nanna::hub::notice::Notices;
 ///
 /// let none = Notices::default();
 /// assert!(none.is_empty());
@@ -147,12 +147,11 @@ impl NoticeTable {
 mod tests {
     use super::*;
     use crate::task::TaskId;
-    use chrono::TimeZone;
     use proptest::prelude::*;
     use std::sync::Arc;
 
-    fn at() -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn at() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn session(name: &str) -> SessionId {

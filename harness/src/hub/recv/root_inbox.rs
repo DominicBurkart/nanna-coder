@@ -11,7 +11,7 @@ use crate::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMess
 use crate::hub::send::{codes_of, hash_u64, MessageHub};
 use crate::pr_tools::{untrusted_notice_as, FenceLabel};
 use crate::task::TaskId;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt;
@@ -22,7 +22,7 @@ use std::fmt;
 /// `ack_through` acknowledges the mailbox's `Delivered` messages up to that `Seq` first.
 ///
 /// ```
-/// use harness::hub::recv::RootRequest;
+/// use nanna::hub::recv::RootRequest;
 ///
 /// let req = RootRequest::default();
 /// assert_eq!((req.max, req.after, req.ack_through), (10, None, None));
@@ -57,7 +57,7 @@ pub struct RootMessage {
     pub from_depth: Option<u8>,
     pub kind: MessageKind,
     pub in_reply_to: Option<MessageId>,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     pub subject: String,
     pub body: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -147,13 +147,13 @@ impl MessageHub {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::error::HubError;
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::error::HubError;
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {
@@ -169,7 +169,7 @@ impl MessageHub {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),
@@ -215,14 +215,14 @@ impl MessageHub {
     ///
     /// ```
     /// use std::sync::Arc;
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::lineage::RootId;
-    /// use harness::hub::recv::RootRequest;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SimulatedClock;
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::lineage::RootId;
+    /// use nanna::hub::recv::RootRequest;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{MessageHub, QuarantineEvent, QuarantineSink};
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SimulatedClock;
     ///
     /// struct Quiet;
     /// impl QuarantineSink for Quiet {
@@ -238,7 +238,7 @@ impl MessageHub {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),

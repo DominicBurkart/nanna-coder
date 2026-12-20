@@ -12,8 +12,8 @@ use std::fmt;
 /// because an action denial names a tool call, not a missing identity card.
 ///
 /// ```
-/// use harness::action_auditor::ActionVerdict;
-/// use harness::auditor::{Reason, ReasonCode, VerdictKind};
+/// use nanna::action_auditor::ActionVerdict;
+/// use nanna::auditor::{Reason, ReasonCode, VerdictKind};
 ///
 /// let block = ActionVerdict::block(vec![Reason::new(ReasonCode::WindowClosed, "no window open")]);
 /// assert_eq!(block.kind(), VerdictKind::Block);

@@ -1,4 +1,4 @@
-//! Integration coverage for `harness::rollout`'s monitoring surface
+//! Integration coverage for `nanna::rollout`'s monitoring surface
 //! (#652): a real network round trip through [`EndpointHealthSource`] and
 //! [`ReqwestProbe`], driving the executor's actual breach and rollback
 //! path.
@@ -14,14 +14,14 @@
 //! and the first bake poll are healthy, so the rollout only regresses on
 //! the next poll, the way a real deploy-then-break would look.
 
-use chrono::{Duration, Utc};
-use harness::deploy::DeployTemplate;
-use harness::leases::{InMemoryLeaseStore, SimulatedClock};
-use harness::rollout::{
+use jiff::{SignedDuration, Timestamp};
+use nanna::deploy::DeployTemplate;
+use nanna::leases::{InMemoryLeaseStore, SimulatedClock};
+use nanna::rollout::{
     EndpointHealthSource, FakeAdapter, ReqwestProbe, RolloutConfig, RolloutExecutor, RolloutLog,
     RolloutState,
 };
-use harness::windows::WindowSet;
+use nanna::windows::WindowSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,7 +62,7 @@ async fn a_broken_endpoint_breaches_health_within_one_poll_interval_and_rolls_ba
     let addr = spawn_stub_that_breaks_after_two_requests().await;
     let dir = tempfile::tempdir().unwrap();
     let log = RolloutLog::open(&dir.path().join("rollouts.jsonl")).unwrap();
-    let clock = Arc::new(SimulatedClock::new(Utc::now()));
+    let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
     let leases = Arc::new(InMemoryLeaseStore::default());
     let adapter = Arc::new(FakeAdapter::new("registry.example.invalid/ns/app:v1"));
     let health = Arc::new(EndpointHealthSource::new(
@@ -71,7 +71,7 @@ async fn a_broken_endpoint_breaches_health_within_one_poll_interval_and_rolls_ba
         Arc::new(ReqwestProbe::new()),
         clock.clone(),
     ));
-    let poll_interval = Duration::minutes(1);
+    let poll_interval = SignedDuration::from_mins(1);
     let executor = RolloutExecutor::new(
         log,
         leases,
@@ -82,7 +82,7 @@ async fn a_broken_endpoint_breaches_health_within_one_poll_interval_and_rolls_ba
     )
     .with_config(RolloutConfig {
         poll_interval,
-        lease_grace: Duration::hours(1),
+        lease_grace: SignedDuration::from_hours(1),
     });
     let plan = DeployTemplate::parse(PLAN)
         .unwrap()

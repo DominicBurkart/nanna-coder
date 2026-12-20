@@ -11,6 +11,7 @@ use crate::failure::FailureKind;
 use crate::identity::DevLoop;
 use crate::onboarding::DeterministicOnboarder;
 use crate::onboarding::Onboarder;
+use crate::task::delegation::{with_caller, CallerArguments, RunMetrics};
 use crate::task::{Task, TaskManager, TaskStatus};
 use model::provider::ModelProvider;
 use serde_json::Value;
@@ -29,8 +30,8 @@ pub const MAX_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 caller can branch on without parsing the message.
 
 ```
-use harness::failure::FailureKind;
-use harness::mcp::handlers::AssignError;
+use nanna::failure::FailureKind;
+use nanna::mcp::handlers::AssignError;
 
 let invalid = AssignError::from("Missing required field: identity".to_string());
 assert_eq!(invalid.kind, FailureKind::InvalidRequest);
@@ -119,6 +120,16 @@ pub async fn handle_assign_task(
         .ok_or_else(|| "Missing required field: identity".to_string())?
         .to_string();
 
+    let caller = CallerArguments {
+        episode_id: params.get("episode_id"),
+        orchestrator_session_id: params.get("orchestrator_session_id"),
+        merge_base_sha: params.get("merge_base_sha"),
+        merge_ours_sha: params.get("merge_ours_sha"),
+        merge_theirs_sha: params.get("merge_theirs_sha"),
+        shadow: params.get("shadow"),
+    }
+    .checked()?;
+
     let ttl = ttl_ms.map(|t| t.min(MAX_TTL_MS));
     let repo_gate = spawn_gate.for_repo(&repo_path).map_err(|e| {
         AssignError::refused(format!("repo-local identity overrides rejected: {e}"))
@@ -149,15 +160,15 @@ pub async fn handle_assign_task(
         .await
         .map_err(|refused| AssignError::refused(refused.to_string()))?;
     let model = requested_model.unwrap_or(allowed.model()).to_string();
-    let task_id = task_manager
-        .submit_spawn(
-            allowed,
-            repo_path,
-            branch,
-            model,
-            max_iterations,
-            Arc::clone(provider),
-        )
+    let submission = task_manager.submit_spawn(
+        allowed,
+        repo_path,
+        branch,
+        model,
+        max_iterations,
+        Arc::clone(provider),
+    );
+    let task_id = with_caller(caller, submission)
         .await
         .map_err(|refused| AssignError::refused(refused.to_string()))?;
 
@@ -172,7 +183,7 @@ pub async fn handle_assign_task(
 /// Build the MCP Tasks `Task` object returned inside a `CreateTaskResult` for a
 /// just-submitted task (always initial `working` state).
 pub fn initial_task_wire(task_id: &str, ttl_ms: Option<u64>) -> Value {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::timestamps::rfc3339(jiff::Timestamp::now());
     serde_json::json!({
         "taskId": task_id,
         "status": "working",
@@ -245,8 +256,8 @@ pub fn task_to_wire(task: &Task) -> Value {
     let mut obj = serde_json::json!({
         "taskId": task.id.0,
         "status": status,
-        "createdAt": task.created_at.to_rfc3339(),
-        "lastUpdatedAt": task.last_updated_at.to_rfc3339(),
+        "createdAt": crate::timestamps::rfc3339(task.created_at),
+        "lastUpdatedAt": crate::timestamps::rfc3339(task.last_updated_at),
         "ttl": task.ttl_ms,
         "pollInterval": POLL_INTERVAL_MS,
     });
@@ -273,6 +284,20 @@ fn bounded_diagnostics(diagnostics: &crate::task::FailureDiagnostics) -> Value {
 /// metadata. For non-terminal input the caller is expected to have awaited a
 /// terminal state first; a defensive `isError` result is returned regardless.
 pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Value {
+    task_result_with_metrics(task_id, status, None)
+}
+
+pub(crate) fn task_result_with_metrics(
+    task_id: &str,
+    status: &TaskStatus,
+    metrics: Option<&RunMetrics>,
+) -> Value {
+    let annotated = |mut json: Value| {
+        if let Some(metrics) = metrics {
+            metrics.annotate(&mut json);
+        }
+        json
+    };
     let related = serde_json::json!({
         "io.modelcontextprotocol/related-task": { "taskId": task_id }
     });
@@ -280,7 +305,8 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
         TaskStatus::Completed { result, .. } => serde_json::json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&result.to_json()).unwrap_or_default()
+                "text": serde_json::to_string_pretty(&annotated(result.to_json()))
+                    .unwrap_or_default()
             }],
             "isError": false,
             "_meta": related,
@@ -293,15 +319,16 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
                 "text": format!(
                     "{}\n\n{}",
                     error,
-                    serde_json::to_string_pretty(&diagnostics.to_json()).unwrap_or_default()
+                    serde_json::to_string_pretty(&annotated(diagnostics.to_json()))
+                        .unwrap_or_default()
                 )
             }],
-            "structuredContent": {
+            "structuredContent": annotated(serde_json::json!({
                 "failure_kind": diagnostics.failure_kind(),
                 "error_type": diagnostics.error_type,
                 "error": error,
                 "diagnostics": bounded_diagnostics(diagnostics),
-            },
+            })),
             "isError": true,
             "_meta": related,
         }),
@@ -313,10 +340,10 @@ pub fn task_result_to_call_tool_result(task_id: &str, status: &TaskStatus) -> Va
                 "type": "text",
                 "text": format!("Task was cancelled after {} iterations.", iterations_completed)
             }],
-            "structuredContent": {
+            "structuredContent": annotated(serde_json::json!({
                 "failure_kind": FailureKind::Cancelled,
                 "iterations_completed": iterations_completed,
-            },
+            })),
             "isError": true,
             "_meta": related,
         }),
@@ -336,7 +363,7 @@ mod tests {
     };
     use crate::task::{FailureDiagnostics, TaskId, TaskManager, TaskResult};
     use async_trait::async_trait;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use model::provider::{ModelError, ModelResult};
     use model::types::{
         ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, MessageRole, ModelInfo,
@@ -396,7 +423,7 @@ mod tests {
     }
 
     fn task_with_status(status: TaskStatus) -> Task {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Task {
             id: TaskId("wire-test".to_string()),
             description: "d".to_string(),
@@ -1133,7 +1160,7 @@ max_concurrent = 1
         assert!(w["statusMessage"].is_string());
 
         let running = task_to_wire(&task_with_status(TaskStatus::Running {
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             iterations: 2,
         }));
         assert_eq!(running["status"], "working");
@@ -1146,14 +1173,14 @@ max_concurrent = 1
     #[test]
     fn test_task_to_wire_terminal_statuses() {
         let completed = task_to_wire(&task_with_status(TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: sample_result(),
         }));
         assert_eq!(completed["status"], "completed");
         assert!(completed.get("statusMessage").is_none());
 
         let failed = task_to_wire(&task_with_status(TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics: sample_diagnostics(),
         }));
@@ -1161,7 +1188,7 @@ max_concurrent = 1
         assert_eq!(failed["statusMessage"], "boom");
 
         let cancelled = task_to_wire(&task_with_status(TaskStatus::Cancelled {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             iterations_completed: 1,
         }));
         assert_eq!(cancelled["status"], "cancelled");
@@ -1172,7 +1199,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Completed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 result: sample_result(),
             },
         );
@@ -1192,7 +1219,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "boom".to_string(),
                 diagnostics: sample_diagnostics(),
             },
@@ -1206,7 +1233,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "boom".to_string(),
                 diagnostics: sample_diagnostics(),
             },
@@ -1225,7 +1252,7 @@ max_concurrent = 1
     #[test]
     fn test_structured_content_does_not_carry_unbounded_diagnostics() {
         let failed = |diagnostics| TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics,
         };
@@ -1265,7 +1292,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Failed {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 error: "x".to_string(),
                 diagnostics,
             },
@@ -1279,7 +1306,7 @@ max_concurrent = 1
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Cancelled {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 iterations_completed: 4,
             },
         );
@@ -1413,7 +1440,7 @@ max_concurrent = 4
         let r = task_result_to_call_tool_result(
             "wire-test",
             &TaskStatus::Cancelled {
-                finished_at: Utc::now(),
+                finished_at: Timestamp::now(),
                 iterations_completed: 4,
             },
         );

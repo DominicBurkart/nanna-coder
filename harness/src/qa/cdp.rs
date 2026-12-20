@@ -287,7 +287,7 @@ pub fn string_field(method: &str, result: &Value, field: &str) -> Result<String,
 /// `error`, `Runtime.exceptionThrown`, or `Log.entryAdded` at level `error`.
 ///
 /// ```
-/// use harness::qa::cdp::console_error_from_event;
+/// use nanna::qa::cdp::console_error_from_event;
 /// use serde_json::json;
 ///
 /// let event = json!({
@@ -385,7 +385,7 @@ fn remote_object_text(arg: &Value) -> String {
 /// returns it.
 ///
 /// ```
-/// use harness::qa::cdp::decode_base64;
+/// use nanna::qa::cdp::decode_base64;
 ///
 /// assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
 /// assert_eq!(decode_base64("").unwrap(), b"");

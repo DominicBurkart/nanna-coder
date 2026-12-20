@@ -49,7 +49,7 @@ pub struct DatabaseUsage {
 /// Topology of a detected full-stack Rust workspace.
 ///
 /// ```
-/// use harness::onboarding::fullstack::FullStackRust;
+/// use nanna::onboarding::fullstack::FullStackRust;
 /// use std::path::Path;
 ///
 /// let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/fullstack");
@@ -542,7 +542,8 @@ dioxus = { version = "0.7", features = ["web"] }
         )
         .await
         .unwrap();
-        assert!(set.is_none());
+        let network = set.as_ref().map(SidecarSet::network_name);
+        assert!(set.is_none(), "{:?}: {network:?}", dir.path());
         assert!(runner.0.lock().unwrap().is_empty());
     }
 

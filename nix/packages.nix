@@ -54,7 +54,7 @@ let
   };
 
   # Individual workspace member build for granular container images.
-  # Crate name is `harness`, binary is `nanna` (renamed from `harness`).
+  # Package, library and binary are all named `nanna`.
   nanna = craneLib.buildPackage {
     inherit src cargoArtifacts;
     buildInputs = commonBuildInputs;

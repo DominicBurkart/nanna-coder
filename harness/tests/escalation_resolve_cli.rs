@@ -1,7 +1,5 @@
-use chrono::Utc;
-use harness::escalation::{
-    Escalation, EscalationLog, EscalationSource, Severity, AGENT_SESSION_ENV,
-};
+use jiff::Timestamp;
+use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity, AGENT_SESSION_ENV};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -17,7 +15,7 @@ fn held_log(path: &Path) {
         "rollout halted",
     )
     .with_id(ID);
-    log.hold(&escalation, Utc::now()).unwrap();
+    log.hold(&escalation, Timestamp::now()).unwrap();
     assert!(log.production_held(REPO));
 }
 
