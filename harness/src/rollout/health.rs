@@ -1,7 +1,7 @@
 use super::adapter::Slot;
 use crate::deploy::{Health, ShadowCompare};
 use async_trait::async_trait;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -43,7 +43,11 @@ pub struct HealthError(pub String);
 #[async_trait]
 pub trait HealthSource: Send + Sync {
     /// Observe `slot` over the last `window`.
-    async fn sample(&self, slot: &Slot, window: Duration) -> Result<HealthSample, HealthError>;
+    async fn sample(
+        &self,
+        slot: &Slot,
+        window: SignedDuration,
+    ) -> Result<HealthSample, HealthError>;
 }
 
 /// The `[health]` gate that was breached.
@@ -224,7 +228,7 @@ pub fn check_health(health: &Health, sample: &HealthSample, step: usize) -> Opti
 pub struct FakeHealthSource {
     default: HealthSample,
     scripted: Mutex<VecDeque<HealthSample>>,
-    calls: Mutex<Vec<(Slot, Duration)>>,
+    calls: Mutex<Vec<(Slot, SignedDuration)>>,
     failing: Mutex<bool>,
 }
 
@@ -264,14 +268,18 @@ impl FakeHealthSource {
     }
 
     /// Every `(slot, window)` polled so far.
-    pub fn calls(&self) -> Vec<(Slot, Duration)> {
+    pub fn calls(&self) -> Vec<(Slot, SignedDuration)> {
         self.calls.lock().unwrap().clone()
     }
 }
 
 #[async_trait]
 impl HealthSource for FakeHealthSource {
-    async fn sample(&self, slot: &Slot, window: Duration) -> Result<HealthSample, HealthError> {
+    async fn sample(
+        &self,
+        slot: &Slot,
+        window: SignedDuration,
+    ) -> Result<HealthSample, HealthError> {
         self.calls.lock().unwrap().push((slot.clone(), window));
         if *self.failing.lock().unwrap() {
             return Err(HealthError("scripted failure".into()));
@@ -290,7 +298,7 @@ mod tests {
             endpoints: vec!["/health/v1".into(), "/ready".into()],
             error_rate_max: 0.01,
             latency_p99_max_ms: 800,
-            bake_time: Duration::minutes(30),
+            bake_time: SignedDuration::from_mins(30),
         }
     }
 
@@ -425,7 +433,7 @@ mod tests {
             ..bad.clone()
         });
         let slot = Slot::new("slot-1");
-        let w = Duration::minutes(1);
+        let w = SignedDuration::from_mins(1);
         assert!(check_health(&h, &source.sample(&slot, w).await.unwrap(), 0).is_none());
         assert_eq!(source.sample(&slot, w).await.unwrap(), bad);
         assert_eq!(source.sample(&slot, w).await.unwrap().p99_latency_ms, 999);

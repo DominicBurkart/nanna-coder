@@ -85,13 +85,9 @@ struct Args {
 }
 
 fn iso_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 fn run_id_default() -> String {
@@ -393,4 +389,20 @@ fn print_summary(card: &Scorecard) {
     );
     println!("commit:             {}", card.commit);
     println!("appended to evals/scorecards/index.jsonl");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_now_is_the_current_utc_time_to_the_second() {
+        let before = jiff::Timestamp::now().as_second();
+
+        let shown = iso_now();
+
+        assert_eq!(shown.len(), "2026-09-24T12:00:00Z".len());
+        let parsed: jiff::Timestamp = shown.parse().unwrap();
+        assert!(parsed.as_second() >= before);
+    }
 }

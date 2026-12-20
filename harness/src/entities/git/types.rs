@@ -425,7 +425,7 @@ pub struct GitCommit {
     pub author_email: String,
 
     /// Commit timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 
     /// Parent commit SHAs
     pub parents: Vec<String>,
@@ -441,7 +441,7 @@ impl GitCommit {
         title: String,
         author: String,
         author_email: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
+        timestamp: jiff::Timestamp,
     ) -> Self {
         let short_sha = sha.chars().take(7).collect();
 
@@ -767,7 +767,7 @@ mod tests {
             "Fix authentication bug".to_string(),
             "John Doe".to_string(),
             "john@example.com".to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         assert_eq!(commit.sha, "abc123def456789");
@@ -784,7 +784,7 @@ mod tests {
             "Merge branch".to_string(),
             "Jane Doe".to_string(),
             "jane@example.com".to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         assert!(commit.is_root());
@@ -805,7 +805,7 @@ mod tests {
             "Update files".to_string(),
             "Dev".to_string(),
             "dev@example.com".to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         commit.add_changed_file("src/main.rs".to_string());
@@ -888,7 +888,7 @@ mod tests {
             "title".to_string(),
             "author".to_string(),
             "email".to_string(),
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
         let wd = GitWorkingDirectory::new();
         let diff = GitDiff::new("from".to_string(), "to".to_string());

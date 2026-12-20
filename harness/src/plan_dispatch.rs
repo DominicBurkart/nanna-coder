@@ -562,7 +562,7 @@ mod tests {
     use crate::identity::DevLoop;
     use crate::planner::audit_plan;
     use crate::scope::{DenialReason, ScopeDenial};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use model::types::{ChatRequest, ChatResponse, ModelInfo};
     use model::{ModelError, ModelResult};
     use std::collections::HashMap;
@@ -772,7 +772,7 @@ mod tests {
 
     fn completed(files: &[&str], effect: Option<EffectClass>) -> TaskStatus {
         TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: result(files, effect),
         }
     }
@@ -781,14 +781,14 @@ mod tests {
         let mut done = result(&[], None);
         done.denials = vec![denial(), denial()];
         TaskStatus::Completed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             result: done,
         }
     }
 
     fn failed_with(calls: Vec<ToolCallRecord>) -> TaskStatus {
         TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "boom".to_string(),
             diagnostics: FailureDiagnostics {
                 error_type: "E".to_string(),
@@ -810,7 +810,7 @@ mod tests {
 
     fn cancelled() -> TaskStatus {
         TaskStatus::Cancelled {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             iterations_completed: 0,
         }
     }

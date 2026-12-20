@@ -26,7 +26,7 @@ use super::lineage::{RootId, SessionId};
 use super::message::{DeliveryState, MessageId, Recipient, Release, Seq, StoredMessage};
 use super::session::{SessionRecord, SessionStatus};
 use super::summary::Summary;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -68,27 +68,27 @@ pub enum StoreError {
 /// they stay until a human resolves them.
 ///
 /// ```
-/// use chrono::Duration;
+/// use jiff::SignedDuration;
 /// use nanna::hub::store::Retention;
 ///
 /// let policy = Retention::default();
-/// assert_eq!(policy.completed_session_ttl, Duration::days(7));
-/// assert_eq!(policy.acked_message_ttl, Duration::hours(24));
-/// assert_eq!(policy.unacked_message_ttl, Duration::days(7));
+/// assert_eq!(policy.completed_session_ttl, SignedDuration::from_hours(7 * 24));
+/// assert_eq!(policy.acked_message_ttl, SignedDuration::from_hours(24));
+/// assert_eq!(policy.unacked_message_ttl, SignedDuration::from_hours(7 * 24));
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Retention {
-    pub completed_session_ttl: Duration,
-    pub acked_message_ttl: Duration,
-    pub unacked_message_ttl: Duration,
+    pub completed_session_ttl: SignedDuration,
+    pub acked_message_ttl: SignedDuration,
+    pub unacked_message_ttl: SignedDuration,
 }
 
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            completed_session_ttl: Duration::days(7),
-            acked_message_ttl: Duration::hours(24),
-            unacked_message_ttl: Duration::days(7),
+            completed_session_ttl: SignedDuration::from_hours(7 * 24),
+            acked_message_ttl: SignedDuration::from_hours(24),
+            unacked_message_ttl: SignedDuration::from_hours(7 * 24),
         }
     }
 }
@@ -97,7 +97,7 @@ impl Default for Retention {
 /// text, so it is cheap to copy and safe to log.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::hub::lineage::SessionId;
 /// use nanna::hub::session::SessionStatus;
 /// use nanna::hub::store::ActiveSession;
@@ -105,7 +105,7 @@ impl Default for Retention {
 /// let listed = ActiveSession {
 ///     id: SessionId::from_task(nanna::task::TaskId("t".into())),
 ///     status: SessionStatus::Running,
-///     last_activity: Utc::now(),
+///     last_activity: Timestamp::now(),
 /// };
 /// assert!(listed.status.is_active());
 /// assert!(format!("{listed:?}").contains("Running"));
@@ -114,7 +114,7 @@ impl Default for Retention {
 pub struct ActiveSession {
     pub id: SessionId,
     pub status: SessionStatus,
-    pub last_activity: DateTime<Utc>,
+    pub last_activity: Timestamp,
 }
 
 /// Storage for [`SessionRecord`]s. `prune` removes a whole root once every
@@ -125,7 +125,7 @@ pub struct ActiveSession {
 /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
 ///
 /// fn count_in_memory(store: &dyn SessionStore) {
-///     let now = chrono::Utc::now();
+///     let now = jiff::Timestamp::now();
 ///     assert_eq!(store.prune(now, &Default::default()).unwrap(), 0);
 /// }
 /// count_in_memory(&InMemorySessionStore::new());
@@ -177,15 +177,10 @@ pub trait SessionStore: Send + Sync {
     /// use nanna::hub::session::SessionStatus;
     /// use nanna::hub::store::{InMemorySessionStore, SessionStore, StoreError};
     /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("x".into()));
-    /// let result = InMemorySessionStore::new().set_status(id, SessionStatus::Running, chrono::Utc::now());
+    /// let result = InMemorySessionStore::new().set_status(id, SessionStatus::Running, jiff::Timestamp::now());
     /// assert!(matches!(result, Err(StoreError::NotFound)));
     /// ```
-    fn set_status(
-        &self,
-        id: SessionId,
-        s: SessionStatus,
-        at: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
+    fn set_status(&self, id: SessionId, s: SessionStatus, at: Timestamp) -> Result<(), StoreError>;
     /// Replace the session's note. Unknown id: `NotFound`.
     ///
     /// ```
@@ -200,10 +195,10 @@ pub trait SessionStore: Send + Sync {
     ///
     /// ```
     /// use nanna::hub::store::{InMemorySessionStore, SessionStore};
-    /// let removed = InMemorySessionStore::new().prune(chrono::Utc::now(), &Default::default());
+    /// let removed = InMemorySessionStore::new().prune(jiff::Timestamp::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
-    fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError>;
     /// Every record that is not terminal (`Pending`, `Running` or `WaitingOnMessages`), ordered
     /// by id, as `(id, status, last_activity)`. A read failure is an error, never an empty list.
     ///
@@ -226,7 +221,7 @@ pub trait SessionStore: Send + Sync {
 /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
 ///
 /// fn prune_empty(store: &dyn MessageStore) {
-///     assert_eq!(store.prune(chrono::Utc::now(), &Default::default()).unwrap(), 0);
+///     assert_eq!(store.prune(jiff::Timestamp::now(), &Default::default()).unwrap(), 0);
 /// }
 /// prune_empty(&InMemoryMessageStore::new());
 /// ```
@@ -346,10 +341,10 @@ pub trait MessageStore: Send + Sync {
     ///
     /// ```
     /// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
-    /// let removed = InMemoryMessageStore::new().prune(chrono::Utc::now(), &Default::default());
+    /// let removed = InMemoryMessageStore::new().prune(jiff::Timestamp::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
-    fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError>;
 }
 
 fn state_path_from(env: Option<&str>, home: Option<&Path>, file: &str) -> Option<PathBuf> {
@@ -444,9 +439,15 @@ mod tests {
     #[test]
     fn default_retention_is_seven_days_one_day_seven_days() {
         let policy = Retention::default();
-        assert_eq!(policy.completed_session_ttl, Duration::days(7));
-        assert_eq!(policy.acked_message_ttl, Duration::hours(24));
-        assert_eq!(policy.unacked_message_ttl, Duration::days(7));
+        assert_eq!(
+            policy.completed_session_ttl,
+            SignedDuration::from_hours(7 * 24)
+        );
+        assert_eq!(policy.acked_message_ttl, SignedDuration::from_hours(24));
+        assert_eq!(
+            policy.unacked_message_ttl,
+            SignedDuration::from_hours(7 * 24)
+        );
     }
 
     #[test]
