@@ -198,7 +198,7 @@ audit_system() {
 
   AUDIT_PORT_8080_HOLDER="$(port_in_use_by 8080)"
   AUDIT_PORT_11434_HOLDER="$(port_in_use_by 11434)"
-  have claude && AUDIT_CLAUDE=yes
+  if have claude; then AUDIT_CLAUDE=yes; fi
 }
 
 print_plan() {
