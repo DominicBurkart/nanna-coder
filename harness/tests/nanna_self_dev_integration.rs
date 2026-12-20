@@ -197,7 +197,7 @@ async fn run_single_attempt(runtime: &ContainerRuntime, image_ref: &str) -> Resu
         &["cargo", "run", "--bin", "nanna", "--", "--help"],
         Some("/workspace"),
     )
-    .map_err(|e| format!("exec nanna --help failed: {}", e))?;
+    .map_err(|e| format!("exec harness --help failed: {}", e))?;
 
     let help_output = format!("{}{}", help_result.stdout, help_result.stderr);
     if help_output.contains(ORIGINAL_HELP_STRING) {
