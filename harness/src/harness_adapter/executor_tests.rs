@@ -1410,14 +1410,15 @@ async fn a_halt_keeps_the_tool_calls_made_before_it() {
 
 #[tokio::test]
 async fn the_executor_guard_gives_a_hung_removal_the_removal_limit_and_then_kills_it() {
+    let fake = FakePodman::install_scripted_async(SCRIPT).await;
+    std::fs::write(fake.dir().join("fail-create"), "").unwrap();
+    std::fs::write(fake.dir().join("hang-rm"), "").unwrap();
+    let root = private_root();
+    let mut rig = rig(two_tools());
+    let exec = executor(root.path());
+    let launch = rig.launch(TASK, NAME, Duration::from_secs(20));
     let started = std::time::Instant::now();
-    let (outcome, fake, _) = failing_run(
-        &["fail-create", "hang-rm"],
-        vec![],
-        two_tools(),
-        Duration::from_secs(20),
-    )
-    .await;
+    let outcome = exec.run(launch).await;
     let elapsed = started.elapsed();
     assert!(is_state_error(&outcome, "podman create failed"));
     assert!(removed(&fake));
