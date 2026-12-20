@@ -33,6 +33,12 @@ fn is_waiting_call(message: &Value) -> bool {
         && message["params"].get("task").is_none()
 }
 
+fn progress_notice(token: &Value, elapsed: u64) -> Vec<u8> {
+    let params = serde_json::json!({ "progressToken": token, "progress": elapsed });
+    let notice = serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/progress", "params": params });
+    format!("{notice}\n").into_bytes()
+}
+
 struct CancelOnDrop(Option<(Arc<TaskManager>, TaskId)>);
 
 impl CancelOnDrop {
@@ -211,8 +217,6 @@ impl NannaMcpServer {
                 if let Some(call) = waiting.remove(&message["params"]["requestId"].to_string()) {
                     call.abort();
                 }
-                line.clear();
-                continue;
             }
             let this = Arc::clone(&self);
             let tx = tx.clone();
@@ -230,16 +234,8 @@ impl NannaMcpServer {
                         response = &mut response => break response,
                         _ = ticks.tick(), if waits && !progress_token.is_null() => {
                             elapsed += this.progress_interval.as_secs().max(1);
-                            let notice = serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/progress",
-                                "params": {
-                                    "progressToken": progress_token,
-                                    "progress": elapsed,
-                                    "message": "the task is still running"
-                                }
-                            });
-                            let _ = tx.send(format!("{notice}\n").into_bytes());
+                            let notice = progress_notice(&progress_token, elapsed);
+                            let _ = tx.send(notice);
                         }
                     }
                 };
@@ -311,12 +307,14 @@ impl NannaMcpServer {
                     }
                 }),
             ),
-            "notifications/initialized" | "initialized" => JsonRpcResponse {
-                jsonrpc: "2.0".to_string(),
-                id: None,
-                result: None,
-                error: None,
-            },
+            "notifications/initialized" | "initialized" | "notifications/cancelled" => {
+                JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: None,
+                    result: None,
+                    error: None,
+                }
+            }
             "tools/list" => JsonRpcResponse::success(
                 req.id,
                 serde_json::json!({
@@ -1040,6 +1038,15 @@ mod tests {
         .await;
         live.task_status_becomes(|s| matches!(s, crate::task::TaskStatus::Cancelled { .. }))
             .await;
+    }
+
+    #[tokio::test]
+    async fn test_abandoning_a_task_that_is_already_gone_is_harmless() {
+        let manager = Arc::new(TaskManager::default());
+        let gone = crate::task::TaskId("gone".to_string());
+        drop(CancelOnDrop::new(Arc::clone(&manager), &gone));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(manager.list().await.is_empty());
     }
 
     #[tokio::test]
