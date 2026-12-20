@@ -208,7 +208,10 @@ impl State {
             fs::create_dir_all(parent).map_err(io_error)?;
         }
         let text = toml::to_string_pretty(self).expect("state serialises to toml");
-        fs::write(path, text).map_err(io_error)
+        let staged = path.with_extension("toml.tmp");
+        fs::write(&staged, text)
+            .and_then(|()| fs::rename(&staged, path))
+            .map_err(io_error)
     }
 }
 

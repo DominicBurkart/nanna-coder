@@ -1,11 +1,13 @@
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use crate::gates::{all_passed, release_gates, run_all, ProcessRunner, Runner};
+use crate::gates::{check_release, ProcessRunner, Runner};
+use crate::index::SystemClock;
+use crate::publish::{publish, Env, Options, PublishError};
 use crate::state::{state_path, State};
 use crate::version::Version;
 
@@ -32,9 +34,10 @@ enum Release {
         root: PathBuf,
     },
     Gates,
+    Publish(Options),
 }
 
-pub fn run<I, T>(args: I, runner: &dyn Runner, out: &mut dyn Write) -> u8
+pub fn run<I, T>(args: I, env: &mut Env, out: &mut dyn Write) -> u8
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -49,11 +52,22 @@ where
     let Command::Release { action } = cli.command;
     match action {
         Release::Status { version, root } => status(version, &root, out),
-        Release::Gates => gates(runner, out),
+        Release::Gates => gates(env.runner, out),
+        Release::Publish(options) => published(publish(&options, env, out), out),
     }
 }
 
-fn status(version: Version, root: &std::path::Path, out: &mut dyn Write) -> u8 {
+fn published(result: Result<(), PublishError>, out: &mut dyn Write) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            let _ = writeln!(out, "aborted: {error}");
+            1
+        }
+    }
+}
+
+fn status(version: Version, root: &Path, out: &mut dyn Write) -> u8 {
     let state = match State::load(&state_path(root, version)) {
         Ok(state) => state,
         Err(error) => {
@@ -81,16 +95,7 @@ fn status(version: Version, root: &std::path::Path, out: &mut dyn Write) -> u8 {
 }
 
 fn gates(runner: &dyn Runner, out: &mut dyn Write) -> u8 {
-    let db = tempfile::tempdir().expect("a temporary directory is available");
-    let results = run_all(runner, &release_gates(&db.path().join("advisory-db")));
-    for result in &results {
-        let verdict = if result.passed { "pass" } else { "FAIL" };
-        let _ = writeln!(out, "{verdict} {}", result.name);
-        if !result.passed {
-            let _ = writeln!(out, "{}", result.output.trim_end());
-        }
-    }
-    if all_passed(&results) {
+    if check_release(runner, Path::new("."), out) {
         0
     } else {
         1
@@ -102,8 +107,9 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let mut stdout = std::io::stdout();
-    ExitCode::from(run(args, &ProcessRunner, &mut stdout))
+    let mut input = std::io::stdin().lock();
+    let mut env = Env::new(&ProcessRunner, &SystemClock, &mut input);
+    ExitCode::from(run(args, &mut env, &mut std::io::stdout()))
 }
 
 #[cfg(test)]
@@ -116,9 +122,10 @@ mod tests {
     struct Scripted(bool);
 
     impl Runner for Scripted {
-        fn run(&self, program: &str, _args: &[String]) -> Outcome {
+        fn run(&self, _dir: &Path, program: &str, _args: &[String]) -> Outcome {
             Outcome {
                 success: self.0,
+                stdout: String::new(),
                 output: format!("{program} said so\n"),
             }
         }
@@ -126,7 +133,13 @@ mod tests {
 
     fn run_text(args: &[&str], runner: &dyn Runner) -> (u8, String) {
         let mut out = Vec::new();
-        let code = run(args, runner, &mut out);
+        let mut input: &[u8] = b"";
+        let mut env = Env {
+            runner,
+            clock: &SystemClock,
+            input: &mut input,
+        };
+        let code = run(args, &mut env, &mut out);
         (code, String::from_utf8(out).unwrap())
     }
 
@@ -232,5 +245,31 @@ mod tests {
         let (code, text) = run_text(&["xtask", "--help"], &Scripted(true));
         assert_eq!(code, 0);
         assert!(text.contains("release"));
+    }
+
+    #[test]
+    fn publish_parses_its_flags_and_reports_why_it_aborted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let flags = ["--root", root, "--checkout", root, "--dry-run"];
+        let mut args = vec!["xtask", "release", "publish", "0.1.0"];
+        args.extend(flags);
+        let (code, text) = run_text(&args, &Scripted(true));
+        assert_eq!(code, 1);
+        assert!(text.starts_with("aborted: cannot read or write"), "{text}");
+    }
+
+    #[test]
+    fn publishing_an_already_published_release_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = saved_state(dir.path());
+        state.phase = Phase::Published;
+        let path = state_path(dir.path(), Version::new(0, 1, 0));
+        state.save(&path).unwrap();
+        let root = dir.path().to_str().unwrap();
+        let args = ["xtask", "release", "publish", "0.1.0", "--root", root];
+        let (code, text) = run_text(&args, &Scripted(true));
+        assert_eq!(code, 0);
+        assert!(text.contains("already published"));
     }
 }
