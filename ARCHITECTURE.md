@@ -57,9 +57,9 @@ Delegated work reaches the harness over MCP on your machine; the harness calls l
 
 ### Connect an orchestrator
 
-The `mcp-serve` subcommand starts a JSON-RPC 2.0 server over stdio that implements the Model Context Protocol (protocol revision `2025-11-25`), including the [MCP Tasks extension](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) for long-running operations. External orchestrators connect to Nanna exclusively through this MCP interface. The `delegate` CLI subcommand is a first-party client of the same interface (it drives an in-process server over an in-memory channel), so the CLI and external orchestrators exercise identical wire semantics.
+The `mcp-serve` subcommand starts a JSON-RPC 2.0 server over stdio that implements the Model Context Protocol (protocol revision `2025-11-25`), including the [MCP Tasks extension](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) for long-running operations. External orchestrators connect to Nanna exclusively through this MCP interface; those without MCP Tasks call `assign_task` plainly and wait for the result. The `delegate` CLI subcommand is a first-party client of the same interface (it drives an in-process server over an in-memory channel), so the CLI and external orchestrators exercise identical wire semantics.
 
-Before the first run, install with `scripts/install.sh`, or put a `nanna` binary on `PATH`, pull a model and run `nanna init`. Identity cards, including the required `auditor` card, live in `~/.config/nanna/agents/` ([setup](docs/book/ch01-02-installation.md)). Then register the server with any MCP client that supports the Tasks extension:
+Before the first run, install with `scripts/install.sh`, or put a `nanna` binary on `PATH`, pull a model and run `nanna init`. Identity cards, including the required `auditor` card, live in `~/.config/nanna/agents/` ([setup](docs/book/ch01-02-installation.md)). Then register the server with any MCP client:
 
 ```json
 {

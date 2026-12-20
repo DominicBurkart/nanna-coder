@@ -170,6 +170,9 @@ enum Commands {
             help = "Run the task on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+        /// Print only the task's patch, ready for `git apply`
+        #[arg(long)]
+        patch: bool,
     },
     /// Pull open GitHub issues into the persistent task queue
     ///
@@ -516,13 +519,30 @@ fn run_to_completion<F: std::future::Future>(
 
 fn ollama_config() -> OllamaConfig {
     let audit = nanna::auditor::audit_timeout_from(&|key| std::env::var_os(key));
-    ollama_config_for(audit.ok().flatten())
+    let config = ollama_config_for(audit.ok().flatten());
+    match std::env::var("NANNA_OLLAMA_URL") {
+        Ok(url) if !url.trim().is_empty() => config.with_base_url(url),
+        _ => config,
+    }
 }
 
 fn ollama_config_for(audit: Option<std::time::Duration>) -> OllamaConfig {
     let config = OllamaConfig::default();
     let timeout = audit.map_or(config.timeout, |audit| audit.max(config.timeout));
     config.with_timeout(timeout)
+}
+
+fn patch_from_result(result: &serde_json::Value) -> Result<String, String> {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    if result["isError"].as_bool() == Some(true) {
+        return Err(format!("the task failed: {text}"));
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("the task result is not a report: {e}"))?;
+    match report["changes_patch"].as_str() {
+        Some(patch) if !patch.is_empty() => Ok(patch.to_string()),
+        _ => Err("the task finished without changing any file".to_string()),
+    }
 }
 
 const STARTER_CARD_MODEL: &str = "gemma4:e4b";
@@ -693,6 +713,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ttl_ms,
             identity,
             pi_route,
+            patch,
         } => {
             run_delegate(
                 &description,
@@ -703,6 +724,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ttl_ms,
                 &identity,
                 pi_route,
+                patch,
             )
             .await?;
         }
@@ -2441,6 +2463,7 @@ async fn run_delegate(
     ttl_ms: Option<u64>,
     identity: &str,
     pi_route: bool,
+    patch_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::mcp::client::NannaMcpClient;
     use nanna::mcp::NannaMcpServer;
@@ -2507,7 +2530,11 @@ async fn run_delegate(
         info!("Delegated task {task_id}; awaiting completion...");
 
         let result = client.wait_result(&task_id).await?;
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        if patch_only {
+            print!("{}", patch_from_result(&result)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
 
         drop(client);
         let _ = serve_handle.await;
@@ -2869,6 +2896,22 @@ mod default_model_startup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_patch_is_taken_from_a_finished_task() {
+        let result = |is_error: bool, text: &str| serde_json::json!({ "isError": is_error, "content": [{ "text": text }] });
+        let patch = super::patch_from_result(&result(false, r#"{"changes_patch":"diff\n"}"#));
+        assert_eq!(patch, Ok("diff\n".to_string()));
+        for (is_error, text, expected) in [
+            (true, "max iterations", "max iterations"),
+            (false, r#"{"changes_patch":null}"#, "without changing"),
+            (false, r#"{"changes_patch":""}"#, "without changing"),
+            (false, "not json", "not a report"),
+        ] {
+            let refused = super::patch_from_result(&result(is_error, text)).unwrap_err();
+            assert!(refused.contains(expected), "{refused}");
+        }
+    }
+
     #[test]
     fn a_model_request_outlasts_a_longer_audit_wait() {
         let secs = std::time::Duration::from_secs;

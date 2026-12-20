@@ -136,6 +136,71 @@ fn a_directory_outside_any_repository_is_not_mounted() {
 }
 
 #[test]
+fn a_piped_install_runs_to_the_end_when_the_container_reads_stdin() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    let greedy = FAKE_PODMAN.replace(
+        "exit 0",
+        "[ \"$1 $2 $3\" = \"run --rm -i\" ] && cat >/dev/null\nexit 0",
+    );
+    std::fs::write(host.path("shim/podman"), greedy).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    let mut child = host
+        .command(Path::new("bash"), &repo)
+        .args(["-s", "--", "--no-pull", "--no-start", "--yes"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(
+        &mut child.stdin.take().unwrap(),
+        &std::fs::read(script).unwrap(),
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.contains("Nanna Coder installed"), "{printed}");
+}
+
+#[test]
+fn claude_code_is_registered_through_its_own_command() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    for (name, body) in [
+        (
+            "claude",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$PODMAN_LOG\"\n",
+        ),
+        ("curl", "#!/bin/sh\nexit 0\n"),
+        ("ss", "#!/bin/sh\nexit 0\n"),
+        ("jq", "#!/bin/sh\nexit 127\n"),
+    ] {
+        let shim = host.path("shim").join(name);
+        std::fs::write(&shim, body).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    let out = host
+        .command(Path::new("bash"), &repo)
+        .arg(script)
+        .args(["--no-pull", "--skip-model-pull", "--yes"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let wrapper = host.path("home/.local/bin/nanna");
+    let added = format!(
+        "mcp add --scope user nanna-coder -- {} mcp-serve --model gemma4:e4b",
+        wrapper.display()
+    );
+    assert!(
+        host.log().lines().any(|line| line == added),
+        "{}",
+        host.log()
+    );
+}
+
+#[test]
 fn an_existing_nanna_that_the_installer_did_not_write_is_left_alone() {
     let host = Host::new();
     let repo = host.repo("project");

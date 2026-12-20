@@ -40,8 +40,8 @@ Add `-s -- --dry-run` after `bash` to see the plan and stop there. The install
 may ask for `sudo`, and it replaces an existing `nanna-coder-pod`. It needs
 ports 8080 and 11434, so stop an Ollama you already run on your host.
 
-If you use Claude Code and have `jq`, it also registers `nanna-coder` as an
-MCP server. `--no-claude-mcp` skips that.
+If you use Claude Code, it also registers `nanna-coder` as an
+MCP server. Add `-s -- --no-claude-mcp` after `bash` to skip that.
 
 ## What you get
 
@@ -62,9 +62,9 @@ $ nanna init
 Then delegate a first task:
 
 ```console
-$ nanna delegate --identity implementer --repo-path "$PWD" \
+$ nanna delegate --identity implementer --repo-path "$PWD" --patch \
     --description "Add a doc comment to each public function in src/lib.rs." \
-    > ../result.json
+    > ../task.patch
 ```
 
 [Read the result](ch02-00-quickstart.md#read-the-result) before applying it.

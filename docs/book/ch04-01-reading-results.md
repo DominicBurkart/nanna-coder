@@ -19,7 +19,7 @@ Spawn decisions, including refusals and their reasons, are appended to
 `audit.jsonl` next to the queue file, by default in `~/.local/state/nanna/`:
 
 ```console
-$ jq -c '{identity: .request.identity, verdict: .verdict}' ~/.local/state/nanna/audit.jsonl
+$ tail -n 5 ~/.local/state/nanna/audit.jsonl
 ```
 
 `delegate` and `mcp-serve` also append one record per finished task to `delegations.jsonl` in

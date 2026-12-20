@@ -42,24 +42,19 @@ for case in "$cases"/*/; do
   name=$(basename "$case")
   base=$(cat "$case/base")
   verdict=error
+  start=$SECONDS
   if nanna delegate --identity "$identity" --repo-path "$repo" --branch "$base" \
-    --description "$(cat "$case/task")" >"$out/$name.json" 2>"$out/$name.log"; then
+    --description "$(cat "$case/task")" --patch >"$out/$name.patch" 2>"$out/$name.log"; then
     verdict=fail
-    jq -r '.content[0].text | fromjson? | .changes_patch // empty' \
-      "$out/$name.json" >"$out/$name.patch"
-    if [ -s "$out/$name.patch" ]; then
-      tree=$(mktemp -d)
-      git -C "$repo" worktree add -q --detach "$tree" "$base"
-      if git -C "$tree" apply "$out/$name.patch" &&
-        (cd "$tree" && bash "$case/check") >>"$out/$name.log" 2>&1; then
-        verdict=pass
-      fi
-      git -C "$repo" worktree remove --force "$tree"
+    tree=$(mktemp -d)
+    git -C "$repo" worktree add -q --detach "$tree" "$base"
+    if git -C "$tree" apply "$out/$name.patch" &&
+      (cd "$tree" && bash "$case/check") >>"$out/$name.log" 2>&1; then
+      verdict=pass
     fi
+    git -C "$repo" worktree remove --force "$tree"
   fi
-  cost=$(jq -r '.content[0].text | fromjson? |
-    [.iterations, .token_usage.total_tokens, .wall_time_ms] | @tsv' "$out/$name.json")
-  printf '%s\t%s\t%s\n' "$name" "$verdict" "$cost"
+  printf '%s\t%s\t%s\n' "$name" "$verdict" "$((SECONDS - start))"
 done
 ```
 
@@ -67,8 +62,9 @@ done
 $ bash replay.sh /path/to/repo cases implementer results/baseline
 ```
 
-Each line is the case, the verdict, iterations, tokens and milliseconds.
-`error` means no result came back; read the `.log` file.
+Each line is the case, the verdict and the seconds it took. `error` means the
+task produced no patch; read the `.log` file. Iterations and tokens are in
+`~/.local/share/nanna/delegations.jsonl`.
 
 ## Compare
 

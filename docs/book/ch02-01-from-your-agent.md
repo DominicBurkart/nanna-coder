@@ -7,8 +7,8 @@ demo repository and ask, for example:
 
 > Run `nanna delegate --identity implementer --repo-path "$PWD"` with a
 > `--description` asking for doc comments on the public functions. Run it in the
-> background and save the output. Review the patch before applying it. The patch is in the
-> saved JSON: `jq -r '.content[0].text | fromjson | .changes_patch'`.
+> background and save the output. Add `--patch` so the saved output is only the patch.
+> Review the patch before applying it.
 
 A run can outlast an agent's command timeout, so ask for it in the background.
 
@@ -21,15 +21,16 @@ finishing the job.
 registers it with Claude Code. To register it yourself:
 
 ```console
-$ claude mcp add nanna-coder -- "$(command -v nanna)" mcp-serve --model gemma4:e4b
+$ claude mcp add --scope user nanna-coder -- "$(command -v nanna)" mcp-serve --model gemma4:e4b
 ```
 
 The server can see the repository it is started in, and no other.
 
-> Note: this route is unverified. `assign_task` requires
-> [MCP Tasks](https://github.com/DominicBurkart/nanna-coder/blob/main/docs/mcp-api.md#task-lifecycle)
-> as defined in protocol revision `2025-11-25`, and Claude Code documents tasks
-> under a later revision. If the call fails, use the shell route above.
+`assign_task` waits for the task to finish and returns the patch, so expect the
+call to take minutes. Then ask your agent, for example:
+
+> Use nanna's `implementer` identity to add doc comments to the public functions
+> in this repository. Review the patch before applying it.
 
 The tools, task lifecycle and failure kinds are described in the
 [MCP API reference](../mcp-api.md).

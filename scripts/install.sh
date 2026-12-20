@@ -162,17 +162,6 @@ detect_pkg_mgr() {
   echo "(none — manual podman install required)"
 }
 
-claude_config_path() {
-  # Prefer ~/.claude.json (the canonical user-scoped Claude Code config),
-  # fall back to ~/.claude/settings.json. Both accept a top-level
-  # `mcpServers` object.
-  local p
-  for p in "$HOME/.claude.json" "$HOME/.claude/settings.json"; do
-    [[ -f "$p" ]] && { echo "$p"; return 0; }
-  done
-  return 1
-}
-
 audit_system() {
   AUDIT_PODMAN=no
   AUDIT_PODMAN_VERSION=""
@@ -182,7 +171,7 @@ audit_system() {
   AUDIT_PORT_11434_HOLDER=""
   AUDIT_HARNESS_LOADED=no
   AUDIT_OLLAMA_LOADED=no
-  AUDIT_CLAUDE_CONFIG=""
+  AUDIT_CLAUDE=""
 
   if have podman; then
     AUDIT_PODMAN=yes
@@ -209,7 +198,7 @@ audit_system() {
 
   AUDIT_PORT_8080_HOLDER="$(port_in_use_by 8080)"
   AUDIT_PORT_11434_HOLDER="$(port_in_use_by 11434)"
-  AUDIT_CLAUDE_CONFIG="$(claude_config_path 2>/dev/null || true)"
+  have claude && AUDIT_CLAUDE=yes
 }
 
 print_plan() {
@@ -254,16 +243,13 @@ print_plan() {
       printf '  %s✓%s ollama image already loaded locally\n' "$C_GREEN" "$C_RESET"
     fi
   fi
-  if [[ -n "$AUDIT_CLAUDE_CONFIG" ]]; then
+  if [[ -n "$AUDIT_CLAUDE" ]]; then
     if [[ $NO_CLAUDE_MCP -eq 1 ]]; then
-      printf '  %si%s Claude Code config at %s (skipping auto-MCP registration: --no-claude-mcp)\n' \
-        "$C_BLUE" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
-    elif ! have jq; then
-      printf '  %s!%s Claude Code config at %s — jq not installed, MCP auto-registration will be skipped\n' \
-        "$C_YELLOW" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
+      printf '  %si%s Claude Code found (skipping auto-MCP registration: --no-claude-mcp)\n' \
+        "$C_BLUE" "$C_RESET"
     else
-      printf '  %s✓%s Claude Code config at %s (will register nanna-coder as MCP server)\n' \
-        "$C_GREEN" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
+      printf '  %s✓%s Claude Code found (will register nanna-coder as MCP server)\n' \
+        "$C_GREEN" "$C_RESET"
     fi
   fi
 
@@ -311,9 +297,8 @@ print_plan() {
     if [[ $SKIP_MODEL_PULL -eq 0 ]]; then
       printf '  %d. Pull model %s (multi-GB, the slow step)\n' "$n" "$MODEL"; n=$((n+1))
     fi
-    if [[ -n "$AUDIT_CLAUDE_CONFIG" && $NO_CLAUDE_MCP -eq 0 ]] && have jq; then
-      printf '  %d. Register nanna-coder as MCP server in %s (idempotent; backs up the file first)\n' \
-        "$n" "$AUDIT_CLAUDE_CONFIG"; n=$((n+1))
+    if [[ -n "$AUDIT_CLAUDE" && $NO_CLAUDE_MCP -eq 0 ]]; then
+      printf '  %d. Register nanna-coder as a Claude Code MCP server\n' "$n"; n=$((n+1))
     fi
   else
     printf '  %s·%s --no-start: skipping pod bring-up\n' "$C_BLUE" "$C_RESET"
@@ -394,57 +379,22 @@ confirm_plan() {
 }
 
 register_claude_mcp() {
-  [[ -z "$AUDIT_CLAUDE_CONFIG" ]] && return 0
+  [[ -z "$AUDIT_CLAUDE" ]] && return 0
   if [[ $NO_CLAUDE_MCP -eq 1 ]]; then
     log "skipping Claude MCP registration (--no-claude-mcp)"
     return 0
   fi
-  if ! have jq; then
-    warn "jq not installed; skipping Claude Code MCP auto-registration."
-    warn "To enable later: install jq, then re-run this script."
-    return 0
-  fi
-
   if [[ $WRAPPER_WRITTEN -ne 1 ]]; then
     warn "no nanna command was written; skipping Claude Code MCP registration."
     return 0
   fi
-
-  local entry
-  entry=$(jq -n \
-    --arg cmd "$NANNA_CMD" \
-    --arg model "$MODEL" \
-    '{command: $cmd, args: ["mcp-serve","--model",$model]}')
-
-  # Idempotent: if an entry with the same content already exists, skip.
-  local existing
-  existing=$(jq -er '.mcpServers["nanna-coder"] // empty' "$AUDIT_CLAUDE_CONFIG" 2>/dev/null || true)
-  if [[ -n "$existing" ]] \
-     && jq -en --argjson a "$existing" --argjson b "$entry" '$a == $b' >/dev/null 2>&1; then
-    ok "Claude MCP entry for nanna-coder already up-to-date — skipping write"
-    return 0
+  claude mcp remove --scope user nanna-coder </dev/null >/dev/null 2>&1 || true
+  if claude mcp add --scope user nanna-coder -- "$NANNA_CMD" mcp-serve --model "$MODEL" </dev/null; then
+    ok "registered nanna-coder as a Claude Code MCP server"
+  else
+    warn "claude mcp add failed; register it yourself:"
+    warn "  claude mcp add --scope user nanna-coder -- $NANNA_CMD mcp-serve --model $MODEL"
   fi
-
-  # Backup before mutating user state.
-  local backup ts
-  ts=$(date +%Y%m%dT%H%M%S)
-  backup="${AUDIT_CLAUDE_CONFIG}.nanna-coder.bak.${ts}"
-  cp "$AUDIT_CLAUDE_CONFIG" "$backup"
-  log "backed up $AUDIT_CLAUDE_CONFIG -> $backup"
-
-  # Merge: ensure .mcpServers exists, then set our entry. jq's
-  # `(.x // {})` idiom handles both "key missing" and "key is null".
-  local tmp; tmp="$(mktemp)"
-  if ! jq --argjson entry "$entry" \
-        '.mcpServers = (.mcpServers // {}) | .mcpServers["nanna-coder"] = $entry' \
-        "$AUDIT_CLAUDE_CONFIG" > "$tmp"; then
-    rm -f "$tmp"
-    warn "jq failed to update $AUDIT_CLAUDE_CONFIG; original left untouched (backup at $backup)."
-    return 1
-  fi
-  mv "$tmp" "$AUDIT_CLAUDE_CONFIG"
-  ok "registered nanna-coder as MCP server in $AUDIT_CLAUDE_CONFIG"
-  log "  command:  $NANNA_CMD mcp-serve --model $MODEL"
 }
 
 audit_system
@@ -732,7 +682,7 @@ WRAPPER
 init_cards() {
   [[ $WRAPPER_WRITTEN -eq 1 ]] || return 0
   log "writing identity cards (nanna init)"
-  bash "$NANNA_CMD" init \
+  bash "$NANNA_CMD" init </dev/null \
     || warn "nanna init failed; this image may predate it. Re-run with a newer --tag."
 }
 

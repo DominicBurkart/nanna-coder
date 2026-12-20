@@ -1,7 +1,7 @@
 # Quickstart: delegate a change
 
 You will ask a local model to add one function to a small Rust crate, then apply
-its patch yourself. You also need `jq` to read the result.
+its patch yourself.
 
 Install nanna, which pulls the model:
 
@@ -66,8 +66,9 @@ commands, so it cannot compile or test its own change.
 $ nanna delegate \
     --identity implementer \
     --repo-path "$PWD" \
+    --patch \
     --description "Add a public function sub(a: i32, b: i32) -> i32 to src/lib.rs that returns a - b." \
-    > ../result.json
+    > ../task.patch
 ```
 
 Expect minutes, not seconds. The run behind this page took 25 minutes on a busy CPU with no GPU. You can
@@ -78,37 +79,21 @@ If the command fails with `spawn refused`, see
 
 ## Read the result
 
-The task's report is a JSON string inside `result.json`:
+`task.patch` holds the change. Your checkout is unchanged. Read the patch, then
+apply it:
 
 ```console
-$ jq -r '.content[0].text | fromjson | {terminal_reason, files_modified, iterations}' ../result.json
-{
-  "terminal_reason": "completed",
-  "files_modified": [
-    "src/lib.rs"
-  ],
-  "iterations": 25
-}
-```
-
-If `jq` reports a parse error, the task failed. See why with
-`jq -r .structuredContent.failure_kind ../result.json`.
-
-Your checkout is unchanged. Read the patch, then apply it:
-
-```console
-$ jq -r '.content[0].text | fromjson | .changes_patch' ../result.json > ../task.patch
 $ cat ../task.patch
 $ git apply ../task.patch
 $ git diff --stat
  src/lib.rs | 4 ++++
  1 file changed, 4 insertions(+)
-$ cargo test
 ```
 
-The last command needs Rust on your machine.
+If the task failed, `delegate` says why and `task.patch` is empty. See
+[Troubleshooting](ch04-03-troubleshooting.md).
 
-Your model may not produce the same edit. `completed` means the model stopped
+Your model may not produce the same edit. A finished task means the model stopped
 normally, not that the change is right.
 
 ## Summary

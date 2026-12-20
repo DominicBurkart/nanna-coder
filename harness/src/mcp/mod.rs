@@ -22,6 +22,39 @@ pub struct NannaMcpServer {
     plans: Arc<plan::PlanRegistry>,
     hub: Option<Arc<MessageHub>>,
     send_gate: hub_tools::SendGate,
+    progress_interval: std::time::Duration,
+}
+
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_waiting_call(message: &Value) -> bool {
+    message["method"] == "tools/call"
+        && message["params"]["name"] == "assign_task"
+        && message["params"].get("task").is_none()
+}
+
+struct CancelOnDrop(Option<(Arc<TaskManager>, TaskId)>);
+
+impl CancelOnDrop {
+    fn new(manager: Arc<TaskManager>, task_id: &TaskId) -> Self {
+        Self(Some((manager, task_id.clone())))
+    }
+
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some((manager, task_id)) = self.0.take() {
+            tokio::spawn(async move {
+                if let Err(e) = manager.cancel(&task_id).await {
+                    tracing::warn!("could not cancel abandoned task {task_id}: {e}");
+                }
+            });
+        }
+    }
 }
 
 impl NannaMcpServer {
@@ -43,6 +76,7 @@ impl NannaMcpServer {
             plans: Arc::new(plan::PlanRegistry::default()),
             hub: None,
             send_gate: hub_tools::SendGate::from_terminal(),
+            progress_interval: PROGRESS_INTERVAL,
         }
     }
 
@@ -58,6 +92,12 @@ impl NannaMcpServer {
     /// ```
     pub fn with_planner(mut self, model: impl Into<String>) -> Self {
         self.planner_model = Some(model.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_progress_interval(mut self, interval: std::time::Duration) -> Self {
+        self.progress_interval = interval;
         self
     }
 
@@ -164,16 +204,57 @@ impl NannaMcpServer {
         let mut line = String::new();
         line.clear();
         // Loop exits when read_line returns 0 (EOF); no explicit break needed.
+        let mut waiting = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
         while reader.read_line(&mut line).await? != 0 {
+            let message: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            if message["method"] == "notifications/cancelled" {
+                if let Some(call) = waiting.remove(&message["params"]["requestId"].to_string()) {
+                    call.abort();
+                }
+                line.clear();
+                continue;
+            }
             let this = Arc::clone(&self);
             let tx = tx.clone();
             let owned = line.clone();
-            tokio::spawn(async move {
-                if let Ok(Some(response_bytes)) = this.process_line(&owned).await {
+            let progress_token = message["params"]["_meta"]["progressToken"].clone();
+            let waits = is_waiting_call(&message);
+            let call = tokio::spawn(async move {
+                let response = this.process_line(&owned);
+                tokio::pin!(response);
+                let mut ticks = tokio::time::interval(this.progress_interval);
+                ticks.tick().await;
+                let mut elapsed = 0u64;
+                let response = loop {
+                    tokio::select! {
+                        response = &mut response => break response,
+                        _ = ticks.tick(), if waits && !progress_token.is_null() => {
+                            elapsed += this.progress_interval.as_secs().max(1);
+                            let notice = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/progress",
+                                "params": {
+                                    "progressToken": progress_token,
+                                    "progress": elapsed,
+                                    "message": "the task is still running"
+                                }
+                            });
+                            let _ = tx.send(format!("{notice}\n").into_bytes());
+                        }
+                    }
+                };
+                if let Ok(Some(response_bytes)) = response {
                     let _ = tx.send(response_bytes);
                 }
             });
+            waiting.retain(|_, call| !call.is_finished());
+            if waits {
+                waiting.insert(message["id"].to_string(), call.abort_handle());
+            }
             line.clear();
+        }
+        for call in waiting.values() {
+            call.abort();
         }
 
         drop(tx);
@@ -268,7 +349,7 @@ impl NannaMcpServer {
         serde_json::json!([
             {
                 "name": "assign_task",
-                "description": "Submit a coding task to be executed asynchronously in an isolated git worktree. This tool is task-augmented: clients MUST invoke it with a `task` field (MCP Tasks extension) and retrieve the result via tasks/result.",
+                "description": "Run a coding task in an isolated git worktree and return its patch. A plain call returns when the task finishes; with a `task` field (MCP Tasks) it returns a task id at once.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -331,7 +412,7 @@ impl NannaMcpServer {
                     },
                     "required": ["description", "repo_path", "identity"]
                 },
-                "execution": { "taskSupport": "required" }
+                "execution": { "taskSupport": "optional" }
             },
             {
                 "name": "onboard_repo",
@@ -380,18 +461,7 @@ impl NannaMcpServer {
         }
 
         match tool_name.as_str() {
-            // `assign_task` is `taskSupport: "required"`: it MUST be invoked as
-            // a task. A non-task-augmented call gets -32601 per the spec.
             "assign_task" => {
-                if task_field.is_none() {
-                    return JsonRpcResponse::error(
-                        id,
-                        -32601,
-                        "Tool 'assign_task' requires task augmentation (include a `task` field). \
-                         Retrieve results via tasks/result."
-                            .to_string(),
-                    );
-                }
                 match handlers::handle_assign_task(
                     &tool_params,
                     &self.task_manager,
@@ -402,8 +472,17 @@ impl NannaMcpServer {
                 )
                 .await
                 {
-                    Ok(task_wire) => {
+                    Ok(task_wire) if task_field.is_some() => {
                         JsonRpcResponse::success(id, serde_json::json!({ "task": task_wire }))
+                    }
+                    Ok(task_wire) => {
+                        let task_id =
+                            TaskId(task_wire["taskId"].as_str().unwrap_or_default().to_string());
+                        let guard = CancelOnDrop::new(Arc::clone(&self.task_manager), &task_id);
+                        let params = serde_json::json!({ "taskId": task_id.0 });
+                        let response = self.handle_tasks_result(id, &params).await;
+                        guard.disarm();
+                        response
                     }
                     Err(error) => JsonRpcResponse::error_with_data(
                         id,
@@ -666,12 +745,11 @@ mod tests {
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"assign_task"));
         assert!(names.contains(&"onboard_repo"));
-        // assign_task must declare task augmentation as required.
         let assign = arr
             .iter()
             .find(|t| t["name"] == "assign_task")
             .expect("assign_task present");
-        assert_eq!(assign["execution"]["taskSupport"], "required");
+        assert_eq!(assign["execution"]["taskSupport"], "optional");
         let required: Vec<&str> = assign["inputSchema"]["required"]
             .as_array()
             .unwrap()
@@ -833,6 +911,149 @@ mod tests {
         assert_eq!(ids, vec![1, 2]);
     }
 
+    struct SlowProvider(std::time::Duration);
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowProvider {
+        async fn chat(
+            &self,
+            _request: model::types::ChatRequest,
+        ) -> model::ModelResult<model::types::ChatResponse> {
+            tokio::time::sleep(self.0).await;
+            Err(model::ModelError::InvalidConfig {
+                message: "slow provider".to_string(),
+            })
+        }
+
+        async fn list_models(&self) -> model::ModelResult<Vec<model::types::ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> model::ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "slow"
+        }
+    }
+
+    struct Live {
+        manager: Arc<TaskManager>,
+        input: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        output:
+            tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        serving: tokio::task::JoinHandle<()>,
+    }
+
+    impl Live {
+        fn start(model_delay: std::time::Duration) -> Self {
+            let manager = Arc::new(TaskManager::default());
+            let server = Arc::new(
+                NannaMcpServer::new(
+                    Arc::clone(&manager),
+                    Arc::new(SlowProvider(model_delay)),
+                    crate::auditor::test_support::fixture_gate(),
+                    100,
+                )
+                .with_progress_interval(std::time::Duration::from_millis(20)),
+            );
+            let (client, served) = tokio::io::duplex(1024 * 1024);
+            let (served_read, served_write) = tokio::io::split(served);
+            let serving = tokio::spawn(async move {
+                server
+                    .serve(tokio::io::BufReader::new(served_read), served_write)
+                    .await
+                    .unwrap();
+            });
+            let (read, input) = tokio::io::split(client);
+            Self {
+                manager,
+                input,
+                output: tokio::io::BufReader::new(read).lines(),
+                serving,
+            }
+        }
+
+        async fn send(&mut self, message: serde_json::Value) {
+            let line = format!("{message}\n");
+            self.input.write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn assign(&mut self) {
+            let repo = crate::auditor::test_support::shared_repo();
+            self.send(serde_json::json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {
+                    "name": "assign_task",
+                    "arguments": { "description": "d", "repo_path": repo.to_str().unwrap(), "identity": "rust-implementer" },
+                    "_meta": { "progressToken": "p" }
+                }
+            }))
+            .await;
+        }
+
+        async fn next(&mut self) -> serde_json::Value {
+            let line = self.output.next_line().await.unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn task_status_becomes(&self, wanted: fn(&crate::task::TaskStatus) -> bool) {
+            for _ in 0..500 {
+                if self.manager.list().await.iter().any(|t| wanted(&t.status)) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("the task never reached the wanted status");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_plain_assign_task_call_reports_progress_and_returns_the_result() {
+        let mut live = Live::start(std::time::Duration::from_millis(300));
+        live.assign().await;
+        let first = live.next().await;
+        assert_eq!(first["method"], "notifications/progress");
+        assert_eq!(first["params"]["progressToken"], "p");
+        let response = loop {
+            let message = live.next().await;
+            if message["id"] == 7 {
+                break message;
+            }
+        };
+        assert!(
+            response["result"]["content"][0]["text"].is_string(),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cancelling_a_plain_assign_task_call_cancels_its_task() {
+        let mut live = Live::start(std::time::Duration::from_secs(600));
+        live.assign().await;
+        live.task_status_becomes(|s| matches!(s, crate::task::TaskStatus::Running { .. }))
+            .await;
+        live.send(serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 7 }
+        }))
+        .await;
+        live.task_status_becomes(|s| matches!(s, crate::task::TaskStatus::Cancelled { .. }))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn test_closing_the_connection_cancels_a_waiting_call() {
+        let mut live = Live::start(std::time::Duration::from_secs(600));
+        live.assign().await;
+        live.task_status_becomes(|s| matches!(s, crate::task::TaskStatus::Running { .. }))
+            .await;
+        live.input.shutdown().await.unwrap();
+        live.task_status_becomes(|s| matches!(s, crate::task::TaskStatus::Cancelled { .. }))
+            .await;
+        live.serving.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_serve_returns_cleanly_on_eof_with_no_input() {
         let output = serve_over_duplex(b"").await;
@@ -858,7 +1079,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_assign_task_without_task_augmentation_is_method_not_found() {
+    async fn test_a_plain_assign_task_refusal_is_the_same_error_as_an_augmented_one() {
         let server = make_server();
         let resp = server
             .handle_request(tools_call(
@@ -869,7 +1090,7 @@ mod tests {
                 }),
             ))
             .await;
-        assert_eq!(resp.error.unwrap().code, -32601);
+        assert_eq!(resp.error.unwrap().code, -32602);
     }
 
     #[tokio::test]
