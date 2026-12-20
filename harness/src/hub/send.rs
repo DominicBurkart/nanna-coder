@@ -53,7 +53,7 @@ impl AuditorProvider for Arc<dyn MessageAuditor> {
 /// The path that raised a [`QuarantineEvent`].
 ///
 /// ```
-/// use harness::hub::send::QuarantineOrigin;
+/// use nanna::hub::send::QuarantineOrigin;
 ///
 /// assert!(QuarantineOrigin::Send.escalated_by_registry());
 /// assert!(QuarantineOrigin::Gate.escalated_by_registry());
@@ -208,9 +208,9 @@ pub const OPERATOR_AUDITOR: &str = "operator-rules";
 /// Whom an operator message goes to. Both forms are resolved inside the operator's own root.
 ///
 /// ```
-/// use harness::hub::lineage::SessionId;
-/// use harness::hub::send::OperatorTarget;
-/// use harness::task::TaskId;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::hub::send::OperatorTarget;
+/// use nanna::task::TaskId;
 ///
 /// let one = OperatorTarget::Session { id: SessionId::from_task(TaskId("a".into())) };
 /// assert_ne!(one, OperatorTarget::TopLevel);
@@ -226,8 +226,8 @@ pub enum OperatorTarget {
 /// text.
 ///
 /// ```
-/// use harness::hub::message::MessageKind;
-/// use harness::hub::send::{OperatorSend, OperatorTarget};
+/// use nanna::hub::message::MessageKind;
+/// use nanna::hub::send::{OperatorSend, OperatorTarget};
 ///
 /// let req = OperatorSend {
 ///     to: OperatorTarget::TopLevel,
@@ -809,22 +809,22 @@ impl MessageHub {
     /// the message inbound like any other and receives it fenced as untrusted text.
     ///
     /// ```
-    /// use harness::action_auditor::{MessageAuditor, RuleMessageAuditor};
-    /// use harness::hub::limits::HubLimits;
-    /// use harness::hub::lineage::RootId;
-    /// use harness::hub::message::MessageKind;
-    /// use harness::hub::registry::SessionRegistry;
-    /// use harness::hub::send::{
+    /// use nanna::action_auditor::{MessageAuditor, RuleMessageAuditor};
+    /// use nanna::hub::limits::HubLimits;
+    /// use nanna::hub::lineage::RootId;
+    /// use nanna::hub::message::MessageKind;
+    /// use nanna::hub::registry::SessionRegistry;
+    /// use nanna::hub::send::{
     ///     AuditorProvider, MessageHub, OperatorSend, OperatorTarget, QuarantineEvent,
     ///     QuarantineSink,
     /// };
-    /// use harness::hub::store::{InMemoryMessageStore, InMemorySessionStore};
-    /// use harness::leases::SystemClock;
+    /// use nanna::hub::store::{InMemoryMessageStore, InMemorySessionStore};
+    /// use nanna::leases::SystemClock;
     /// use std::sync::Arc;
     ///
     /// struct Rules;
     /// impl AuditorProvider for Rules {
-    ///     fn for_sender(&self, _s: &harness::hub::lineage::SessionBinding) -> Arc<dyn MessageAuditor> {
+    ///     fn for_sender(&self, _s: &nanna::hub::lineage::SessionBinding) -> Arc<dyn MessageAuditor> {
     ///         Arc::new(RuleMessageAuditor::new())
     ///     }
     /// }
@@ -970,7 +970,7 @@ mod tests {
     use crate::leases::SimulatedClock;
     use crate::task::TaskId;
     use async_trait::async_trait;
-    use chrono::{Duration as Span, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use proptest::prelude::*;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
@@ -981,8 +981,8 @@ mod tests {
         format!("{}_{}", "ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
     }
 
-    fn start() -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> jiff::Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     struct Scripted {
@@ -1269,13 +1269,13 @@ mod tests {
             matches!(err, HubError::RateLimited(wait) if wait == std::time::Duration::from_secs(600)),
             "{err:?}"
         );
-        world.clock.advance(Span::seconds(599));
+        world.clock.advance(SignedDuration::from_secs(599));
         let err = hub.send(&a, req(&b, "hi")).await.unwrap_err();
         assert!(
             matches!(err, HubError::RateLimited(wait) if wait == std::time::Duration::from_secs(1)),
             "{err:?}"
         );
-        world.clock.advance(Span::seconds(1));
+        world.clock.advance(SignedDuration::from_secs(1));
         assert!(hub.send(&a, req(&b, "hi")).await.is_ok());
         assert_eq!(world.messages.unread(b.session().clone()).unwrap(), 31);
     }
@@ -1301,7 +1301,7 @@ mod tests {
             }
         }
         assert_eq!(sent, 5);
-        world.clock.advance(Span::seconds(3600));
+        world.clock.advance(SignedDuration::from_secs(3600));
         assert!(hub.send(&spawned[0], req(&target, "x")).await.is_ok());
     }
 
@@ -2069,7 +2069,7 @@ mod tests {
         ) -> Result<StoredMessage, StoreError> {
             self.inner.transition(id, from, to, release)
         }
-        fn prune(&self, now: chrono::DateTime<Utc>, policy: &Retention) -> Count {
+        fn prune(&self, now: jiff::Timestamp, policy: &Retention) -> Count {
             self.inner.prune(now, policy)
         }
     }
@@ -2575,7 +2575,7 @@ mod tests {
         assert_eq!(note_of(&world, &a), before);
         let sent = hub.send(&a, req(&b, "hi")).await.unwrap_err();
         assert_eq!(format!("{err}"), format!("{sent}"));
-        world.clock.advance(Span::seconds(600));
+        world.clock.advance(SignedDuration::from_secs(600));
         hub.set_note(&a, "later").unwrap();
         assert_eq!(note_of(&world, &a), Some(format!("{WHO}later")));
         assert!(hub.set_note(&b, "other sender").is_ok());
@@ -3761,7 +3761,7 @@ mod tests {
         }
         let third = hub.send_as_operator(&world.root, operator_req(to_one(&b), "z"));
         assert!(matches!(third, Err(HubError::RateLimited(_))), "{third:?}");
-        world.clock.advance(Span::seconds(601));
+        world.clock.advance(SignedDuration::from_secs(601));
         let later = hub.send_as_operator(&world.root, operator_req(to_one(&b), "z"));
         assert!(later.is_ok(), "{later:?}");
     }

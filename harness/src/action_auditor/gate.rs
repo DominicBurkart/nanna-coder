@@ -78,17 +78,17 @@ impl fmt::Display for ActionDenied {
 /// ```
 /// # #[tokio::main]
 /// # async fn main() {
-/// use harness::action_auditor::{ActionAuditLog, ActionContext, ActionGate, ActionReview, RuleActionAuditor};
-/// use harness::effects::EffectClass;
-/// use harness::leases::{InMemoryLeaseStore, LeaseContext};
-/// use harness::task::TaskId;
-/// use harness::windows::WindowSet;
+/// use nanna::action_auditor::{ActionAuditLog, ActionContext, ActionGate, ActionReview, RuleActionAuditor};
+/// use nanna::effects::EffectClass;
+/// use nanna::leases::{InMemoryLeaseStore, LeaseContext};
+/// use nanna::task::TaskId;
+/// use nanna::windows::WindowSet;
 /// use std::sync::Arc;
 ///
 /// let auditor = RuleActionAuditor::new(
 ///     Arc::new(WindowSet::default()),
 ///     Arc::new(InMemoryLeaseStore::default()),
-///     chrono::Duration::minutes(10),
+///     jiff::SignedDuration::from_mins(10),
 /// );
 /// let gate = ActionGate::new(Arc::new(auditor), ActionAuditLog::in_memory());
 ///
@@ -104,7 +104,7 @@ impl fmt::Display for ActionDenied {
 ///     max_effect: EffectClass::Workspace,
 ///     window: None,
 ///     lease: LeaseContext::default(),
-///     now: chrono::Utc::now(),
+///     now: jiff::Timestamp::now(),
 ///     task: "",
 /// };
 /// let verdict = gate.run_gate(&review, &ctx).await;
@@ -129,15 +129,15 @@ impl ActionGate {
     }
 
     /// ```
-    /// use harness::action_auditor::{ActionAuditLog, ActionGate, NullSink, RuleActionAuditor};
-    /// use harness::leases::InMemoryLeaseStore;
-    /// use harness::windows::WindowSet;
+    /// use nanna::action_auditor::{ActionAuditLog, ActionGate, NullSink, RuleActionAuditor};
+    /// use nanna::leases::InMemoryLeaseStore;
+    /// use nanna::windows::WindowSet;
     /// use std::sync::Arc;
     ///
     /// let auditor = RuleActionAuditor::new(
     ///     Arc::new(WindowSet::default()),
     ///     Arc::new(InMemoryLeaseStore::default()),
-    ///     chrono::Duration::minutes(10),
+    ///     jiff::SignedDuration::from_mins(10),
     /// );
     /// let gate = ActionGate::new(Arc::new(auditor), ActionAuditLog::in_memory());
     /// assert!(gate.set_sink(Arc::new(NullSink)));
@@ -212,7 +212,7 @@ mod tests {
             max_effect: EffectClass::Repository,
             window: None,
             lease: LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         }
     }

@@ -1,5 +1,5 @@
 use super::{acquire_all, Lease, LeaseError, LeaseName, LeaseStore};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,9 +11,9 @@ pub type SleepFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 /// without real sleeps.
 pub trait Clock: Send + Sync {
     /// Current instant.
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
     /// Resolve once `duration` has passed.
-    fn sleep(&self, duration: Duration) -> SleepFuture<'_>;
+    fn sleep(&self, duration: SignedDuration) -> SleepFuture<'_>;
 }
 
 /// Wall-clock time and real sleeps.
@@ -21,12 +21,12 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
-    fn sleep(&self, duration: Duration) -> SleepFuture<'_> {
-        let delay = duration.to_std().unwrap_or_default();
+    fn sleep(&self, duration: SignedDuration) -> SleepFuture<'_> {
+        let delay = std::time::Duration::try_from(duration).unwrap_or_default();
         Box::pin(tokio::time::sleep(delay))
     }
 }
@@ -36,26 +36,26 @@ impl Clock for SystemClock {
 /// Clones share the same instant.
 ///
 /// ```
-/// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{Clock, SimulatedClock};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{Clock, SimulatedClock};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let clock = SimulatedClock::new(t0);
-/// clock.sleep(Duration::seconds(30)).await;
-/// assert_eq!(clock.now(), t0 + Duration::seconds(30));
-/// assert_eq!(clock.sleeps(), vec![Duration::seconds(30)]);
+/// clock.sleep(SignedDuration::from_secs(30)).await;
+/// assert_eq!(clock.now(), t0 + SignedDuration::from_secs(30));
+/// assert_eq!(clock.sleeps(), vec![SignedDuration::from_secs(30)]);
 /// # });
 /// ```
 #[derive(Debug, Clone)]
 pub struct SimulatedClock {
-    now: Arc<Mutex<DateTime<Utc>>>,
-    sleeps: Arc<Mutex<Vec<Duration>>>,
+    now: Arc<Mutex<Timestamp>>,
+    sleeps: Arc<Mutex<Vec<SignedDuration>>>,
 }
 
 impl SimulatedClock {
     /// A clock reading `start`.
-    pub fn new(start: DateTime<Utc>) -> Self {
+    pub fn new(start: Timestamp) -> Self {
         Self {
             now: Arc::new(Mutex::new(start)),
             sleeps: Arc::new(Mutex::new(Vec::new())),
@@ -63,22 +63,22 @@ impl SimulatedClock {
     }
 
     /// Move the clock forward by `duration`.
-    pub fn advance(&self, duration: Duration) {
+    pub fn advance(&self, duration: SignedDuration) {
         *self.now.lock().unwrap() += duration;
     }
 
     /// Every duration passed to [`sleep`](Clock::sleep), in order.
-    pub fn sleeps(&self) -> Vec<Duration> {
+    pub fn sleeps(&self) -> Vec<SignedDuration> {
         self.sleeps.lock().unwrap().clone()
     }
 }
 
 impl Clock for SimulatedClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         *self.now.lock().unwrap()
     }
 
-    fn sleep(&self, duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, duration: SignedDuration) -> SleepFuture<'_> {
         self.sleeps.lock().unwrap().push(duration);
         self.advance(duration);
         Box::pin(tokio::task::yield_now())
@@ -89,33 +89,33 @@ impl Clock for SimulatedClock {
 /// previous one up to `max`.
 ///
 /// ```
-/// use chrono::Duration;
-/// use harness::leases::Backoff;
+/// use jiff::SignedDuration;
+/// use nanna::leases::Backoff;
 ///
 /// let backoff = Backoff::default();
-/// assert_eq!(backoff.initial, Duration::milliseconds(100));
-/// assert_eq!(backoff.next(Duration::seconds(4)), Duration::seconds(5));
+/// assert_eq!(backoff.initial, SignedDuration::from_millis(100));
+/// assert_eq!(backoff.next(SignedDuration::from_secs(4)), SignedDuration::from_secs(5));
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backoff {
     /// First wait after a refusal.
-    pub initial: Duration,
+    pub initial: SignedDuration,
     /// Longest wait between attempts.
-    pub max: Duration,
+    pub max: SignedDuration,
 }
 
 impl Default for Backoff {
     fn default() -> Self {
         Self {
-            initial: Duration::milliseconds(100),
-            max: Duration::seconds(5),
+            initial: SignedDuration::from_millis(100),
+            max: SignedDuration::from_secs(5),
         }
     }
 }
 
 impl Backoff {
     /// The wait that follows `current`.
-    pub fn next(&self, current: Duration) -> Duration {
+    pub fn next(&self, current: SignedDuration) -> SignedDuration {
         (current * 2).min(self.max)
     }
 }
@@ -129,7 +129,7 @@ pub enum WaitOutcome {
     /// caller should park until `until`, when that lease lapses at the
     /// latest, and try again.
     Parked {
-        until: DateTime<Utc>,
+        until: Timestamp,
         blocked_on: LeaseName,
         held_by: String,
     },
@@ -144,22 +144,22 @@ pub enum WaitOutcome {
 /// the deadline or the blocking lease's expiry.
 ///
 /// ```
-/// use chrono::{Duration, TimeZone, Utc};
-/// use harness::leases::{wait_for, Backoff, Clock, InMemoryLeaseStore, LeaseName, LeaseStore, SimulatedClock, WaitOutcome};
+/// use jiff::{SignedDuration, Timestamp};
+/// use nanna::leases::{wait_for, Backoff, Clock, InMemoryLeaseStore, LeaseName, LeaseStore, SimulatedClock, WaitOutcome};
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let store = InMemoryLeaseStore::default();
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let clock = SimulatedClock::new(t0);
 /// let prod = LeaseName::deploy("example/repo", "prod");
-/// let other = store.acquire(&prod, "task-a", Duration::hours(1), t0).unwrap();
+/// let other = store.acquire(&prod, "task-a", SignedDuration::from_hours(1), t0).unwrap();
 ///
-/// let outcome = wait_for(&store, &[prod.clone()], "task-b", Duration::hours(1), t0 + Duration::seconds(3), &clock, Backoff::default()).await.unwrap();
+/// let outcome = wait_for(&store, &[prod.clone()], "task-b", SignedDuration::from_hours(1), t0 + SignedDuration::from_secs(3), &clock, Backoff::default()).await.unwrap();
 /// assert_eq!(outcome, WaitOutcome::Parked { until: other.until, blocked_on: prod.clone(), held_by: "task-a".into() });
-/// assert_eq!(clock.now(), t0 + Duration::seconds(3));
+/// assert_eq!(clock.now(), t0 + SignedDuration::from_secs(3));
 ///
 /// store.release(&other).unwrap();
-/// let outcome = wait_for(&store, &[prod.clone()], "task-b", Duration::hours(1), clock.now(), &clock, Backoff::default()).await.unwrap();
+/// let outcome = wait_for(&store, &[prod.clone()], "task-b", SignedDuration::from_hours(1), clock.now(), &clock, Backoff::default()).await.unwrap();
 /// assert!(matches!(outcome, WaitOutcome::Acquired(leases) if leases[0].holder == "task-b"));
 /// # });
 /// ```
@@ -167,8 +167,8 @@ pub async fn wait_for(
     store: &dyn LeaseStore,
     names: &[LeaseName],
     holder: &str,
-    ttl: Duration,
-    deadline: DateTime<Utc>,
+    ttl: SignedDuration,
+    deadline: Timestamp,
     clock: &dyn Clock,
     backoff: Backoff,
 ) -> Result<WaitOutcome, LeaseError> {
@@ -188,7 +188,9 @@ pub async fn wait_for(
                 held_by: by,
             });
         }
-        let wait = delay.min(until - now).min(deadline - now);
+        let wait = delay
+            .min(until.duration_since(now))
+            .min(deadline.duration_since(now));
         clock.sleep(wait).await;
         delay = backoff.next(delay);
     }
@@ -198,11 +200,10 @@ pub async fn wait_for(
 mod tests {
     use super::*;
     use crate::leases::InMemoryLeaseStore;
-    use chrono::TimeZone;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn prod() -> LeaseName {
@@ -211,8 +212,8 @@ mod tests {
 
     fn fast() -> Backoff {
         Backoff {
-            initial: Duration::milliseconds(100),
-            max: Duration::seconds(1),
+            initial: SignedDuration::from_millis(100),
+            max: SignedDuration::from_secs(1),
         }
     }
 
@@ -225,7 +226,7 @@ mod tests {
             &store,
             &names,
             "h",
-            Duration::hours(1),
+            SignedDuration::from_hours(1),
             t0(),
             &clock,
             fast(),
@@ -243,16 +244,16 @@ mod tests {
     async fn backs_off_until_the_blocking_lease_lapses() {
         let store = InMemoryLeaseStore::default();
         let clock = SimulatedClock::new(t0());
-        let held_until = t0() + Duration::milliseconds(1_500);
+        let held_until = t0() + SignedDuration::from_millis(1_500);
         store
-            .acquire(&prod(), "other", Duration::milliseconds(1_500), t0())
+            .acquire(&prod(), "other", SignedDuration::from_millis(1_500), t0())
             .unwrap();
-        let deadline = t0() + Duration::hours(1);
+        let deadline = t0() + SignedDuration::from_hours(1);
         let outcome = wait_for(
             &store,
             &[prod()],
             "h",
-            Duration::hours(1),
+            SignedDuration::from_hours(1),
             deadline,
             &clock,
             fast(),
@@ -263,10 +264,10 @@ mod tests {
         assert_eq!(
             clock.sleeps(),
             vec![
-                Duration::milliseconds(100),
-                Duration::milliseconds(200),
-                Duration::milliseconds(400),
-                Duration::milliseconds(800),
+                SignedDuration::from_millis(100),
+                SignedDuration::from_millis(200),
+                SignedDuration::from_millis(400),
+                SignedDuration::from_millis(800),
             ]
         );
         assert_eq!(clock.now(), held_until);
@@ -277,14 +278,14 @@ mod tests {
         let store = InMemoryLeaseStore::default();
         let clock = SimulatedClock::new(t0());
         let other = store
-            .acquire(&prod(), "other", Duration::hours(1), t0())
+            .acquire(&prod(), "other", SignedDuration::from_hours(1), t0())
             .unwrap();
-        let deadline = t0() + Duration::milliseconds(250);
+        let deadline = t0() + SignedDuration::from_millis(250);
         let outcome = wait_for(
             &store,
             &[prod()],
             "h",
-            Duration::hours(1),
+            SignedDuration::from_hours(1),
             deadline,
             &clock,
             fast(),
@@ -301,7 +302,10 @@ mod tests {
         );
         assert_eq!(
             clock.sleeps(),
-            vec![Duration::milliseconds(100), Duration::milliseconds(150)]
+            vec![
+                SignedDuration::from_millis(100),
+                SignedDuration::from_millis(150)
+            ]
         );
         assert_eq!(clock.now(), deadline);
         assert_eq!(store.snapshot().unwrap(), vec![other]);
@@ -315,34 +319,34 @@ mod tests {
             &store,
             &[prod()],
             "h",
-            Duration::zero(),
+            SignedDuration::ZERO,
             t0(),
             &clock,
             fast(),
         )
         .await
         .unwrap_err();
-        assert_eq!(err, LeaseError::NonPositiveTtl(Duration::zero()));
+        assert_eq!(err, LeaseError::NonPositiveTtl(SignedDuration::ZERO));
         assert!(clock.sleeps().is_empty());
     }
 
     #[tokio::test]
     async fn system_clock_reads_wall_time_and_sleeps() {
         let clock = SystemClock;
-        let before = Utc::now();
-        clock.sleep(Duration::milliseconds(1)).await;
-        assert!(clock.now() >= before + Duration::milliseconds(1));
-        clock.sleep(Duration::seconds(-1)).await;
+        let before = Timestamp::now();
+        clock.sleep(SignedDuration::from_millis(1)).await;
+        assert!(clock.now() >= before + SignedDuration::from_millis(1));
+        clock.sleep(SignedDuration::from_secs(-1)).await;
         assert_eq!(
-            Backoff::default().next(Duration::seconds(10)),
-            Duration::seconds(5)
+            Backoff::default().next(SignedDuration::from_secs(10)),
+            SignedDuration::from_secs(5)
         );
     }
 
     struct Interval {
         holder: String,
-        acquired_at: DateTime<Utc>,
-        released_at: DateTime<Utc>,
+        acquired_at: Timestamp,
+        released_at: Timestamp,
     }
 
     fn assert_serialised(mut intervals: Vec<Interval>, expected: usize) {
@@ -364,7 +368,7 @@ mod tests {
         store: Arc<dyn LeaseStore>,
         clock: Arc<dyn Clock>,
         holder: String,
-        deadline: DateTime<Utc>,
+        deadline: Timestamp,
         backoff: Backoff,
         inside: Arc<AtomicUsize>,
     ) -> Interval {
@@ -372,7 +376,7 @@ mod tests {
             &*store,
             &[prod()],
             &holder,
-            Duration::hours(1),
+            SignedDuration::from_hours(1),
             deadline,
             &*clock,
             backoff,
@@ -388,7 +392,7 @@ mod tests {
             0,
             "two holders inside"
         );
-        clock.sleep(Duration::milliseconds(1)).await;
+        clock.sleep(SignedDuration::from_millis(1)).await;
         assert_eq!(inside.fetch_sub(1, Ordering::SeqCst), 1);
         let released_at = clock.now();
         store.release(&leases[0]).unwrap();
@@ -404,7 +408,7 @@ mod tests {
         let store: Arc<dyn LeaseStore> = Arc::new(InMemoryLeaseStore::default());
         let clock = SimulatedClock::new(t0());
         let inside = Arc::new(AtomicUsize::new(0));
-        let deadline = t0() + Duration::days(1);
+        let deadline = t0() + SignedDuration::from_hours(24);
         let mut handles = Vec::new();
         for n in 0..50 {
             let shared: Arc<dyn Clock> = Arc::new(clock.clone());
@@ -431,10 +435,10 @@ mod tests {
         let store: Arc<dyn LeaseStore> = Arc::new(InMemoryLeaseStore::default());
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let inside = Arc::new(AtomicUsize::new(0));
-        let deadline = Utc::now() + Duration::seconds(60);
+        let deadline = Timestamp::now() + SignedDuration::from_secs(60);
         let backoff = Backoff {
-            initial: Duration::milliseconds(1),
-            max: Duration::milliseconds(5),
+            initial: SignedDuration::from_millis(1),
+            max: SignedDuration::from_millis(5),
         };
         let mut handles = Vec::new();
         for n in 0..50 {
@@ -459,7 +463,7 @@ mod tests {
     async fn reversed_request_orders_never_deadlock() {
         let store: Arc<dyn LeaseStore> = Arc::new(InMemoryLeaseStore::default());
         let clock = SimulatedClock::new(t0());
-        let deadline = t0() + Duration::hours(1);
+        let deadline = t0() + SignedDuration::from_hours(1);
         let forward = [LeaseName::branch("r", "main"), prod()];
         let reversed = [prod(), LeaseName::branch("r", "main")];
         let mut handles = Vec::new();
@@ -471,7 +475,7 @@ mod tests {
                     &*store,
                     &names,
                     holder,
-                    Duration::hours(1),
+                    SignedDuration::from_hours(1),
                     deadline,
                     &clock,
                     fast(),
@@ -483,7 +487,7 @@ mod tests {
                 };
                 let taken: Vec<LeaseName> = leases.iter().map(|l| l.name.clone()).collect();
                 assert_eq!(taken, vec![prod(), LeaseName::branch("r", "main")]);
-                clock.sleep(Duration::seconds(1)).await;
+                clock.sleep(SignedDuration::from_secs(1)).await;
                 store.release_all(holder).unwrap().len()
             }));
         }

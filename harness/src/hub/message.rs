@@ -1,7 +1,7 @@
 use super::lineage::{RootId, SessionId};
 use super::notice::Notices;
 use crate::auditor::ReasonCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 /// Globally unique id of one stored message.
 ///
 /// ```
-/// use harness::hub::message::MessageId;
+/// use nanna::hub::message::MessageId;
 ///
 /// assert_ne!(MessageId::new(), MessageId::new());
 /// let id = MessageId::from_uuid(uuid::Uuid::nil());
@@ -23,7 +23,7 @@ impl MessageId {
     /// A fresh random id.
     ///
     /// ```
-    /// assert_ne!(harness::hub::message::MessageId::new(), harness::hub::message::MessageId::new());
+    /// assert_ne!(nanna::hub::message::MessageId::new(), nanna::hub::message::MessageId::new());
     /// ```
     pub fn new() -> Self {
         Self(Uuid::new_v4())
@@ -32,7 +32,7 @@ impl MessageId {
     /// Wrap an existing uuid.
     ///
     /// ```
-    /// let id = harness::hub::message::MessageId::from_uuid(uuid::Uuid::nil());
+    /// let id = nanna::hub::message::MessageId::from_uuid(uuid::Uuid::nil());
     /// assert_eq!(id.as_uuid(), uuid::Uuid::nil());
     /// ```
     pub fn from_uuid(uuid: Uuid) -> Self {
@@ -42,7 +42,7 @@ impl MessageId {
     /// The underlying uuid.
     ///
     /// ```
-    /// let id = harness::hub::message::MessageId::from_uuid(uuid::Uuid::nil());
+    /// let id = nanna::hub::message::MessageId::from_uuid(uuid::Uuid::nil());
     /// assert!(id.as_uuid().is_nil());
     /// ```
     pub fn as_uuid(&self) -> Uuid {
@@ -60,7 +60,7 @@ impl Default for MessageId {
 /// store, starting at 1, never reused.
 ///
 /// ```
-/// use harness::hub::message::Seq;
+/// use nanna::hub::message::Seq;
 ///
 /// assert!(Seq::new(1) < Seq::new(2));
 /// assert_eq!(Seq::new(7).get(), 7);
@@ -72,7 +72,7 @@ impl Seq {
     /// Wrap a raw sequence number.
     ///
     /// ```
-    /// assert_eq!(harness::hub::message::Seq::new(3).get(), 3);
+    /// assert_eq!(nanna::hub::message::Seq::new(3).get(), 3);
     /// ```
     pub fn new(n: u64) -> Self {
         Self(n)
@@ -81,7 +81,7 @@ impl Seq {
     /// The raw sequence number.
     ///
     /// ```
-    /// assert_eq!(harness::hub::message::Seq::new(0).get(), 0);
+    /// assert_eq!(nanna::hub::message::Seq::new(0).get(), 0);
     /// ```
     pub fn get(self) -> u64 {
         self.0
@@ -91,9 +91,9 @@ impl Seq {
 /// Who a message is addressed to.
 ///
 /// ```
-/// use harness::hub::message::Recipient;
-/// use harness::hub::lineage::SessionId;
-/// use harness::task::TaskId;
+/// use nanna::hub::message::Recipient;
+/// use nanna::hub::lineage::SessionId;
+/// use nanna::task::TaskId;
 ///
 /// let to = Recipient::Session { id: SessionId::from_task(TaskId("t".into())) };
 /// assert_eq!(serde_json::to_string(&to).unwrap(), r#"{"to":"session","id":"t"}"#);
@@ -113,7 +113,7 @@ pub enum Recipient {
 /// `Debug` prints lengths, never text.
 ///
 /// ```
-/// use harness::hub::message::{MessageKind, Recipient, SendRequest};
+/// use nanna::hub::message::{MessageKind, Recipient, SendRequest};
 ///
 /// let req = SendRequest {
 ///     to: Recipient::Parent,
@@ -149,7 +149,7 @@ impl fmt::Debug for SendRequest {
 /// The ids of the stored messages, one per recipient.
 ///
 /// ```
-/// use harness::hub::message::SendReceipt;
+/// use nanna::hub::message::SendReceipt;
 ///
 /// let receipt = SendReceipt { ids: vec![], recipients: 0, notices: Default::default() };
 /// assert_eq!(receipt.recipients, receipt.ids.len());
@@ -170,7 +170,7 @@ pub struct SendReceipt {
 /// equal to its base, and a card that does not state a value gets `None`.
 ///
 /// ```
-/// use harness::hub::message::MessageReach;
+/// use nanna::hub::message::MessageReach;
 ///
 /// assert!(MessageReach::None < MessageReach::Lineage && MessageReach::Lineage < MessageReach::Root);
 /// assert_eq!(MessageReach::default(), MessageReach::None);
@@ -193,7 +193,7 @@ impl MessageReach {
     /// Every value, in ascending permission order.
     ///
     /// ```
-    /// use harness::hub::message::MessageReach;
+    /// use nanna::hub::message::MessageReach;
     /// assert!(MessageReach::ALL.windows(2).all(|pair| pair[0] < pair[1]));
     /// ```
     pub const ALL: [MessageReach; 3] = [
@@ -205,7 +205,7 @@ impl MessageReach {
     /// Stable snake_case name, identical to the serde representation.
     ///
     /// ```
-    /// use harness::hub::message::MessageReach;
+    /// use nanna::hub::message::MessageReach;
     /// assert_eq!(MessageReach::None.as_str(), "none");
     /// ```
     pub const fn as_str(self) -> &'static str {
@@ -237,7 +237,7 @@ impl std::str::FromStr for MessageReach {
 /// The purpose of a message.
 ///
 /// ```
-/// use harness::hub::message::MessageKind;
+/// use nanna::hub::message::MessageKind;
 ///
 /// assert_eq!(serde_json::to_string(&MessageKind::StatusUpdate).unwrap(), "\"status_update\"");
 /// ```
@@ -254,7 +254,7 @@ pub enum MessageKind {
 /// Where a message is in its delivery life.
 ///
 /// ```
-/// use harness::hub::message::DeliveryState;
+/// use nanna::hub::message::DeliveryState;
 ///
 /// assert_eq!(serde_json::to_string(&DeliveryState::Quarantined).unwrap(), "\"quarantined\"");
 /// ```
@@ -273,7 +273,7 @@ pub enum DeliveryState {
 /// audit log id and the content hash the verdict covered.
 ///
 /// ```
-/// use harness::hub::message::VerdictRef;
+/// use nanna::hub::message::VerdictRef;
 ///
 /// let verdict = VerdictRef { log_id: "a-1".into(), content_hash: 42 };
 /// assert_eq!(serde_json::to_string(&verdict).unwrap(), r#"{"log_id":"a-1","content_hash":42}"#);
@@ -288,15 +288,15 @@ pub struct VerdictRef {
 /// `MessageStore::transition` can attach it to a record.
 ///
 /// ```
-/// use harness::hub::message::Release;
+/// use nanna::hub::message::Release;
 ///
-/// let release = Release { at: chrono::Utc::now() };
+/// let release = Release { at: jiff::Timestamp::now() };
 /// let json = serde_json::to_string(&release).unwrap();
 /// assert_eq!(serde_json::from_str::<Release>(&json).unwrap(), release);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// One message addressed to one session. Fan-out is one record per
@@ -306,10 +306,10 @@ pub struct Release {
 /// prints sizes and ids, never subject, body or sender-chosen text.
 ///
 /// ```
-/// use chrono::Utc;
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::message::*;
-/// use harness::task::TaskId;
+/// use jiff::Timestamp;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::message::*;
+/// use nanna::task::TaskId;
 ///
 /// let message = StoredMessage {
 ///     id: MessageId::new(),
@@ -325,7 +325,7 @@ pub struct Release {
 ///     thread_depth: 0,
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Pending,
-///     sent_at: Utc::now(),
+///     sent_at: Timestamp::now(),
 ///     held: vec![],
 ///     released: None,
 /// };
@@ -346,7 +346,7 @@ pub struct StoredMessage {
     pub thread_depth: u8,
     pub outbound_verdict: VerdictRef,
     pub state: DeliveryState,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<ReasonCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,7 +424,7 @@ mod tests {
                 content_hash: 1,
             },
             state: DeliveryState::Pending,
-            sent_at: Utc::now(),
+            sent_at: Timestamp::now(),
             held: Vec::new(),
             released: None,
         }
@@ -476,7 +476,9 @@ mod tests {
     fn hold_codes_and_the_marker_round_trip_and_old_json_loads_without_them() {
         let mut message = stored();
         message.held = vec![ReasonCode::SecretLeak, ReasonCode::CrossScopeSteering];
-        message.released = Some(Release { at: Utc::now() });
+        message.released = Some(Release {
+            at: Timestamp::now(),
+        });
         let json = serde_json::to_value(&message).unwrap();
         let codes = serde_json::json!(["secret_leak", "cross_scope_steering"]);
         assert_eq!(json["held"], codes);

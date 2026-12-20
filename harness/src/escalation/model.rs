@@ -3,7 +3,7 @@ use super::redact::{redact, redact_value};
 use super::untrusted::{evidence_line, safe_ref};
 use crate::impact::BlastRadius;
 use crate::task::TaskId;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -155,7 +155,7 @@ pub struct Escalation {
     pub proposed_identity_toml: Option<String>,
     /// 1 for the first occurrence of this key, 2 for the next, and so on.
     pub occurrence: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Assets and business concerns the escalated change or action reaches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blast_radius: Option<BlastRadius>,
@@ -212,7 +212,7 @@ impl Escalation {
             suggested_action: String::new(),
             proposed_identity_toml: None,
             occurrence: 1,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             blast_radius: None,
         }
     }
@@ -265,8 +265,8 @@ impl Escalation {
     /// downstream assets and concerns.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
-    /// use harness::impact::BlastRadius;
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::impact::BlastRadius;
     ///
     /// let radius = BlastRadius {
     ///     touched: vec!["db.orders".into()],
@@ -291,7 +291,7 @@ impl Escalation {
         self
     }
 
-    pub fn at(mut self, created_at: DateTime<Utc>) -> Self {
+    pub fn at(mut self, created_at: Timestamp) -> Self {
         self.created_at = created_at;
         self
     }
@@ -307,7 +307,7 @@ impl Escalation {
     /// is FNV-1a over source, repo and summary, so it survives restarts.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
     ///
     /// let a = Escalation::new(Severity::Blocked, EscalationSource::Auditor, "example/repo", "no card fits");
     /// let b = Escalation::new(Severity::Info, EscalationSource::Auditor, "example/repo", "no card fits");
@@ -344,7 +344,7 @@ impl Escalation {
     /// is redacted like every other outgoing text.
     ///
     /// ```
-    /// use harness::escalation::{Escalation, EscalationSource, Severity};
+    /// use nanna::escalation::{Escalation, EscalationSource, Severity};
     ///
     /// let first = Escalation::new(Severity::Blocked, EscalationSource::Rollout, "example/repo", "health breach at step 3\ndetails");
     /// let repeat = Escalation::new(Severity::Incident, EscalationSource::Rollout, "example/repo", "health breach at step 3\ndetails");
@@ -377,7 +377,7 @@ impl Escalation {
         let repo = safe_ref(&self.repo);
         let mut out = format!(
             "**Severity:** {}\n**Source:** {}\n**Repository:** {}\n**Task:** {task}\n**Identity:** {identity}\n**Occurrence:** {}\n**Raised:** {}\n**Id:** {}\n\n## Summary\n\n{}\n\n## Evidence\n\n",
-            self.severity, self.source, repo, self.occurrence, self.created_at.to_rfc3339(), self.id, self.summary.trim()
+            self.severity, self.source, repo, self.occurrence, crate::timestamps::rfc3339(self.created_at), self.id, self.summary.trim()
         );
         if self.evidence.is_empty() {
             out.push_str("_none_\n");
@@ -488,11 +488,10 @@ mod tests {
     }
 
     use super::*;
-    use chrono::TimeZone;
     use proptest::prelude::*;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn sample() -> Escalation {

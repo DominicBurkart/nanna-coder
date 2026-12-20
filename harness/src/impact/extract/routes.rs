@@ -80,7 +80,7 @@ fn last_segment(path: &str) -> String {
 /// `web::resource("/p").route(web::post().to(h))` and `#[get("/p")] fn h`.
 ///
 /// ```
-/// use harness::impact::route_bindings;
+/// use nanna::impact::route_bindings;
 ///
 /// let src = "cfg.route(\"/health\", web::get().to(health));\n\n#[post(\"/orders\")]\nasync fn create() {}\n";
 /// let found: Vec<_> = route_bindings(src).into_iter().map(|b| (b.method, b.path, b.handler)).collect();
@@ -147,7 +147,7 @@ pub fn route_bindings(source: &str) -> Vec<RouteBinding> {
 /// closing brace (or the signature line for bodiless functions).
 ///
 /// ```
-/// use harness::impact::function_spans;
+/// use nanna::impact::function_spans;
 ///
 /// let spans = function_spans("#[get(\"/a\")]\nasync fn a() {\n    if true { 1 } else { 2 };\n}\nfn b() {}\n");
 /// assert_eq!(spans, [("a".to_string(), 1, 4), ("b".to_string(), 5, 5)]);
@@ -245,8 +245,8 @@ fn endpoint_assets(ctx: &ExtractContext<'_>, method: &str, path: &str) -> Vec<St
 /// ends with the registered one.
 ///
 /// ```
-/// use harness::assets::AssetGraph;
-/// use harness::impact::{Change, ChangedFile, ImpactAnalyzer, ActixRouteExtractor};
+/// use nanna::assets::AssetGraph;
+/// use nanna::impact::{Change, ChangedFile, ImpactAnalyzer, ActixRouteExtractor};
 ///
 /// let graph = AssetGraph::parse("[asset.\"http.GET /hello\"]\nkind = \"endpoint\"\n").unwrap();
 /// let analyzer = ImpactAnalyzer::without_extractors(&graph).with_extractor(Box::new(ActixRouteExtractor));

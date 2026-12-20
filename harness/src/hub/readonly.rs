@@ -171,14 +171,14 @@ pub(super) mod seed {
                 content_hash: 0xabc,
             },
             state,
-            sent_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap_or_default(),
+            sent_at: jiff::Timestamp::from_second(1_700_000_000).unwrap_or_default(),
             held: vec![ReasonCode::PromptInjection],
             released: None,
         }
     }
 
     pub(in crate::hub) fn record(task: &str, identity: &str, root: RootId) -> SessionRecord {
-        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap_or_default();
+        let now = jiff::Timestamp::from_second(1_700_000_000).unwrap_or_default();
         SessionRecord {
             id: SessionId::from_task(TaskId(task.to_string())),
             lineage: Lineage::root_child(root),

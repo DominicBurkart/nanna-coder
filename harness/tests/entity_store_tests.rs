@@ -4,9 +4,9 @@
 //! These tests verify the full lifecycle: store, exists, update, delete,
 //! query filtering, and relationship integrity.
 
-use harness::entities::context::types::ContextEntity;
-use harness::entities::git::types::GitRepository;
-use harness::entities::{
+use nanna::entities::context::types::ContextEntity;
+use nanna::entities::git::types::GitRepository;
+use nanna::entities::{
     Entity, EntityError, EntityQuery, EntityRelationship, EntityStore, EntityType,
     InMemoryEntityStore, RelationshipType, TimeRange,
 };
@@ -197,8 +197,8 @@ async fn query_filters_by_time_range() {
     // Range that includes the entity
     let query = EntityQuery {
         time_range: Some(TimeRange {
-            start: created - chrono::Duration::seconds(1),
-            end: created + chrono::Duration::seconds(1),
+            start: created - jiff::SignedDuration::from_secs(1),
+            end: created + jiff::SignedDuration::from_secs(1),
         }),
         ..Default::default()
     };
@@ -207,8 +207,8 @@ async fn query_filters_by_time_range() {
     // Range that excludes it (far in the past)
     let query = EntityQuery {
         time_range: Some(TimeRange {
-            start: created - chrono::Duration::days(10),
-            end: created - chrono::Duration::days(5),
+            start: created - jiff::SignedDuration::from_hours(10 * 24),
+            end: created - jiff::SignedDuration::from_hours(5 * 24),
         }),
         ..Default::default()
     };

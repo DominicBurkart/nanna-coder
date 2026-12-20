@@ -189,8 +189,8 @@ fn clean(value: &str) -> String {
 /// endpoint is.
 ///
 /// ```
-/// use harness::agent::project_prompt::topology_paragraph;
-/// use harness::onboarding::fullstack::FullStackRust;
+/// use nanna::agent::project_prompt::topology_paragraph;
+/// use nanna::onboarding::fullstack::FullStackRust;
 /// use std::path::Path;
 ///
 /// let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/fullstack");

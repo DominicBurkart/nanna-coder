@@ -14,10 +14,10 @@ use crate::leases::{
 };
 use crate::rollout::adapter::{FakeAdapter, FallbackPolicy, Slot, TargetAdapter};
 use crate::windows::WindowSet;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::sync::Arc;
 
-const LIVE_SPLIT_LEASE_TTL: Duration = Duration::days(36_500);
+const LIVE_SPLIT_LEASE_TTL: SignedDuration = SignedDuration::from_hours(36_500 * 24);
 
 enum Verdict {
     Healthy,
@@ -29,16 +29,16 @@ enum Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RolloutConfig {
     /// How often health is sampled while a step bakes.
-    pub poll_interval: Duration,
+    pub poll_interval: SignedDuration,
     /// Slack added to a step's hold and bake time when leasing the deploy lock.
-    pub lease_grace: Duration,
+    pub lease_grace: SignedDuration,
 }
 
 impl Default for RolloutConfig {
     fn default() -> Self {
         Self {
-            poll_interval: Duration::minutes(1),
-            lease_grace: Duration::hours(1),
+            poll_interval: SignedDuration::from_mins(1),
+            lease_grace: SignedDuration::from_hours(1),
         }
     }
 }
@@ -51,9 +51,9 @@ impl Default for RolloutConfig {
 /// the last one stopped.
 ///
 /// ```
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{fake_executor, RolloutLog, RolloutState};
-/// use harness::windows::WindowSet;
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{fake_executor, RolloutLog, RolloutState};
+/// use nanna::windows::WindowSet;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();
@@ -106,7 +106,7 @@ pub fn fake_executor(
     let adapter = Arc::new(FakeAdapter::new(current_image));
     let health = Arc::new(FakeHealthSource::healthy(endpoints));
     let shadow = Arc::new(FakeShadowSource::agreeing(1));
-    let clock = Arc::new(SimulatedClock::new(Utc::now()));
+    let clock = Arc::new(SimulatedClock::new(Timestamp::now()));
     let leases = Arc::new(InMemoryLeaseStore::default());
     let executor = RolloutExecutor::new(
         log,
@@ -132,9 +132,9 @@ pub fn fake_executor(
 /// clock to exactly `until` before running again.
 ///
 /// ```
-/// use harness::deploy::DeployTemplate;
-/// use harness::rollout::{fake_executor, run_simulated, RolloutLog, RolloutState};
-/// use harness::windows::WindowSet;
+/// use nanna::deploy::DeployTemplate;
+/// use nanna::rollout::{fake_executor, run_simulated, RolloutLog, RolloutState};
+/// use nanna::windows::WindowSet;
 ///
 /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
 /// let dir = tempfile::tempdir().unwrap();
@@ -162,7 +162,7 @@ pub async fn run_simulated(
     let mut record = executor.run(id).await?;
     while let RolloutState::Parked { until, .. } = record.state {
         records.push(record);
-        clock.advance(until - clock.now());
+        clock.advance(until.duration_since(clock.now()));
         record = executor.run(id).await?;
     }
     records.push(record);
@@ -174,7 +174,7 @@ pub async fn run_simulated(
 /// `nanna escalation resolve` demands, so no agent can free a held split.
 ///
 /// ```
-/// use harness::escalation::ResolveGrant;
+/// use nanna::escalation::ResolveGrant;
 ///
 /// assert!(ResolveGrant::check(true, Some("task-1")).is_err());
 /// assert!(ResolveGrant::check(true, None).is_ok());
@@ -213,7 +213,7 @@ pub fn release_halted_lease_cli(
 /// what plan output may claim is enforced on the run path.
 ///
 /// ```
-/// assert!(harness::rollout::enforcement().is_complete());
+/// assert!(nanna::rollout::enforcement().is_complete());
 /// ```
 pub fn enforcement() -> Enforcement {
     Enforcement::of(RolloutExecutor::evaluates)
@@ -477,7 +477,7 @@ impl RolloutExecutor {
             })
     }
 
-    fn park(&self, mut record: RolloutRecord, until: DateTime<Utc>) -> Result<(), RolloutError> {
+    fn park(&self, mut record: RolloutRecord, until: Timestamp) -> Result<(), RolloutError> {
         let resume_state = Box::new(record.state.clone());
         self.persist(
             &mut record,
@@ -687,7 +687,7 @@ impl RolloutExecutor {
         &self,
         record: RolloutRecord,
         n: usize,
-        since: DateTime<Utc>,
+        since: Timestamp,
     ) -> Result<(), RolloutError> {
         let step = Self::step_of(&record, n)?;
         let slot = record
@@ -707,7 +707,10 @@ impl RolloutExecutor {
         let bake_end = since + step.bake_time;
         let hold_end = bake_end + step.min_duration;
         let resumed_at = self.clock.now();
-        let ttl = (hold_end - resumed_at).max(Duration::zero()) + self.config.lease_grace;
+        let ttl = hold_end
+            .duration_since(resumed_at)
+            .max(SignedDuration::ZERO)
+            + self.config.lease_grace;
         match acquire_all(
             &*self.leases,
             &[record.lease_name()?],
@@ -757,7 +760,7 @@ impl RolloutExecutor {
                 }
             }
             self.clock
-                .sleep(self.config.poll_interval.min(bake_end - now))
+                .sleep(self.config.poll_interval.min(bake_end.duration_since(now)))
                 .await;
             if !self.unchanged(&record)? {
                 return Ok(());
@@ -770,7 +773,7 @@ impl RolloutExecutor {
         }
         let now = self.clock.now();
         if now < hold_end {
-            self.clock.sleep(hold_end - now).await;
+            self.clock.sleep(hold_end.duration_since(now)).await;
             if !self.unchanged(&record)? {
                 return Ok(());
             }
@@ -1043,7 +1046,6 @@ mod tests {
     use crate::rollout::shadow::{FakeShadowSource, ShadowSample};
     use crate::rollout::state::tests::{plan, t0, GRADUAL};
     use async_trait::async_trait;
-    use chrono::TimeZone;
 
     const V1: &str = "registry.example.invalid/ns/app:v1";
     const V2: &str = "registry.example.invalid/ns/app:v2";
@@ -1065,8 +1067,8 @@ mod tests {
 
     fn one_poll_per_step() -> RolloutConfig {
         RolloutConfig {
-            poll_interval: Duration::minutes(30),
-            lease_grace: Duration::hours(1),
+            poll_interval: SignedDuration::from_mins(30),
+            lease_grace: SignedDuration::from_hours(1),
         }
     }
 
@@ -1189,7 +1191,7 @@ mod tests {
         assert!(rig.leases.snapshot().unwrap().is_empty());
         assert_eq!(
             rig.clock.now(),
-            t0() + Duration::hours(25) + Duration::minutes(30)
+            t0() + SignedDuration::from_hours(25) + SignedDuration::from_mins(30)
         );
         assert_eq!(rig.executor.list().unwrap().len(), 1);
         assert_eq!(rig.executor.status(&record.id).unwrap(), done);
@@ -1255,7 +1257,7 @@ mod tests {
             panic!("{}", crashed.state)
         };
         assert_eq!(crashed.traffic_percent, 10);
-        let during = Duration::minutes(7);
+        let during = SignedDuration::from_mins(7);
         rig.clock.advance(during);
         let resumed = RolloutExecutor::new(
             RolloutLog::open(&rig.path).unwrap(),
@@ -1277,8 +1279,11 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(rig.clock.sleeps()[0], Duration::minutes(30) - during);
-        assert_eq!(rig.clock.sleeps()[1], Duration::hours(8));
+        assert_eq!(
+            rig.clock.sleeps()[0],
+            SignedDuration::from_mins(30) - during
+        );
+        assert_eq!(rig.clock.sleeps()[1], SignedDuration::from_hours(8));
         assert_eq!(since, t0());
     }
 
@@ -1287,7 +1292,7 @@ mod tests {
         let rig = rig();
         let record = rig.executor.start(plan("production"), V2).await.unwrap();
         let parked = rig.executor.run(&record.id).await.unwrap();
-        let tuesday_0930_paris = Utc.with_ymd_and_hms(2026, 9, 29, 7, 30, 0).unwrap();
+        let tuesday_0930_paris = "2026-09-29T07:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(
             parked.state,
             RolloutState::Parked {
@@ -1301,9 +1306,10 @@ mod tests {
             "lease is released while parked"
         );
         assert_eq!(rig.executor.run(&record.id).await.unwrap(), parked);
-        rig.clock.advance(tuesday_0930_paris - rig.clock.now());
+        rig.clock
+            .advance(tuesday_0930_paris.duration_since(rig.clock.now()));
         let parked_again = rig.executor.run(&record.id).await.unwrap();
-        let wednesday_0930_paris = Utc.with_ymd_and_hms(2026, 9, 30, 7, 30, 0).unwrap();
+        let wednesday_0930_paris = "2026-09-30T07:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(
             parked_again.state,
             RolloutState::Parked {
@@ -1312,7 +1318,8 @@ mod tests {
             }
         );
         assert_eq!(parked_again.traffic_percent, 50);
-        rig.clock.advance(wednesday_0930_paris - rig.clock.now());
+        rig.clock
+            .advance(wednesday_0930_paris.duration_since(rig.clock.now()));
         let done = rig.executor.run(&record.id).await.unwrap();
         assert_eq!(done.state, RolloutState::Complete);
         assert_eq!(
@@ -1332,7 +1339,7 @@ mod tests {
             .acquire(
                 &LeaseName::deploy("registry.example.invalid/ns/app", "staging"),
                 "task-other",
-                Duration::hours(2),
+                SignedDuration::from_hours(2),
                 t0(),
             )
             .unwrap();
@@ -1350,7 +1357,7 @@ mod tests {
             .calls()
             .iter()
             .all(|c| *c == AdapterCall::CurrentImage));
-        rig.clock.advance(Duration::hours(2));
+        rig.clock.advance(SignedDuration::from_hours(2));
         let done = rig.executor.run(&record.id).await.unwrap();
         assert_eq!(done.state, RolloutState::Complete);
         assert_eq!(rig.leases.snapshot().unwrap().len(), 1);
@@ -1665,7 +1672,7 @@ mod tests {
         async fn sample(
             &self,
             _slot: &Slot,
-            _window: Duration,
+            _window: SignedDuration,
         ) -> Result<HealthSample, HealthError> {
             let mut polls = self.polls.lock().unwrap();
             *polls += 1;
@@ -1686,7 +1693,7 @@ mod tests {
         async fn sample(
             &self,
             _slot: &Slot,
-            _window: Duration,
+            _window: SignedDuration,
         ) -> Result<HealthSample, HealthError> {
             let hang = {
                 let mut polls = self.polls.lock().unwrap();
@@ -1711,7 +1718,7 @@ mod tests {
         async fn sample(
             &self,
             _slot: &Slot,
-            _window: Duration,
+            _window: SignedDuration,
         ) -> Result<HealthSample, HealthError> {
             let mut polls = self.polls.lock().unwrap();
             *polls += 1;
@@ -1745,8 +1752,8 @@ mod tests {
             health,
         )
         .with_config(RolloutConfig {
-            poll_interval: Duration::minutes(10),
-            lease_grace: Duration::hours(1),
+            poll_interval: SignedDuration::from_mins(10),
+            lease_grace: SignedDuration::from_hours(1),
         });
         let record = executor.start(plan("sandbox"), V2).await.unwrap();
         let halted = executor.run(&record.id).await.unwrap();
@@ -1755,7 +1762,7 @@ mod tests {
         assert_eq!(rig.adapter.traffic(&Slot::new("slot-1")), Some(10));
         assert_eq!(
             rig.clock.sleeps(),
-            vec![Duration::minutes(10), Duration::minutes(10)]
+            vec![SignedDuration::from_mins(10), SignedDuration::from_mins(10)]
         );
     }
 
@@ -1767,11 +1774,11 @@ mod tests {
     }
 
     impl Clock for HaltOnSleep {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             self.inner.now()
         }
 
-        fn sleep(&self, duration: Duration) -> crate::leases::SleepFuture<'_> {
+        fn sleep(&self, duration: SignedDuration) -> crate::leases::SleepFuture<'_> {
             let mut sleeps = self.sleeps.lock().unwrap();
             *sleeps += 1;
             if *sleeps == self.on {
@@ -2105,7 +2112,7 @@ mod tests {
         let old = Slot::new("slot-0");
         let new = Slot::new("slot-1");
         let parked = rig.executor.run(&record.id).await.unwrap();
-        let until = t0() + Duration::days(2);
+        let until = t0() + SignedDuration::from_hours(2 * 24);
         assert_eq!(
             parked.state,
             RolloutState::Parked {
@@ -2130,7 +2137,7 @@ mod tests {
             parked,
             "a run before retain_for elapses is a no-op"
         );
-        rig.clock.advance(until - rig.clock.now());
+        rig.clock.advance(until.duration_since(rig.clock.now()));
         let done = rig.executor.run(&record.id).await.unwrap();
         assert_eq!(done.state, RolloutState::Complete);
         assert_eq!(done.traffic_percent, 100);
@@ -2182,7 +2189,7 @@ mod tests {
         assert_eq!(steps[1].retained_slot, None);
         assert_eq!(
             rig.clock.now(),
-            start + Duration::days(2),
+            start + SignedDuration::from_hours(2 * 24),
             "retain_for is measured from the swap, not from the swap step's own hold"
         );
         let history = rig.executor.log().history(&record.id).unwrap();
@@ -2337,7 +2344,7 @@ mod tests {
         );
         assert_eq!(
             rig.clock.now(),
-            t0() + Duration::minutes(10) * 3 + Duration::hours(1) * 3
+            t0() + SignedDuration::from_mins(10) * 3 + SignedDuration::from_hours(1) * 3
         );
     }
 
@@ -2385,7 +2392,7 @@ mod tests {
         let record = rig.executor.start(plan, V2).await.unwrap();
         let parked = rig.executor.run(&record.id).await.unwrap();
         assert!(matches!(parked.state, RolloutState::Parked { .. }));
-        rig.clock.advance(Duration::days(2));
+        rig.clock.advance(SignedDuration::from_hours(2 * 24));
         let done = rig.executor.run(&record.id).await.unwrap();
         assert_eq!(done.state, RolloutState::RolledBack);
         assert_eq!(done.breach.as_ref().unwrap().step, 1);
@@ -2501,8 +2508,8 @@ mod tests {
             RolloutError::Window(_)
         ));
         let zero_ttl = RolloutConfig {
-            poll_interval: Duration::minutes(1),
-            lease_grace: Duration::hours(-9),
+            poll_interval: SignedDuration::from_mins(1),
+            lease_grace: SignedDuration::from_hours(-9),
         };
         let executor = executor.with_config(zero_ttl);
         let record = executor.start(plan("sandbox"), V2).await.unwrap();
@@ -2532,7 +2539,7 @@ mod tests {
         async fn sample(
             &self,
             _slot: &Slot,
-            _window: Duration,
+            _window: SignedDuration,
         ) -> Result<HealthSample, HealthError> {
             let now = self.clock.now();
             let holders = self
@@ -2664,7 +2671,7 @@ mod tests {
         rig.audit.deny_from(1, "no");
         let first = rig.executor.start(plan("sandbox"), V2).await.unwrap();
         rig.executor.run(&first.id).await.unwrap();
-        rig.clock.advance(Duration::days(365));
+        rig.clock.advance(SignedDuration::from_hours(365 * 24));
         let second = rig.executor.start(plan("sandbox"), V3).await.unwrap();
         let parked = rig.executor.run(&second.id).await.unwrap();
         assert!(matches!(parked.state, RolloutState::Parked { .. }));
@@ -2731,11 +2738,11 @@ mod tests {
             .acquire(
                 &crashed.lease_name().unwrap(),
                 &crashed.id,
-                Duration::minutes(1),
+                SignedDuration::from_mins(1),
                 rig.clock.now(),
             )
             .unwrap();
-        rig.clock.advance(Duration::minutes(10));
+        rig.clock.advance(SignedDuration::from_mins(10));
         assert!(rig
             .leases
             .snapshot()
@@ -2762,8 +2769,8 @@ mod tests {
         let rig = rig();
         let crashed = crashed_baking(&rig).await;
         let executor = executor_with_health(&rig, rig.health.clone()).with_config(RolloutConfig {
-            poll_interval: Duration::minutes(30),
-            lease_grace: Duration::hours(-100),
+            poll_interval: SignedDuration::from_mins(30),
+            lease_grace: SignedDuration::from_hours(-100),
         });
         let err = executor.run(&crashed.id).await.unwrap_err();
         assert!(matches!(
@@ -2785,7 +2792,7 @@ mod tests {
             .acquire(
                 &crashed.lease_name().unwrap(),
                 "usurper",
-                Duration::days(1),
+                SignedDuration::from_hours(24),
                 rig.clock.now(),
             )
             .unwrap();
@@ -2855,7 +2862,7 @@ mod tests {
             .acquire(
                 &LeaseName::deploy_image("registry.example.invalid/ns", "app", "prod"),
                 "other",
-                Duration::hours(2),
+                SignedDuration::from_hours(2),
                 t0(),
             )
             .unwrap();
@@ -2886,15 +2893,15 @@ mod tests {
             .unwrap();
         let held = rig.leases.snapshot().unwrap();
         let kept = held.iter().find(|l| l.holder == first.id).unwrap();
-        assert!(kept.until - rig.clock.now() > normal_ttl * 1000);
+        assert!(kept.until.duration_since(rig.clock.now()) > normal_ttl * 1000);
 
         for elapsed in [
-            normal_ttl + Duration::seconds(1),
-            Duration::days(30),
-            Duration::days(36_000),
+            normal_ttl + SignedDuration::from_secs(1),
+            SignedDuration::from_hours(30 * 24),
+            SignedDuration::from_hours(36_000 * 24),
         ] {
             let target = granted_at + elapsed;
-            rig.clock.advance(target - rig.clock.now());
+            rig.clock.advance(target.duration_since(rig.clock.now()));
             let lapsed: Vec<_> = rig
                 .leases
                 .snapshot()
@@ -3004,7 +3011,7 @@ mod tests {
             .acquire(
                 &LeaseName::deploy("registry.example.invalid/ns/app", "sandbox"),
                 &first.id,
-                Duration::days(1),
+                SignedDuration::from_hours(24),
                 t0(),
             )
             .unwrap();
@@ -3038,12 +3045,12 @@ mod tests {
             .acquire(
                 &live.lease_name().unwrap(),
                 "rollout-live",
-                Duration::minutes(5),
+                SignedDuration::from_mins(5),
                 t0(),
             )
             .unwrap();
         rig.executor.halt("rollout-live").unwrap();
-        rig.clock.advance(Duration::days(30));
+        rig.clock.advance(SignedDuration::from_hours(30 * 24));
         assert_eq!(held_by(&rig), ["rollout-live".to_string()]);
         assert!(rig.leases.expired(rig.clock.now()).unwrap().is_empty());
 
@@ -3053,7 +3060,7 @@ mod tests {
             .acquire(
                 &idle.lease_name().unwrap(),
                 &idle.id,
-                Duration::minutes(5),
+                SignedDuration::from_mins(5),
                 t0(),
             )
             .unwrap();
@@ -3094,8 +3101,8 @@ mod tests {
     async fn a_lease_store_failure_escalates_and_still_surfaces() {
         let rig = rig();
         let executor = rig.executor.with_config(RolloutConfig {
-            poll_interval: Duration::minutes(1),
-            lease_grace: Duration::hours(-9),
+            poll_interval: SignedDuration::from_mins(1),
+            lease_grace: SignedDuration::from_hours(-9),
         });
         let record = executor.start(plan("sandbox"), V2).await.unwrap();
         assert!(matches!(
@@ -3112,8 +3119,8 @@ mod tests {
         let rig = rig();
         rig.escalation.set_failing(true);
         let executor = rig.executor.with_config(RolloutConfig {
-            poll_interval: Duration::minutes(1),
-            lease_grace: Duration::hours(-9),
+            poll_interval: SignedDuration::from_mins(1),
+            lease_grace: SignedDuration::from_hours(-9),
         });
         let record = executor.start(plan("sandbox"), V2).await.unwrap();
         assert!(matches!(
@@ -3181,7 +3188,7 @@ mod tests {
         let RolloutState::Parked { until, .. } = parked.state else {
             unreachable!()
         };
-        rig.clock.advance(until - rig.clock.now());
+        rig.clock.advance(until.duration_since(rig.clock.now()));
         let resumed = executor.run(&record.id).await.unwrap();
         assert!(rig
             .adapter
@@ -3219,7 +3226,7 @@ mod tests {
             log.clone(),
             sink.clone(),
             rig.clock.clone(),
-            Duration::minutes(30),
+            SignedDuration::from_mins(30),
         ));
         let executor = rig.executor.with_escalator(escalator, "example/repo");
         rig.health.push_after(3, breach_sample());
@@ -3297,7 +3304,7 @@ mod tests {
 
     fn without_holds(mut plan: DeployPlan) -> DeployPlan {
         for step in &mut plan.steps {
-            step.min_duration = Duration::zero();
+            step.min_duration = SignedDuration::ZERO;
         }
         plan
     }
@@ -3308,7 +3315,7 @@ mod tests {
         ActionReview,
         Effect(AdapterCall),
         HealthPoll,
-        Clock(DateTime<Utc>),
+        Clock(Timestamp),
     }
 
     #[derive(Debug, Clone)]
@@ -3402,13 +3409,13 @@ mod tests {
     }
 
     impl Clock for InjectedClock {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Timestamp {
             let now = self.inner.now();
             self.injection.observe(Observed::Clock(now));
             now
         }
 
-        fn sleep(&self, duration: Duration) -> crate::leases::SleepFuture<'_> {
+        fn sleep(&self, duration: SignedDuration) -> crate::leases::SleepFuture<'_> {
             self.inner.sleep(duration)
         }
     }
@@ -3446,7 +3453,11 @@ mod tests {
 
     #[async_trait]
     impl HealthSource for InjectedHealth {
-        async fn sample(&self, slot: &Slot, window: Duration) -> Result<HealthSample, HealthError> {
+        async fn sample(
+            &self,
+            slot: &Slot,
+            window: SignedDuration,
+        ) -> Result<HealthSample, HealthError> {
             self.injection.observe(Observed::HealthPoll);
             let breaching = match (self.breach_in_bake_of, self.injection.current()) {
                 (Some(n), Some(record)) => {
@@ -3833,7 +3844,7 @@ mod tests {
         record.slot = Some(candidate());
         record.fallback = Some(FallbackSupport::Native);
         record.retained_slot = Some(previous());
-        record.retained_since = Some(t0() - Duration::days(3));
+        record.retained_since = Some(t0() - SignedDuration::from_hours(3 * 24));
         record
     }
 

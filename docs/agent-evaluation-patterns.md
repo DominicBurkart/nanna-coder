@@ -105,7 +105,7 @@ let scenario = EvaluationScenario::decision_quality_test();
 ### Basic Evaluation
 
 ```rust
-use harness::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
+use nanna::agent::eval::{AgentEvaluator, EvaluationConfig, EvaluationScenario};
 use std::time::Duration;
 
 #[tokio::main]
@@ -177,8 +177,8 @@ if let Some(sys_metrics) = result.system_metrics {
 Create custom evaluation scenarios for specific test cases:
 
 ```rust
-use harness::agent::eval::{EvaluationScenario, EvaluationCategory, ExpectedOutcomes};
-use harness::entities::EntityType;
+use nanna::agent::eval::{EvaluationScenario, EvaluationCategory, ExpectedOutcomes};
+use nanna::entities::EntityType;
 
 let custom_scenario = EvaluationScenario {
     id: "custom_test".to_string(),

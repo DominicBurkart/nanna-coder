@@ -2,7 +2,7 @@
 //! per-instance state across sittings, and emit a leaderboard-comparable
 //! score line into `evals/scorecards/index.jsonl`.
 //!
-//! Most of the testable logic lives in [`harness::eval::scoring`]; this
+//! Most of the testable logic lives in [`nanna::eval::scoring`]; this
 //! binary is the async glue that calls `run_eval` (per instance) and
 //! `verify_predictions` (once in `--finalize`).
 
@@ -12,15 +12,15 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use clap::Parser;
-use harness::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
-use harness::eval::scoring::{
+use nanna::eval::runner::{run_eval, EvalRunResult, EvalRunnerConfig, EvalRunnerError};
+use nanna::eval::scoring::{
     aggregate_scorecard, append_line, instance_state_from_outcome, load_all_states,
     outcome_from_run_eval, predictions_dir, read_state, resolve_model, sanitize_model_for_path,
     should_attempt, state_path, states_dir, write_state, InstanceState, InstanceStatus, Scorecard,
     ScorecardCategory, ScorecardMetadata, StoredVerdict,
 };
-use harness::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
-use harness::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
+use nanna::eval::swebench::{adapt_to_eval_case, load_swebench_dataset, SWEBenchTask};
+use nanna::eval::swebench_verify::{verify_predictions, Prediction, VerifyConfig};
 
 fn parse_category(s: &str) -> Result<ScorecardCategory, String> {
     ScorecardCategory::from_str(s)
@@ -85,13 +85,9 @@ struct Args {
 }
 
 fn iso_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 fn run_id_default() -> String {
@@ -393,4 +389,20 @@ fn print_summary(card: &Scorecard) {
     );
     println!("commit:             {}", card.commit);
     println!("appended to evals/scorecards/index.jsonl");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_now_is_the_current_utc_time_to_the_second() {
+        let before = jiff::Timestamp::now().as_second();
+
+        let shown = iso_now();
+
+        assert_eq!(shown.len(), "2026-09-24T12:00:00Z".len());
+        let parsed: jiff::Timestamp = shown.parse().unwrap();
+        assert!(parsed.as_second() >= before);
+    }
 }

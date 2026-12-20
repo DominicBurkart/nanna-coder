@@ -104,17 +104,17 @@ mod tests {
     use crate::escalation::sink::tests::RecordingSink;
     use crate::escalation::{EscalationLog, Severity};
     use crate::leases::SimulatedClock;
-    use chrono::{Duration, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
 
     fn setup(fail: bool) -> (EscalatorSpawnHook, Arc<RecordingSink>, Arc<EscalationLog>) {
         let sink = Arc::new(RecordingSink::new("rec", fail));
         let log = Arc::new(EscalationLog::in_memory());
-        let clock = SimulatedClock::new(Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap());
+        let clock = SimulatedClock::new("2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap());
         let escalator = Arc::new(Escalator::new(
             Arc::clone(&log),
             sink.clone(),
             Arc::new(clock),
-            Duration::minutes(30),
+            SignedDuration::from_mins(30),
         ));
         (EscalatorSpawnHook::new(escalator), sink, log)
     }

@@ -4,7 +4,7 @@ use super::{MessageStore, Retention, StoreError};
 use crate::auditor::ReasonCode;
 use crate::hub::lineage::SessionId;
 use crate::hub::message::{DeliveryState, MessageId, Recipient, Release, Seq, StoredMessage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -177,7 +177,7 @@ impl MessageTable {
         Ok((updated, vec![record]))
     }
 
-    fn expired_ids(&self, now: DateTime<Utc>, policy: &Retention) -> Vec<MessageId> {
+    fn expired_ids(&self, now: Timestamp, policy: &Retention) -> Vec<MessageId> {
         self.by_seq
             .values()
             .filter(|message| {
@@ -186,7 +186,7 @@ impl MessageTable {
                     DeliveryState::Acked => policy.acked_message_ttl,
                     _ => policy.unacked_message_ttl,
                 };
-                now.signed_duration_since(message.sent_at) > ttl
+                now.duration_since(message.sent_at) > ttl
             })
             .map(|message| message.id)
             .collect()
@@ -316,7 +316,7 @@ macro_rules! message_store_impl {
                 self.engine.commit(plan)
             }
 
-            fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+            fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
                 self.engine.commit(|table| {
                     let ids = table.expired_ids(now, policy);
                     let removed = ids.len();
@@ -333,8 +333,8 @@ macro_rules! message_store_impl {
 /// Volatile [`MessageStore`] for tests and for hubs that do not persist.
 ///
 /// ```
-/// use harness::hub::message::MessageId;
-/// use harness::hub::store::{InMemoryMessageStore, MessageStore};
+/// use nanna::hub::message::MessageId;
+/// use nanna::hub::store::{InMemoryMessageStore, MessageStore};
 ///
 /// let store = InMemoryMessageStore::new();
 /// assert!(store.get(MessageId::new()).unwrap().is_none());
@@ -347,8 +347,8 @@ impl InMemoryMessageStore {
     /// An empty store.
     ///
     /// ```
-    /// let _store = harness::hub::store::InMemoryMessageStore::new();
-    /// let _same = harness::hub::store::InMemoryMessageStore::default();
+    /// let _store = nanna::hub::store::InMemoryMessageStore::new();
+    /// let _same = nanna::hub::store::InMemoryMessageStore::default();
     /// ```
     pub fn new() -> Self {
         Self {
@@ -372,11 +372,11 @@ message_store_impl!(InMemoryMessageStore);
 /// every message.
 ///
 /// ```
-/// use chrono::Utc;
-/// use harness::hub::lineage::{RootId, SessionId};
-/// use harness::hub::message::*;
-/// use harness::hub::store::{HubLock, JsonlMessageStore, MessageStore};
-/// use harness::task::TaskId;
+/// use jiff::Timestamp;
+/// use nanna::hub::lineage::{RootId, SessionId};
+/// use nanna::hub::message::*;
+/// use nanna::hub::store::{HubLock, JsonlMessageStore, MessageStore};
+/// use nanna::task::TaskId;
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let lock = HubLock::acquire(dir.path()).unwrap();
@@ -396,7 +396,7 @@ message_store_impl!(InMemoryMessageStore);
 ///     thread_depth: 0,
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Pending,
-///     sent_at: Utc::now(),
+///     sent_at: Timestamp::now(),
 ///     held: vec![],
 ///     released: None,
 /// };
@@ -416,7 +416,7 @@ impl JsonlMessageStore {
     /// `lock` must protect the directory that holds `path`.
     ///
     /// ```
-    /// use harness::hub::store::{HubLock, JsonlMessageStore};
+    /// use nanna::hub::store::{HubLock, JsonlMessageStore};
     ///
     /// let dir = tempfile::tempdir().unwrap();
     /// let lock = HubLock::acquire(dir.path()).unwrap();

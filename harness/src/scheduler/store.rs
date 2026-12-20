@@ -38,7 +38,7 @@ pub trait QueueStore: Send + Sync {
 /// lets tests rebuild a manager from the store it was using.
 ///
 /// ```
-/// use harness::scheduler::{InMemoryQueueStore, QueueStore, QueuedTask};
+/// use nanna::scheduler::{InMemoryQueueStore, QueueStore, QueuedTask};
 /// use std::path::PathBuf;
 ///
 /// let store = InMemoryQueueStore::default();
@@ -84,7 +84,7 @@ pub fn default_queue_path() -> Option<PathBuf> {
 /// Pure form of [`default_queue_path`].
 ///
 /// ```
-/// use harness::scheduler::queue_path_from;
+/// use nanna::scheduler::queue_path_from;
 /// use std::path::PathBuf;
 ///
 /// assert_eq!(
@@ -125,7 +125,7 @@ enum Record {
 /// proportional to the queue depth.
 ///
 /// ```
-/// use harness::scheduler::{JsonlQueueStore, QueueStore, QueuedTask};
+/// use nanna::scheduler::{JsonlQueueStore, QueueStore, QueuedTask};
 /// use std::path::PathBuf;
 ///
 /// let dir = tempfile::tempdir().unwrap();

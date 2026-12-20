@@ -77,7 +77,7 @@ fn describe(value: &serde_json::Value) -> String {
 /// through it.
 ///
 /// ```
-/// use harness::hub::store::ArgsSummary;
+/// use nanna::hub::store::ArgsSummary;
 /// use serde_json::json;
 ///
 /// let declared = ["path", "content"];
@@ -100,7 +100,7 @@ impl ArgsSummary {
     /// arguments are described as `value`.
     ///
     /// ```
-    /// use harness::hub::store::ArgsSummary;
+    /// use nanna::hub::store::ArgsSummary;
     /// let summary = ArgsSummary::from_args(&serde_json::json!("rm -rf /"), &[]);
     /// assert_eq!(summary.as_str(), "value=str:8");
     /// let masked = ArgsSummary::from_args(&serde_json::json!({"path": "a"}), &[]);
@@ -128,7 +128,7 @@ impl ArgsSummary {
     /// The summary text.
     ///
     /// ```
-    /// let summary = harness::hub::store::ArgsSummary::from_args(&serde_json::json!({}), &[]);
+    /// let summary = nanna::hub::store::ArgsSummary::from_args(&serde_json::json!({}), &[]);
     /// assert_eq!(summary.as_str(), "");
     /// ```
     pub fn as_str(&self) -> &str {

@@ -20,7 +20,7 @@ use super::health::{
     worst_endpoints, EvidenceSample, HealthBreach, HealthError, HealthSource, EVIDENCE_CAP,
 };
 use super::log::RolloutTransition;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::Deserialize;
 use std::fmt;
 
@@ -67,7 +67,7 @@ impl fmt::Display for ProposedAction {
 pub async fn collect_evidence(
     health: &dyn HealthSource,
     slot: &Slot,
-    window: Duration,
+    window: SignedDuration,
 ) -> Result<Vec<EvidenceSample>, HealthError> {
     let sample = health.sample(slot, window).await?;
     Ok(worst_endpoints(&sample, EVIDENCE_CAP))
@@ -107,7 +107,7 @@ impl IncidentIdentity {
     /// Parse `toml`'s `[scope].tools` into an identity.
     ///
     /// ```
-    /// use harness::rollout::IncidentIdentity;
+    /// use nanna::rollout::IncidentIdentity;
     ///
     /// let identity = IncidentIdentity::from_toml_str(
     ///     "[identity]\nname = \"x\"\n[scope]\nrepos = []\npaths = []\nmax_effect = \"production\"\ntools = [\"rollout_rollback\"]\n[limits]\nmax_iterations = 1\nmax_wall_clock_secs = 1\nmax_concurrent = 1\n",
@@ -180,8 +180,8 @@ impl IncidentResponder {
     /// good image.
     ///
     /// ```
-    /// use harness::deploy::ShadowCompare;
-    /// use harness::rollout::{
+    /// use nanna::deploy::ShadowCompare;
+    /// use nanna::rollout::{
     ///     HealthBreach, HealthObservation, HealthThreshold, IncidentIdentity, IncidentResponder,
     ///     ProposedAction,
     /// };
@@ -243,7 +243,7 @@ impl Incident {
     /// (oldest first), summarising the remediation as `verdict`.
     ///
     /// ```
-    /// use harness::rollout::{
+    /// use nanna::rollout::{
     ///     HealthBreach, HealthObservation, HealthThreshold, Incident, ProposedAction,
     /// };
     ///
@@ -440,9 +440,10 @@ mod tests {
             p99_latency_ms: 10,
             endpoint_statuses: [("/health/v1".to_string(), 503u16)].into_iter().collect(),
         });
-        let evidence = collect_evidence(&source, &Slot::new("slot-0"), Duration::minutes(1))
-            .await
-            .unwrap();
+        let evidence =
+            collect_evidence(&source, &Slot::new("slot-0"), SignedDuration::from_mins(1))
+                .await
+                .unwrap();
         assert_eq!(
             evidence,
             vec![EvidenceSample {
@@ -471,7 +472,7 @@ mod tests {
         );
         record.state = RolloutState::Step(0);
         log.append(None, &mut record).unwrap();
-        let later = t0() + Duration::minutes(5);
+        let later = t0() + SignedDuration::from_mins(5);
         record
             .transition(
                 RolloutState::Baking {
