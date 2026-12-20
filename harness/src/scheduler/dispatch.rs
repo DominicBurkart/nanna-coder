@@ -4,7 +4,7 @@ use super::{
 };
 use crate::leases::{Clock, SystemClock};
 use crate::task::TaskId;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
@@ -61,7 +61,7 @@ struct State {
     queue: TaskQueue,
     slots: SlotState,
     running: HashMap<TaskId, RunningSlot>,
-    wake: Option<(DateTime<Utc>, AbortHandle)>,
+    wake: Option<(Timestamp, AbortHandle)>,
 }
 
 /// Owns the queue, the slots and the policy, and starts work as slots free.
@@ -172,7 +172,7 @@ impl<L: Launcher> Dispatcher<L> {
     }
 
     /// Current backlog metrics.
-    pub async fn metrics(&self, now: DateTime<Utc>) -> QueueMetrics {
+    pub async fn metrics(&self, now: Timestamp) -> QueueMetrics {
         let state = self.state.lock().await;
         QueueMetrics::from_queue(
             &state.queue,
@@ -248,7 +248,7 @@ impl<L: Launcher> Dispatcher<L> {
                     previous.abort();
                 }
                 let this = Arc::clone(self);
-                let delay = wake_at - now;
+                let delay = wake_at.duration_since(now);
                 let handle = tokio::spawn(async move {
                     let clock = Arc::clone(&this.clock);
                     clock.sleep(delay).await;
@@ -389,7 +389,7 @@ mod tests {
     const MAX_SLEEPS: usize = 64;
 
     struct PausedClock {
-        origin_wall: DateTime<Utc>,
+        origin_wall: Timestamp,
         origin: tokio::time::Instant,
         sleeps: std::sync::atomic::AtomicUsize,
     }
@@ -397,7 +397,7 @@ mod tests {
     impl PausedClock {
         fn start() -> Arc<Self> {
             Arc::new(Self {
-                origin_wall: chrono::TimeZone::with_ymd_and_hms(&Utc, 2001, 1, 1, 0, 0, 0).unwrap(),
+                origin_wall: "2001-01-01T00:00:00Z".parse().unwrap(),
                 origin: tokio::time::Instant::now(),
                 sleeps: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -409,15 +409,17 @@ mod tests {
     }
 
     impl Clock for PausedClock {
-        fn now(&self) -> DateTime<Utc> {
-            self.origin_wall + chrono::Duration::from_std(self.origin.elapsed()).unwrap()
+        fn now(&self) -> Timestamp {
+            self.origin_wall + jiff::SignedDuration::try_from(self.origin.elapsed()).unwrap()
         }
 
-        fn sleep(&self, duration: chrono::Duration) -> crate::leases::SleepFuture<'_> {
+        fn sleep(&self, duration: jiff::SignedDuration) -> crate::leases::SleepFuture<'_> {
             if self.sleeps.fetch_add(1, Ordering::SeqCst) >= MAX_SLEEPS {
                 return Box::pin(std::future::pending());
             }
-            Box::pin(tokio::time::sleep(duration.to_std().unwrap_or_default()))
+            Box::pin(tokio::time::sleep(
+                std::time::Duration::try_from(duration).unwrap_or_default(),
+            ))
         }
     }
 
@@ -485,7 +487,7 @@ mod tests {
         wait_for_started(&launcher, 4).await;
         assert_eq!(launcher.started()[3], (ids[2].clone(), Side::Oldest));
 
-        let metrics = dispatcher.metrics(Utc::now()).await;
+        let metrics = dispatcher.metrics(Timestamp::now()).await;
         assert_eq!(metrics.queued, 0);
         assert_eq!(metrics.running, 2);
         assert_eq!(metrics.dispatched_newest, 2);
@@ -497,8 +499,8 @@ mod tests {
         let clock = PausedClock::start();
         let (dispatcher, launcher) =
             dispatcher_with_clock(1, Box::new(InMemoryQueueStore::default()), clock.clone());
-        let far = clock.now() + chrono::Duration::hours(1);
-        let soon = clock.now() + chrono::Duration::milliseconds(80);
+        let far = clock.now() + jiff::SignedDuration::from_hours(1);
+        let soon = clock.now() + jiff::SignedDuration::from_millis(80);
         let parked_far = dispatcher
             .enqueue(task("/r").with_not_before(Some(far)))
             .await
@@ -527,7 +529,7 @@ mod tests {
         let clock = PausedClock::start();
         let (dispatcher, launcher) =
             dispatcher_with_clock(1, Box::new(InMemoryQueueStore::default()), clock.clone());
-        let soon = clock.now() + chrono::Duration::milliseconds(50);
+        let soon = clock.now() + jiff::SignedDuration::from_millis(50);
         let parked = dispatcher
             .enqueue(task("/r").with_not_before(Some(soon)))
             .await
@@ -544,7 +546,7 @@ mod tests {
         let clock = PausedClock::start();
         let (dispatcher, launcher) =
             dispatcher_with_clock(1, Box::new(InMemoryQueueStore::default()), clock.clone());
-        let soon = clock.now() + chrono::Duration::milliseconds(80);
+        let soon = clock.now() + jiff::SignedDuration::from_millis(80);
         std::thread::sleep(Duration::from_millis(300));
         let parked = dispatcher
             .enqueue(task("/r").with_not_before(Some(soon)))
@@ -575,8 +577,8 @@ mod tests {
             1,
         )
         .unwrap();
-        let in_the_past = Utc::now() - chrono::Duration::hours(1);
-        let in_the_future = Utc::now() + chrono::Duration::hours(1);
+        let in_the_past = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+        let in_the_future = Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let future = dispatcher
             .enqueue(task("/r").with_not_before(Some(in_the_future)))
             .await

@@ -1296,7 +1296,7 @@ fn default_auditor() -> RuleActionAuditor {
     RuleActionAuditor::new(
         windows(),
         Arc::new(InMemoryLeaseStore::default()),
-        chrono::Duration::minutes(10),
+        jiff::SignedDuration::from_mins(10),
     )
 }
 

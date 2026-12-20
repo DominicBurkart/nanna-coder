@@ -8,7 +8,7 @@ use crate::action_auditor::{IdentifierOracle, NullOracle};
 use crate::hub::lineage::SessionId;
 use crate::hub::message::{MessageId, MessageKind};
 use crate::hub::session::SessionStatus;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,7 +37,7 @@ pub const ENTRY_OVERHEAD: usize = 32;
 /// let session = SessionId::from_task(nanna::task::TaskId("s".into()));
 /// for n in 0..=ACTIVITY_PER_SESSION_MAX {
 ///     let text = format!("turn {n}");
-///     let at = chrono::Utc::now();
+///     let at = jiff::Timestamp::now();
 ///     let entry = ActivityEntry::AssistantTurn { session: session.clone(), at, text };
 ///     store.append(entry).unwrap();
 /// }
@@ -84,7 +84,7 @@ pub enum Direction {
 /// let session = SessionId::from_task(nanna::task::TaskId("s-1".into()));
 /// let entry = ActivityEntry::AssistantTurn {
 ///     session: session.clone(),
-///     at: chrono::Utc::now(),
+///     at: jiff::Timestamp::now(),
 ///     text: "reading the failing test".into(),
 /// };
 /// assert!(!format!("{entry:?}").contains("failing"));
@@ -97,19 +97,19 @@ pub enum Direction {
 pub enum ActivityEntry {
     AssistantTurn {
         session: SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
         text: String,
     },
     ToolCall {
         session: SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
         tool: String,
         args_summary: ArgsSummary,
         ok: bool,
     },
     MessageMeta {
         session: SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
         id: MessageId,
         direction: Direction,
         peer: SessionId,
@@ -118,7 +118,7 @@ pub enum ActivityEntry {
     },
     StatusChange {
         session: SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
         status: SessionStatus,
     },
 }
@@ -131,13 +131,13 @@ impl ActivityEntry {
     /// use nanna::hub::store::ActivityEntry;
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::tool_call(
-    ///     session, chrono::Utc::now(), "write_file", &serde_json::json!({"path": "a"}), &["path"], true,
+    ///     session, jiff::Timestamp::now(), "write_file", &serde_json::json!({"path": "a"}), &["path"], true,
     /// );
     /// assert!(matches!(entry, ActivityEntry::ToolCall { ok: true, .. }));
     /// ```
     pub fn tool_call(
         session: SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
         tool: &str,
         args: &serde_json::Value,
         known: &[&str],
@@ -159,7 +159,7 @@ impl ActivityEntry {
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session: session.clone(),
-    ///     at: chrono::Utc::now(),
+    ///     at: jiff::Timestamp::now(),
     ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// assert_eq!(entry.session(), &session);
@@ -178,7 +178,7 @@ impl ActivityEntry {
     /// ```
     /// use nanna::hub::store::ActivityEntry;
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
-    /// let now = chrono::Utc::now();
+    /// let now = jiff::Timestamp::now();
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
     ///     at: now,
@@ -186,7 +186,7 @@ impl ActivityEntry {
     /// };
     /// assert_eq!(entry.at(), now);
     /// ```
-    pub fn at(&self) -> DateTime<Utc> {
+    pub fn at(&self) -> Timestamp {
         match self {
             Self::AssistantTurn { at, .. }
             | Self::ToolCall { at, .. }
@@ -203,7 +203,7 @@ impl ActivityEntry {
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let turn = ActivityEntry::AssistantTurn {
     ///     session,
-    ///     at: chrono::Utc::now(),
+    ///     at: jiff::Timestamp::now(),
     ///     text: "abcd".into(),
     /// };
     /// assert_eq!(turn.cost(), ENTRY_OVERHEAD + 4);
@@ -341,7 +341,7 @@ impl fmt::Debug for ActivityEntry {
 /// fn empty(store: &dyn ActivityStore) {
 ///     let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
 ///     assert!(store.for_session(session, 1024).unwrap().is_empty());
-///     assert_eq!(store.prune(chrono::Utc::now(), &Default::default()).unwrap(), 0);
+///     assert_eq!(store.prune(jiff::Timestamp::now(), &Default::default()).unwrap(), 0);
 /// }
 /// empty(&InMemoryActivityStore::new());
 /// ```
@@ -356,7 +356,7 @@ pub trait ActivityStore: Send + Sync {
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
-    ///     at: chrono::Utc::now(),
+    ///     at: jiff::Timestamp::now(),
     ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// InMemoryActivityStore::new().append_with(entry, &NullOracle).unwrap();
@@ -375,7 +375,7 @@ pub trait ActivityStore: Send + Sync {
     /// let session = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("s".into()));
     /// let entry = ActivityEntry::StatusChange {
     ///     session,
-    ///     at: chrono::Utc::now(),
+    ///     at: jiff::Timestamp::now(),
     ///     status: nanna::hub::session::SessionStatus::Running,
     /// };
     /// InMemoryActivityStore::new().append(entry).unwrap();
@@ -409,10 +409,10 @@ pub trait ActivityStore: Send + Sync {
     ///
     /// ```
     /// use nanna::hub::store::{ActivityStore, InMemoryActivityStore};
-    /// let removed = InMemoryActivityStore::new().prune(chrono::Utc::now(), &Default::default());
+    /// let removed = InMemoryActivityStore::new().prune(jiff::Timestamp::now(), &Default::default());
     /// assert_eq!(removed.unwrap(), 0);
     /// ```
-    fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError>;
+    fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError>;
 
     /// Drop the whole activity of each listed session; unknown sessions are
     /// ignored. Returns the number of sessions dropped.
@@ -524,7 +524,7 @@ impl ActivityTable {
         freed.is_some()
     }
 
-    fn expired(&self, now: DateTime<Utc>, policy: &Retention) -> Vec<SessionId> {
+    fn expired(&self, now: Timestamp, policy: &Retention) -> Vec<SessionId> {
         self.by_session
             .iter()
             .filter(|(_, entries)| {
@@ -535,9 +535,8 @@ impl ActivityTable {
                     .unwrap_or(false);
                 let newest = entries.iter().map(ActivityEntry::at).max();
                 finished
-                    && newest.is_some_and(|at| {
-                        now.signed_duration_since(at) > policy.completed_session_ttl
-                    })
+                    && newest
+                        .is_some_and(|at| now.duration_since(at) > policy.completed_session_ttl)
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -578,7 +577,7 @@ macro_rules! activity_store_impl {
                 }))
             }
 
-            fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+            fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
                 self.engine.commit(|table| {
                     let ids = table.expired(now, policy);
                     let removed = ids.len();
@@ -663,7 +662,7 @@ activity_store_impl!(InMemoryActivityStore);
 /// store
 ///     .append(ActivityEntry::StatusChange {
 ///         session: session.clone(),
-///         at: chrono::Utc::now(),
+///         at: jiff::Timestamp::now(),
 ///         status: SessionStatus::Running,
 ///     })
 ///     .unwrap();
@@ -1841,7 +1840,7 @@ mod tests {
 
     fn kept_at(table: &ActivityTable, session: &str) -> Vec<i64> {
         let log = table.by_session.get(&sid(session));
-        let stamps = log.map(|log| log.iter().map(|e| e.at().timestamp() - at(0).timestamp()));
+        let stamps = log.map(|log| log.iter().map(|e| e.at().as_second() - at(0).as_second()));
         stamps.map(Iterator::collect).unwrap_or_default()
     }
 
@@ -2187,8 +2186,8 @@ mod tests {
     }
 
     fn stamps_of(entries: &[ActivityEntry]) -> Vec<i64> {
-        let base = at(0).timestamp();
-        entries.iter().map(|e| e.at().timestamp() - base).collect()
+        let base = at(0).as_second();
+        entries.iter().map(|e| e.at().as_second() - base).collect()
     }
 
     fn assert_store_matches(store: &JsonlActivityStore, model: &Naive) {

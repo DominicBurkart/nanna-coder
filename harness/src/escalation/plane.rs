@@ -319,7 +319,7 @@ mod tests {
     fn the_production_remote_limiter_allows_ten_per_hour() {
         let limiter = remote_limiter(Arc::new(UndeliveredSink), Arc::new(SystemClock));
         assert_eq!(limiter.max(), 10);
-        assert_eq!(limiter.window(), chrono::Duration::hours(1));
+        assert_eq!(limiter.window(), jiff::SignedDuration::from_hours(1));
     }
 
     #[test]

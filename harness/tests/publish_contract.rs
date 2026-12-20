@@ -67,12 +67,25 @@ fn requirement_pins(req: &str, version: &str) -> bool {
 #[test]
 fn workspace_publishes_exactly_the_four_release_crates() {
     let meta = metadata();
-    let names: BTreeSet<String> = packages(&meta)
+    let published: BTreeSet<String> = packages(&meta)
         .iter()
+        .filter(|p| p["publish"].is_null())
         .map(|p| p["name"].as_str().expect("name").to_string())
         .collect();
     let expected: BTreeSet<String> = PUBLISHED.iter().map(|s| s.to_string()).collect();
-    assert_eq!(names, expected);
+    assert_eq!(published, expected);
+}
+
+#[test]
+fn every_other_workspace_package_is_marked_unpublishable() {
+    let meta = metadata();
+    for package in packages(&meta) {
+        let name = package["name"].as_str().expect("name");
+        if PUBLISHED.contains(&name) {
+            continue;
+        }
+        assert_eq!(package["publish"], serde_json::json!([]), "{name}");
+    }
 }
 
 #[test]

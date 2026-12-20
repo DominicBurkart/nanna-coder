@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "false_success_max_overall": 0.02,
+  "false_success_max_semantic": 0.0,
+  "trivial_resolved_min": 0.8,
+  "median_wall_seconds_max": 1800,
+  "median_wall_hunks_max": 10,
+  "excluded_from_headline": ["needs_outside_edits"],
+  "interval": "wilson95"
+}
