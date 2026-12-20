@@ -5,8 +5,8 @@ You need Linux or macOS and `git`. These pages were tested on Linux only.
 ## Install in your repository
 
 Run the installer from inside the repository you want help with. For an
-existing Rust project. It needs an `origin` remote, which is how nanna names the
-repository:
+existing Rust project, start at its root. It needs an `origin` remote, which is
+how nanna names the repository.
 
 ```console
 $ cd ~/code/your-project
