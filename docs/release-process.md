@@ -7,7 +7,7 @@ tool or run a release.
 a release's state and run some of the gates. There is no manual procedure
 either: do not release until everything under [Before 0.1.0](#before-010) is
 done. Everything else on this page is design unless it says it exists. Status is
-as of 2026-12-19; update this page in the pull request that changes it.
+as of 2026-12-20; update this page in the pull request that changes it.
 
 ## Rules
 
@@ -74,16 +74,10 @@ The library code behind it exists in [`xtask/src`](../xtask/src):
 | `publish-contract` | `cargo test --locked -p nanna --test publish_contract` |
 | `package` | `cargo package --workspace --locked` |
 
-**`deny` fails on `main`, which blocks a release.** Only its advisories check
-fails:
-
-- No safe upgrade: RUSTSEC-2026-0441 (`pin-utils`), -0543 (`chrono`), -0555
-  (`chrono-tz`).
-- Upgrade available: RUSTSEC-2026-0183 and -0184 (`git2`), -0205 (`scc`), -0386
-  (`tokio`), -0486 (`rustix`).
-
-`audit` passes on the same tree, because it only warns about these. A passing
-`audit` therefore does not mean that `deny` will pass.
+`deny` passes on `main` since
+[#1254](https://github.com/DominicBurkart/nanna-coder/pull/1254), which also
+added it to the required `All Checks Passed` check. A passing `audit` alone does not mean that `deny`
+will pass, because `audit` only warns about some advisories that `deny` rejects.
 
 Still to be added:
 
@@ -210,8 +204,7 @@ review),
 [#1248](https://github.com/DominicBurkart/nanna-coder/pull/1248) (secrets),
 [#1249](https://github.com/DominicBurkart/nanna-coder/pull/1249) (license),
 [#1252](https://github.com/DominicBurkart/nanna-coder/pull/1252) (actions),
-[#1253](https://github.com/DominicBurkart/nanna-coder/pull/1253) (`--locked`),
-[#1254](https://github.com/DominicBurkart/nanna-coder/pull/1254) (`cargo deny`)
+[#1253](https://github.com/DominicBurkart/nanna-coder/pull/1253) (`--locked`)
 and
 [#1255](https://github.com/DominicBurkart/nanna-coder/pull/1255) (image
 scanning).
