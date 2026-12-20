@@ -221,21 +221,22 @@ jobs:
         run: |
           podman machine stop || true
 
-  macos-intel-probe:
-    name: macOS Intel virtualization probe (diagnostic, non-blocking)
-    # GitHub's nested-virtualization docs read as arm64-specific, so
-    # this checks whether Intel-hosted runners behave differently.
-    # Classifies its own result like macos-smoke does, but stays out of
-    # the gate: Intel-hosted runners have historically had long queue
-    # times on this repo. See docs/ci/macos-podman-bringup.md.
+  macos-intel-bringup:
+    name: macOS Intel full bring-up (podman machine, install, delegate)
     runs-on: macos-15-intel
-    needs: fast-checks-passed
-    timeout-minutes: 15
+    needs: build-images
+    timeout-minutes: 45
     env:
-      CONTAINERS_MACHINE_PROVIDER: applehv
       HOMEBREW_NO_AUTO_UPDATE: "1"
+      PODMAN_VERSION: "5.8.11"
+      PODMAN_PKG_SHA256: a564e3ebb73dba10ae581781a02c3eec1b0c52bcd22b87051e9a3e68a65de308
+      CLEAN_PATH: /opt/podman/bin:/bin:/usr/bin:/usr/sbin:/sbin
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-images
+          path: _images
 
       - name: Diagnostics
         run: |
@@ -243,41 +244,100 @@ jobs:
           sw_vers
           uname -m
           sysctl kern.hv_support || true
+          /bin/bash --version
+          command -v podman || true
 
-      - name: Install podman and classify the result
+      - name: Installer on a Mac without podman (records the Homebrew gap on Intel)
         run: |
-          set -x
-          LOG="$(mktemp)"
           set +e
-          brew install podman >"$LOG" 2>&1
+          /bin/bash scripts/install.sh --yes --no-start --no-claude-mcp >clean.log 2>&1
           status=$?
           set -e
-          cat "$LOG"
-
-          if [ "$status" -eq 0 ]; then
-            echo "::warning::brew install podman SUCCEEDED on macos-15-intel. Homebrew's podman formula previously required arm64 -- if this keeps happening, promote this job into a real Intel full bring-up lane. See docs/ci/macos-podman-bringup.md."
-            podman --version
-            set +e
-            podman machine init --cpus=2 --memory=3072 --disk-size=10
-            podman machine start
-            bringup_status=$?
-            set -e
-            podman machine list || true
-            podman info | head -40 || true
-            exit "$bringup_status"
+          cat clean.log
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::scripts/install.sh exited $status on a clean Intel Mac; this job installs podman from the upstream .pkg instead. $(tail -n 3 clean.log | tr '\n' ' ')"
           fi
 
-          if grep -qiE 'no bottle available|arm64 architecture is required' "$LOG"; then
-            echo "::notice::Homebrew's podman formula still doesn't support macOS Intel (the known, tracked packaging gap -- independent of GitHub Actions, this also affects real Intel Mac users). See docs/ci/macos-podman-bringup.md."
-            exit 0
-          fi
+      - name: Install podman from the upstream package
+        run: |
+          set -euo pipefail
+          curl -fsSL -o podman.pkg "https://github.com/containers/podman/releases/download/v${PODMAN_VERSION}/podman-installer-macos-amd64.pkg"
+          echo "${PODMAN_PKG_SHA256}  podman.pkg" | shasum -a 256 -c -
+          sudo installer -pkg podman.pkg -target /
+          /opt/podman/bin/podman --version
 
-          echo "::error::brew install podman failed with an error that doesn't match the known Intel packaging gap -- may be a new, different regression. See the log above and docs/ci/macos-podman-bringup.md."
-          exit 1
+      - name: One-line install with the published images (starts the podman machine)
+        run: |
+          set -euo pipefail
+          export PATH="$CLEAN_PATH"
+          /bin/bash -s -- --yes --no-start --no-claude-mcp <scripts/install.sh
+          podman machine list
+          podman info | head -40
+
+      - name: Load the images built from this commit
+        run: |
+          set -euo pipefail
+          export PATH="$CLEAN_PATH"
+          podman load -i _images/harness.tar
+          podman load -i _images/ollama.tar
+          podman images
+          rm -rf _images "$HOME/.config/nanna"
+
+      - name: One-line install with this commit's images
+        run: |
+          set -euo pipefail
+          export PATH="$CLEAN_PATH:$HOME/.local/bin"
+          /bin/bash -s -- --no-pull --skip-model-pull --yes --no-claude-mcp \
+            --harness-image nanna-coder-harness:latest \
+            --ollama-image nanna-coder-ollama:latest <scripts/install.sh 2>&1 | tee install.log
+          if grep -q 'nanna init failed' install.log; then
+            echo "::error::nanna init failed during install"
+            exit 1
+          fi
+          test -n "$(ls -A "$HOME/.config/nanna")"
+          podman pod ps
+          curl -fsS --max-time 5 http://localhost:11434/api/tags
+
+      - name: Start the fake Ollama on the Mac
+        run: |
+          set -euo pipefail
+          nohup /usr/bin/python3 scripts/ci/fake_ollama.py 18434 >fake-ollama.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS --max-time 2 http://localhost:18434/api/tags && break
+            sleep 1
+          done
+          curl -fsS --max-time 2 http://localhost:18434/api/tags
+
+      - name: Delegate from a repository under $HOME and apply the patch
+        run: |
+          set -euo pipefail
+          export PATH="$CLEAN_PATH:$HOME/.local/bin"
+          /bin/bash scripts/ci/macos_delegate.sh "$HOME/e2e-home/demo"
+
+      - name: Delegate from a repository under $TMPDIR (a symlinked path on macOS)
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          export PATH="$CLEAN_PATH:$HOME/.local/bin"
+          dir=$(mktemp -d)
+          echo "logical: $dir  physical: $(cd "$dir" && pwd -P)"
+          /bin/bash scripts/ci/macos_delegate.sh "$dir/demo"
+
+      - name: Failure diagnostics
+        if: failure()
+        run: |
+          export PATH="$CLEAN_PATH"
+          podman ps -a || true
+          podman logs --tail 50 ollama-service || true
+          podman machine ssh -- 'getent hosts host.containers.internal; curl -sS --max-time 5 http://host.containers.internal:18434/api/tags' || true
+          podman run --rm --pod nanna-coder-pod docker.io/library/alpine sh -c 'cat /etc/hosts; wget -qO- -T 5 http://host.containers.internal:18434/api/tags' || true
+          cat fake-ollama.log || true
 
       - name: Tear down
         if: always()
         run: |
+          export PATH="$CLEAN_PATH"
+          podman pod rm -f nanna-coder-pod || true
           podman machine stop || true
 
   windows-bringup:
@@ -429,8 +489,8 @@ jobs:
       - name: Verify gate covers every job
         run: |
           set -euo pipefail
-          # macos-intel-probe is deliberately non-blocking; see its job comment.
-          excluded=(install-test-gate macos-intel-probe)
+          # macos-intel-bringup is non-blocking while Intel-hosted runners queue for long.
+          excluded=(install-test-gate macos-intel-bringup)
           all_jobs=$(yq -r '.jobs | keys | .[]' .github/workflows/install-test.yml | sort)
           gate_needs=$(yq -r '.jobs["install-test-gate"].needs | .[]' .github/workflows/install-test.yml | sort)
           expected=$(comm -23 <(echo "$all_jobs") <(printf '%s\n' "${excluded[@]}" | sort))
@@ -461,11 +521,9 @@ jobs:
       # fails for real on a regression or an unexpected error, so no
       # special-casing is needed here either.
       #
-      # macos-intel-probe is deliberately left out of `needs:` entirely:
-      # it's purely exploratory (see its job comment), and Intel-hosted
-      # runners have historically had long queue times on this repo, so
-      # the gate shouldn't wait on it. Its result is still visible as its
-      # own check on the PR.
+      #
+      # macos-intel-bringup is left out of `needs:` because of Intel queue times.
+      # Its result is still visible as its own check on the PR.
       - if: ${{ needs.fast-checks-passed.result != 'success' || needs.macos-smoke.result != 'success' || needs.windows-bringup.result != 'success' }}
         run: |
           echo "::error::Required install-test job failed"
