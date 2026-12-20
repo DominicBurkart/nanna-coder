@@ -21,6 +21,7 @@ pub struct PodmanOllama {
     pub probe: Arc<dyn ModelProbe>,
     pub image: String,
     pub volume: String,
+    pub in_flight: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub fn container_name(model: &str) -> String {
@@ -35,10 +36,14 @@ impl PodmanOllama {
     async fn podman(&self, args: &[&str]) -> Result<String, String> {
         let runner = self.runner.clone();
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-        let output = tokio::task::spawn_blocking(move || runner.run("podman", &args))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("cannot run podman: {e}"))?;
+        let turn = self.in_flight.clone().lock_owned().await;
+        let output = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            runner.run("podman", &args)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("cannot run podman: {e}"))?;
         if output.success {
             Ok(output.stdout)
         } else {

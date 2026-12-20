@@ -7,19 +7,18 @@ use std::process::Command;
 use std::sync::Arc;
 
 #[tokio::test]
+#[ignore = "needs podman, an Ollama image and a volume holding the model; see TESTING.md"]
 async fn a_real_container_serves_a_model_and_is_removed() {
-    let (Ok(image), Ok(volume), Ok(model)) = (
-        std::env::var("NANNA_REAL_OLLAMA_IMAGE"),
-        std::env::var("NANNA_REAL_OLLAMA_VOLUME"),
-        std::env::var("NANNA_REAL_OLLAMA_MODEL"),
-    ) else {
-        return;
-    };
+    let setting = |name| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let image = setting("NANNA_REAL_OLLAMA_IMAGE");
+    let volume = setting("NANNA_REAL_OLLAMA_VOLUME");
+    let model = setting("NANNA_REAL_OLLAMA_MODEL");
     let backend = PodmanOllama {
         runner: Arc::new(SystemRunner),
         probe: Arc::new(HttpProbe::default()),
         image,
         volume,
+        in_flight: Arc::default(),
     };
     let base_url = backend.start(&model).await.unwrap();
     let provider =

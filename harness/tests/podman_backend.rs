@@ -66,6 +66,7 @@ fn backend(fail: Option<&'static str>, present: bool) -> (Arc<Runner>, Arc<Probe
         probe: probe.clone(),
         image: "img".into(),
         volume: "vol".into(),
+        in_flight: Arc::default(),
     };
     (runner, probe, backend)
 }
@@ -156,4 +157,63 @@ async fn leftover_model_containers_are_removed() {
             "podman rm -f abc def"
         ]
     );
+}
+
+struct SlowRun {
+    calls: Mutex<Vec<String>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl CommandRunner for SlowRun {
+    fn run(&self, _program: &str, args: &[String]) -> std::io::Result<RunOutput> {
+        if args[0] == "run" {
+            self.release.lock().unwrap().recv().ok();
+        }
+        self.calls.lock().unwrap().push(args[0].clone());
+        Ok(RunOutput {
+            success: true,
+            stdout: "127.0.0.1:1".into(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn removing_waits_for_an_abandoned_run_so_no_container_is_orphaned() {
+    let (release, receiver) = std::sync::mpsc::channel();
+    let runner = Arc::new(SlowRun {
+        calls: Mutex::new(Vec::new()),
+        release: Mutex::new(receiver),
+    });
+    let (_unused, _probe, template) = backend(None, true);
+    let backend = Arc::new(PodmanOllama {
+        runner: runner.clone(),
+        ..template
+    });
+    let starting = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.start("m").await }
+    });
+    while runner.calls.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    starting.abort();
+    let stopping = tokio::spawn({
+        let backend = backend.clone();
+        async move { backend.stop("m").await }
+    });
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *runner.calls.lock().unwrap(),
+        ["rm"],
+        "removed during the run"
+    );
+    release.send(()).unwrap();
+    stopping.await.unwrap().unwrap();
+    assert_eq!(*runner.calls.lock().unwrap(), ["rm", "run", "rm"]);
 }

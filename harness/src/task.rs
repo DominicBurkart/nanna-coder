@@ -11758,6 +11758,20 @@ mod managed_model_tests {
         dir
     }
 
+    async fn wait_for_line(log: &Log, line: &str) {
+        for _ in 0..2000 {
+            if log.0.lock().unwrap().iter().any(|l| l == line) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("never logged {line}: {:?}", log.0.lock().unwrap());
+    }
+
+    async fn drain(models: &Arc<ManagedModels>) {
+        drop(models.reserve("sentinel", key_now()).admit().await.unwrap());
+    }
+
     fn key_now() -> RequestKey {
         RequestKey {
             at: Timestamp::now(),
@@ -11776,7 +11790,6 @@ mod managed_model_tests {
         let second = manager
             .submit_task(task(second_repo.path(), "b"), provider.clone())
             .await;
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(matches!(
             manager.poll(&first).await.unwrap().status,
             TaskStatus::Pending
@@ -11784,9 +11797,10 @@ mod managed_model_tests {
         drop(blocker);
         manager.wait_terminal(&first).await.unwrap();
         manager.wait_terminal(&second).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drain(&models).await;
+        wait_for_line(&log, "start sentinel").await;
         assert_eq!(
-            *log.0.lock().unwrap(),
+            log.0.lock().unwrap()[..8],
             [
                 "start other",
                 "stop other",
@@ -11808,8 +11822,12 @@ mod managed_model_tests {
         let waiting = manager.submit_task(task(repo.path(), "a"), provider).await;
         manager.cancel(&waiting).await.unwrap();
         drop(blocker);
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        assert_eq!(*log.0.lock().unwrap(), ["start other", "stop other"]);
+        drain(&models).await;
+        wait_for_line(&log, "start sentinel").await;
+        assert_eq!(
+            log.0.lock().unwrap()[..3],
+            ["start other", "stop other", "start sentinel"]
+        );
     }
 
     #[tokio::test]
