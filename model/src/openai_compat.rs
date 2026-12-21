@@ -328,9 +328,10 @@ fn parse_choice(choice: RawChoice) -> Choice {
                 .collect()
         });
     let finish_reason = match choice.finish_reason.as_deref() {
-        Some("tool_calls") => FinishReason::ToolCalls,
         Some("length") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
+        Some("tool_calls") => FinishReason::ToolCalls,
+        _ if tool_calls.is_some() => FinishReason::ToolCalls,
         _ => FinishReason::Stop,
     };
     Choice {

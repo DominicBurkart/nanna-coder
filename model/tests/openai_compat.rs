@@ -310,6 +310,39 @@ async fn maps_finish_reasons() {
 }
 
 #[tokio::test]
+async fn tool_calls_are_dispatched_whatever_the_reason_says() {
+    let call = json!({"id": "a", "function": {"name": "f", "arguments": "{}"}});
+    for (raw, expected) in [
+        (json!("stop"), FinishReason::ToolCalls),
+        (Value::Null, FinishReason::ToolCalls),
+        (json!("odd"), FinishReason::ToolCalls),
+        (json!("length"), FinishReason::Length),
+        (json!("content_filter"), FinishReason::ContentFilter),
+    ] {
+        let body = json!({"choices": [{"message": {"tool_calls": [call]}, "finish_reason": raw}]});
+        let response = answer(body.to_string()).await;
+        assert_eq!(response.choices[0].finish_reason, Some(expected), "{raw}");
+    }
+}
+
+#[tokio::test]
+async fn a_silent_server_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let _socket = listener.accept().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    let config = OpenAiCompatConfig::new(url).with_timeout(Duration::from_millis(200));
+    let provider = OpenAiCompatProvider::new(config).unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), provider.chat(ask()))
+        .await
+        .expect("the configured timeout was not applied");
+    assert!(matches!(outcome, Err(ModelError::Network(e)) if e.is_timeout()));
+    held.abort();
+}
+
+#[tokio::test]
 async fn maps_http_failures_to_model_errors() {
     async fn failure(status: u16, body: &str) -> ModelError {
         let (url, _) = serve(status, body).await;
@@ -401,7 +434,10 @@ proptest! {
 #[tokio::test]
 #[ignore = "needs a running server: set NANNA_OPENAI_COMPAT_URL"]
 async fn completes_a_tool_round_trip_against_a_live_server() {
-    let url = std::env::var("NANNA_OPENAI_COMPAT_URL").expect("NANNA_OPENAI_COMPAT_URL");
+    let Ok(url) = std::env::var("NANNA_OPENAI_COMPAT_URL") else {
+        eprintln!("skipped: NANNA_OPENAI_COMPAT_URL is not set");
+        return;
+    };
     let config = OpenAiCompatConfig::new(url).with_reasoning_effort(ReasoningEffort::Low);
     let provider = OpenAiCompatProvider::new(config).unwrap();
     provider.health_check().await.unwrap();
