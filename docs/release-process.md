@@ -7,7 +7,7 @@ tool or run a release.
 a release's state and run some of the gates. There is no manual procedure
 either: do not release until everything under [Before 0.1.0](#before-010) is
 done. Everything else on this page is design unless it says it exists. Status is
-as of 2026-12-20; update this page in the pull request that changes it.
+as of 2026-12-21; update this page in the pull request that changes it.
 
 ## Rules
 
@@ -42,7 +42,7 @@ as of 2026-12-20; update this page in the pull request that changes it.
 | `check` | planned | validates `release.md` |
 | `preview` | planned | builds the page in a fresh worktree of the website and takes screenshots |
 | `approve` | planned | records the approver, the sha256 of `release.md` and the candidate commit |
-| `publish [--dry-run]` | planned | runs the publish steps below |
+| `publish <version> [--root DIR] [--checkout DIR] [--dry-run]` | exists, never run against real services | runs the publish steps below |
 
 A `/nanna-release` agent skill (planned) runs `start` and `report`, writes the
 prose slots, runs `check` and `preview`, then stops for the maintainer. It does
@@ -51,8 +51,11 @@ not start the benchmark without the maintainer's go-ahead.
 ## State
 
 Each release has a directory, `releases/<version>/`, committed on the release
-branch. `status` reads `state.toml` there. No command writes it yet and `main`
-has no `releases/` directory, so `status` currently reports a missing file.
+branch. `status` and `publish` read `state.toml` there, relative to `--root`
+(default `.`). Only `publish` writes it, to advance the phase and record each
+crate it has published; it never commits the file. `main` has no `releases/`
+directory, and no command creates one yet, so `status` currently reports a
+missing file.
 
 The library code behind it exists in [`xtask/src`](../xtask/src):
 
@@ -76,8 +79,9 @@ The library code behind it exists in [`xtask/src`](../xtask/src):
 
 `deny` passes on `main` since
 [#1254](https://github.com/DominicBurkart/nanna-coder/pull/1254), which also
-added it to the required `All Checks Passed` check. A passing `audit` alone does not mean that `deny`
-will pass, because `audit` only warns about some advisories that `deny` rejects.
+added it to the required `All Checks Passed` check. A passing `audit` alone
+does not mean that `deny` will pass, because `audit` only warns about some
+advisories that `deny` rejects.
 
 Still to be added:
 
@@ -155,29 +159,49 @@ build draws them.
 
 ## Publish
 
-Planned. `publish` first checks that `HEAD`, the candidate tag, `nanna_commit`
-in `summary.json` and the approved commit are identical, and that `release.md`
-still has the approved sha256. Any mismatch aborts.
+`publish <version>` exists and is covered by tests that use fake command
+runners. It has never run against crates.io, GitHub or the maintainer's signing
+key, including with `--dry-run`. A release that is already published exits 0
+with "already published". Otherwise the phase must be `approved` or
+`publishing`, and it aborts on any mismatch in these checks:
 
-`--dry-run` runs steps 1 to 3, creates a draft GitHub release and stops.
+- `state.toml` is for this version with a `v<version>-rc.` candidate tag, and
+  its `crates` are exactly the workspace's publishable crates.
+- `HEAD`, the candidate tag, `rc_commit` in `state.toml`, `nanna_commit` in
+  `bench/summary.json` and the approved commit are identical.
+- `release.md` still has the approved sha256.
+- Nothing outside `releases/` is uncommitted.
 
-1. Run all gates again on that commit.
+Then it works through these steps:
+
+1. Run all gates again on that commit, including the workspace-wide packaging
+   check. Checking `nanna` on its own fails until the other three crates are on
+   crates.io.
 2. Order the crates from `cargo metadata`, not a hard-coded list. Today that is
-   the three library dependencies, then `nanna`.
-3. Check packaging for the whole workspace. Checking `nanna` on its own fails
-   until the other three are on crates.io.
-4. Create the signed tag `v<version>` locally and verify it. Do not push it. A
+   the three library dependencies, then `nanna`. Check that each crate ships
+   both license files.
+3. Check that `v<version>` is absent from the remote or already points at the
+   candidate commit, and that `gh` is logged in. Then print the plan: which
+   crates it will publish and which are already on crates.io.
+4. With `--dry-run`, stop here. A dry run still runs the gates (which fetch the
+   advisory database and package the crates) and queries crates.io, the remote
+   and `gh`. It creates no tag, publishes nothing, creates no GitHub release,
+   writes no state and does not ask for confirmation.
+5. Create the signed tag `v<version>` locally and verify it. Do not push it. A
    signing failure here leaves nothing published. (Tag first, push last was
    decided on 2026-12-19.)
-5. Ask the maintainer to confirm.
-6. For each crate in order: skip it if that version is already on crates.io,
-   otherwise `cargo publish -p <crate>`. Poll the index until the version
-   appears, then record it in `state.toml`. Running `publish` again resumes.
-7. Once all crates are up, push the tag, create the GitHub release from
-   `release.md` and open a draft PR on the website. The maintainer merges and
-   deploys it.
+6. Ask the maintainer to type `publish <version>`. Declining leaves the signed
+   local tag in place; remove it with `git tag -d`.
+7. Check the identity again and move the phase to `publishing`. For each crate
+   in order: skip it if that version is already on crates.io, otherwise
+   `cargo publish -p <crate>` and poll the index until the version appears,
+   for at most 10 minutes. Record the crate in `state.toml` either way. If the
+   poll times out, `publish` fails; running it again resumes where it stopped.
+8. Once all crates are up, push the tag and create the GitHub release from
+   `release.md`, unless that release already exists, then move the phase to
+   `published`. Opening the website draft PR is not part of `publish`.
 
-Publishing the GitHub release also triggers the existing `release` job in
+Publishing the GitHub release should also trigger the existing `release` job in
 [`ci.yml`](../.github/workflows/ci.yml), which builds binaries and attaches them
 as `harness-<target>`.
 
@@ -189,10 +213,10 @@ as `harness-<target>`.
 
 Remaining tool work, in order:
 
-1. The publish pipeline: `publish`, with the license, secrets and package
-   contents gates.
+1. The license-change and secrets gates, if they are to block `0.1.0`. `publish`
+   already checks that each crate ships both license files.
 2. `start` and `approve`, which write `state.toml`; `start` applies the 28-day
-   rule.
+   rule. `publish` cannot run in the normal flow until they exist.
 3. `report` and `check`.
 4. The website changes.
 5. `preview` and the skill.
@@ -213,10 +237,12 @@ scanning).
 - When does the SWE-bench Lite run for `0.1.0` happen?
 - Which work gets a large multi-agent implementation effort: the unmerged
   prerequisites, the release tool or the M1.1 backlog?
-- Does `start` push the `-rc.N` tag, or keep it local?
+- Does `start` push the `-rc.N` tag, or keep it local? `publish` only reads it
+  locally.
 - How are task times kept comparable when other work loads the benchmark host?
 - Which benchmark do releases after `0.1.0` run?
-- `state.toml` is committed on the release branch, but `publish` requires `HEAD`
-  to be the candidate commit. Where does `publish` read and write state?
+- `publish` reads and writes `state.toml` under `--root` and requires that
+  nothing outside `releases/` is uncommitted. Does the maintainer commit the
+  updated file afterwards, and where?
 - A version bump has to be on `main` before the candidate is tagged. Does
   `start` open that PR first?
