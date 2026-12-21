@@ -132,9 +132,9 @@ jobs:
       shell: bash
       run: |
         if [ "${{ runner.os }}" = "Linux" ]; then
-          nix develop --command cargo nextest run --workspace --lib --all-features
+          nix develop --command cargo nextest run --locked --workspace --lib --all-features
         else
-          cargo nextest run --workspace --lib --all-features
+          cargo nextest run --locked --workspace --lib --all-features
         fi
 
     - name: Run doctests
@@ -142,24 +142,24 @@ jobs:
       shell: bash
       run: |
         if [ "${{ runner.os }}" = "Linux" ]; then
-          nix develop --command cargo test --doc --workspace --all-features
+          nix develop --command cargo test --locked --doc --workspace --all-features
         else
-          cargo test --doc --workspace --all-features
+          cargo test --locked --doc --workspace --all-features
         fi
 
     - name: Run integration tests
       if: matrix.test-type == 'integration'
       shell: bash
       run: |
-        nix develop --command cargo nextest run --workspace --test '*' --all-features
+        nix develop --command cargo nextest run --locked --workspace --test '*' --all-features
 
     - name: Run integration tests (container)
       if: matrix.test-type == 'integration-container'
       shell: bash
       run: |
-        nix develop --command cargo nextest run --workspace --test '*' --all-features --test-threads=1
+        nix develop --command cargo nextest run --locked --workspace --test '*' --all-features --test-threads=1
         if curl -s --max-time 5 http://localhost:11434/api/tags > /dev/null 2>&1; then
-          nix develop --command cargo nextest run --workspace --test '*' --all-features --run-ignored ignored-only --test-threads=1
+          nix develop --command cargo nextest run --locked --workspace --test '*' --all-features --run-ignored ignored-only --test-threads=1
         else
           echo "Ollama not reachable on port 11434, skipping model integration tests"
         fi
@@ -168,17 +168,15 @@ jobs:
       if: matrix.test-type == 'lint'
       shell: bash
       run: |
-        nix develop --command cargo clippy --workspace --all-targets --all-features -- -D warnings
+        nix develop --command cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
         nix develop --command cargo fmt --all -- --check
-        nix develop --command cargo doc --no-deps --workspace
+        nix develop --command cargo doc --locked --no-deps --workspace
 
     - name: Run security checks
       if: matrix.test-type == 'security'
       shell: bash
       run: |
         if [ "${{ runner.os }}" = "Linux" ]; then
-          echo "⚠️ Skipping cargo audit due to CVSS 4.0 incompatibility"
-          echo "⚠️ Skipping cargo deny due to CVSS 4.0 incompatibility"
           # Increased timeout from 600s to 1800s (30 min) to accommodate E2E containerized tests
           # which run slower under tarpaulin instrumentation. `--workspace --all-features`
           # ensures feature-gated modules (e.g. `model::anthropic`, `eval-runner`) are
@@ -190,7 +188,7 @@ jobs:
           # that run mark their own lines as covered, which is what codecov's patch
           # metric rewards. `#[ignore]` tests still surface as uncovered, which is the
           # correct signal — they're explicitly opt-in.
-          nix develop --command cargo tarpaulin --workspace --all-features --skip-clean --out Lcov --output-dir . --timeout 1800
+          nix develop --command cargo tarpaulin --locked --workspace --all-features --skip-clean --out Lcov --output-dir . --timeout 1800
         else
           echo "⚠️ Security checks skipped on ${{ runner.os }}"
         fi
@@ -263,9 +261,9 @@ jobs:
       if: runner.os == 'macOS'
       run: |
         if [ "${{ matrix.cross }}" = "true" ]; then
-          cargo build --release --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
         else
-          cargo build --release
+          cargo build --locked --release
         fi
 
     - name: Prepare artifacts (Nix)
@@ -601,10 +599,10 @@ jobs:
       run: |
         if [ "${{ matrix.target }}" = "aarch64-darwin" ]; then
           rustup target add aarch64-apple-darwin
-          cargo build --release --target aarch64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
           cp target/aarch64-apple-darwin/release/nanna harness-${{ matrix.target }}
         else
-          cargo build --release
+          cargo build --locked --release
           cp target/release/nanna harness-${{ matrix.target }}
         fi
 
@@ -618,6 +616,25 @@ jobs:
         asset_name: harness-${{ matrix.target }}
         asset_content_type: application/octet-stream
 
+  supply-chain-deny:
+    name: supply-chain/deny
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        persist-credentials: false
+
+    - name: cargo deny (advisories, bans, licenses, sources)
+      uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      with:
+        command: check
+        arguments: --locked
+        command-arguments: advisories bans licenses sources
+
   all-checks:
     name: All Checks Passed
     runs-on: ubuntu-latest
@@ -630,6 +647,7 @@ jobs:
       - build-matrix
       - build-containers
       - security-scan
+      - supply-chain-deny
       - cache-maintenance
       - release
     steps:

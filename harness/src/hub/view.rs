@@ -8,7 +8,7 @@ use crate::pr_tools::{
     fenced_untrusted_as, redact_resilient, strip_unprintable, untrusted_notice_as, Budget,
     FenceLabel,
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use std::cmp::Reverse;
@@ -360,9 +360,9 @@ pub struct SessionDetail {
     pub write_paths: Vec<String>,
     pub subtask: String,
     pub status: SessionStatus,
-    pub created_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_activity: Timestamp,
+    pub ended_at: Option<Timestamp>,
     pub note: Option<String>,
     pub result_summary: Option<String>,
     pub touched_paths: Vec<String>,
@@ -419,7 +419,7 @@ struct Entry {
     scope: Scope,
     snapshot: Arc<Snapshot>,
     offset: usize,
-    issued: DateTime<Utc>,
+    issued: Timestamp,
 }
 
 /// Server-side snapshots behind cursors. A cursor is a random token; the table maps it to the
@@ -434,7 +434,7 @@ struct Entry {
 ///
 /// let table = CursorTable::new();
 /// let owner = SessionId::from_task(nanna::task::TaskId("a".into()));
-/// assert_eq!(table.live_for(&owner, chrono::Utc::now()), 0);
+/// assert_eq!(table.live_for(&owner, jiff::Timestamp::now()), 0);
 /// ```
 pub struct CursorTable {
     entries: Mutex<HashMap<Uuid, Entry>>,
@@ -452,8 +452,8 @@ impl fmt::Debug for CursorTable {
     }
 }
 
-fn ttl() -> Duration {
-    Duration::minutes(CURSOR_TTL_MINUTES)
+fn ttl() -> SignedDuration {
+    SignedDuration::from_mins(CURSOR_TTL_MINUTES)
 }
 
 impl CursorTable {
@@ -468,7 +468,7 @@ impl CursorTable {
     }
 
     /// How many unexpired cursors `owner` holds at `now`.
-    pub fn live_for(&self, owner: &SessionId, now: DateTime<Utc>) -> usize {
+    pub fn live_for(&self, owner: &SessionId, now: Timestamp) -> usize {
         self.lock()
             .values()
             .filter(|e| e.owner == *owner && now < e.issued + ttl())
@@ -481,11 +481,11 @@ impl CursorTable {
         scope: &Scope,
         snapshot: &Arc<Snapshot>,
         offset: usize,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> CursorToken {
         let mut entries = self.lock();
         entries.retain(|_, e| now < e.issued + ttl());
-        let mut mine: Vec<(DateTime<Utc>, Uuid)> = entries
+        let mut mine: Vec<(Timestamp, Uuid)> = entries
             .iter()
             .filter(|(_, e)| e.owner == *viewer.session)
             .map(|(token, e)| (e.issued, *token))
@@ -515,7 +515,7 @@ impl CursorTable {
         viewer: &Viewer<'_>,
         scope: &Scope,
         token: &CursorToken,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<(Arc<Snapshot>, usize), ViewError> {
         let mut entries = self.lock();
         let entry = entries.get(&token.0).ok_or(ViewError::CursorInvalid)?;
@@ -604,7 +604,7 @@ fn status_rank(status: SessionStatus) -> u8 {
     }
 }
 
-fn activity_key(record: &SessionRecord) -> (u8, Reverse<DateTime<Utc>>, &SessionId) {
+fn activity_key(record: &SessionRecord) -> (u8, Reverse<Timestamp>, &SessionId) {
     (
         status_rank(record.status),
         Reverse(record.last_activity),
@@ -620,7 +620,7 @@ struct Ranked<'a> {
 }
 
 impl Ranked<'_> {
-    fn proximity_key(&self) -> (u8, usize, u8, Reverse<DateTime<Utc>>, &SessionId) {
+    fn proximity_key(&self) -> (u8, usize, u8, Reverse<Timestamp>, &SessionId) {
         let relation_rank = match self.relation {
             Relation::SelfNode => 0,
             Relation::Parent => 1,
@@ -827,7 +827,7 @@ fn serve(
     scope: &Scope,
     token: Option<&CursorToken>,
     fresh: impl FnOnce() -> Snapshot,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<PageOut, ViewError> {
     let (snapshot, offset) = match token {
         Some(token) => cursors.resolve(world.viewer, scope, token, now)?,
@@ -869,7 +869,7 @@ fn list_for(
     store: &dyn SessionStore,
     cursors: &CursorTable,
     request: &ListRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<SessionPage, ViewError> {
     let records = load(store, viewer)?;
     let world = World::new(viewer, &records);
@@ -914,7 +914,7 @@ fn tree_for(
     store: &dyn SessionStore,
     cursors: &CursorTable,
     request: &TreeRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<TreeView, ViewError> {
     let records = load(store, viewer)?;
     let world = World::new(viewer, &records);
@@ -1063,7 +1063,7 @@ fn describe_for(
 /// `PAGE_SIZE` never produce either. Any store failure is an error with no partial data.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::hub::lineage::SessionBinding;
 /// use nanna::hub::store::SessionStore;
 /// use nanna::hub::view::{sessions_list, CursorTable, ListRequest, SessionPage, ViewError};
@@ -1073,7 +1073,7 @@ fn describe_for(
 ///     cursors: &CursorTable,
 ///     who: &SessionBinding,
 /// ) -> Result<SessionPage, ViewError> {
-///     sessions_list(store, cursors, who, &ListRequest::default(), Utc::now())
+///     sessions_list(store, cursors, who, &ListRequest::default(), Timestamp::now())
 /// }
 /// let _ = first_page;
 /// ```
@@ -1082,7 +1082,7 @@ pub fn sessions_list(
     cursors: &CursorTable,
     binding: &SessionBinding,
     request: &ListRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<SessionPage, ViewError> {
     list_for(&Viewer::from(binding), store, cursors, request, now)
 }
@@ -1092,7 +1092,7 @@ pub fn sessions_list(
 /// outside the caller's root is [`ViewError::NotVisible`], exactly as an unknown id.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::hub::lineage::SessionBinding;
 /// use nanna::hub::store::SessionStore;
 /// use nanna::hub::view::{sessions_tree, CursorTable, TreeRequest, TreeView, ViewError};
@@ -1102,7 +1102,7 @@ pub fn sessions_list(
 ///     cursors: &CursorTable,
 ///     who: &SessionBinding,
 /// ) -> Result<TreeView, ViewError> {
-///     sessions_tree(store, cursors, who, &TreeRequest::default(), Utc::now())
+///     sessions_tree(store, cursors, who, &TreeRequest::default(), Timestamp::now())
 /// }
 /// let _ = my_tree;
 /// ```
@@ -1111,7 +1111,7 @@ pub fn sessions_tree(
     cursors: &CursorTable,
     binding: &SessionBinding,
     request: &TreeRequest,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<TreeView, ViewError> {
     tree_for(&Viewer::from(binding), store, cursors, request, now)
 }
@@ -1172,7 +1172,6 @@ mod tests {
     };
     use crate::hub::store::{ActiveSession, InMemoryMessageStore, InMemorySessionStore, Retention};
     use crate::task::TaskId;
-    use chrono::TimeZone;
     use proptest::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1182,8 +1181,8 @@ mod tests {
         SessionId::from_task(TaskId(name.to_string()))
     }
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn root(n: u128) -> RootId {
@@ -1393,13 +1392,13 @@ mod tests {
         let lineage = Lineage::root_child(root(1));
         let owner = caller("a", &lineage);
         let token = table.issue(&owner.view(), &Scope::List, &some_snapshot(), 20, at(0));
-        let live = Duration::minutes(CURSOR_TTL_MINUTES);
+        let live = SignedDuration::from_mins(CURSOR_TTL_MINUTES);
         let (snapshot, offset) = table
             .resolve(
                 &owner.view(),
                 &Scope::List,
                 &token,
-                at(0) + live - Duration::seconds(1),
+                at(0) + live - SignedDuration::from_secs(1),
             )
             .unwrap();
         assert_eq!((snapshot.ids.len(), offset), (1, 20));
@@ -1499,7 +1498,8 @@ mod tests {
         let lineage = Lineage::root_child(root(1));
         let owner = caller("a", &lineage);
         let old = table.issue(&owner.view(), &Scope::List, &some_snapshot(), 20, at(0));
-        let later = at(0) + Duration::minutes(CURSOR_TTL_MINUTES) + Duration::seconds(1);
+        let later =
+            at(0) + SignedDuration::from_mins(CURSOR_TTL_MINUTES) + SignedDuration::from_secs(1);
         table.issue(&owner.view(), &Scope::List, &some_snapshot(), 20, later);
         assert_eq!(table.live_for(&owner.session, later), 1);
         assert!(table
@@ -1969,7 +1969,7 @@ mod tests {
             ask(&other_owner, &token, at(1001)),
             ask(&other_root, &token, at(1001)),
             ask(&me, &CursorToken(Uuid::from_u128(5)), at(1001)),
-            ask(&me, &token, at(1000) + Duration::minutes(11)),
+            ask(&me, &token, at(1000) + SignedDuration::from_mins(11)),
         ];
         for error in &errors {
             assert_eq!(error.as_ref().err(), Some(&ViewError::CursorInvalid));
@@ -2679,7 +2679,7 @@ mod tests {
             &self,
             id: SessionId,
             s: SessionStatus,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), StoreError> {
             self.1.pass()?;
             self.0.set_status(id, s, at)
@@ -2688,7 +2688,7 @@ mod tests {
             self.1.pass()?;
             self.0.set_note(id, note)
         }
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.1.pass()?;
             self.0.prune(now, policy)
         }
@@ -2753,7 +2753,7 @@ mod tests {
             self.1.pass()?;
             self.0.transition(id, from, to, release)
         }
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.1.pass()?;
             self.0.prune(now, policy)
         }

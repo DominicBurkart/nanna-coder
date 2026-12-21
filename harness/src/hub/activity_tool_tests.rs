@@ -11,7 +11,7 @@ use crate::leases::SystemClock;
 use crate::task::TaskId;
 use crate::tools::{Tool, ToolError, ToolRegistry, ToolResult};
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use model::types::{FunctionDefinition, JsonSchema, PropertySchema, SchemaType, ToolDefinition};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -208,7 +208,7 @@ async fn a_call_stopped_by_the_production_hold_is_logged_as_not_ok() {
     let log = Arc::new(EscalationLog::in_memory());
     let incident = Escalation::new(Severity::Incident, EscalationSource::Rollout, "r/r", "down")
         .with_id("inc-1");
-    log.hold(&incident, Utc::now()).unwrap();
+    log.hold(&incident, Timestamp::now()).unwrap();
     let mut registry = ToolRegistry::new()
         .with_production_hold(log, None)
         .with_activity_sink(sink_over(store.clone(), null()));

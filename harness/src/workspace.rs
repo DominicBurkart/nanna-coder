@@ -1301,7 +1301,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: chrono::Utc::now() - chrono::Duration::minutes(12),
+                deployed_at: jiff::Timestamp::now() - jiff::SignedDuration::from_mins(12),
                 identity: Some("stamped".to_string()),
             },
         );
@@ -1330,7 +1330,7 @@ mod tests {
             repo: "o/n".to_string(),
             pr: 7,
             url: "http://127.0.0.1:1".to_string(),
-            deployed_at: chrono::Utc::now() - chrono::Duration::minutes(3),
+            deployed_at: jiff::Timestamp::now() - jiff::SignedDuration::from_mins(3),
             identity: None,
         };
         ws.sandboxes().insert(&task_id, handle());
@@ -1367,7 +1367,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: chrono::Utc::now(),
+                deployed_at: jiff::Timestamp::now(),
                 identity: None,
             },
         );
@@ -1388,7 +1388,7 @@ mod tests {
                 "t1",
                 "o/n",
                 crate::budget::BudgetClass::Ci,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
             )
             .await;
         assert!(denied.is_err());

@@ -970,7 +970,7 @@ mod tests {
     use crate::leases::SimulatedClock;
     use crate::task::TaskId;
     use async_trait::async_trait;
-    use chrono::{Duration as Span, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use proptest::prelude::*;
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
@@ -981,8 +981,8 @@ mod tests {
         format!("{}_{}", "ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
     }
 
-    fn start() -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> jiff::Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     struct Scripted {
@@ -1269,13 +1269,13 @@ mod tests {
             matches!(err, HubError::RateLimited(wait) if wait == std::time::Duration::from_secs(600)),
             "{err:?}"
         );
-        world.clock.advance(Span::seconds(599));
+        world.clock.advance(SignedDuration::from_secs(599));
         let err = hub.send(&a, req(&b, "hi")).await.unwrap_err();
         assert!(
             matches!(err, HubError::RateLimited(wait) if wait == std::time::Duration::from_secs(1)),
             "{err:?}"
         );
-        world.clock.advance(Span::seconds(1));
+        world.clock.advance(SignedDuration::from_secs(1));
         assert!(hub.send(&a, req(&b, "hi")).await.is_ok());
         assert_eq!(world.messages.unread(b.session().clone()).unwrap(), 31);
     }
@@ -1301,7 +1301,7 @@ mod tests {
             }
         }
         assert_eq!(sent, 5);
-        world.clock.advance(Span::seconds(3600));
+        world.clock.advance(SignedDuration::from_secs(3600));
         assert!(hub.send(&spawned[0], req(&target, "x")).await.is_ok());
     }
 
@@ -2069,7 +2069,7 @@ mod tests {
         ) -> Result<StoredMessage, StoreError> {
             self.inner.transition(id, from, to, release)
         }
-        fn prune(&self, now: chrono::DateTime<Utc>, policy: &Retention) -> Count {
+        fn prune(&self, now: jiff::Timestamp, policy: &Retention) -> Count {
             self.inner.prune(now, policy)
         }
     }
@@ -2575,7 +2575,7 @@ mod tests {
         assert_eq!(note_of(&world, &a), before);
         let sent = hub.send(&a, req(&b, "hi")).await.unwrap_err();
         assert_eq!(format!("{err}"), format!("{sent}"));
-        world.clock.advance(Span::seconds(600));
+        world.clock.advance(SignedDuration::from_secs(600));
         hub.set_note(&a, "later").unwrap();
         assert_eq!(note_of(&world, &a), Some(format!("{WHO}later")));
         assert!(hub.set_note(&b, "other sender").is_ok());
@@ -3761,7 +3761,7 @@ mod tests {
         }
         let third = hub.send_as_operator(&world.root, operator_req(to_one(&b), "z"));
         assert!(matches!(third, Err(HubError::RateLimited(_))), "{third:?}");
-        world.clock.advance(Span::seconds(601));
+        world.clock.advance(SignedDuration::from_secs(601));
         let later = hub.send_as_operator(&world.root, operator_req(to_one(&b), "z"));
         assert!(later.is_ok(), "{later:?}");
     }
