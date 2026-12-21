@@ -131,6 +131,13 @@ class SecretScanTests(unittest.TestCase):
             with self.subTest(event=event, before=before):
                 self.assert_leak(self.scan(event, before, head))
 
+    def test_gitattributes_cannot_hide_a_secret_from_the_scan(self):
+        self.commit(".gitattributes", "*.env -diff\n")
+        head = self.commit("s.env", f"token = {fake_token()}\n")
+        for event, before in (("pull_request", self.base), ("push", self.base), ("push", ZERO)):
+            with self.subTest(event=event, before=before):
+                self.assert_leak(self.scan(event, before, head))
+
     def test_clean_merges_pass(self):
         head = self.merge(conflict=True)
         for event, before in (("pull_request", self.base), ("push", self.base), ("push", ZERO)):

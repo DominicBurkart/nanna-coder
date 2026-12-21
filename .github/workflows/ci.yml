@@ -69,7 +69,7 @@ jobs:
           echo "::error::octopus merges have no remerge diff and cannot be scanned"
           exit 1
         fi
-        "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 --log-opts="--diff-merges=remerge $range" .
+        "$RUNNER_TEMP/gitleaks" git --redact --verbose --exit-code 1 --log-opts="--diff-merges=remerge --text $range" .
 
   test-matrix:
     name: ${{ matrix.test-type }} (${{ matrix.os }})
