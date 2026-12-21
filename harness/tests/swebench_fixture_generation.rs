@@ -5,7 +5,7 @@
 //! `evals/datasets/swebench-verified-sample.jsonl`:
 //!
 //! ```sh
-//! cargo test -p harness --test swebench_fixture_generation -- --ignored --nocapture
+//! cargo test -p nanna --test swebench_fixture_generation -- --ignored --nocapture
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -153,7 +153,7 @@ fn vendored_fixtures_stay_in_sync_with_dataset() {
             actual.trim(),
             expected.trim(),
             "fixture {} drifted from adapter output — regenerate with: \
-             cargo test -p harness --test swebench_fixture_generation -- \
+             cargo test -p nanna --test swebench_fixture_generation -- \
              --ignored --nocapture",
             fixture.display()
         );
