@@ -4,10 +4,12 @@ How nanna is released, for maintainers and coding agents who build the release
 tool or run a release.
 
 **You cannot run a release with the tool yet.** `cargo xtask release` can print
-a release's state and run some of the gates. There is no manual procedure
-either: do not release until everything under [Before 0.1.0](#before-010) is
-done. Everything else on this page is design unless it says it exists. Status is
-as of 2026-12-21; update this page in the pull request that changes it.
+a release's state, run some of the gates and publish an approved release.
+Nothing creates or approves a release yet, so there is nothing to publish.
+There is no manual procedure either: do not release until everything under
+[Before 0.1.0](#before-010) is done. Everything else on this page is design
+unless it says it exists. Status is as of 2026-12-21; update this page in the
+pull request that changes it.
 
 ## Rules
 
@@ -90,8 +92,8 @@ Still to be added:
   written `releases/<version>/license-change.md`; the change is then the first
   highlight. List new dependency license identifiers in `report.json`.
 - **Secrets.** Scan the release commit.
-- **Package contents.** Check that `cargo package --list` shows both license
-  files.
+- **Package contents in `gates`.** `publish` already checks that each crate
+  ships both license files; `gates` does not.
 
 ## Benchmark
 
@@ -165,8 +167,7 @@ key, including with `--dry-run`. A release that is already published exits 0
 with "already published". Otherwise the phase must be `approved` or
 `publishing`, and it aborts on any mismatch in these checks:
 
-- `state.toml` is for this version with a `v<version>-rc.` candidate tag, and
-  its `crates` are exactly the workspace's publishable crates.
+- `state.toml` is for this version and has a `v<version>-rc.` candidate tag.
 - `HEAD`, the candidate tag, `rc_commit` in `state.toml`, `nanna_commit` in
   `bench/summary.json` and the approved commit are identical.
 - `release.md` still has the approved sha256.
@@ -178,8 +179,9 @@ Then it works through these steps:
    check. Checking `nanna` on its own fails until the other three crates are on
    crates.io.
 2. Order the crates from `cargo metadata`, not a hard-coded list. Today that is
-   the three library dependencies, then `nanna`. Check that each crate ships
-   both license files.
+   the three library dependencies, then `nanna`. Abort unless the `crates` in
+   `state.toml` are exactly the workspace's publishable crates, and check that
+   each crate ships both license files.
 3. Check that `v<version>` is absent from the remote or already points at the
    candidate commit, and that `gh` is logged in. Then print the plan: which
    crates it will publish and which are already on crates.io.
@@ -226,8 +228,7 @@ Additional CI checks are open as drafts:
 review),
 [#1248](https://github.com/DominicBurkart/nanna-coder/pull/1248) (secrets),
 [#1249](https://github.com/DominicBurkart/nanna-coder/pull/1249) (license),
-[#1252](https://github.com/DominicBurkart/nanna-coder/pull/1252) (actions),
-[#1253](https://github.com/DominicBurkart/nanna-coder/pull/1253) (`--locked`)
+[#1252](https://github.com/DominicBurkart/nanna-coder/pull/1252) (actions)
 and
 [#1255](https://github.com/DominicBurkart/nanna-coder/pull/1255) (image
 scanning).
