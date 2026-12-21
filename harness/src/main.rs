@@ -4692,31 +4692,55 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StartLog(std::sync::Mutex<Vec<String>>);
+    struct StartLog {
+        lines: std::sync::Mutex<Vec<String>>,
+        delay: std::time::Duration,
+        fail: bool,
+    }
 
     #[async_trait::async_trait]
     impl nanna::model_gate::ModelBackend for StartLog {
         async fn start(&self, model: &str) -> Result<String, String> {
-            self.0.lock().unwrap().push(format!("start {model}"));
+            tokio::time::sleep(self.delay).await;
+            if self.fail {
+                return Err("no image".to_string());
+            }
+            self.lines.lock().unwrap().push(format!("start {model}"));
             Ok(model.to_string())
         }
         async fn stop(&self, model: &str) -> Result<(), String> {
-            self.0.lock().unwrap().push(format!("stop {model}"));
+            self.lines.lock().unwrap().push(format!("stop {model}"));
             Ok(())
         }
     }
 
-    async fn restore_managed(queue_text: Option<&str>) -> Vec<String> {
+    struct Restored {
+        log: Vec<String>,
+        failure: Option<String>,
+        error_type: Option<String>,
+    }
+
+    async fn restore_managed(
+        queue_text: Option<&str>,
+        delay: std::time::Duration,
+        fail: bool,
+    ) -> Restored {
         let dir = tempfile::tempdir().unwrap();
         let queue = dir.path().join("queue.jsonl");
+        let mut id = None;
         if let Some(text) = queue_text {
             let entry =
                 nanna::scheduler::QueuedTask::new(text, dir.path().to_path_buf(), "HEAD", "m", 5)
                     .with_identity_hint(Some("rust-implementer".to_string()));
+            id = Some(entry.id.clone());
             let line = serde_json::json!({"op": "insert", "task": entry});
             std::fs::write(&queue, format!("{line}\n")).unwrap();
         }
-        let starts = std::sync::Arc::new(StartLog::default());
+        let starts = std::sync::Arc::new(StartLog {
+            delay,
+            fail,
+            ..StartLog::default()
+        });
         let models = nanna::managed_models::ManagedModels::new(
             nanna::model_gate::ModelGate::new(starts.clone(), std::num::NonZeroUsize::MIN),
             Box::new(|_| {
@@ -4727,7 +4751,7 @@ mod tests {
         );
         let provider =
             std::sync::Arc::new(nanna::managed_models::GatedProvider::new(models.clone()));
-        let manager = build_mcp_task_manager(
+        let built = build_mcp_task_manager(
             provider,
             "spawn-reviewer",
             &queue,
@@ -4738,26 +4762,61 @@ mod tests {
             None,
             Some(models.clone()),
         )
-        .await
-        .unwrap();
+        .await;
+        let (failure, error_type) = match (&built, &id) {
+            (Err(error), _) => (Some(error.to_string()), None),
+            (Ok(manager), Some(id)) => match manager.poll(id).await.map(|task| task.status) {
+                Some(nanna::task::TaskStatus::Failed { diagnostics, .. }) => {
+                    (None, Some(diagnostics.error_type))
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
         models.shutdown().await;
-        drop(manager);
-        let log = starts.0.lock().unwrap().clone();
-        log
+        drop(built);
+        let log = starts.lines.lock().unwrap().clone();
+        Restored {
+            log,
+            failure,
+            error_type,
+        }
     }
+
+    const NO_DELAY: std::time::Duration = std::time::Duration::ZERO;
 
     #[tokio::test]
     async fn a_restore_brings_up_the_auditor_model_first() {
-        let log = restore_managed(Some("Add a test.")).await;
+        let restored = restore_managed(Some("Add a test."), NO_DELAY, false).await;
         assert_eq!(
-            log.first().map(String::as_str),
+            restored.log.first().map(String::as_str),
             Some("start spawn-reviewer"),
-            "{log:?}"
+            "{:?}",
+            restored.log
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_auditor_load_does_not_use_up_the_restore_deadline() {
+        let slow = nanna::task::RESTORE_AUDIT_DEADLINE * 6;
+        let restored = restore_managed(Some("Add a test."), slow, false).await;
+        assert_eq!(restored.failure, None);
+        assert_eq!(
+            restored.error_type.as_deref(),
+            Some("RestoreAuditFailed"),
+            "the audit ran inside the loaded model's slot, not past the deadline"
         );
     }
 
     #[tokio::test]
+    async fn mcp_serve_does_not_start_when_the_auditor_model_cannot_load() {
+        let restored = restore_managed(Some("Add a test."), NO_DELAY, true).await;
+        assert!(restored.failure.unwrap().contains("no image"));
+    }
+
+    #[tokio::test]
     async fn an_empty_queue_starts_no_model() {
-        assert!(restore_managed(None).await.is_empty());
+        let restored = restore_managed(None, NO_DELAY, false).await;
+        assert!(restored.log.is_empty());
     }
 }
