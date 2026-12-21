@@ -84,12 +84,12 @@ jobs:
 
       - name: "Smoke: harness models lists gemma4"
         run: |
-          # harness-service runs `/bin/harness` with no args (clap exits non-zero),
+          # harness-service runs `/bin/nanna` with no args (clap exits non-zero),
           # so it's not long-running. Instead, run a one-shot harness in the pod's
           # network namespace to talk to the running ollama-service.
           podman run --rm --pod nanna-coder-pod \
             -e OLLAMA_URL=http://localhost:11434 \
-            nanna-coder-harness:latest /bin/harness models | tee /tmp/models.txt
+            nanna-coder-harness:latest /bin/nanna models | tee /tmp/models.txt
           grep -q 'gemma4' /tmp/models.txt
 
       - name: Tear down

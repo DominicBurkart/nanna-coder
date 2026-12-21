@@ -2,7 +2,7 @@ use super::adapter::Slot;
 use super::health::{HealthBreach, HealthObservation, HealthThreshold};
 use crate::deploy::{Shadow, ShadowCompare};
 use async_trait::async_trait;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -181,7 +181,7 @@ pub trait ShadowSource: Send + Sync {
     async fn sample(
         &self,
         shadow: &Slot,
-        window: Duration,
+        window: SignedDuration,
     ) -> Result<Vec<ShadowSample>, ShadowError>;
 }
 
@@ -194,7 +194,7 @@ impl ShadowSource for NoShadowSource {
     async fn sample(
         &self,
         shadow: &Slot,
-        _window: Duration,
+        _window: SignedDuration,
     ) -> Result<Vec<ShadowSample>, ShadowError> {
         Err(ShadowError(format!(
             "no shadow source is configured to observe {shadow}"
@@ -211,7 +211,7 @@ impl ShadowSource for NoShadowSource {
 pub struct FakeShadowSource {
     default: Vec<ShadowSample>,
     scripted: Mutex<VecDeque<Vec<ShadowSample>>>,
-    calls: Mutex<Vec<(Slot, Duration)>>,
+    calls: Mutex<Vec<(Slot, SignedDuration)>>,
     failing: Mutex<bool>,
 }
 
@@ -251,7 +251,7 @@ impl FakeShadowSource {
     }
 
     /// Every `(slot, window)` polled so far.
-    pub fn calls(&self) -> Vec<(Slot, Duration)> {
+    pub fn calls(&self) -> Vec<(Slot, SignedDuration)> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -261,7 +261,7 @@ impl ShadowSource for FakeShadowSource {
     async fn sample(
         &self,
         shadow: &Slot,
-        window: Duration,
+        window: SignedDuration,
     ) -> Result<Vec<ShadowSample>, ShadowError> {
         self.calls.lock().unwrap().push((shadow.clone(), window));
         if *self.failing.lock().unwrap() {
@@ -401,7 +401,7 @@ mod tests {
         source.push_after(1, bad.clone());
         source.push(vec![]);
         let slot = Slot::new("slot-1");
-        let w = Duration::minutes(1);
+        let w = SignedDuration::from_mins(1);
         assert_eq!(
             source.sample(&slot, w).await.unwrap(),
             vec![ShadowSample::identical(200, 10); 3]

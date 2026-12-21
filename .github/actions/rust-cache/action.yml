@@ -58,7 +58,15 @@ runs:
 
     - name: Setup host Rust toolchain
       if: inputs.install-host-rust == 'true'
-      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-      with:
-        toolchain: ${{ inputs.rust-toolchain }}
-        components: ${{ inputs.rust-components }}
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.rust-toolchain }}
+        COMPONENTS: ${{ inputs.rust-components }}
+      run: |
+        args=(--profile minimal)
+        IFS=', ' read -ra comps <<< "$COMPONENTS"
+        for c in "${comps[@]}"; do
+          if [ -n "$c" ]; then args+=(--component "$c"); fi
+        done
+        rustup toolchain install "$TOOLCHAIN" "${args[@]}"
+        rustup default "$TOOLCHAIN"

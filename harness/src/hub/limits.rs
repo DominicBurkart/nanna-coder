@@ -1,6 +1,6 @@
 use super::error::HubError;
 use super::lineage::{RootId, SessionId};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::collections::{HashMap, VecDeque};
 
 /// The longest span the per-sender rate limit counts over.
@@ -50,36 +50,27 @@ impl Default for HubLimits {
 
 #[derive(Default)]
 pub(crate) struct Windows {
-    sender: HashMap<SessionId, VecDeque<DateTime<Utc>>>,
-    root: HashMap<RootId, VecDeque<DateTime<Utc>>>,
+    sender: HashMap<SessionId, VecDeque<Timestamp>>,
+    root: HashMap<RootId, VecDeque<Timestamp>>,
     reserved: HashMap<SessionId, usize>,
 }
 
-fn prune(times: &mut VecDeque<DateTime<Utc>>, now: DateTime<Utc>, secs: i64) {
-    let floor = now - Duration::seconds(secs);
+fn prune(times: &mut VecDeque<Timestamp>, now: Timestamp, secs: i64) {
+    let floor = now - SignedDuration::from_secs(secs);
     while times.front().is_some_and(|oldest| *oldest <= floor) {
         times.pop_front();
     }
 }
 
-fn live(
-    times: Option<&VecDeque<DateTime<Utc>>>,
-    now: DateTime<Utc>,
-    secs: i64,
-) -> VecDeque<DateTime<Utc>> {
-    let floor = now - Duration::seconds(secs);
+fn live(times: Option<&VecDeque<Timestamp>>, now: Timestamp, secs: i64) -> VecDeque<Timestamp> {
+    let floor = now - SignedDuration::from_secs(secs);
     let all = times.cloned().unwrap_or_default();
     all.into_iter().filter(|at| *at > floor).collect()
 }
 
-fn retry_after(
-    times: &VecDeque<DateTime<Utc>>,
-    now: DateTime<Utc>,
-    secs: i64,
-) -> std::time::Duration {
+fn retry_after(times: &VecDeque<Timestamp>, now: Timestamp, secs: i64) -> std::time::Duration {
     let oldest = times.front().copied().unwrap_or(now);
-    (oldest + Duration::seconds(secs) - now)
-        .to_std()
+    std::time::Duration::try_from((oldest + SignedDuration::from_secs(secs)).duration_since(now))
         .unwrap_or_default()
 }
 
@@ -100,7 +91,7 @@ impl Windows {
 
     pub(crate) fn admit(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         sender: &SessionId,
         root: &RootId,
         limits: &HubLimits,
@@ -136,7 +127,7 @@ impl Windows {
 
     pub(crate) fn check(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         sender: &SessionId,
         root: &RootId,
         limits: &HubLimits,
@@ -213,7 +204,7 @@ const CONCURRENT_RETRY_SECS: u64 = 5;
 
 #[derive(Default)]
 pub(crate) struct QueryWindows {
-    callers: HashMap<SessionId, VecDeque<DateTime<Utc>>>,
+    callers: HashMap<SessionId, VecDeque<Timestamp>>,
     running: HashMap<RootId, u32>,
 }
 
@@ -230,7 +221,7 @@ impl QueryWindows {
 
     pub(crate) fn admit(
         &mut self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         caller: &SessionId,
         root: &RootId,
         limits: &QueryLimits,
@@ -250,7 +241,7 @@ impl QueryWindows {
 
     pub(crate) fn check(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         caller: &SessionId,
         root: &RootId,
         limits: &QueryLimits,
@@ -282,10 +273,9 @@ impl QueryWindows {
 mod tests {
     use super::*;
     use crate::task::TaskId;
-    use chrono::TimeZone;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn id(name: &str) -> SessionId {
