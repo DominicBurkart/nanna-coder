@@ -22,6 +22,7 @@ pub mod hub;
 pub mod identity;
 pub mod impact;
 pub mod leases;
+pub mod llama_server_backend;
 pub mod managed_models;
 pub mod marker;
 pub mod mcp;

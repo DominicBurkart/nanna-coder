@@ -2274,6 +2274,51 @@ fn managed_refusal(pi_route: bool, planner: bool, named_model: bool) -> Option<&
     }
 }
 
+fn with_llama_server(
+    rest: nanna::podman_backend::PodmanOllama,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    limit: std::num::NonZeroUsize,
+) -> Result<std::sync::Arc<dyn nanna::model_gate::ModelBackend>, String> {
+    use nanna::llama_server_backend as llama;
+    use std::sync::Arc;
+
+    let Some(settings) = llama::Settings::from_lookup(lookup)? else {
+        return Ok(Arc::new(rest));
+    };
+    if limit.get() < 2 {
+        warn!(
+            "with a limit of one model container, every audit on another model unloads {} and its prompt cache; set {}=2",
+            settings.model,
+            nanna::model_gate::MAX_CONTAINERS_ENV
+        );
+    }
+    let model = settings.model.clone();
+    let server = llama::PodmanLlamaServer::new(
+        Arc::new(nanna::sidecar::SystemRunner),
+        Arc::new(llama::HealthProbe::default()),
+        settings,
+    );
+    Ok(Arc::new(llama::Routed::new(
+        model,
+        Arc::new(server),
+        Arc::new(rest),
+    )))
+}
+
+fn connect_provider(
+    url: &str,
+) -> model::provider::ModelResult<std::sync::Arc<dyn model::ModelProvider>> {
+    use std::sync::Arc;
+
+    if url.ends_with("/v1") {
+        let config =
+            model::OpenAiCompatConfig::new(url).with_reasoning_effort(model::ReasoningEffort::Low);
+        return Ok(Arc::new(model::OpenAiCompatProvider::new(config)?));
+    }
+    let config = OllamaConfig::default().with_base_url(url);
+    Ok(Arc::new(OllamaProvider::new(config)?))
+}
+
 async fn start_managed_models(
     lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<
@@ -2304,13 +2349,8 @@ async fn start_managed_models(
         in_flight: Arc::default(),
     };
     backend.sweep().await?;
-    let models = ManagedModels::new(
-        ModelGate::new(Arc::new(backend), limit),
-        Box::new(|url| {
-            let config = OllamaConfig::default().with_base_url(url);
-            Ok(Arc::new(OllamaProvider::new(config)?) as Arc<dyn model::ModelProvider>)
-        }),
-    );
+    let backend = with_llama_server(backend, lookup, limit)?;
+    let models = ManagedModels::new(ModelGate::new(backend, limit), Box::new(connect_provider));
     Ok((models, lock))
 }
 
@@ -2906,6 +2946,39 @@ mod default_model_startup {
             backlog_audit_model(Some("judge:1b".into()), "qwen3:0.6b"),
             "judge:1b"
         );
+    }
+}
+
+#[cfg(test)]
+mod llama_server_wiring_tests {
+    use super::{connect_provider, with_llama_server};
+    use std::sync::Arc;
+
+    fn ollama() -> nanna::podman_backend::PodmanOllama {
+        nanna::podman_backend::PodmanOllama {
+            runner: Arc::new(nanna::sidecar::SystemRunner),
+            probe: Arc::new(nanna::podman_backend::HttpProbe::default()),
+            image: "img".into(),
+            volume: "vol".into(),
+            in_flight: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_url_picks_the_provider() {
+        let name = |url| connect_provider(url).unwrap().provider_name();
+        assert_eq!(name("http://127.0.0.1:1/v1"), "openai-compat");
+        assert_eq!(name("http://127.0.0.1:1"), "ollama");
+    }
+
+    #[tokio::test]
+    async fn a_bad_assignment_stops_startup() {
+        let lookup = |n: &str| (n == "NANNA_LLAMA_SERVER_MODEL").then(|| "nano".into());
+        let one = std::num::NonZeroUsize::MIN;
+        assert!(with_llama_server(ollama(), &lookup, one).is_err());
+        let good = |n: &str| (n == "NANNA_LLAMA_SERVER_MODEL").then(|| "nano=a.gguf".into());
+        assert!(with_llama_server(ollama(), &good, one).is_ok());
+        assert!(with_llama_server(ollama(), &|_| None, one).is_ok());
     }
 }
 

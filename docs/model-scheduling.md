@@ -27,6 +27,26 @@ The installer's `ollama-service` container runs outside the limit and can hold a
 
 Not supported while on: `--pi-route`, `--planner-model` or `NANNA_PLANNER_MODEL`, and automatic model selection (name the model). `delegate` and the other commands do not use managed containers.
 
+## One model on llama-server
+
+One model name can be served by llama-server on the GPU instead of Ollama, for weights Ollama cannot run. Cards use that name as their `model`; every other name still goes to Ollama.
+
+```bash
+NANNA_MANAGED_MODELS=1 NANNA_MAX_MODEL_CONTAINERS=2 \
+NANNA_LLAMA_SERVER_MODEL=nemochonk-nano=NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  nanna mcp-serve --model gemma4:e4b
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `NANNA_LLAMA_SERVER_MODEL` | unset | `<model name>=<GGUF file in the volume>` |
+| `NANNA_LLAMA_SERVER_IMAGE` | llama.cpp Vulkan image, pinned by digest | Image to run; it must already be pulled |
+| `NANNA_LLAMA_SERVER_VOLUME` | `nanna-models` | Volume holding the GGUF |
+| `NANNA_LLAMA_SERVER_DEVICE` | `/dev/dri/renderD128` | GPU render node passed to the container |
+| `NANNA_LLAMA_SERVER_CONTEXT` | `262144` | Context size in tokens |
+
+Keep the limit at 2 or more: with 1, each audit on another model unloads this one and its prompt cache, so the next turn reads the whole conversation again. A pinned Nano at 256K takes about 29 GiB.
+
 ## Rules
 
 1. A container starts when an agent that needs its model reaches the head of the queue and a slot is free.
