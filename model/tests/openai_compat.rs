@@ -133,6 +133,39 @@ async fn sends_configured_sampling_reasoning_and_key() {
 }
 
 #[tokio::test]
+async fn sends_every_role_and_reasoning_effort() {
+    for (effort, name) in [
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Max, "max"),
+    ] {
+        let (url, seen) = serve(200, reply(json!({"content": "yo"}), "stop")).await;
+        let config = OpenAiCompatConfig::new(&url).with_reasoning_effort(effort);
+        let request = ChatRequest::new(
+            "nano",
+            vec![
+                ChatMessage::system("s"),
+                ChatMessage::user("u"),
+                ChatMessage::assistant("a"),
+            ],
+        );
+        OpenAiCompatProvider::new(config)
+            .unwrap()
+            .chat(request)
+            .await
+            .unwrap();
+        let body = &seen.lock().unwrap()[0].body;
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], name);
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant"]);
+    }
+}
+
+#[tokio::test]
 async fn sends_tools_without_null_fields() {
     let (url, seen) = serve(200, reply(json!({"content": "yo"}), "stop")).await;
     let tool = ToolDefinition {
@@ -363,4 +396,56 @@ proptest! {
         let response = runtime.block_on(answer(reply(message, "tool_calls")));
         prop_assert_eq!(&response.choices[0].message.tool_calls.as_ref().unwrap()[0].function.arguments, &arguments);
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a running server: set NANNA_OPENAI_COMPAT_URL"]
+async fn completes_a_tool_round_trip_against_a_live_server() {
+    let url = std::env::var("NANNA_OPENAI_COMPAT_URL").expect("NANNA_OPENAI_COMPAT_URL");
+    let config = OpenAiCompatConfig::new(url).with_reasoning_effort(ReasoningEffort::Low);
+    let provider = OpenAiCompatProvider::new(config).unwrap();
+    provider.health_check().await.unwrap();
+    let model = provider.list_models().await.unwrap().remove(0).name;
+    let tool = ToolDefinition {
+        function: FunctionDefinition {
+            name: "read_file".into(),
+            description: "Read the contents of a file.".into(),
+            parameters: JsonSchema {
+                schema_type: SchemaType::Object,
+                properties: Some(HashMap::from([(
+                    "path".to_string(),
+                    PropertySchema {
+                        schema_type: SchemaType::String,
+                        description: Some("Path to the file".into()),
+                        items: None,
+                    },
+                )])),
+                required: Some(vec!["path".into()]),
+            },
+        },
+    };
+    let mut messages = vec![ChatMessage::user(
+        "Read answer.txt with read_file and tell me the number in it.",
+    )];
+    let request = ChatRequest::new(&model, messages.clone()).with_tools(vec![tool.clone()]);
+    let first = provider
+        .chat(request)
+        .await
+        .unwrap()
+        .choices
+        .remove(0)
+        .message;
+    let calls = first.tool_calls.clone().expect("a tool call");
+    assert_eq!(calls[0].function.name, "read_file");
+    messages.push(first);
+    messages.push(ChatMessage::tool_response(&calls[0].id, "4117"));
+    let request = ChatRequest::new(&model, messages).with_tools(vec![tool]);
+    let second = provider
+        .chat(request)
+        .await
+        .unwrap()
+        .choices
+        .remove(0)
+        .message;
+    assert!(second.content.unwrap().contains("4117"));
 }
