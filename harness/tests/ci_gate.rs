@@ -534,3 +534,33 @@ fn supply_chain_deny_job_stays_blocking() {
     );
     assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
 }
+
+#[test]
+fn dependency_review_checks_vulnerabilities_and_leaves_licenses_to_cargo_deny() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let start = ci
+        .find("\n  supply-chain-dependency-review:\n")
+        .expect("supply-chain-dependency-review job")
+        + 1;
+    let job: Vec<&str> = ci[start..]
+        .lines()
+        .enumerate()
+        .take_while(|(i, l)| *i == 0 || l.is_empty() || l.starts_with("    "))
+        .map(|(_, l)| l.trim())
+        .collect();
+    for required in ["fail-on-severity: low", "license-check: false"] {
+        assert!(job.contains(&required), "{required} missing: {job:?}");
+    }
+    for forbidden in [
+        "deny-licenses:",
+        "allow-licenses:",
+        "vulnerability-check:",
+        "continue-on-error:",
+        "warn-only:",
+    ] {
+        assert!(
+            !job.iter().any(|l| l.starts_with(forbidden)),
+            "{forbidden} in: {job:?}"
+        );
+    }
+}
