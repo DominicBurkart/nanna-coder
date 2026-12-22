@@ -447,9 +447,9 @@ impl<S: EntityStore + Send> AgentLoop<S> {
         }
     }
 
-    pub(crate) fn wall_clock_exceeded(&self, limit_secs: u64) -> AgentError {
+    pub(crate) fn wall_clock_exceeded(&self, limit: u64) -> AgentError {
         self.enrich_error(AgentError::WallClockExceeded {
-            limit_secs,
+            limit_secs: limit,
             iterations_completed: self.iterations,
             tool_calls_made: Vec::new(),
             conversation_snapshot: Vec::new(),
@@ -486,13 +486,9 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 conversation_snapshot: conversation,
                 last_agent_state: state,
             },
-            AgentError::WallClockExceeded {
+            AgentError::WallClockExceeded { limit_secs, .. } => AgentError::WallClockExceeded {
                 limit_secs,
-                iterations_completed,
-                ..
-            } => AgentError::WallClockExceeded {
-                limit_secs,
-                iterations_completed,
+                iterations_completed: iterations,
                 tool_calls_made: tool_calls,
                 conversation_snapshot: conversation,
                 last_agent_state: state,

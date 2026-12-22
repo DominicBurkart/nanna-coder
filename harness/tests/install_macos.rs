@@ -78,15 +78,13 @@ fn on_path(tool: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join(tool))
         .find(|path| path.is_file())
-        .unwrap_or_else(|| panic!("{tool} is not on PATH"))
+        .expect(tool)
 }
 
 fn bash_under_test() -> PathBuf {
-    match std::env::var_os("NANNA_TEST_BASH") {
-        Some(bash) => PathBuf::from(bash),
-        None if Path::new("/bin/bash").is_file() => PathBuf::from("/bin/bash"),
-        None => on_path("bash"),
-    }
+    let system = [PathBuf::from("/bin/bash"), on_path("bash")];
+    let found = system.iter().find(|bash| bash.is_file()).unwrap();
+    std::env::var_os("NANNA_TEST_BASH").map_or(found.clone(), PathBuf::from)
 }
 
 fn install_script() -> PathBuf {
@@ -123,11 +121,7 @@ impl Run {
                 physical && source.join(rest).canonicalize().is_ok_and(|p| p == wanted)
             })
         });
-        assert!(
-            found,
-            "{given} does not exist in the container: no -v maps a physical (VM-shared) source onto it\n{:#?}",
-            self.0
-        );
+        assert!(found, "{given} is not mounted: {:#?}", self.0);
     }
 }
 

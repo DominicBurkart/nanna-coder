@@ -745,8 +745,7 @@ impl FileBudgetStore {
     fn read<R>(&self, f: impl FnOnce(&Ledger) -> R) -> R {
         let mut ledger = self.ledger.lock().expect("budget ledger poisoned");
         match Self::load(&self.path) {
-            Ok(Some(current)) => *ledger = current,
-            Ok(None) => {}
+            Ok(current) => current.into_iter().for_each(|current| *ledger = current),
             Err(e) => tracing::error!("reading the last known budget ledger: {e}"),
         }
         f(&ledger)

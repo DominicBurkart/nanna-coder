@@ -192,12 +192,8 @@ impl<L: Launcher> Dispatcher<L> {
     /// Run `id` only while fewer than `cap` tasks of its identity are running. The first
     /// cap given for an entry stands.
     pub async fn limit_identity(&self, id: &TaskId, cap: usize) {
-        self.state
-            .lock()
-            .await
-            .caps
-            .entry(id.clone())
-            .or_insert(cap);
+        let mut state = self.state.lock().await;
+        state.caps.entry(id.clone()).or_insert(cap);
     }
 
     /// Keep every entry queued now from being dispatched until [`admit`](Self::admit).
@@ -302,10 +298,8 @@ impl<L: Launcher> Dispatcher<L> {
         let entries = state.queue.entries();
         let may_run = |task: &QueuedTask| {
             let same = |slot: &&RunningSlot| slot.identity == task.identity_hint;
-            let under_cap = state
-                .caps
-                .get(&task.id)
-                .is_none_or(|cap| state.running.values().filter(same).count() < *cap);
+            let running = state.running.values().filter(same).count();
+            let under_cap = state.caps.get(&task.id).is_none_or(|&cap| running < cap);
             under_cap && !state.held.contains(&task.id)
         };
         let eligible: Vec<QueuedTask> = entries.iter().filter(|t| may_run(t)).cloned().collect();

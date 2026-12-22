@@ -64,10 +64,10 @@ fn setting<T: std::str::FromStr>(
         (None, None) => Ok(None),
         (None, Some(raw)) => {
             let value = raw.to_string_lossy().into_owned();
-            let parsed = value.trim().parse();
-            parsed
-                .map(Some)
-                .map_err(|_| SchedulingError::NotANumber { name, value })
+            match value.trim().parse() {
+                Ok(parsed) => Ok(Some(parsed)),
+                Err(_) => Err(SchedulingError::NotANumber { name, value }),
+            }
         }
     }
 }

@@ -1514,6 +1514,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = load_context(Some(dir.path()), SPAWN_CATALOG).unwrap_err();
         assert!(matches!(err, AuditorEvalError::Catalog { .. }), "{err}");
+        std::fs::write(dir.path().join("broken.toml"), "[identity").unwrap();
+        let err = load_context(Some(dir.path()), SPAWN_CATALOG).unwrap_err();
+        assert!(err.to_string().contains("broken.toml"), "{err}");
     }
 
     #[test]

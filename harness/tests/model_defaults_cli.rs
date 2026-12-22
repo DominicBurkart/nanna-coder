@@ -30,18 +30,14 @@ fn fake_ollama() -> (String, Arc<Mutex<Vec<String>>>) {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let answer = match serde_json::from_slice::<serde_json::Value>(&body) {
-                    Ok(request) => {
-                        let model = request["model"].as_str().unwrap_or_default();
-                        seen.lock().unwrap().push(model.to_string());
-                        serde_json::json!({
-                            "model": model,
-                            "message": { "role": "assistant", "content": "done" },
-                            "done": true
-                        })
-                    }
-                    Err(_) => serde_json::json!({ "models": [] }),
-                }
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let model = request["model"].as_str().unwrap_or_default();
+                seen.lock().unwrap().push(model.to_string());
+                let answer = serde_json::json!({
+                    "model": model,
+                    "message": { "role": "assistant", "content": "done" },
+                    "done": true
+                })
                 .to_string();
                 let _ = write!(
                     stream,
