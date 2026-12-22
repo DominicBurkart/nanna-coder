@@ -1,31 +1,43 @@
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub success: bool,
+    pub stdout: String,
     pub output: String,
 }
 
 pub trait Runner {
-    fn run(&self, program: &str, args: &[String]) -> Outcome;
+    fn run(&self, dir: &Path, program: &str, args: &[String]) -> Outcome;
 }
 
 pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
-    fn run(&self, program: &str, args: &[String]) -> Outcome {
-        match Command::new(program).args(args).output() {
+    fn run(&self, dir: &Path, program: &str, args: &[String]) -> Outcome {
+        #[cfg(test)]
+        assert!(matches!(program, "sh" | "nanna-no-such-program"));
+        let mut command = Command::new(program);
+        command.args(args).current_dir(dir);
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            command.env_remove(name);
+        }
+        match command.output() {
             Ok(done) => {
-                let mut output = String::from_utf8_lossy(&done.stdout).into_owned();
+                let stdout = String::from_utf8_lossy(&done.stdout).into_owned();
+                let mut output = stdout.clone();
                 output.push_str(&String::from_utf8_lossy(&done.stderr));
                 Outcome {
                     success: done.status.success(),
+                    stdout,
                     output,
                 }
             }
             Err(error) => Outcome {
                 success: false,
+                stdout: String::new(),
                 output: format!("cannot run {program}: {error}"),
             },
         }
@@ -94,11 +106,11 @@ pub fn release_gates(advisory_db: &Path) -> Vec<Gate> {
     ]
 }
 
-pub fn run_all(runner: &dyn Runner, gates: &[Gate]) -> Vec<GateResult> {
+pub fn run_all(runner: &dyn Runner, dir: &Path, gates: &[Gate]) -> Vec<GateResult> {
     gates
         .iter()
         .map(|gate| {
-            let outcome = runner.run(gate.program, &gate.args);
+            let outcome = runner.run(dir, gate.program, &gate.args);
             GateResult {
                 name: gate.name,
                 passed: outcome.success,
@@ -112,6 +124,20 @@ pub fn all_passed(results: &[GateResult]) -> bool {
     results.iter().all(|r| r.passed)
 }
 
+pub fn check_release(runner: &dyn Runner, dir: &Path, out: &mut dyn Write) -> bool {
+    let db = tempfile::tempdir().expect("a temporary directory is available");
+    let gates = release_gates(&db.path().join("advisory-db"));
+    let results = run_all(runner, dir, &gates);
+    for result in &results {
+        let verdict = if result.passed { "pass" } else { "FAIL" };
+        let _ = writeln!(out, "{verdict} {}", result.name);
+        if !result.passed {
+            let _ = writeln!(out, "{}", result.output.trim_end());
+        }
+    }
+    all_passed(&results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,12 +149,13 @@ mod tests {
     }
 
     impl Runner for Fake {
-        fn run(&self, program: &str, args: &[String]) -> Outcome {
+        fn run(&self, _dir: &Path, program: &str, args: &[String]) -> Outcome {
             let line = format!("{program} {}", args.join(" "));
             let success = !self.failing.iter().any(|f| args.contains(&f.to_string()));
             self.calls.borrow_mut().push(line.clone());
             Outcome {
                 success,
+                stdout: String::new(),
                 output: line,
             }
         }
@@ -153,7 +180,7 @@ mod tests {
             failing: &["deny", "package"],
             calls: RefCell::new(vec![]),
         };
-        let results = run_all(&fake, &release_gates(Path::new("db")));
+        let results = run_all(&fake, Path::new("."), &release_gates(Path::new("db")));
         assert_eq!(fake.calls.borrow().len(), 4);
         let passed: Vec<_> = results.iter().map(|r| (r.name, r.passed)).collect();
         assert_eq!(
@@ -174,26 +201,37 @@ mod tests {
             failing: &[],
             calls: RefCell::new(vec![]),
         };
-        assert!(all_passed(&run_all(&fake, &release_gates(Path::new("db")))));
+        let gates = release_gates(Path::new("db"));
+        assert!(all_passed(&run_all(&fake, Path::new("."), &gates)));
         assert!(all_passed(&[]));
     }
 
     #[test]
     fn the_process_runner_captures_both_streams_and_the_exit_status() {
-        let ok = ProcessRunner.run("sh", &strings(&["-c", "echo out; echo err >&2"]));
+        let here = Path::new(".");
+        let ok = ProcessRunner.run(here, "sh", &strings(&["-c", "echo out; echo err >&2"]));
         assert!(ok.success);
         assert!(ok.output.contains("out") && ok.output.contains("err"));
-        let failed = ProcessRunner.run("sh", &strings(&["-c", "echo nope; exit 3"]));
+        assert_eq!(ok.stdout, "out\n");
+        let failed = ProcessRunner.run(here, "sh", &strings(&["-c", "echo nope; exit 3"]));
         assert!(!failed.success);
         assert!(failed.output.contains("nope"));
     }
 
     #[test]
     fn the_process_runner_reports_a_program_that_cannot_start() {
-        let missing = ProcessRunner.run("nanna-no-such-program", &[]);
+        let missing = ProcessRunner.run(Path::new("."), "nanna-no-such-program", &[]);
         assert!(!missing.success);
         assert!(missing
             .output
             .starts_with("cannot run nanna-no-such-program"));
+    }
+
+    #[test]
+    fn the_process_runner_runs_in_the_given_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("marker"), "").unwrap();
+        let listed = ProcessRunner.run(dir.path(), "sh", &strings(&["-c", "ls"]));
+        assert_eq!(listed.stdout, "marker\n");
     }
 }

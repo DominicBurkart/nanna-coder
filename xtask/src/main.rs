@@ -7,7 +7,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn main_runs_the_entry_point_and_never_panics_on_foreign_arguments() {
-        let _ = super::main();
+    fn the_entry_point_never_panics_on_missing_arguments() {
+        let _ = xtask::entry(["xtask"]);
     }
 }
