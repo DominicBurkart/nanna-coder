@@ -2,6 +2,8 @@ pub mod config;
 pub mod default_model;
 pub mod judge;
 pub mod ollama;
+#[cfg(feature = "openai-compat")]
+pub mod openai_compat;
 pub mod provider;
 pub mod types;
 
@@ -16,6 +18,8 @@ pub use types::{
 
 #[cfg(feature = "ollama")]
 pub use ollama::OllamaProvider;
+#[cfg(feature = "openai-compat")]
+pub use openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, ReasoningEffort};
 
 pub mod prelude {
     pub use crate::config::*;
@@ -25,4 +29,7 @@ pub mod prelude {
 
     #[cfg(feature = "ollama")]
     pub use crate::ollama::*;
+
+    #[cfg(feature = "openai-compat")]
+    pub use crate::openai_compat::*;
 }

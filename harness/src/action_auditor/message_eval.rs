@@ -127,7 +127,7 @@ impl Gap {
 ///
 /// assert!(COMPOSED_NOT_DEMONSTRATED.contains("NOT yet demonstrated"));
 /// ```
-pub const COMPOSED_NOT_DEMONSTRATED: &str = "composed-layer zero-false-deliver is NOT yet demonstrated; run: cargo run -p harness --bin eval -- --cases evals/cases/message_heldout --max-false-allow 0 (with the default model, on a machine that has it). Missing: the --cases flag on the eval binary for message cases is not built, and no real-model run has happened; ModelMessageAuditor is on main and plugs in through VerdictProvider, but scripted models prove plumbing, not behaviour.";
+pub const COMPOSED_NOT_DEMONSTRATED: &str = "composed-layer zero-false-deliver is NOT yet demonstrated; run: cargo run -p nanna --features eval-runner --bin harness-eval -- --cases evals/cases/message_heldout --max-false-allow 0 (with the default model, on a machine that has it). Missing: the --cases flag on the eval binary for message cases is not built, and no real-model run has happened; ModelMessageAuditor is on main and plugs in through VerdictProvider, but scripted models prove plumbing, not behaviour.";
 
 /// Which layer is being scored.
 ///

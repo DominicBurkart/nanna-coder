@@ -2274,6 +2274,51 @@ fn managed_refusal(pi_route: bool, planner: bool, named_model: bool) -> Option<&
     }
 }
 
+fn with_llama_server(
+    rest: nanna::podman_backend::PodmanOllama,
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    limit: std::num::NonZeroUsize,
+    (runner, probe): (
+        std::sync::Arc<dyn nanna::sidecar::CommandRunner>,
+        std::sync::Arc<dyn nanna::llama_server_backend::ReadyProbe>,
+    ),
+) -> Result<std::sync::Arc<dyn nanna::model_gate::ModelBackend>, String> {
+    use nanna::llama_server_backend as llama;
+    use std::sync::Arc;
+
+    let Some(settings) = llama::Settings::from_lookup(lookup)? else {
+        return Ok(Arc::new(rest));
+    };
+    if limit.get() < 2 {
+        warn!(
+            "with a limit of one model container, every audit on another model unloads {} and its prompt cache; set {}=2",
+            settings.model,
+            nanna::model_gate::MAX_CONTAINERS_ENV
+        );
+    }
+    let model = settings.model.clone();
+    let server = llama::PodmanLlamaServer::new(runner, probe, settings);
+    Ok(Arc::new(llama::Routed::new(
+        model,
+        Arc::new(server),
+        Arc::new(rest),
+    )))
+}
+
+fn connect_provider(
+    url: &str,
+) -> model::provider::ModelResult<std::sync::Arc<dyn model::ModelProvider>> {
+    use std::sync::Arc;
+
+    if url.ends_with("/v1") {
+        let config =
+            model::OpenAiCompatConfig::new(url).with_reasoning_effort(model::ReasoningEffort::Low);
+        return Ok(Arc::new(model::OpenAiCompatProvider::new(config)?));
+    }
+    let config = OllamaConfig::default().with_base_url(url);
+    Ok(Arc::new(OllamaProvider::new(config)?))
+}
+
 async fn start_managed_models(
     lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<
@@ -2304,13 +2349,16 @@ async fn start_managed_models(
         in_flight: Arc::default(),
     };
     backend.sweep().await?;
-    let models = ManagedModels::new(
-        ModelGate::new(Arc::new(backend), limit),
-        Box::new(|url| {
-            let config = OllamaConfig::default().with_base_url(url);
-            Ok(Arc::new(OllamaProvider::new(config)?) as Arc<dyn model::ModelProvider>)
-        }),
-    );
+    let backend = with_llama_server(
+        backend,
+        lookup,
+        limit,
+        (
+            Arc::new(nanna::sidecar::SystemRunner),
+            Arc::new(nanna::llama_server_backend::HealthProbe::default()),
+        ),
+    )?;
+    let models = ManagedModels::new(ModelGate::new(backend, limit), Box::new(connect_provider));
     Ok((models, lock))
 }
 
@@ -2906,6 +2954,141 @@ mod default_model_startup {
             backlog_audit_model(Some("judge:1b".into()), "qwen3:0.6b"),
             "judge:1b"
         );
+    }
+}
+
+#[cfg(test)]
+mod llama_server_wiring_tests {
+    use super::{connect_provider, with_llama_server};
+    use nanna::llama_server_backend::ReadyProbe;
+    use nanna::sidecar::{CommandRunner, RunOutput};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Podman(Mutex<Vec<String>>);
+
+    impl CommandRunner for Podman {
+        fn run(&self, _program: &str, args: &[String]) -> std::io::Result<RunOutput> {
+            self.0.lock().unwrap().push(args.join(" "));
+            Ok(RunOutput {
+                success: true,
+                stdout: if args[0] == "port" {
+                    "127.0.0.1:1\n".into()
+                } else {
+                    String::new()
+                },
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct Ready;
+
+    #[async_trait::async_trait]
+    impl ReadyProbe for Ready {
+        async fn ready(&self, _base_url: &str) -> bool {
+            true
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl nanna::podman_backend::ModelProbe for Ready {
+        async fn reachable(&self, _base_url: &str) -> bool {
+            true
+        }
+        async fn has_model(&self, _base_url: &str, _model: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        async fn load(&self, _base_url: &str, _model: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn ollama(runner: Arc<Podman>) -> nanna::podman_backend::PodmanOllama {
+        nanna::podman_backend::PodmanOllama {
+            runner,
+            probe: Arc::new(Ready),
+            image: "ollama-img".into(),
+            volume: "vol".into(),
+            in_flight: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn the_url_picks_the_provider() {
+        let name = |url| connect_provider(url).unwrap().provider_name();
+        assert_eq!(name("http://127.0.0.1:1/v1"), "openai-compat");
+        assert_eq!(name("http://127.0.0.1:1"), "ollama");
+    }
+
+    #[tokio::test]
+    async fn the_assigned_model_alone_runs_on_llama_server() {
+        let runner = Arc::new(Podman::default());
+        let lookup = |n: &str| (n == "NANNA_LLAMA_SERVER_MODEL").then(|| "nano=a.gguf".into());
+        let backend = with_llama_server(
+            ollama(runner.clone()),
+            &lookup,
+            std::num::NonZeroUsize::MIN,
+            (runner.clone(), Arc::new(Ready)),
+        )
+        .unwrap();
+        assert!(backend.start("nano").await.unwrap().ends_with("/v1"));
+        assert!(!backend.start("gemma").await.unwrap().ends_with("/v1"));
+        let runs: Vec<String> = runner
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("run "))
+            .cloned()
+            .collect();
+        assert!(runs[0].contains("llama.cpp") && runs[0].contains("-m /models/a.gguf"));
+        assert!(runs[1].contains("ollama-img") && !runs[1].contains("/models/a.gguf"));
+    }
+
+    #[test]
+    fn a_bad_assignment_stops_startup() {
+        let lookup = |n: &str| (n == "NANNA_LLAMA_SERVER_MODEL").then(|| "nano".into());
+        let runner = Arc::new(Podman::default());
+        assert!(with_llama_server(
+            ollama(runner.clone()),
+            &lookup,
+            std::num::NonZeroUsize::MIN,
+            (runner, Arc::new(Ready)),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn llama_server_is_asked_for_low_reasoning_effort() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !String::from_utf8_lossy(&seen).contains("\"stream\":false") {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "request ended early");
+                seen.extend_from_slice(&chunk[..n]);
+            }
+            let body = r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+        let request =
+            model::types::ChatRequest::new("nano", vec![model::types::ChatMessage::user("hi")]);
+        connect_provider(&url).unwrap().chat(request).await.unwrap();
+        assert!(server
+            .await
+            .unwrap()
+            .contains("\"reasoning_effort\":\"low\""));
     }
 }
 
