@@ -121,10 +121,12 @@ run through it.
 
 ## Limits
 
-- `[limits]` (`max_iterations`, `max_wall_clock_secs`, `max_concurrent`),
-  `model`, `scope.repos` and system prompts are validated at load time but are
-  not enforced at runtime (DominicBurkart/nanna-coder#733, open). Narrowing
-  them in a card documents intent; it does not constrain a running task.
+- `[limits]` (`max_iterations`, `max_wall_clock_secs`, `max_concurrent`) and
+  system prompts are validated at load time but are not enforced at runtime
+  (DominicBurkart/nanna-coder#733, open). Narrowing them in a card documents
+  intent; it does not constrain a running task. `scope.repos` is enforced when
+  a task starts (`ScopeError`), and a spawn is refused for a repository
+  outside it or a model other than the card's.
 - Repo-local `.nanna/agents/` overrides are applied by `mcp-serve`, `delegate`
   and task assignment on nanna main (DominicBurkart/nanna-coder#931, closed by
   #935; overrides are read from the host working tree, not a git ref). A
