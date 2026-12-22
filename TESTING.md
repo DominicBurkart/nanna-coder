@@ -35,6 +35,10 @@ cargo nextest run --workspace --lib --all-features
 # integration (some need containers / Ollama)
 cargo nextest run --workspace --test '*' --all-features
 
+# llama-server in a real container (needs a GPU and the GGUF in the volume); skips itself when unset
+NANNA_LLAMA_SERVER_MODEL=nano=model.gguf \
+  cargo test -p nanna --all-features --test llama_server_backend -- --ignored
+
 # live OpenAI-compatible server (llama.cpp, vLLM); skips itself when the URL is unset
 NANNA_OPENAI_COMPAT_URL=http://localhost:8080 \
   cargo test -p nanna-model --features openai-compat --test openai_compat -- --ignored

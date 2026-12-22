@@ -45,7 +45,7 @@ NANNA_LLAMA_SERVER_MODEL=nemochonk-nano=NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XX
 | `NANNA_LLAMA_SERVER_DEVICE` | `/dev/dri/renderD128` | GPU render node passed to the container |
 | `NANNA_LLAMA_SERVER_CONTEXT` | `262144` | Context size in tokens |
 
-Keep the limit at 2 or more: with 1, each audit on another model unloads this one and its prompt cache, so the next turn reads the whole conversation again. A pinned Nano at 256K takes about 29 GiB.
+llama-server is asked for `low` reasoning effort, whichever model it serves. Keep the limit at 2 or more: with 1, each audit on another model unloads this one and its prompt cache, so the next turn reads the whole conversation again. A pinned Nano at 256K takes about 29 GiB.
 
 ## Rules
 

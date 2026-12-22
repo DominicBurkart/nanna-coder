@@ -1,6 +1,6 @@
 use crate::model_gate::ModelBackend;
 use crate::podman_backend::container_name;
-use crate::sidecar::CommandRunner;
+use crate::sidecar::{CommandRunner, RunOutput};
 use async_trait::async_trait;
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -114,6 +114,10 @@ impl PodmanLlamaServer {
     }
 
     async fn podman(&self, args: &[&str]) -> Result<String, String> {
+        self.output(args).await.map(|output| output.stdout)
+    }
+
+    async fn output(&self, args: &[&str]) -> Result<RunOutput, String> {
         let runner = self.runner.clone();
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         let turn = self.in_flight.clone().lock_owned().await;
@@ -125,7 +129,7 @@ impl PodmanLlamaServer {
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("cannot run podman: {e}"))?;
         if output.success {
-            Ok(output.stdout)
+            Ok(output)
         } else {
             Err(output.stderr.trim().to_string())
         }
@@ -197,8 +201,9 @@ impl PodmanLlamaServer {
                 .await;
             if !running.is_ok_and(|r| r.trim() != "false") {
                 let logs = self
-                    .podman(&["logs", "--tail", "20", name])
+                    .output(&["logs", "--tail", "20", name])
                     .await
+                    .map(|o| format!("{}{}", o.stdout, o.stderr))
                     .unwrap_or_default();
                 return Err(format!(
                     "{name} exited before it was ready: {}",

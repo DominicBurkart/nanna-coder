@@ -266,3 +266,40 @@ async fn serves_a_real_model_in_a_container() {
     backend.stop(&name).await.unwrap();
     assert!(reply.unwrap().choices[0].message.content.is_some());
 }
+
+struct Crashed(Mutex<Vec<String>>);
+
+impl CommandRunner for Crashed {
+    fn run(&self, _program: &str, args: &[String]) -> std::io::Result<RunOutput> {
+        self.0.lock().unwrap().push(args[0].clone());
+        let (stdout, stderr) = match args[0].as_str() {
+            "port" => ("127.0.0.1:1\n", ""),
+            "container" => ("false\n", ""),
+            "logs" => ("from stdout\n", "E failed to open the GGUF\n"),
+            _ => ("", ""),
+        };
+        Ok(RunOutput {
+            success: true,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_report_carries_both_log_streams() {
+    let runner = Arc::new(Crashed(Mutex::default()));
+    let probe = Arc::new(Probe {
+        ready_after: 99,
+        asked: AtomicUsize::new(0),
+        urls: Mutex::default(),
+    });
+    let settings = settings(&[("NANNA_LLAMA_SERVER_MODEL", "nano=a.gguf")])
+        .unwrap()
+        .unwrap();
+    let backend = PodmanLlamaServer::new(runner.clone(), probe, settings);
+    let error = backend.start("nano").await.unwrap_err();
+    assert!(error.contains("E failed to open the GGUF"), "{error}");
+    assert!(error.contains("from stdout"), "{error}");
+    assert_eq!(runner.0.lock().unwrap().last().unwrap(), "rm");
+}
