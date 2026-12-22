@@ -77,6 +77,9 @@ pub struct ProjectPromptFrontMatter {
 pub fn load(workspace_root: &Path) -> io::Result<Option<ProjectPromptDoc>> {
     let path = workspace_root.join(PROMPT_FILE_REL_PATH);
 
+    if path.parent().is_some_and(Path::is_file) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
