@@ -522,6 +522,21 @@ fn step_position(steps: &[String], name: &str) -> usize {
 }
 
 #[test]
+fn harness_smoke_run_executes_the_binary_and_cannot_mask_its_failure() {
+    let ci =
+        std::fs::read_to_string(repo_root().join(".github/workflows/ci-integration.yml")).unwrap();
+    let start = ci
+        .find("- name: Smoke-run the image\n")
+        .expect("smoke step");
+    let end = start + ci[start..].find("\n  empty-cache:\n").expect("next job");
+    let step = &ci[start..end];
+    assert!(step.contains("shell: bash"), "{step}");
+    assert!(step.contains("set -euo pipefail"), "{step}");
+    assert!(step.contains("/bin/nanna --help)"), "{step}");
+    assert!(!step.contains("| head"), "{step}");
+}
+
+#[test]
 #[should_panic(expected = "no step named absent")]
 fn step_position_names_the_missing_step() {
     step_position(&steps("\n    - name: present"), "absent");

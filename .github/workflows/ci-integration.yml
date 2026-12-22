@@ -51,7 +51,11 @@ jobs:
           set -euo pipefail
           docker image inspect '${{ steps.image.outputs.ref }}' >/dev/null
       - name: Smoke-run the image
-        run: docker run --rm '${{ steps.image.outputs.ref }}' --help | head -n 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(docker run --rm '${{ steps.image.outputs.ref }}' /bin/nanna --help)
+          head -n 5 <<<"$out"
 
   empty-cache:
     name: empty-cache (cold-start fallback)
