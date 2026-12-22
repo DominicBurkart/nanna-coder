@@ -679,6 +679,7 @@ mod tests {
         IdentityCatalog::load(global.path())?.with_repo_overrides(repo)
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_global_prompt_file_may_be_a_symlink_even_under_a_nanna_directory() {
         let home = tempfile::tempdir().unwrap();
@@ -698,6 +699,7 @@ mod tests {
         write(repo, ".nanna/agents/deployer.toml", &body);
     }
 
+    #[cfg(unix)]
     #[test]
     fn repo_prompt_file_that_is_a_symlink_is_rejected() {
         let repo = tempfile::tempdir().unwrap();

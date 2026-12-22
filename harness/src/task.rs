@@ -12468,6 +12468,15 @@ mod identity_prompt_tests {
         let card = AgentIdentity::load(card).unwrap();
         assert!(is_repo_card(&card, repo.path()));
         assert!(!is_repo_card(&card, tempfile::tempdir().unwrap().path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlinked_repo_card_prompt_is_refused() {
+        let repo = repo_with_origin();
+        repo_card(repo.path(), "{ inline = \"p\" }");
+        let card = repo.path().join(".nanna/agents/rust-implementer.toml");
+        let card = AgentIdentity::load(card).unwrap();
         std::fs::write(repo.path().join(".nanna/agents/real.md"), "text").unwrap();
         std::os::unix::fs::symlink("real.md", repo.path().join(".nanna/agents/prompt.md")).unwrap();
         let mut linked = card;

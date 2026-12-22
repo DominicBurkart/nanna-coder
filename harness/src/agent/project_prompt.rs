@@ -577,6 +577,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_prompt_file_or_directory_is_refused() {
         let outside = tempdir().unwrap();
