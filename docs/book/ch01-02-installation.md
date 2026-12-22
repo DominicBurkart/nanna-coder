@@ -43,6 +43,9 @@ ports 8080 and 11434, so stop an Ollama you already run on your host.
 If you use Claude Code, it also registers `nanna-coder` as an
 MCP server. Add `-s -- --no-claude-mcp` after `bash` to skip that.
 
+If you have Codex, it also adds `nanna-coder` to `~/.codex/config.toml`.
+`--no-codex-mcp` skips that.
+
 ## What you get
 
 - A `nanna` command in `~/.local/bin`. It runs nanna in a container, with the

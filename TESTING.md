@@ -38,6 +38,9 @@ cargo nextest run --workspace --test '*' --all-features
 # Claude Code can delegate over MCP (needs a signed-in `claude`; spends API tokens)
 cargo test -p nanna --test mcp_claude_code -- --ignored
 
+# the same for Codex (tested with 0.179.0; CODEX_BIN) and pi (1.2.0; PI_BIN), against fake models
+cargo test -p nanna --test mcp_codex --test agent_pi -- --ignored
+
 # shell-based security & integration
 ./tests/run-all-tests.sh
 
