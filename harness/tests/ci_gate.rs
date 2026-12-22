@@ -522,6 +522,12 @@ fn step_position(steps: &[String], name: &str) -> usize {
 }
 
 #[test]
+#[should_panic(expected = "no step named absent")]
+fn step_position_names_the_missing_step() {
+    step_position(&steps("\n    - name: present"), "absent");
+}
+
+#[test]
 fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed() {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
     let job = job_text(&ci, "build-containers");
