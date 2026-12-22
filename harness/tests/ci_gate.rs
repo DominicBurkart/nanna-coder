@@ -485,6 +485,124 @@ fn comment_style_line_in_allow_list_grants_nothing() {
     assert!(!out.status.success());
 }
 
+fn job_text(ci: &str, job: &str) -> String {
+    let header = format!("  {job}:");
+    let mut out = String::new();
+    let mut inside = false;
+    for line in ci.lines() {
+        let top_level_key =
+            line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':');
+        if inside && top_level_key {
+            break;
+        }
+        if line == header {
+            inside = true;
+        }
+        if inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(inside, "job {job} not in ci.yml");
+    out
+}
+
+fn steps(job: &str) -> Vec<String> {
+    job.split("\n    - name: ")
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn step_position(steps: &[String], name: &str) -> usize {
+    steps
+        .iter()
+        .position(|s| s.starts_with(name))
+        .unwrap_or_else(|| panic!("no step named {name}"))
+}
+
+#[test]
+#[should_panic(expected = "no step named absent")]
+fn step_position_names_the_missing_step() {
+    step_position(&steps("\n    - name: present"), "absent");
+}
+
+#[test]
+fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let job = job_text(&ci, "build-containers");
+    let all = steps(&job);
+    let scan = step_position(&all, "Scan container image for vulnerabilities (Trivy)");
+    let push = step_position(&all, "Push container images");
+    assert!(scan < push, "the scan must run before the push");
+    let step = &all[scan];
+    assert!(step.contains("aquasecurity/trivy-action@"), "{step}");
+    assert!(step.contains("exit-code: '1'"), "{step}");
+    assert!(step.contains("severity: HIGH,CRITICAL"), "{step}");
+    assert!(step.contains("ignore-unfixed: true"), "{step}");
+    assert!(!step.contains("\n      if:"), "{step}");
+    assert!(step.contains("'nanna-coder-harness:latest'"), "{step}");
+    assert!(step.contains("'nanna-coder-ollama:latest'"), "{step}");
+    assert!(job.contains("image: [harness, ollama]"), "{job}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+    assert!(!job.contains("|| true"), "{job}");
+    let list =
+        std::fs::read_to_string(repo_root().join(".github/workflows/ci-gate-allowed-skips.txt"))
+            .unwrap();
+    assert!(
+        !list.lines().any(|l| l.starts_with("build-containers")),
+        "build-containers must never be skippable"
+    );
+}
+
+#[test]
+fn harness_scan_must_list_rust_packages_before_the_image_is_pushed() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let all = steps(&job_text(&ci, "build-containers"));
+    let list = step_position(&all, "List the packages Trivy detects in the harness image");
+    let require = step_position(&all, "Require Rust packages in the harness image scan");
+    let push = step_position(&all, "Push container images");
+    assert!(list < require && require < push);
+    for i in [list, require] {
+        assert!(
+            all[i].contains("\n      if: matrix.image == 'harness'\n"),
+            "{}",
+            all[i]
+        );
+    }
+    assert!(all[list].contains("list-all-pkgs: 'true'"), "{}", all[list]);
+    assert!(all[list].contains("format: 'json'"), "{}", all[list]);
+    assert!(all[require].contains("jq -e"), "{}", all[require]);
+    assert!(all[require].contains("rustbinary"), "{}", all[require]);
+    assert!(all[require].contains("openssl"), "{}", all[require]);
+}
+
+#[test]
+fn registry_scan_reports_everything_in_sarif_and_fails_on_fixable_high_or_critical() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let job = job_text(&ci, "security-scan");
+    let all = steps(&job);
+    let report = step_position(&all, "Report all vulnerabilities as SARIF");
+    let upload = step_position(&all, "Upload Trivy scan results");
+    let gate = step_position(&all, "Fail on fixable HIGH or CRITICAL vulnerabilities");
+    assert!(report < upload && upload < gate);
+    assert!(all[report].contains("format: 'sarif'"), "{}", all[report]);
+    assert!(!all[report].contains("ignore-unfixed"), "{}", all[report]);
+    assert!(!all[report].contains("exit-code"), "{}", all[report]);
+    assert!(all[upload].contains("if: always()"), "{}", all[upload]);
+    assert!(all[gate].contains("exit-code: '1'"), "{}", all[gate]);
+    assert!(
+        all[gate].contains("severity: HIGH,CRITICAL"),
+        "{}",
+        all[gate]
+    );
+    assert!(all[gate].contains("ignore-unfixed: true"), "{}", all[gate]);
+    assert!(!all[gate].contains("format: 'sarif'"), "{}", all[gate]);
+    assert!(!all[gate].contains("\n      if:"), "{}", all[gate]);
+    assert!(job.contains("image: [harness, ollama]"), "{job}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+}
+
 fn supply_chain_deny_job_text() -> String {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
     let start = ci
