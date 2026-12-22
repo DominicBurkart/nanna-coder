@@ -33,12 +33,12 @@ fn fake_ollama() -> (String, Arc<Mutex<Vec<String>>>) {
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let model = request["model"].as_str().unwrap_or_default();
                 seen.lock().unwrap().push(model.to_string());
-                let answer = serde_json::json!({
+                let reply = serde_json::json!({
                     "model": model,
                     "message": { "role": "assistant", "content": "done" },
                     "done": true
-                })
-                .to_string();
+                });
+                let answer = reply.to_string();
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -67,11 +67,7 @@ fn models_requested(args: &[&str], nanna_model: &str) -> Vec<String> {
         .env("NANNA_CONFIG_DIR", work.path().join("config"))
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let requested = models.lock().unwrap().clone();
     assert!(!requested.is_empty(), "no chat request reached the model");
     requested

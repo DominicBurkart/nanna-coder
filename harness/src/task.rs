@@ -2595,7 +2595,7 @@ impl TaskRunner {
                 let run_result = match wall_clock_limit(identity.as_ref()) {
                     Some(limit) => match tokio::time::timeout(limit, agent.run(context)).await {
                         Ok(result) => result,
-                        Err(_) => Err(agent.wall_clock_exceeded(limit.as_secs())),
+                        Err(_) => Err(agent.wall_clock_exceeded(limit)),
                     },
                     None => agent.run(context).await,
                 };
