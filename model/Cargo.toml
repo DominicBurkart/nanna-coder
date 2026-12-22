@@ -13,6 +13,7 @@ name = "model"
 [features]
 default = ["ollama"]
 ollama = ["dep:ollama-rs"]
+openai-compat = []
 
 [dependencies]
 async-trait = "0.1"
@@ -32,3 +33,4 @@ workspace = true
 
 [dev-dependencies]
 tokio-test = "0.4"
+proptest = { version = "1.7", default-features = false, features = ["std"] }
