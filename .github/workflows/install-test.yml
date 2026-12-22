@@ -312,7 +312,7 @@ jobs:
           path: _images
 
       - name: Set up WSL2 (Ubuntu 24.04)
-        uses: Vampire/setup-wsl@6c400b755bcd0583e60c2e7aa0cdc61794355c9b # v3.1.4
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
         with:
           # Ubuntu-24.04 ships podman 4+, which correctly parses
           # docker-archive RepoTags. Ubuntu-22.04's apt podman is 3.4.4,
