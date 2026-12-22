@@ -14,7 +14,9 @@
 | `models`, `tools`, `health`, `default-model` | Inspect the setup | |
 | `auditor eval` | Score an auditor model | |
 | `hub`, `escalation` | Human-only controls | |
-| `deploy`, `effects`, `impact` | Deployment and change-impact tooling, not covered here | |
+| `effects` | [Declare a repository's assets](ch06-00-change-impact.md) | |
+| `impact` | [Score a change](ch06-01-impact.md) | |
+| `deploy` | [Plan and simulate a rollout](ch06-02-deployment.md) | |
 | `swe-bench-report` | Format benchmark results | |
 
 Next: [Identity card fields](appendix-02-card-fields.md)

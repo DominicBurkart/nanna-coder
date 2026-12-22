@@ -22,4 +22,4 @@ $ nanna hub quarantine list
 
 See [Message hub](../message-hub.md).
 
-Next: [Appendix](appendix-00.md)
+Next: [What a change touches](ch06-00-change-impact.md)

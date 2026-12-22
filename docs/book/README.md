@@ -39,7 +39,8 @@ models. You are comfortable with git, TOML and a terminal.
 [Install](ch01-02-installation.md) and do the
 [quickstart](ch02-00-quickstart.md). You can stop there. Chapters 3 to 5 cover
 configuring a real repository, measuring whether a configuration works, and
-running many sessions.
+running many sessions. Chapter 6 covers what a change touches and how to plan
+its rollout.
 
 Nanna is young. Where something is missing or does not work, the page that
 needs it says so.
