@@ -9,6 +9,6 @@ you accept. You can only know that by running your own tasks.
 
 Change one thing at a time: the task description, `AGENTS.md`, the card's
 `model`, its `tools` or paths, or `--max-iterations`. Then run the same tasks
-again.
+again. [`nanna eval`](ch04-02-eval-set.md) does that and compares the results.
 
 Next: [Reading a result](ch04-01-reading-results.md)

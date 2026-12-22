@@ -186,6 +186,11 @@ enum Commands {
         #[arg(long)]
         patch: bool,
     },
+    #[command(about = "Score a configuration on your own cases and compare the results")]
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
+    },
     /// Pull open GitHub issues into the persistent task queue
     ///
     /// Issues already queued (by number) or already claimed by an open pull
@@ -280,6 +285,45 @@ enum Commands {
         /// Optional second JSON file for comparison report
         #[arg(long)]
         compare: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum EvalAction {
+    #[command(
+        about = "Run every case under an identity card and check each patch in a container without a network"
+    )]
+    Run {
+        #[arg(long, help = "Directory of cases, each holding base, task and check")]
+        cases: std::path::PathBuf,
+        #[arg(long, help = "Git repository the cases are taken from")]
+        repo_path: std::path::PathBuf,
+        #[arg(short, long, help = "Identity card the tasks run under")]
+        identity: String,
+        #[arg(long, help = "Local container image the checks run in")]
+        image: String,
+        #[arg(long, help = "New directory for the results")]
+        out: std::path::PathBuf,
+        #[arg(long, default_value = "3", help = "Times each case is run")]
+        repeat: usize,
+        #[arg(
+            long,
+            help = "Model that audits spawns and actions (defaults to the default model)"
+        )]
+        audit_model: Option<String>,
+        #[arg(
+            long,
+            default_value = "100",
+            help = "Maximum agent iterations per task"
+        )]
+        max_iterations: usize,
+        #[arg(long, default_value = "600", help = "Seconds each check may take")]
+        check_timeout_secs: u64,
+    },
+    #[command(about = "Compare two result directories case by case")]
+    Compare {
+        baseline: std::path::PathBuf,
+        candidate: std::path::PathBuf,
     },
 }
 
@@ -753,7 +797,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             pi_route,
             patch,
         } => {
-            run_delegate(
+            let result = run_delegate(
                 &description,
                 &repo_path,
                 &branch,
@@ -762,9 +806,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ttl_ms,
                 &identity,
                 pi_route,
-                patch,
             )
             .await?;
+            if patch {
+                print!("{}", patch_from_result(&result)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
+        Commands::Eval { action } => {
+            if let Err(err) = run_eval_command(action).await {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
         }
         Commands::BacklogSync {
             repo,
@@ -2530,8 +2584,7 @@ async fn run_delegate(
     ttl_ms: Option<u64>,
     identity: &str,
     pi_route: bool,
-    patch_only: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use nanna::mcp::client::NannaMcpClient;
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
@@ -2597,17 +2650,103 @@ async fn run_delegate(
         info!("Delegated task {task_id}; awaiting completion...");
 
         let result = client.wait_result(&task_id).await?;
-        if patch_only {
-            print!("{}", patch_from_result(&result)?);
-        } else {
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        }
-
         drop(client);
         let _ = serve_handle.await;
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<serde_json::Value, Box<dyn std::error::Error>>(result)
     };
     finish_with_flush(&telemetry, None, session).await
+}
+
+struct Delegation {
+    identity: String,
+    audit_model: String,
+    max_iterations: usize,
+}
+
+#[async_trait::async_trait(?Send)]
+impl nanna::eval::replay::Delegate for Delegation {
+    async fn delegate(
+        &self,
+        task: &str,
+        repo: &std::path::Path,
+        base: &str,
+    ) -> Result<serde_json::Value, String> {
+        run_delegate(
+            task,
+            repo,
+            base,
+            (None, Some(&self.audit_model)),
+            self.max_iterations,
+            None,
+            &self.identity,
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+async fn run_eval_command(action: EvalAction) -> Result<(), Box<dyn std::error::Error>> {
+    use nanna::eval::replay;
+
+    match action {
+        EvalAction::Compare {
+            baseline,
+            candidate,
+        } => print!(
+            "{}",
+            replay::compare(
+                &replay::load_results(&baseline)?,
+                &replay::load_results(&candidate)?
+            )
+        ),
+        EvalAction::Run {
+            cases,
+            repo_path,
+            identity,
+            image,
+            out,
+            repeat,
+            audit_model,
+            max_iterations,
+            check_timeout_secs,
+        } => {
+            let model = replay::card_model(&load_identities(), &identity)?;
+            let repo = repo_path.canonicalize()?;
+            let cases = replay::load_cases(&cases, &repo)?;
+            let checks = replay::ContainerChecks::new(
+                nanna::container::detect_runtime(),
+                &image,
+                std::time::Duration::from_secs(check_timeout_secs),
+                std::sync::Arc::new(nanna::sidecar::SystemRunner),
+                replay::exec_in_work_dir,
+            )?;
+            let provider = OllamaProvider::new(ollama_config())?;
+            let audit_model = startup_auditor_model(
+                audit_model,
+                configured_model(None),
+                &provider,
+                model::default_model::DEFAULT_REGISTRY_URL,
+            )
+            .await?;
+            let delegate = Delegation {
+                identity: identity.clone(),
+                audit_model: audit_model.clone(),
+                max_iterations,
+            };
+            let settings = replay::Settings {
+                repo,
+                out,
+                repeat,
+                identity,
+                model,
+                audit_model,
+                image,
+            };
+            replay::run(&settings, &cases, &delegate, &checks, &mut io::stdout()).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
