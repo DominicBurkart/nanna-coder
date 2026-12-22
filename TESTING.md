@@ -89,3 +89,12 @@ cargo build --workspace && cargo test --workspace
 1. **Rust unit test** -- add `#[cfg(test)] mod tests` in the relevant `harness/src/` module.
 2. **Rust integration test** -- add a file under [`harness/tests/`](harness/tests/).
 3. **Shell test** -- create a script in `tests/security/` or `tests/integration/`, use helpers from [`tests/lib/test-helpers.sh`](tests/lib/test-helpers.sh), and register it in [`tests/run-all-tests.sh`](tests/run-all-tests.sh).
+
+## Real model container test
+
+Off by default. It needs Podman, an Ollama image and a volume that already holds the model:
+
+```bash
+NANNA_REAL_OLLAMA_IMAGE=<image> NANNA_REAL_OLLAMA_VOLUME=<volume> NANNA_REAL_OLLAMA_MODEL=<model> \
+  cargo test -p nanna --test podman_backend_real -- --ignored
+```

@@ -17,6 +17,7 @@ use crate::hub::session::SessionStatus;
 use crate::identity::AgentIdentity;
 use crate::impact::BlastRadius;
 use crate::leases::{InMemoryLeaseStore, LeaseError, LeaseSnapshot, LeaseStore, SystemClock};
+use crate::model_gate::RequestKey;
 use crate::protected::{AuditHook, ProtectedPathViolation};
 use crate::qa::QaSummary;
 use crate::scheduler::{
@@ -1842,9 +1843,31 @@ impl Launcher for Arc<TaskRunner> {
     fn launch(&self, task: &QueuedTask, side: Side) -> BoxFuture {
         let runner = Arc::clone(self);
         let task = task.clone();
+        let managed = self
+            .action_gate()
+            .models()
+            .filter(|_| task.launch != LaunchTarget::Librarian)
+            .map(|models| {
+                let key = RequestKey {
+                    at: task.submitted_at,
+                    seq: task.seq,
+                };
+                let reservation = models.reserve(&task.model, key);
+                (models, key, reservation)
+            });
         Box::pin(async move {
             let _guard = delegation::RunGuard::new(Arc::clone(&runner), task.id.clone());
-            runner.run(task, side).await;
+            let Some((models, key, reservation)) = managed else {
+                return runner.run(task, side).await;
+            };
+            match reservation.admit().await {
+                Ok(permit) => models.hold(permit, key, runner.run(task, side)).await,
+                Err(error) => {
+                    runner
+                        .fail(&task.id, error.to_string(), "ModelUnavailable")
+                        .await;
+                }
+            }
         })
     }
 }
@@ -11647,3 +11670,178 @@ mod session_registry_tests {
 
 #[cfg(test)]
 mod librarian_e2e_tests;
+
+#[cfg(test)]
+mod managed_model_tests {
+    use super::tests::init_test_git_repo;
+    use super::*;
+    use crate::managed_models::{GatedProvider, ManagedModels};
+    use crate::model_gate::{ModelBackend, ModelGate};
+    use async_trait::async_trait;
+    use model::types::{ChatMessage, ChatRequest, ChatResponse, Choice, FinishReason, ModelInfo};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+
+    struct Backend(Arc<Log>);
+
+    #[async_trait]
+    impl ModelBackend for Backend {
+        async fn start(&self, model: &str) -> Result<String, String> {
+            if model == "broken" {
+                return Err("no such model".to_string());
+            }
+            self.0 .0.lock().unwrap().push(format!("start {model}"));
+            Ok(model.to_string())
+        }
+        async fn stop(&self, model: &str) -> Result<(), String> {
+            self.0 .0.lock().unwrap().push(format!("stop {model}"));
+            Ok(())
+        }
+    }
+
+    struct Answers(Arc<Log>);
+
+    #[async_trait]
+    impl ModelProvider for Answers {
+        async fn chat(&self, request: ChatRequest) -> model::ModelResult<ChatResponse> {
+            let line = format!("chat {}", request.model);
+            let mut log = self.0 .0.lock().unwrap();
+            if log.last() != Some(&line) {
+                log.push(line);
+            }
+            Ok(ChatResponse {
+                choices: vec![Choice {
+                    message: ChatMessage::assistant("done"),
+                    finish_reason: Some(FinishReason::Stop),
+                }],
+                usage: None,
+            })
+        }
+        async fn list_models(&self) -> model::ModelResult<Vec<ModelInfo>> {
+            Ok(Vec::new())
+        }
+        async fn health_check(&self) -> model::ModelResult<()> {
+            Ok(())
+        }
+        fn provider_name(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    fn managed() -> (
+        Arc<Log>,
+        Arc<ManagedModels>,
+        TaskManager,
+        Arc<dyn ModelProvider>,
+    ) {
+        let log = Arc::new(Log::default());
+        let answers = log.clone();
+        let models = ManagedModels::new(
+            ModelGate::new(Arc::new(Backend(log.clone())), std::num::NonZeroUsize::MIN),
+            Box::new(move |_| Ok(Arc::new(Answers(answers.clone())) as Arc<dyn ModelProvider>)),
+        );
+        let manager = TaskManager::new(8);
+        manager.action_gate().set_models(models.clone(), "auditor");
+        let provider: Arc<dyn ModelProvider> = Arc::new(GatedProvider::new(models.clone()));
+        (log, models, manager, provider)
+    }
+
+    fn task(repo: &std::path::Path, model: &str) -> QueuedTask {
+        QueuedTask::new("task", repo.to_path_buf(), "HEAD", model, 3)
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_git_repo(dir.path());
+        dir
+    }
+
+    async fn wait_for_line(log: &Log, line: &str) {
+        for _ in 0..2000 {
+            if log.0.lock().unwrap().iter().any(|l| l == line) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("never logged {line}: {:?}", log.0.lock().unwrap());
+    }
+
+    async fn drain(models: &Arc<ManagedModels>) {
+        drop(models.reserve("sentinel", key_now()).admit().await.unwrap());
+    }
+
+    fn key_now() -> RequestKey {
+        RequestKey {
+            at: Timestamp::now(),
+            seq: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn tasks_on_different_models_run_one_container_at_a_time_in_order() {
+        let (first_repo, second_repo) = (repo(), repo());
+        let (log, models, manager, provider) = managed();
+        let blocker = models.reserve("other", key_now()).admit().await.unwrap();
+        let first = manager
+            .submit_task(task(first_repo.path(), "a"), provider.clone())
+            .await;
+        let second = manager
+            .submit_task(task(second_repo.path(), "b"), provider.clone())
+            .await;
+        assert!(matches!(
+            manager.poll(&first).await.unwrap().status,
+            TaskStatus::Pending
+        ));
+        drop(blocker);
+        manager.wait_terminal(&first).await.unwrap();
+        manager.wait_terminal(&second).await.unwrap();
+        drain(&models).await;
+        wait_for_line(&log, "start sentinel").await;
+        assert_eq!(
+            log.0.lock().unwrap()[..8],
+            [
+                "start other",
+                "stop other",
+                "start a",
+                "chat a",
+                "stop a",
+                "start b",
+                "chat b",
+                "stop b"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_cancelled_while_waiting_never_starts_its_model() {
+        let repo = repo();
+        let (log, models, manager, provider) = managed();
+        let blocker = models.reserve("other", key_now()).admit().await.unwrap();
+        let waiting = manager.submit_task(task(repo.path(), "a"), provider).await;
+        manager.cancel(&waiting).await.unwrap();
+        drop(blocker);
+        drain(&models).await;
+        wait_for_line(&log, "start sentinel").await;
+        assert_eq!(
+            log.0.lock().unwrap()[..3],
+            ["start other", "stop other", "start sentinel"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_start_fails_its_task_as_unavailable() {
+        let repo = repo();
+        let (_log, _models, manager, provider) = managed();
+        let id = manager
+            .submit_task(task(repo.path(), "broken"), provider)
+            .await;
+        match manager.wait_terminal(&id).await.unwrap() {
+            TaskStatus::Failed { diagnostics, .. } => {
+                assert_eq!(diagnostics.error_type, "ModelUnavailable")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+}

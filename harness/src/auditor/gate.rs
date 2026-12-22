@@ -351,6 +351,7 @@ impl<A: Auditor, H: SpawnEscalationHook> Gate<A, H> {
 pub struct SpawnGate {
     gate: Gate<Box<dyn Auditor>, Box<dyn SpawnEscalationHook>>,
     context: AuditContext,
+    models: std::sync::OnceLock<(std::sync::Arc<crate::managed_models::ManagedModels>, String)>,
 }
 
 impl SpawnGate {
@@ -368,6 +369,7 @@ impl SpawnGate {
         Self {
             gate: Gate::with_hook(auditor, log, hook),
             context,
+            models: std::sync::OnceLock::new(),
         }
     }
 
@@ -402,9 +404,36 @@ impl SpawnGate {
         self.gate.log()
     }
 
+    pub fn set_models(
+        &self,
+        models: std::sync::Arc<crate::managed_models::ManagedModels>,
+        audit_model: &str,
+    ) -> bool {
+        self.models.set((models, audit_model.to_string())).is_ok()
+    }
+
+    async fn check_in(
+        &self,
+        request: SpawnRequest,
+        context: &AuditContext,
+    ) -> Result<Allowed, Refused> {
+        let check = self.gate.check(request, context);
+        let Some((models, audit_model)) = self.models.get() else {
+            return check.await;
+        };
+        match models.with_model(audit_model, check).await {
+            Ok(outcome) => outcome,
+            Err(error) => Err(Refused::AuditFailed(AuditError::Model(
+                model::provider::ModelError::Unknown {
+                    message: error.to_string(),
+                },
+            ))),
+        }
+    }
+
     /// [`Gate::check`] against this gate's own context.
     pub async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.check(request, &self.context).await
+        self.check_in(request, &self.context).await
     }
 
     pub(crate) fn for_repo(
@@ -447,7 +476,7 @@ impl RepoSpawnGate<'_> {
     }
 
     pub(crate) async fn check(&self, request: SpawnRequest) -> Result<Allowed, Refused> {
-        self.gate.gate.check(request, &self.context).await
+        self.gate.check_in(request, &self.context).await
     }
 }
 
@@ -494,6 +523,99 @@ mod tests {
             DevLoop::Inner,
             EffectClass::Workspace,
         )
+    }
+
+    #[derive(Default)]
+    struct Containers {
+        log: Mutex<Vec<String>>,
+        broken: bool,
+    }
+
+    #[async_trait]
+    impl crate::model_gate::ModelBackend for Containers {
+        async fn start(&self, model: &str) -> Result<String, String> {
+            if self.broken {
+                return Err("no image".to_string());
+            }
+            self.log.lock().unwrap().push(format!("start {model}"));
+            Ok(model.to_string())
+        }
+        async fn stop(&self, model: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("stop {model}"));
+            Ok(())
+        }
+    }
+
+    fn managed_spawn_gate(
+        broken: bool,
+    ) -> (
+        std::sync::Arc<Containers>,
+        std::sync::Arc<crate::managed_models::ManagedModels>,
+        SpawnGate,
+    ) {
+        let containers = std::sync::Arc::new(Containers {
+            broken,
+            ..Containers::default()
+        });
+        let models = crate::managed_models::ManagedModels::new(
+            crate::model_gate::ModelGate::new(containers.clone(), std::num::NonZeroUsize::MIN),
+            Box::new(|_| unreachable!("a rule auditor asks no model")),
+        );
+        let gate = SpawnGate::new(
+            Box::new(RuleAuditor::new()),
+            AuditLog::in_memory(),
+            context(true),
+        );
+        gate.set_models(models.clone(), "auditor-model");
+        (containers, models, gate)
+    }
+
+    #[tokio::test]
+    async fn a_managed_spawn_audit_runs_with_its_model_up_and_releases_it() {
+        let (containers, models, gate) = managed_spawn_gate(false);
+        assert!(gate.check(fitting()).await.is_ok());
+        let key = crate::model_gate::RequestKey {
+            at: jiff::Timestamp::now(),
+            seq: 0,
+        };
+        drop(models.reserve("next", key).admit().await.unwrap());
+        assert_eq!(
+            containers.log.lock().unwrap()[..3],
+            ["start auditor-model", "stop auditor-model", "start next"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_managed_spawn_audit_fails_closed_when_its_model_cannot_start() {
+        let (_containers, _models, gate) = managed_spawn_gate(true);
+        let refused = gate.check(fitting()).await.unwrap_err();
+        assert!(matches!(refused, Refused::AuditFailed(_)), "{refused}");
+        assert!(refused.to_string().contains("no image"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_spawn_audit_inside_a_task_borrows_the_tasks_slot() {
+        let (containers, models, gate) = managed_spawn_gate(false);
+        let key = crate::model_gate::RequestKey {
+            at: jiff::Timestamp::now(),
+            seq: 0,
+        };
+        let permit = models.reserve("worker", key).admit().await.unwrap();
+        let task = async {
+            gate.check(fitting()).await.unwrap();
+            models.prepare("worker").await.unwrap();
+        };
+        models.hold(permit, key, task).await;
+        assert_eq!(
+            containers.log.lock().unwrap()[..5],
+            [
+                "start worker",
+                "stop worker",
+                "start auditor-model",
+                "stop auditor-model",
+                "start worker"
+            ]
+        );
     }
 
     #[tokio::test]

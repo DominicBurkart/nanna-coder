@@ -1924,8 +1924,13 @@ fn serve_spawn_gate(
     queue_path: &std::path::Path,
     catalog: &IdentityCatalog,
     plane: nanna::escalation::EscalationPlane,
+    models: Option<&std::sync::Arc<nanna::managed_models::ManagedModels>>,
 ) -> Result<nanna::auditor::SpawnGate, Box<dyn std::error::Error>> {
-    queue_spawn_gate(Some(model), provider, queue_path, catalog, plane)
+    let gate = queue_spawn_gate(Some(model), provider, queue_path, catalog, plane)?;
+    if let Some(models) = models {
+        gate.set_models(models.clone(), model);
+    }
+    Ok(gate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1938,6 +1943,7 @@ async fn build_mcp_task_manager(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    models: Option<std::sync::Arc<nanna::managed_models::ManagedModels>>,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     let budget_path = nanna::budget::budget_path_from(
         std::env::var_os(nanna::budget::BUDGET_PATH_ENV),
@@ -1953,6 +1959,7 @@ async fn build_mcp_task_manager(
         catalog,
         bell,
         librarian,
+        models,
     )
     .await
 }
@@ -1968,6 +1975,7 @@ async fn build_mcp_task_manager_with_budget(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    models: Option<std::sync::Arc<nanna::managed_models::ManagedModels>>,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     use nanna::leases::JsonlLeaseStore;
     use nanna::scheduler::{HybridPolicy, JsonlQueueStore};
@@ -1981,6 +1989,10 @@ async fn build_mcp_task_manager_with_budget(
         spawn_escalation_hook(&plane),
         Some((provider.clone(), model.to_string())),
     )?;
+    let newest_share = newest_share(models.is_some());
+    if let Some(models) = &models {
+        spawn_gate.set_models(models.clone(), model);
+    }
     let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path);
     let mut opening = nanna::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
     if let Some(bell) = bell {
@@ -1999,20 +2011,26 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    Ok(hub
-        .restore(nanna::task::RestoreParts {
-            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            policy: Box::new(HybridPolicy::default()),
-            store: Box::new(JsonlQueueStore::open(queue_path)?),
-            leases,
-            provider,
-            identities: catalog,
-            escalations: plane,
-            action_gate,
-            spawn_gate: &spawn_gate,
-        })
-        .await?
-        .with_durable_budget(budget_path))
+    if let Some(models) = &models {
+        action_gate.set_models(models.clone(), model);
+    }
+    let restoring = std::fs::metadata(queue_path).is_ok_and(|queue| queue.len() > 0);
+    let restore = hub.restore(nanna::task::RestoreParts {
+        max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+        policy: Box::new(HybridPolicy::new(newest_share)?),
+        store: Box::new(JsonlQueueStore::open(queue_path)?),
+        leases,
+        provider,
+        identities: catalog,
+        escalations: plane,
+        action_gate,
+        spawn_gate: &spawn_gate,
+    });
+    let manager = match models.filter(|_| restoring) {
+        Some(models) => models.with_model(model, restore).await??,
+        None => restore.await?,
+    };
+    Ok(manager.with_durable_budget(budget_path))
 }
 
 fn build_delegate_task_manager(
@@ -2238,6 +2256,64 @@ async fn shutdown_signal() {
     shutdown_on([SignalKind::interrupt(), SignalKind::terminate()]).await;
 }
 
+fn newest_share(managed: bool) -> f32 {
+    if managed {
+        0.0
+    } else {
+        nanna::scheduler::HybridPolicy::default().newest_share()
+    }
+}
+
+fn managed_refusal(pi_route: bool, planner: bool, named_model: bool) -> Option<&'static str> {
+    if pi_route || planner {
+        Some("managed model containers do not support --pi-route or a planner model yet")
+    } else if !named_model {
+        Some("managed model containers need --model, NANNA_MODEL or --audit-model")
+    } else {
+        None
+    }
+}
+
+async fn start_managed_models(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<
+    (
+        std::sync::Arc<nanna::managed_models::ManagedModels>,
+        std::fs::File,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use nanna::managed_models::{lock_host, ManagedModels};
+    use nanna::model_gate::{max_containers_from, ModelGate, MAX_CONTAINERS_ENV};
+    use nanna::podman_backend as podman;
+    use std::sync::Arc;
+
+    let runtime_dir = lookup("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or("managed model containers need XDG_RUNTIME_DIR")?;
+    let lock = lock_host(&runtime_dir.join("nanna-models.lock"))?;
+    let limit = max_containers_from(lookup(MAX_CONTAINERS_ENV).as_deref())?;
+    let setting = |name: &str, default: &str| {
+        lookup(name).map_or_else(|| default.into(), |v| v.to_string_lossy().into_owned())
+    };
+    let backend = podman::PodmanOllama {
+        runner: Arc::new(nanna::sidecar::SystemRunner),
+        probe: Arc::new(podman::HttpProbe::default()),
+        image: setting(podman::OLLAMA_IMAGE_ENV, podman::DEFAULT_OLLAMA_IMAGE),
+        volume: setting(podman::OLLAMA_VOLUME_ENV, podman::DEFAULT_OLLAMA_VOLUME),
+        in_flight: Arc::default(),
+    };
+    backend.sweep().await?;
+    let models = ManagedModels::new(
+        ModelGate::new(Arc::new(backend), limit),
+        Box::new(|url| {
+            let config = OllamaConfig::default().with_base_url(url);
+            Ok(Arc::new(OllamaProvider::new(config)?) as Arc<dyn model::ModelProvider>)
+        }),
+    );
+    Ok((models, lock))
+}
+
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     match tokio::signal::ctrl_c().await {
@@ -2288,9 +2364,25 @@ async fn run_mcp_server(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
-    let provider = Arc::new(OllamaProvider::new(config)?);
+    let managed = nanna::managed_models::managed_requested(
+        std::env::var_os(nanna::managed_models::MANAGED_MODELS_ENV).as_deref(),
+    );
     let configured = configured_model(model.clone()).map(|config| config.name);
+    let managed = if managed {
+        let named = configured.is_some() || audit_model.is_some();
+        if let Some(refusal) = managed_refusal(pi_route, planner_model.is_some(), named) {
+            return Err(refusal.into());
+        }
+        Some(start_managed_models(&|name| std::env::var_os(name)).await?)
+    } else {
+        None
+    };
+    let provider: Arc<dyn model::ModelProvider> = match &managed {
+        Some((models, _lock)) => {
+            Arc::new(nanna::managed_models::GatedProvider::new(models.clone()))
+        }
+        None => Arc::new(OllamaProvider::new(OllamaConfig::default())?),
+    };
     let auditor_name = startup_auditor_model(
         audit_model,
         configured_model(model),
@@ -2322,6 +2414,7 @@ async fn run_mcp_server(
             &catalog,
             bell.clone(),
             Some(librarian),
+            managed.as_ref().map(|(handle, _)| handle.clone()),
         )
         .await?
         .with_pi_route(pi_route_from_env(pi_route, bell)?),
@@ -2350,6 +2443,7 @@ async fn run_mcp_server(
         &queue_path,
         &catalog,
         plane,
+        managed.as_ref().map(|(handle, _)| handle),
     )?;
     let mut server = NannaMcpServer::new(task_manager, provider, gate, max_iterations);
     server = server.with_manager_hub();
@@ -2367,7 +2461,11 @@ async fn run_mcp_server(
             _ = shutdown_signal() => Ok(()),
         }
     };
-    finish_with_flush(&telemetry, Some(flush), serving).await?;
+    let served = finish_with_flush(&telemetry, Some(flush), serving).await;
+    if let Some((models, _lock)) = &managed {
+        models.shutdown().await;
+    }
+    served?;
     Ok(())
 }
 
@@ -3207,6 +3305,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3241,6 +3340,7 @@ mod tests {
                 nanna::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
             None,
             None,
         )
@@ -3304,6 +3404,7 @@ mod tests {
             &catalog,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3335,6 +3436,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             nanna::escalation::EscalationPlane::from(std::sync::Arc::clone(&log)),
             &fixture_catalog(),
+            None,
             None,
             None,
         )
@@ -3374,6 +3476,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -3411,6 +3514,7 @@ mod tests {
                 nanna::escalation::EscalationLog::in_memory(),
             )),
             &fixture_catalog(),
+            None,
             None,
             None,
         )
@@ -3656,6 +3760,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3821,7 +3926,7 @@ mod tests {
             ("serve", {
                 let (queue, catalog) = (queue.clone(), catalog.clone());
                 Box::new(move |plane| {
-                    serve_spawn_gate("m", provider(), &queue, &catalog, plane).unwrap()
+                    serve_spawn_gate("m", provider(), &queue, &catalog, plane, None).unwrap()
                 })
             }),
         ];
@@ -3844,6 +3949,7 @@ mod tests {
             &dir.path().join("leases.jsonl"),
             plane,
             &fixture_catalog(),
+            None,
             None,
             None,
         )
@@ -3981,6 +4087,7 @@ mod tests {
                     queue,
                     &fixture_catalog(),
                     quiet_plane(),
+                    None,
                 )
                 .unwrap()
             },
@@ -4259,6 +4366,7 @@ mod tests {
                 )),
                 &fixture_catalog(),
                 bell,
+                None,
                 None,
             )
             .await
@@ -4552,5 +4660,163 @@ mod tests {
             std::fs::read_to_string(&real_path).unwrap() == before,
             "fake roll-forward rewrote the real log"
         );
+    }
+
+    #[test]
+    fn managed_models_refuse_what_they_cannot_route_through_the_gate() {
+        assert!(managed_refusal(true, false, true)
+            .unwrap()
+            .contains("--pi-route"));
+        assert!(managed_refusal(false, true, true)
+            .unwrap()
+            .contains("planner"));
+        assert!(managed_refusal(false, false, false)
+            .unwrap()
+            .contains("--model"));
+        assert_eq!(managed_refusal(false, false, true), None);
+    }
+
+    #[test]
+    fn only_managed_models_dispatch_strictly_oldest_first() {
+        assert_eq!(newest_share(true), 0.0);
+        assert_eq!(
+            newest_share(false),
+            nanna::scheduler::HybridPolicy::default().newest_share()
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_models_need_a_runtime_directory() {
+        let refused = start_managed_models(&|_| None).await.err().unwrap();
+        assert!(refused.to_string().contains("XDG_RUNTIME_DIR"), "{refused}");
+    }
+
+    #[derive(Default)]
+    struct StartLog {
+        lines: std::sync::Mutex<Vec<String>>,
+        delay: std::time::Duration,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl nanna::model_gate::ModelBackend for StartLog {
+        async fn start(&self, model: &str) -> Result<String, String> {
+            tokio::time::sleep(self.delay).await;
+            if self.fail {
+                return Err("no image".to_string());
+            }
+            self.lines.lock().unwrap().push(format!("start {model}"));
+            Ok(model.to_string())
+        }
+        async fn stop(&self, model: &str) -> Result<(), String> {
+            self.lines.lock().unwrap().push(format!("stop {model}"));
+            Ok(())
+        }
+    }
+
+    struct Restored {
+        log: Vec<String>,
+        failure: Option<String>,
+        error_type: Option<String>,
+    }
+
+    async fn restore_managed(
+        queue_text: Option<&str>,
+        delay: std::time::Duration,
+        fail: bool,
+    ) -> Restored {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let mut id = None;
+        if let Some(text) = queue_text {
+            let entry =
+                nanna::scheduler::QueuedTask::new(text, dir.path().to_path_buf(), "HEAD", "m", 5)
+                    .with_identity_hint(Some("rust-implementer".to_string()));
+            id = Some(entry.id.clone());
+            let line = serde_json::json!({"op": "insert", "task": entry});
+            std::fs::write(&queue, format!("{line}\n")).unwrap();
+        }
+        let starts = std::sync::Arc::new(StartLog {
+            delay,
+            fail,
+            ..StartLog::default()
+        });
+        let models = nanna::managed_models::ManagedModels::new(
+            nanna::model_gate::ModelGate::new(starts.clone(), std::num::NonZeroUsize::MIN),
+            Box::new(|_| {
+                Err(model::ModelError::ServiceUnavailable {
+                    message: "no endpoint in this test".to_string(),
+                })
+            }),
+        );
+        let provider =
+            std::sync::Arc::new(nanna::managed_models::GatedProvider::new(models.clone()));
+        let built = build_mcp_task_manager(
+            provider,
+            "spawn-reviewer",
+            &queue,
+            &dir.path().join("leases.jsonl"),
+            quiet_plane(),
+            &fixture_catalog(),
+            None,
+            None,
+            Some(models.clone()),
+        )
+        .await;
+        let (failure, error_type) = match (&built, &id) {
+            (Err(error), _) => (Some(error.to_string()), None),
+            (Ok(manager), Some(id)) => match manager.poll(id).await.map(|task| task.status) {
+                Some(nanna::task::TaskStatus::Failed { diagnostics, .. }) => {
+                    (None, Some(diagnostics.error_type))
+                }
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        models.shutdown().await;
+        drop(built);
+        let log = starts.lines.lock().unwrap().clone();
+        Restored {
+            log,
+            failure,
+            error_type,
+        }
+    }
+
+    const NO_DELAY: std::time::Duration = std::time::Duration::ZERO;
+
+    #[tokio::test]
+    async fn a_restore_brings_up_the_auditor_model_first() {
+        let restored = restore_managed(Some("Add a test."), NO_DELAY, false).await;
+        assert_eq!(
+            restored.log.first().map(String::as_str),
+            Some("start spawn-reviewer"),
+            "{:?}",
+            restored.log
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_auditor_load_does_not_use_up_the_restore_deadline() {
+        let slow = nanna::task::RESTORE_AUDIT_DEADLINE * 6;
+        let restored = restore_managed(Some("Add a test."), slow, false).await;
+        assert_eq!(restored.failure, None);
+        assert_eq!(
+            restored.error_type.as_deref(),
+            Some("RestoreAuditFailed"),
+            "the audit ran inside the loaded model's slot, not past the deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_serve_does_not_start_when_the_auditor_model_cannot_load() {
+        let restored = restore_managed(Some("Add a test."), NO_DELAY, true).await;
+        assert!(restored.failure.unwrap().contains("no image"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_queue_starts_no_model() {
+        let restored = restore_managed(None, NO_DELAY, false).await;
+        assert!(restored.log.is_empty());
     }
 }
