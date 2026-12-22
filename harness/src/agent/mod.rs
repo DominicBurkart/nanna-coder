@@ -19,6 +19,7 @@ pub mod project_detect;
 pub mod project_prompt;
 pub mod prompts;
 pub mod rag;
+pub mod render;
 pub mod report;
 
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};
@@ -1059,7 +1060,7 @@ impl<S: EntityStore + Send> AgentLoop<S> {
                 counter.fetch_add(1, Ordering::Relaxed);
             }
 
-            let is_stop = matches!(finish_reason, Some(FinishReason::Stop) | None);
+            let is_stop = finish_reason.as_ref().is_none_or(is_stop_reason);
             let is_tool_calls = matches!(finish_reason, Some(FinishReason::ToolCalls));
 
             if is_stop {
@@ -1245,6 +1246,10 @@ pub trait AgentComponent: Send + Sync {
 
     /// Cleanup the component
     async fn cleanup(&mut self) -> AgentResult<()>;
+}
+
+fn is_stop_reason(reason: &FinishReason) -> bool {
+    matches!(reason, FinishReason::Stop | FinishReason::Length)
 }
 
 #[cfg(test)]
@@ -2979,7 +2984,7 @@ mod tests {
                     tool_calls: None,
                     tool_call_id: None,
                 },
-                finish_reason: Some(FinishReason::Length),
+                finish_reason: Some(FinishReason::ContentFilter),
             }],
             usage: None,
         };
@@ -3004,6 +3009,39 @@ mod tests {
             msg.contains("Unexpected finish reason"),
             "expected unexpected-finish-reason diagnostic, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_tool_loop_treats_length_as_a_stop() {
+        let response = ChatResponse {
+            choices: vec![Choice {
+                message: ChatMessage {
+                    role: MessageRole::Assistant,
+                    content: Some("trimmed".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                finish_reason: Some(FinishReason::Length),
+            }],
+            usage: None,
+        };
+        let provider = MockProvider::new(vec![response]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool::new()));
+        let store = InMemoryEntityStore::new();
+        let mut agent = AgentLoop::with_tools(AgentConfig::default(), store, provider, registry);
+
+        let context = AgentContext {
+            user_prompt: "x".to_string(),
+            conversation_history: vec![],
+            app_state_id: "t".to_string(),
+        };
+
+        let result = agent
+            .run_tool_loop(context)
+            .await
+            .expect("a length-truncated reply is judged like a stop");
+        assert!(result.task_completed);
     }
 
     #[tokio::test]

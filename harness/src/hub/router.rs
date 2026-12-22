@@ -513,6 +513,7 @@ pub(crate) mod tests {
     fn definition_of(name: &str) -> model::types::ToolDefinition {
         model::types::ToolDefinition {
             function: model::types::FunctionDefinition {
+                raw_parameters: None,
                 name: name.to_string(),
                 description: String::new(),
                 parameters: model::types::JsonSchema {

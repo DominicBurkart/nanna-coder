@@ -53,6 +53,7 @@ impl Tool for CheckTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: VERIFIER_TOOL.to_string(),
                 description: "Run one check declared in the repository's .nanna/verify.toml inside the dev container".to_string(),
                 parameters: JsonSchema {

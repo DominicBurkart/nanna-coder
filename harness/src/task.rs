@@ -4797,6 +4797,7 @@ mod identity_tests {
         fn definition(&self) -> model::types::ToolDefinition {
             model::types::ToolDefinition {
                 function: model::types::FunctionDefinition {
+                    raw_parameters: None,
                     name: "deploy_prod".to_string(),
                     description: "deploys".to_string(),
                     parameters: model::types::JsonSchema {
