@@ -166,10 +166,11 @@ fn git_reports_a_directory_it_cannot_run_in() {
 #[test]
 fn outcomes_are_read_from_every_result_shape() {
     let done = outcome(Ok(completed(json!({
-        "changes_patch": "p", "iterations": 3, "token_usage": { "total_tokens": 9 }
+        "changes_patch": "p", "iterations": 3, "token_usage": { "total_tokens": 9 }, "model_used": "u"
     }))));
     assert_eq!(done.patch.as_deref(), Some("p"));
     assert_eq!((done.iterations, done.tokens), (Some(3), Some(9)));
+    assert_eq!(done.model.as_deref(), Some("u"));
 
     let unmetered = outcome(Ok(completed(
         json!({ "changes_patch": null, "token_usage": null }),
@@ -271,7 +272,7 @@ async fn a_run_records_every_attempt_and_keeps_its_artifacts() {
     let settings = fixture.settings(3);
     let delegate = Scripted(Mutex::new(vec![
         Ok(completed(
-            json!({ "changes_patch": PATCH, "iterations": 2 }),
+            json!({ "changes_patch": PATCH, "iterations": 2, "model_used": "ran" }),
         )),
         Err("spawn refused".to_string()),
         Ok(completed(json!({ "changes_patch": "" }))),
@@ -283,6 +284,8 @@ async fn a_run_records_every_attempt_and_keeps_its_artifacts() {
     assert_eq!(records[0].verdict, Verdict::Pass);
     assert_eq!(records[0].iterations, Some(2));
     assert_eq!(records[0].tokens, None);
+    assert_eq!(records[0].model, "ran");
+    assert_eq!(records[1].model, "m");
     assert_eq!(records[1].verdict, Verdict::Error);
     assert_eq!(records[1].reason.as_deref(), Some("spawn refused"));
     assert_eq!(records[1].check_seconds, None);
@@ -521,14 +524,29 @@ fn only_a_card_confined_to_its_workspace_may_be_evaluated() {
         wider.replace("\"implementer\"", "\"publisher\""),
     )
     .unwrap();
-    let catalog = IdentityCatalog::load(dir.path()).unwrap();
-    assert_eq!(card_model(&catalog, "implementer").unwrap(), "gemma4:e4b");
+    let repo = tempfile::tempdir().unwrap();
+    let load = || IdentityCatalog::load(dir.path()).unwrap();
+    let model_of = |name: &str| card_model(load(), repo.path(), name);
+    assert_eq!(model_of("implementer").unwrap(), "gemma4:e4b");
     assert!(matches!(
-        card_model(&catalog, "publisher"),
+        model_of("publisher"),
         Err(ReplayError::CardActsOutsideWorkspace(_))
     ));
     assert!(matches!(
-        card_model(&catalog, "nobody"),
+        model_of("nobody"),
         Err(ReplayError::UnknownIdentity(_))
+    ));
+    let local = repo.path().join(".nanna/agents");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("implementer.toml"),
+        starter.replace("gemma4:e4b", "repo-model"),
+    )
+    .unwrap();
+    assert_eq!(model_of("implementer").unwrap(), "repo-model");
+    std::fs::write(local.join("implementer.toml"), wider).unwrap();
+    assert!(matches!(
+        model_of("implementer"),
+        Err(ReplayError::RepoCard(_))
     ));
 }

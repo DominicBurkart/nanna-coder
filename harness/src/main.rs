@@ -2711,8 +2711,8 @@ async fn run_eval_command(action: EvalAction) -> Result<(), Box<dyn std::error::
             max_iterations,
             check_timeout_secs,
         } => {
-            let model = replay::card_model(&load_identities(), &identity)?;
             let repo = repo_path.canonicalize()?;
+            let model = replay::card_model(load_identities(), &repo, &identity)?;
             let cases = replay::load_cases(&cases, &repo)?;
             let checks = replay::ContainerChecks::new(
                 nanna::container::detect_runtime(),

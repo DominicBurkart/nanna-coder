@@ -1,6 +1,6 @@
 use crate::container::{ContainerConfig, ContainerHandle, ContainerRuntime, NetworkPolicy};
 use crate::effects::EffectClass;
-use crate::identity::IdentityCatalog;
+use crate::identity::{IdentityCatalog, IdentityError};
 use crate::sidecar::CommandRunner;
 use crate::verify::{CheckRunner, ProcessCheckRunner, RawRun};
 use async_trait::async_trait;
@@ -25,6 +25,8 @@ const TEARDOWN_SLACK: Duration = Duration::from_secs(60);
 pub enum ReplayError {
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
+    #[error("the repository's identity cards are unusable: {0}")]
+    RepoCard(#[from] IdentityError),
     #[error("the catalog has no identity `{0}`")]
     UnknownIdentity(String),
     #[error("identity `{0}` may act beyond its workspace; an eval repeats every task, so give it a card with max_effect = \"workspace\"")]
@@ -101,7 +103,12 @@ fn digest(base: &str, task: &str, check: &[u8]) -> String {
     })
 }
 
-pub fn card_model(catalog: &IdentityCatalog, identity: &str) -> Result<String, ReplayError> {
+pub fn card_model(
+    catalog: IdentityCatalog,
+    repo: &Path,
+    identity: &str,
+) -> Result<String, ReplayError> {
+    let catalog = catalog.with_repo_overrides(repo)?;
     let card = catalog
         .get(identity)
         .ok_or_else(|| ReplayError::UnknownIdentity(identity.to_string()))?;

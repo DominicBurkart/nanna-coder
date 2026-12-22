@@ -131,7 +131,8 @@ The `--out` directory must not already hold results. It gets:
 
 To try another model, copy your config directory, change `model` in the card,
 and run the same cases into a new directory. `eval run` has no `--model`
-option; the card's model is used.
+option; the card's model is used. If the repository has its own card in
+`.nanna/agents/`, change `model` there.
 
 ```console
 $ cp -r ~/.config/nanna ../nanna-candidate
