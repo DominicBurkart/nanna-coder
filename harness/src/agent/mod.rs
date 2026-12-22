@@ -19,6 +19,7 @@ pub mod project_detect;
 pub mod project_prompt;
 pub mod prompts;
 pub mod rag;
+pub mod render;
 pub mod report;
 
 pub use report::{AgentRunReport, TokenUsageDto, ToolCallSummary, SCHEMA_VERSION};

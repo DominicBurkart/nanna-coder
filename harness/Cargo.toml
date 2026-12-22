@@ -57,6 +57,7 @@ toml = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "blocking", "query"] }
 which = "6"
 unicode-normalization = "0.1"
+schemars = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
