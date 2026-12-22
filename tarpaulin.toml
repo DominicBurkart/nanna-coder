@@ -2,5 +2,8 @@
 exclude-files = [
     "model/tests/*_integration.rs",
     "harness/tests/auditor_eval_integration.rs",
-    "harness/tests/mcp_claude_code.rs"
+    "harness/tests/mcp_claude_code.rs",
+    "harness/tests/mcp_codex.rs",
+    "harness/tests/agent_pi.rs",
+    "harness/tests/common/mod.rs"
 ]

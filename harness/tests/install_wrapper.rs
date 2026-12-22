@@ -35,7 +35,7 @@ impl Host {
         let mut command = Command::new(program);
         let path = std::env::join_paths(
             std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .filter(|dir| !dir.join("claude").exists()),
+                .filter(|dir| !dir.join("claude").exists() && !dir.join("codex").exists()),
         )
         .unwrap()
         .into_string()
@@ -58,6 +58,12 @@ impl Host {
             .stdin(std::process::Stdio::null())
             .output()
             .unwrap()
+    }
+
+    fn shim(&self, name: &str, body: &str) {
+        let shim = self.path("shim").join(name);
+        std::fs::write(&shim, body).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     fn log(&self) -> String {
@@ -168,31 +174,29 @@ fn a_piped_install_runs_to_the_end_when_the_container_reads_stdin() {
     assert!(printed.contains("Nanna Coder installed"), "{printed}");
 }
 
+fn started_install(host: &Host, repo: &Path, extra: &[&str], agent_shims: &[&str]) -> Output {
+    for name in agent_shims {
+        let body = "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$PODMAN_LOG\"\n";
+        host.shim(name, body);
+    }
+    host.shim("curl", "#!/bin/sh\nexit 0\n");
+    host.shim("ss", "#!/bin/sh\nexit 0\n");
+    host.shim("jq", "#!/bin/sh\nexit 127\n");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    host.command(Path::new("bash"), repo)
+        .arg(script)
+        .args(["--no-pull", "--skip-model-pull", "--yes"])
+        .args(extra)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn claude_code_is_registered_through_its_own_command() {
     let host = Host::new();
     let repo = host.repo("project");
-    for (name, body) in [
-        (
-            "claude",
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$PODMAN_LOG\"\n",
-        ),
-        ("curl", "#!/bin/sh\nexit 0\n"),
-        ("ss", "#!/bin/sh\nexit 0\n"),
-        ("jq", "#!/bin/sh\nexit 127\n"),
-    ] {
-        let shim = host.path("shim").join(name);
-        std::fs::write(&shim, body).unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
-    let out = host
-        .command(Path::new("bash"), &repo)
-        .arg(script)
-        .args(["--no-pull", "--skip-model-pull", "--yes"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+    let out = started_install(&host, &repo, &[], &["claude"]);
     assert!(out.status.success(), "{out:?}");
     let wrapper = host.path("home/.local/bin/nanna");
     let added = format!(
@@ -204,6 +208,139 @@ fn claude_code_is_registered_through_its_own_command() {
         "{}",
         host.log()
     );
+}
+
+fn with_origin(host: &Host, repo: &Path) {
+    let ok = host
+        .command(Path::new("git"), repo)
+        .args(["remote", "add", "origin", "git@github.com:you/demo.git"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+}
+
+fn run_wrapper(host: &Host, cwd: &Path, args: &[&str]) -> String {
+    let status = host
+        .command(Path::new("bash"), cwd)
+        .arg(host.path("home/.local/bin/nanna"))
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    host.last_run()
+}
+
+#[test]
+fn a_server_started_outside_a_repository_mounts_what_init_allowed() {
+    let host = Host::new();
+    let first = host.repo("first project");
+    let second = host.repo("second");
+    let never = host.repo("never");
+    let unnamed = host.repo("unnamed");
+    with_origin(&host, &first);
+    with_origin(&host, &second);
+    with_origin(&host, &never);
+    assert!(host.install(&first).status.success());
+    run_wrapper(&host, &first, &["init"]);
+    let second_path = second.display().to_string();
+    run_wrapper(&host, &first, &["init", "--repo-path", &second_path]);
+    run_wrapper(&host, &unnamed, &["init"]);
+
+    let serve = run_wrapper(&host, &host.path("home"), &["mcp-serve"]);
+    for repo in [&first, &second] {
+        let repo = repo.display();
+        assert!(serve.contains(&format!("-v {repo}:{repo} ")), "{serve}");
+    }
+    for repo in [&never, &unnamed] {
+        let repo = repo.display();
+        assert!(!serve.contains(&format!("-v {repo}:{repo} ")), "{serve}");
+    }
+
+    let other = run_wrapper(&host, &host.path("home"), &["models"]);
+    let first = first.display();
+    assert!(!other.contains(&format!("-v {first}:{first} ")), "{other}");
+}
+
+#[test]
+fn a_codex_entry_that_would_stop_at_sixty_seconds_is_reported_and_not_duplicated() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    std::fs::create_dir_all(host.path("home/.codex")).unwrap();
+    for header in [
+        "[mcp_servers.nanna-coder]",
+        "  [mcp_servers.\"nanna-coder\"]",
+    ] {
+        let mine = format!("{header}\ncommand = \"nanna\"\n[other]\ntool_timeout_sec = 1\n");
+        std::fs::write(codex_config(&host), &mine).unwrap();
+        let out = started_install(&host, &repo, &[], &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(std::fs::read_to_string(codex_config(&host)).unwrap(), mine);
+        let warned = String::from_utf8_lossy(&out.stderr);
+        assert!(warned.contains("tool_timeout_sec = 3600"), "{warned}");
+    }
+}
+
+#[test]
+fn a_codex_command_without_a_config_directory_still_gets_the_entry() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    let out = started_install(&host, &repo, &[], &["codex"]);
+    assert!(out.status.success(), "{out:?}");
+    let config = std::fs::read_to_string(codex_config(&host)).unwrap();
+    assert!(config.contains("tool_timeout_sec = 3600"), "{config}");
+}
+
+fn codex_config(host: &Host) -> PathBuf {
+    host.path("home/.codex/config.toml")
+}
+
+#[test]
+fn codex_gets_a_server_entry_that_outlasts_its_default_tool_timeout() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    std::fs::create_dir_all(host.path("home/.codex")).unwrap();
+    std::fs::write(codex_config(&host), "model = \"mine\"\n").unwrap();
+
+    let out = started_install(&host, &repo, &[], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let first = std::fs::read_to_string(codex_config(&host)).unwrap();
+    let wrapper = host.path("home/.local/bin/nanna");
+    assert!(first.starts_with("model = \"mine\"\n"), "{first}");
+    assert!(first.contains("[mcp_servers.nanna-coder]"), "{first}");
+    assert!(first.contains(&format!("command = \"{}\"", wrapper.display())));
+    assert!(first.contains("args = [\"mcp-serve\", \"--model\", \"gemma4:e4b\"]"));
+    assert!(first.contains("tool_timeout_sec = 3600"), "{first}");
+
+    let page = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/book/ch02-01-from-your-agent.md"),
+    )
+    .unwrap();
+    let table = &first[first.find("[mcp_servers.nanna-coder]").unwrap()..];
+    for line in table
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with("command"))
+    {
+        assert!(page.contains(line), "missing from the book: {line}");
+    }
+
+    let again = started_install(&host, &repo, &[], &[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(std::fs::read_to_string(codex_config(&host)).unwrap(), first);
+}
+
+#[test]
+fn codex_is_left_alone_when_absent_or_declined() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    let out = started_install(&host, &repo, &[], &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!codex_config(&host).exists());
+
+    std::fs::create_dir_all(host.path("home/.codex")).unwrap();
+    let declined = started_install(&host, &repo, &["--no-codex-mcp"], &[]);
+    assert!(declined.status.success(), "{declined:?}");
+    assert!(!codex_config(&host).exists());
 }
 
 #[test]
