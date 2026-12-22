@@ -57,7 +57,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     // Get all remotes
     let remotes = repo.remotes()?;
-    for name in remotes.iter().flatten().flatten() {
+    for name in remotes.iter().flatten() {
         if let Ok(remote) = repo.find_remote(name) {
             if let Ok(url) = remote.url() {
                 git_repo.add_remote(name.to_string(), url.to_string());
@@ -100,7 +100,7 @@ pub fn read_current_branch(path: impl AsRef<Path>) -> GitOperationResult<GitBran
     // Get upstream tracking info
     let git_branch = repo.find_branch(&branch_name, BranchType::Local)?;
     if let Ok(upstream) = git_branch.upstream() {
-        if let Some(upstream_name) = upstream.name()? {
+        if let Ok(upstream_name) = std::str::from_utf8(upstream.name_bytes()?) {
             let upstream_oid = upstream
                 .get()
                 .target()
@@ -201,7 +201,7 @@ pub fn read_local_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Git
 
     for branch_result in repo.branches(Some(BranchType::Local))? {
         let (branch, _branch_type) = branch_result?;
-        if let Some(name) = branch.name()? {
+        if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
             let oid = branch
                 .get()
                 .target()
@@ -212,7 +212,7 @@ pub fn read_local_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Git
 
             // Get upstream info
             if let Ok(upstream) = branch.upstream() {
-                if let Some(upstream_name) = upstream.name()? {
+                if let Ok(upstream_name) = std::str::from_utf8(upstream.name_bytes()?) {
                     let upstream_oid = upstream
                         .get()
                         .target()
@@ -236,7 +236,7 @@ pub fn read_remote_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Gi
 
     for branch_result in repo.branches(Some(BranchType::Remote))? {
         let (branch, _branch_type) = branch_result?;
-        if let Some(full_name) = branch.name()? {
+        if let Ok(full_name) = std::str::from_utf8(branch.name_bytes()?) {
             // Parse "origin/branch-name" into remote and branch name
             let parts: Vec<&str> = full_name.splitn(2, '/').collect();
             if parts.len() == 2 {
@@ -572,6 +572,53 @@ mod tests {
         assert_eq!(
             repository.submodules.get("dep").map(String::as_str),
             Some("https://example.com/dep.git")
+        );
+    }
+
+    #[test]
+    fn non_utf8_branch_names_are_skipped_when_listing() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        let mut packed = format!("{oid} refs/heads/main\n{oid} refs/heads/z").into_bytes();
+        packed.extend_from_slice(b"\xff\n");
+        let remote = format!("{oid} refs/remotes/origin/ok\n{oid} refs/remotes/origin/z");
+        packed.extend_from_slice(remote.as_bytes());
+        packed.extend_from_slice(b"\xff\n");
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+
+        let local = read_local_branches(dir.path()).unwrap();
+        let remote = read_remote_branches(dir.path()).unwrap();
+
+        let local: Vec<&str> = local.iter().map(|b| b.name.as_str()).collect();
+        let remote: Vec<&str> = remote.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(local, ["main"]);
+        assert_eq!(remote, ["ok"]);
+    }
+
+    #[test]
+    fn upstream_tracking_and_remotes_are_read() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        let url = "https://example.com/repo.git";
+        repo.remote("origin", url).unwrap();
+        repo.reference("refs/remotes/origin/main", oid, false, "test")
+            .unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("branch.main.remote", "origin").unwrap();
+        config
+            .set_str("branch.main.merge", "refs/heads/main")
+            .unwrap();
+
+        let current = read_current_branch(dir.path()).unwrap();
+        let local = read_local_branches(dir.path()).unwrap();
+        let repository = read_repository(dir.path()).unwrap();
+
+        assert_eq!(current.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((current.ahead, current.behind), (Some(0), Some(0)));
+        assert_eq!(local[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!(
+            repository.remotes.get("origin").map(String::as_str),
+            Some(url)
         );
     }
 }
