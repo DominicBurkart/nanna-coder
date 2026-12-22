@@ -90,6 +90,15 @@ else
     OVERALL_FAILED=1
 fi
 
+echo ""
+echo "======================================"
+if bash "$SCRIPT_DIR/integration/test-ollama-min-version.sh"; then
+    echo -e "${GREEN}✅ Ollama minimum version test passed${NC}"
+else
+    echo -e "${RED}❌ Ollama minimum version test failed${NC}"
+    OVERALL_FAILED=1
+fi
+
 # Run build system tests
 echo ""
 echo "======================================"
