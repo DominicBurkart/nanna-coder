@@ -72,7 +72,8 @@ $ nanna delegate --identity implementer --repo-path "$PWD" --patch \
 ## Build from source instead
 
 The containerized `nanna` cannot build a repository's
-[dev container](ch03-05-containers-and-checks.md). For that, and on Windows,
+[dev container](ch03-05-containers-and-checks.md), or start the check containers
+of [`nanna eval`](ch04-02-eval-set.md). For those, and on Windows,
 build it with a [Rust toolchain](https://rustup.rs), a C compiler, `pkg-config`
 and the OpenSSL headers:
 
