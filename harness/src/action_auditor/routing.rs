@@ -128,7 +128,7 @@ pub trait OutboundRouter: Send + Sync {
 /// let default = RuleActionAuditor::new(
 ///     Arc::new(WindowSet::default()),
 ///     Arc::new(InMemoryLeaseStore::default()),
-///     chrono::Duration::minutes(10),
+///     jiff::SignedDuration::from_mins(10),
 /// );
 /// let router = RoutingActionAuditor::new(std::sync::Weak::<NoRouter>::new(), Arc::new(default));
 /// assert_eq!(router.name(), "rule-action-auditor");
@@ -212,7 +212,7 @@ mod tests {
             max_effect: EffectClass::Repository,
             window: None,
             lease: LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         }
     }
@@ -553,7 +553,7 @@ mod tests {
         Arc::new(crate::action_auditor::RuleActionAuditor::new(
             Arc::new(crate::windows::WindowSet::default()),
             Arc::new(crate::leases::InMemoryLeaseStore::default()),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         ))
     }
 

@@ -280,6 +280,11 @@ mod tests {
     use std::process::Command;
     use tempfile::tempdir;
 
+    #[test]
+    fn libgit2_supports_https_clone_urls() {
+        assert!(git2::Version::get().https());
+    }
+
     fn sample_task() -> SWEBenchTask {
         SWEBenchTask {
             instance_id: "django__django-11099".to_string(),

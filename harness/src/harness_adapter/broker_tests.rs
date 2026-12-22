@@ -1158,7 +1158,7 @@ async fn a_real_gate_blocks_and_a_real_escalation_halts_and_is_audited() {
         BrokerOutcome::Halt(HaltReason::ActionEscalated { ref tool, .. }) if tool == "github_pr_status"
     ));
     assert!(armed.is_halted());
-    assert!(log.snapshot(chrono::Utc::now()).occurrences > 0);
+    assert!(log.snapshot(jiff::Timestamp::now()).occurrences > 0);
     assert!(!armed.action_audit().is_empty());
     if let BrokerOutcome::Halt(reason) = halted {
         assert_eq!(reason.error_type(), "StateError");

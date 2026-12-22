@@ -11,7 +11,7 @@ use crate::hub::message::{DeliveryState, MessageId, MessageKind, Seq, StoredMess
 use crate::hub::send::{codes_of, hash_u64, MessageHub};
 use crate::pr_tools::{untrusted_notice_as, FenceLabel};
 use crate::task::TaskId;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt;
@@ -57,7 +57,7 @@ pub struct RootMessage {
     pub from_depth: Option<u8>,
     pub kind: MessageKind,
     pub in_reply_to: Option<MessageId>,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     pub subject: String,
     pub body: String,
     #[serde(skip_serializing_if = "is_false")]
@@ -169,7 +169,7 @@ impl MessageHub {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),
@@ -238,7 +238,7 @@ impl MessageHub {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),

@@ -367,7 +367,7 @@ pub(crate) mod escalation {
             Arc::clone(&log),
             Arc::new(Arc::clone(sink)),
             Arc::new(SystemClock),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         );
         (Arc::new(escalator), log)
     }

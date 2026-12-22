@@ -1,6 +1,6 @@
 use super::QueuedTask;
 use crate::task::TaskId;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// Ordered backlog of [`QueuedTask`]s, oldest first.
 ///
@@ -85,12 +85,12 @@ impl TaskQueue {
     }
 
     /// Entries that are parked past `now`.
-    pub fn parked(&self, now: DateTime<Utc>) -> usize {
+    pub fn parked(&self, now: Timestamp) -> usize {
         self.entries.iter().filter(|t| !t.is_ready(now)).count()
     }
 
     /// Earliest `not_before` still in the future at `now`.
-    pub fn next_wake(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn next_wake(&self, now: Timestamp) -> Option<Timestamp> {
         self.entries
             .iter()
             .filter_map(|t| t.not_before)
@@ -99,8 +99,10 @@ impl TaskQueue {
     }
 
     /// Age of the oldest entry at `now`, or `None` when empty.
-    pub fn oldest_age(&self, now: DateTime<Utc>) -> Option<Duration> {
-        self.entries.first().map(|t| now - t.submitted_at)
+    pub fn oldest_age(&self, now: Timestamp) -> Option<SignedDuration> {
+        self.entries
+            .first()
+            .map(|t| now.duration_since(t.submitted_at))
     }
 }
 
@@ -109,8 +111,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_700_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn task(secs: i64) -> QueuedTask {
@@ -178,6 +180,9 @@ mod tests {
         assert_eq!(queue.parked(at(20)), 2);
         assert_eq!(queue.next_wake(at(20)), Some(at(50)));
         assert_eq!(queue.next_wake(at(100)), None);
-        assert_eq!(queue.oldest_age(at(30)), Some(Duration::seconds(30)));
+        assert_eq!(
+            queue.oldest_age(at(30)),
+            Some(SignedDuration::from_secs(30))
+        );
     }
 }

@@ -10,7 +10,7 @@
 //! original placeholder so existing call sites (notably
 //! `nanna::agent::eval`) keep compiling. New fields are given sensible
 //! defaults: a [`TelemetrySignalKind::SystemEvent`] signal kind, an empty
-//! name, `Utc::now()` timestamp, `0.0` value, and an empty attribute map.
+//! name, `Timestamp::now()` timestamp, `0.0` value, and an empty attribute map.
 //!
 //! # Not to be confused with `nanna::telemetry`
 //!
@@ -21,7 +21,7 @@
 
 use crate::entities::{Entity, EntityMetadata, EntityResult, EntityType};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -67,7 +67,7 @@ pub struct TelemetryEntity {
     pub name: String,
 
     /// Timestamp the sample was recorded.
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
 
     /// Numeric value of the sample. For non-numeric signals (e.g. error logs)
     /// this is `0.0` and callers should use [`Self::attributes`].
@@ -102,7 +102,7 @@ impl TelemetryEntity {
     ///
     /// - `signal_kind`: [`TelemetrySignalKind::SystemEvent`]
     /// - `name`: empty string
-    /// - `recorded_at`: [`Utc::now`]
+    /// - `recorded_at`: `Timestamp::now`
     /// - `value`: `0.0`
     /// - `attributes`: empty map
     pub fn new() -> Self {
@@ -110,7 +110,7 @@ impl TelemetryEntity {
             metadata: EntityMetadata::new(EntityType::Telemetry),
             signal_kind: TelemetrySignalKind::SystemEvent,
             name: String::new(),
-            recorded_at: Utc::now(),
+            recorded_at: Timestamp::now(),
             value: 0.0,
             attributes: HashMap::new(),
         }

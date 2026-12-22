@@ -124,7 +124,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::action_auditor::{IdentifierOracle, NullOracle};
     use crate::hub::store::{InMemoryActivityStore, Retention, StoreError};
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use std::sync::Mutex;
 
     pub(crate) struct FailingStore {
@@ -162,7 +162,7 @@ pub(crate) mod tests {
             self.inner.for_session(id, budget)
         }
 
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
 
@@ -282,13 +282,13 @@ pub(crate) mod tests {
         let failing = FailingStore::new();
         let entry = ActivityEntry::StatusChange {
             session: session(),
-            at: Utc::now(),
+            at: Timestamp::now(),
             status: crate::hub::session::SessionStatus::Running,
         };
         assert!(matches!(failing.append(entry), Err(StoreError::Locked)));
         assert!(failing.for_session(session(), 10).unwrap().is_empty());
         let policy = Retention::default();
-        assert_eq!(failing.prune(Utc::now(), &policy).unwrap(), 0);
+        assert_eq!(failing.prune(Timestamp::now(), &policy).unwrap(), 0);
         assert_eq!(failing.forget(&[session()]).unwrap(), 0);
     }
 }
