@@ -240,7 +240,7 @@ jobs:
     name: macOS Intel full bring-up (podman machine, install, delegate)
     runs-on: macos-15-intel
     needs: build-images
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       PODMAN_VERSION: "5.8.11"
