@@ -158,6 +158,9 @@ fn read_worktree(root: &Path, path: &str) -> Content {
 impl Snapshot {
     fn content(&self, repo: &Repository, path: &str) -> Result<Content, ConflictError> {
         if let Some(root) = &self.worktree {
+            if !self.entries.contains_key(path) && !self.unmerged.contains(path) {
+                return Ok(Content::Absent);
+            }
             return Ok(read_worktree(root, path));
         }
         let Some((id, mode)) = self.entries.get(path) else {

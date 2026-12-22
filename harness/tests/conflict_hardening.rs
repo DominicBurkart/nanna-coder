@@ -207,6 +207,20 @@ fn deleting_a_file_that_neither_side_removed_blocks_the_resolver() {
     assert!(verdict.blocked, "{verdict:#?}");
 }
 
+#[test]
+fn a_tracked_but_ignored_conflicted_file_dropped_from_the_index_is_absent() {
+    let repo = conflicted();
+    repo.write(".git/info/exclude", "lib.rs\n");
+    repo.write("lib.rs", GOOD);
+    repo.git(&["rm", "-q", "-f", "--cached", "lib.rs"]);
+    let verdict = worktree(&repo);
+    assert!(verdict.blocked, "{verdict:#?}");
+    let scope = verdict.level(Level::Scope);
+    assert_eq!(scope.findings[0].path, "lib.rs", "{verdict:#?}");
+    let preservation = verdict.level(Level::Preservation);
+    assert_eq!(preservation.status, Status::Fail, "{verdict:#?}");
+}
+
 fn timed(repo: &Repo) -> (Verdict, Duration) {
     let started = Instant::now();
     let verdict = worktree(repo);
