@@ -22,6 +22,10 @@ allow = [
   "Unicode-3.0",
 ]
 
+[[licenses.exceptions]]
+crate = "foldhash"
+allow = ["Zlib"]
+
 # Some crates don't have machine readable licensing information,
 # so we clarify here
 [[licenses.clarify]]
