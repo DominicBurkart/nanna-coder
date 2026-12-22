@@ -66,7 +66,7 @@ let
     cargoTestCommand = "cargo test --package nanna";
 
     # Install only the nanna binary
-    installPhase = ''
+    installPhaseCommand = ''
       mkdir -p $out/bin
       cp target/release/nanna $out/bin/
     '';
