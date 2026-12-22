@@ -356,7 +356,7 @@
             cargoBuildCommand = "cargo build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
             cargoTestCommand = "cargo test --package nanna";
-            installPhase = ''
+            installPhaseCommand = ''
               mkdir -p $out/bin
               cp target/release/nanna $out/bin/
             '';
@@ -375,8 +375,9 @@
                     buildInputs = commonBuildInputs;
                     nativeBuildInputs = commonNativeBuildInputs;
                     nativeCheckInputs = [ pkgs.jq ];
+                    disallowedReferences = [ rustToolchain ];
                     cargoBuildCommand = "cargo build --release --bin nanna";
-                    installPhase = ''
+                    installPhaseCommand = ''
                       mkdir -p $out/bin
                       cp target/release/nanna $out/bin/
                     '';
@@ -433,7 +434,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -449,7 +450,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -465,7 +466,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
