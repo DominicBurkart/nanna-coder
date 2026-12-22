@@ -4,3 +4,5 @@ release pull_request *
 cache-maintenance release *
 release push *
 cache-maintenance push refs/heads/develop
+supply-chain-dependency-review push *
+supply-chain-dependency-review release *

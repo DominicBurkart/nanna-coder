@@ -51,13 +51,14 @@ fn run_gate(needs: &str, event: &str, git_ref: &str, jobs: Option<Value>) -> Ver
     }
 }
 
-const JOBS: [&str; 6] = [
+const JOBS: [&str; 7] = [
     "test-matrix",
     "build-matrix",
     "build-containers",
     "security-scan",
     "cache-maintenance",
     "release",
+    "supply-chain-dependency-review",
 ];
 
 fn pr_needs() -> Value {
@@ -485,6 +486,26 @@ fn comment_style_line_in_allow_list_grants_nothing() {
     assert!(!out.status.success());
 }
 
+#[test]
+fn dependency_review_may_skip_off_pull_request_but_not_on_it() {
+    let mut n = pr_needs();
+    n["security-scan"]["result"] = json!("success");
+    n["cache-maintenance"]["result"] = json!("success");
+    n["supply-chain-dependency-review"] = json!({"result": "skipped", "outputs": {}});
+    let push = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(push.ok, "{}", push.output);
+    let pull = pr(n.clone());
+    assert!(!pull.ok, "{}", pull.output);
+    assert!(
+        pull.output.contains("supply-chain-dependency-review"),
+        "{}",
+        pull.output
+    );
+    n["supply-chain-dependency-review"]["result"] = json!("failure");
+    let failed = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(!failed.ok, "{}", failed.output);
+}
+
 fn supply_chain_deny_job_text() -> String {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
     let start = ci
@@ -512,4 +533,34 @@ fn supply_chain_deny_job_stays_blocking() {
         "{job}"
     );
     assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
+}
+
+#[test]
+fn dependency_review_checks_vulnerabilities_and_leaves_licenses_to_cargo_deny() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let start = ci
+        .find("\n  supply-chain-dependency-review:\n")
+        .expect("supply-chain-dependency-review job")
+        + 1;
+    let job: Vec<&str> = ci[start..]
+        .lines()
+        .enumerate()
+        .take_while(|(i, l)| *i == 0 || l.is_empty() || l.starts_with("    "))
+        .map(|(_, l)| l.trim())
+        .collect();
+    for required in ["fail-on-severity: low", "license-check: false"] {
+        assert!(job.contains(&required), "{required} missing: {job:?}");
+    }
+    for forbidden in [
+        "deny-licenses:",
+        "allow-licenses:",
+        "vulnerability-check:",
+        "continue-on-error:",
+        "warn-only:",
+    ] {
+        assert!(
+            !job.iter().any(|l| l.starts_with(forbidden)),
+            "{forbidden} in: {job:?}"
+        );
+    }
 }
