@@ -732,7 +732,12 @@ for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
   esac
 done
 
-exec podman run --rm -i "${network[@]}" \
+tty=()
+if [[ -t 0 && -t 1 && -t 2 && ${1-} != mcp-serve ]]; then
+  tty=(-t)
+fi
+
+exec podman run --rm -i ${tty[@]+"${tty[@]}"} "${network[@]}" \
   --security-opt label=disable --tmpfs /tmp \
   "${mounts[@]}" ${workdir[@]+"${workdir[@]}"} \
   -e HOME="$HOME" -e XDG_DATA_HOME="$data" -e NANNA_CONFIG_DIR="$config" \
