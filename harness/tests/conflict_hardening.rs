@@ -221,6 +221,22 @@ fn a_tracked_but_ignored_conflicted_file_dropped_from_the_index_is_absent() {
     assert_eq!(preservation.status, Status::Fail, "{verdict:#?}");
 }
 
+#[test]
+fn a_stray_marker_in_an_untracked_file_outside_the_conflict_still_fails_unresolved() {
+    for origin in [Origin::Resolver, Origin::External] {
+        let repo = conflicted();
+        repo.write("stray.txt", "<<<<<<< stray\n");
+        repo.write("lib.rs", GOOD);
+        repo.git(&["add", "lib.rs"]);
+        let verdict = check(&repo, ResultSource::WorkTree, origin);
+        assert_eq!(
+            verdict.level(Level::Unresolved).status,
+            Status::Fail,
+            "{verdict:#?}"
+        );
+    }
+}
+
 fn timed(repo: &Repo) -> (Verdict, Duration) {
     let started = Instant::now();
     let verdict = worktree(repo);
