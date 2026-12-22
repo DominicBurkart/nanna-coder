@@ -6,7 +6,7 @@
 use super::types::{
     GitBranch, GitCommit, GitDiff, GitFileStatus, GitRepository, GitWorkingDirectory,
 };
-use git2::{BranchType, Repository, Status};
+use git2::{BranchType, Repository, Status, StatusOptions};
 use std::path::Path;
 use thiserror::Error;
 
@@ -169,7 +169,13 @@ pub fn read_working_directory(path: impl AsRef<Path>) -> GitOperationResult<GitW
     let mut wd = GitWorkingDirectory::new();
 
     // Get status for each file
-    let statuses = repo.statuses(None)?;
+    let mut options = StatusOptions::new();
+    options
+        .include_ignored(true)
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .update_index(false);
+    let statuses = repo.statuses(Some(&mut options))?;
     for entry in statuses.iter() {
         let path = entry
             .path()
@@ -620,5 +626,72 @@ mod tests {
             repository.remotes.get("origin").map(String::as_str),
             Some(url)
         );
+    }
+
+    fn repo_with_stale_index() -> (tempfile::TempDir, Vec<u8>) {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let tracked = dir.path().join("tracked");
+        std::fs::write(&tracked, "same\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("tracked")).unwrap();
+        index.write().unwrap();
+        let file = std::fs::File::options().write(true).open(&tracked).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        file.set_modified(old).unwrap();
+        let before = std::fs::read(repo.path().join("index")).unwrap();
+        (dir, before)
+    }
+
+    #[test]
+    fn reading_the_working_directory_leaves_the_index_untouched() {
+        let (dir, before) = repo_with_stale_index();
+        std::fs::write(dir.path().join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(dir.path().join("ignored"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("new"), "x").unwrap();
+
+        let wd = read_working_directory(dir.path()).unwrap();
+
+        let seen = format!("{wd:?}");
+        assert!(seen.contains("ignored"), "{seen}");
+        assert!(seen.contains("sub/new"), "{seen}");
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/index")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn diffing_against_a_revision_leaves_the_index_untouched() {
+        let (dir, before) = repo_with_stale_index();
+
+        crate::impact::diff_against(dir.path(), "HEAD").unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/index")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn non_utf8_upstream_name_is_skipped() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        repo.remote("origin", "https://example.com/repo.git")
+            .unwrap();
+        let mut packed = format!("{oid} refs/heads/main\n{oid} refs/remotes/origin/z").into_bytes();
+        packed.extend_from_slice(b"\xff\n");
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+        let mut config = std::fs::read(repo.path().join("config")).unwrap();
+        config.extend_from_slice(
+            b"[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/z\xff\n",
+        );
+        std::fs::write(repo.path().join("config"), config).unwrap();
+
+        let current = read_current_branch(dir.path()).unwrap();
+        let local = read_local_branches(dir.path()).unwrap();
+
+        assert_eq!(current.upstream, None);
+        assert_eq!(local[0].upstream, None);
     }
 }
