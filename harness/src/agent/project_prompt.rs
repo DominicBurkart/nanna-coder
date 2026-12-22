@@ -77,8 +77,9 @@ pub struct ProjectPromptFrontMatter {
 pub fn load(workspace_root: &Path) -> io::Result<Option<ProjectPromptDoc>> {
     let path = workspace_root.join(PROMPT_FILE_REL_PATH);
 
-    if path.parent().is_some_and(Path::is_file) {
-        return Err(io::ErrorKind::NotADirectory.into());
+    if let Some(parent) = path.parent().filter(|parent| parent.is_file()) {
+        let message = format!("{} is a file, not a directory", parent.display());
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, message));
     }
     match fs::symlink_metadata(&path) {
         Ok(_) => {}
@@ -608,7 +609,9 @@ mod tests {
     fn a_prompt_path_under_a_plain_file_is_an_error() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join(".nanna"), "").unwrap();
-        assert!(load(dir.path()).is_err());
+        let err = load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotADirectory, "{err}");
+        assert!(err.to_string().contains(".nanna"), "{err}");
     }
 
     #[test]
