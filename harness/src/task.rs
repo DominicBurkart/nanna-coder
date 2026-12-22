@@ -12111,8 +12111,12 @@ mod identity_limit_tests {
                 "max_wall_clock_secs = 1800",
                 &format!("max_wall_clock_secs = {max_wall_clock_secs}"),
             );
-        assert!(body.contains(&format!("max_iterations = {max_iterations}\n")));
-        assert!(body.contains(&format!("max_wall_clock_secs = {max_wall_clock_secs}\n")));
+        assert!(body
+            .lines()
+            .any(|line| line == format!("max_iterations = {max_iterations}")));
+        assert!(body
+            .lines()
+            .any(|line| line == format!("max_wall_clock_secs = {max_wall_clock_secs}")));
         let dir = repo.path().join(".nanna/agents");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rust-implementer.toml"), body).unwrap();
