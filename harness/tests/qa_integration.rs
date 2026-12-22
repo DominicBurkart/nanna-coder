@@ -463,6 +463,7 @@ impl nanna::tools::Tool for StubTool {
     fn definition(&self) -> model::types::ToolDefinition {
         model::types::ToolDefinition {
             function: model::types::FunctionDefinition {
+                raw_parameters: None,
                 name: self.name.to_string(),
                 description: "stub".to_string(),
                 parameters: model::types::JsonSchema {

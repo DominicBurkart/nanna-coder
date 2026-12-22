@@ -526,7 +526,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             no_ensure_pod,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(OllamaConfig::from_env()?)?;
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
             let entity_store = initialize_workspace(&workspace_root).await;
@@ -554,7 +554,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Models => {
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(OllamaConfig::from_env()?)?;
             list_models(&provider).await?;
         }
         Commands::Tools => {
@@ -580,7 +580,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Health { no_ensure_pod } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(OllamaConfig::from_env()?)?;
             health_check(&provider).await?;
         }
         Commands::Agent {
@@ -760,7 +760,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 std::process::exit(code);
             }
-            let mut ollama = OllamaConfig::default();
+            let mut ollama = OllamaConfig::from_env()?;
             if let Some(url) = base_url {
                 ollama = ollama.with_base_url(url);
             }
@@ -1565,7 +1565,7 @@ async fn run_backlog_sync(
     use std::sync::Arc;
 
     let provider: Arc<dyn model::ModelProvider> =
-        Arc::new(OllamaProvider::new(OllamaConfig::default())?);
+        Arc::new(OllamaProvider::new(OllamaConfig::from_env()?)?);
     let path = resolve_queue_path(queue_path)?;
     let store = JsonlQueueStore::open(&path)?;
     let identities = load_identities()
@@ -1666,7 +1666,7 @@ async fn run_agent(
     use nanna::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
     use std::sync::Arc;
 
-    let mut config = OllamaConfig::default();
+    let mut config = OllamaConfig::from_env()?;
     if let Some(url) = ollama_url {
         config = config.with_base_url(url.to_string());
     }
@@ -2266,7 +2266,7 @@ async fn run_default_model(
         }
         return Ok(());
     }
-    let provider = OllamaProvider::new(OllamaConfig::default())?;
+    let provider = OllamaProvider::new(OllamaConfig::from_env()?)?;
     let name = startup_auditor_model(
         None,
         configured_model(model),
@@ -2288,7 +2288,7 @@ async fn run_mcp_server(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = OllamaConfig::from_env()?;
     let provider = Arc::new(OllamaProvider::new(config)?);
     let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
@@ -2390,7 +2390,7 @@ async fn run_delegate(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = OllamaConfig::from_env()?;
     let provider = Arc::new(OllamaProvider::new(config)?);
     let auditor_name = startup_auditor_model(
         audit_model.map(str::to_string),

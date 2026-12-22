@@ -26,6 +26,7 @@ fn tool_error(e: AppError) -> ToolError {
 fn definition(name: &str, description: &str) -> ToolDefinition {
     ToolDefinition {
         function: FunctionDefinition {
+            raw_parameters: None,
             name: name.to_string(),
             description: description.to_string(),
             parameters: JsonSchema {

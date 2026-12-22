@@ -227,6 +227,7 @@ fn definition(
         props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     ToolDefinition {
         function: FunctionDefinition {
+            raw_parameters: None,
             name: name.to_string(),
             description: description.to_string(),
             parameters: JsonSchema {

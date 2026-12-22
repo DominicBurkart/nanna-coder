@@ -26,6 +26,7 @@ impl Tool for StubTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: self.name.clone(),
                 description: self.description.clone(),
                 parameters: JsonSchema {
