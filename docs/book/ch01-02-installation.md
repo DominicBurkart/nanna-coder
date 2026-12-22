@@ -84,6 +84,8 @@ $ cargo install --locked --path harness
 
 ## Update
 
-Run the installer again. It pulls the newest images and keeps your cards.
+Run the installer again. It pulls the newest images, rewrites the `nanna`
+command and keeps your cards. Pass the same flags as before, such as `--model`
+or `--tag`. It replaces the running pod, so let running tasks finish first.
 
 Next: [Quickstart: delegate a change](ch02-00-quickstart.md)

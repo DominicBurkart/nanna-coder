@@ -219,3 +219,150 @@ fn an_existing_nanna_that_the_installer_did_not_write_is_left_alone() {
         "mine\n"
     );
 }
+
+fn pty() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut master = 0;
+    let mut slave = 0;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
+}
+
+#[derive(Clone, Copy)]
+struct Terminals {
+    stdin: bool,
+    stdout: bool,
+    stderr: bool,
+}
+
+const ALL_TERMINALS: Terminals = Terminals {
+    stdin: true,
+    stdout: true,
+    stderr: true,
+};
+
+fn run_attached(mut command: Command, terminals: Terminals) {
+    let (master, slave) = pty();
+    let stream = |terminal: bool| {
+        if terminal {
+            std::process::Stdio::from(slave.try_clone().unwrap())
+        } else {
+            std::process::Stdio::piped()
+        }
+    };
+    command
+        .stdin(stream(terminals.stdin))
+        .stdout(stream(terminals.stdout))
+        .stderr(stream(terminals.stderr));
+    let status = command.status().unwrap();
+    drop(master);
+    assert!(status.success(), "{status:?}");
+}
+
+fn installed() -> (Host, PathBuf) {
+    let host = Host::new();
+    let repo = host.repo("project");
+    let out = host.install(&repo);
+    assert!(out.status.success(), "{out:?}");
+    (host, repo)
+}
+
+fn wrapped(host: &Host, cwd: &Path, args: &[&str]) -> Command {
+    let mut command = host.command(Path::new("bash"), cwd);
+    command.arg(host.path("home/.local/bin/nanna")).args(args);
+    command
+}
+
+fn allocates_a_terminal(run: &str) -> bool {
+    run.split(' ').any(|word| word == "-t")
+}
+
+#[test]
+fn a_caller_at_a_terminal_gets_a_terminal_in_the_container() {
+    let (host, repo) = installed();
+    run_attached(
+        wrapped(&host, &repo, &["escalation", "resolve", "inc-1"]),
+        ALL_TERMINALS,
+    );
+    let run = host.last_run();
+    assert!(run.starts_with("run --rm -i -t "), "{run}");
+    assert!(
+        run.ends_with("/bin/nanna escalation resolve inc-1"),
+        "{run}"
+    );
+}
+
+#[test]
+fn a_redirected_or_piped_stream_gets_no_terminal() {
+    let (host, repo) = installed();
+    for (stdin, stdout, stderr) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        run_attached(
+            wrapped(&host, &repo, &["delegate", "--patch"]),
+            Terminals {
+                stdin,
+                stdout,
+                stderr,
+            },
+        );
+        let run = host.last_run();
+        assert!(
+            !allocates_a_terminal(&run),
+            "{stdin} {stdout} {stderr}: {run}"
+        );
+    }
+}
+
+#[test]
+fn mcp_serve_gets_no_terminal_even_when_started_at_one() {
+    let (host, repo) = installed();
+    run_attached(wrapped(&host, &repo, &["mcp-serve"]), ALL_TERMINALS);
+    let run = host.last_run();
+    assert!(run.ends_with("/bin/nanna mcp-serve"), "{run}");
+    assert!(!allocates_a_terminal(&run), "{run}");
+}
+
+#[test]
+fn an_agent_session_marker_reaches_the_container_at_a_terminal() {
+    let (host, repo) = installed();
+    let mut command = wrapped(&host, &repo, &["escalation", "resolve", "inc-1"]);
+    command.env("NANNA_AGENT_SESSION", "task-1");
+    run_attached(command, ALL_TERMINALS);
+    let run = host.last_run();
+    assert!(run.contains(" -e NANNA_AGENT_SESSION "), "{run}");
+}
+
+#[test]
+fn an_install_from_a_terminal_runs_init_without_one() {
+    let host = Host::new();
+    let repo = host.repo("project");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    let mut command = host.command(Path::new("bash"), &repo);
+    command
+        .arg(script)
+        .args(["--no-pull", "--no-start", "--yes", "--no-claude-mcp"]);
+    run_attached(
+        command,
+        Terminals {
+            stdin: false,
+            stdout: true,
+            stderr: true,
+        },
+    );
+    let run = host.last_run();
+    assert!(run.ends_with("/bin/nanna init"), "{run}");
+    assert!(!allocates_a_terminal(&run), "{run}");
+}
