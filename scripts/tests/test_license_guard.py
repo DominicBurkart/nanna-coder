@@ -232,6 +232,38 @@ class LicenseGuardTests(unittest.TestCase):
         self.repo.commit("edit")
         self.assertFalse(self.verdict()[0])
 
+    def add_crate_with_licenses(self, mit):
+        self.repo.write("LICENSE-APACHE", "apache\n")
+        self.repo.commit("second root license")
+        self.repo.write("b/Cargo.toml", CRATE.replace('name = "a"', 'name = "b"'))
+        self.repo.write("b/LICENSE-MIT", mit)
+        self.repo.write("b/LICENSE-APACHE", "apache\n")
+        self.repo.commit("new crate with license files")
+
+    def test_new_crate_with_copies_of_the_root_licenses_passes(self):
+        self.add_crate_with_licenses("MIT text\n")
+        ok, lines = self.verdict()
+        self.assertTrue(ok, lines)
+
+    def test_new_crate_with_a_different_license_text_fails(self):
+        self.add_crate_with_licenses("other text\n")
+        ok, lines = self.verdict()
+        self.assertFalse(ok)
+        self.assertIn("b/LICENSE-MIT: license file added", lines)
+
+    def test_root_license_copy_without_a_new_crate_fails(self):
+        for name in ("a/LICENSE-MIT", "docs/LICENSE-MIT"):
+            with self.subTest(name=name):
+                self.repo.write(name, "MIT text\n")
+                self.repo.commit("copy")
+                self.assertFalse(self.verdict()[0])
+
+    def test_new_crate_license_must_match_the_root_file_of_the_same_name(self):
+        self.repo.write("b/Cargo.toml", CRATE.replace('name = "a"', 'name = "b"'))
+        self.repo.write("b/LICENSE-APACHE", "MIT text\n")
+        self.repo.commit("mislabelled copy")
+        self.assertFalse(self.verdict()[0])
+
     def test_crate_directory_move_passes(self):
         self.move_crate()
         self.repo.commit("move")

@@ -116,6 +116,15 @@ def moved_paths(base, head):
     return moved
 
 
+def copies_root_license_into_new_crate(base, head, path):
+    manifest = os.path.join(os.path.dirname(path), "Cargo.toml")
+    return (
+        manifest in head["crates"]
+        and manifest not in base["crates"]
+        and base["license_files"].get(os.path.basename(path)) == head["license_files"][path]
+    )
+
+
 def diff_snapshots(base, head):
     problems = []
     moved = moved_paths(base, head)
@@ -142,7 +151,8 @@ def diff_snapshots(base, head):
         if before == after:
             continue
         if before is None:
-            problems.append(f"{path}: license file added")
+            if not copies_root_license_into_new_crate(base, head, path):
+                problems.append(f"{path}: license file added")
         elif after is None:
             problems.append(f"{path}: license file removed")
         else:
