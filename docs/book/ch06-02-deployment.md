@@ -49,6 +49,9 @@ compare = ["status", "latency"]
 max_divergence = 0.05
 ```
 
+In a repository with an effects manifest, an invalid `.nanna/deploy.toml` also
+makes `nanna impact` and delegated tasks fail.
+
 Keep these values for the walkthrough. For your own service, edit `registry`,
 `image`, `environments` and the health `endpoints`. The risk class sets the least cautious rollout nanna accepts:
 
@@ -153,6 +156,8 @@ simulations log to a temporary directory.
 They read `rollouts.jsonl`, next to the
 [queue file](appendix-03-files-and-environment.md), or the file named by
 `NANNA_ROLLOUT_PATH`. `release` also refuses to run
-outside an interactive terminal or inside an agent session.
+outside an interactive terminal or inside an agent session. The `nanna` command
+that the installer writes does not pass a terminal into its container, so
+`release` is always refused there.
 
 Next: [Appendix](appendix-00.md)
