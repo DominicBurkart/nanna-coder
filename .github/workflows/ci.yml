@@ -493,7 +493,7 @@ jobs:
             sleep 5
             pull=$(docker exec "$server" /bin/sh -c 'timeout 40 /bin/ollama pull gemma4:e4b 2>&1' || true)
             docker rm -f "$server" >/dev/null
-            if ! printf '%s' "$pull" | tr '\r' '\n' | grep -qE 'pulling [0-9a-f]{12}'; then
+            if ! [[ $pull =~ pulling\ [0-9a-f]{12} ]]; then
               echo "::error::$image cannot pull the default model: $(printf '%s' "$pull" | tail -c 600)"
               exit 1
             fi
