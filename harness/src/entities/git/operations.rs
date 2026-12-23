@@ -694,4 +694,31 @@ mod tests {
         assert_eq!(current.upstream, None);
         assert_eq!(local[0].upstream, None);
     }
+
+    #[test]
+    fn staged_and_modified_files_are_told_apart() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        std::fs::write(dir.path().join("staged"), "a\n").unwrap();
+        std::fs::write(dir.path().join("edited"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("staged")).unwrap();
+        index.add_path(std::path::Path::new("edited")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let who = git2::Signature::now("a", "a@example.com").unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "both", &tree, &[&parent])
+            .unwrap();
+        std::fs::write(dir.path().join("edited"), "changed\n").unwrap();
+        std::fs::write(dir.path().join("added"), "new\n").unwrap();
+        index.add_path(std::path::Path::new("added")).unwrap();
+        index.write().unwrap();
+
+        let wd = read_working_directory(dir.path()).unwrap();
+
+        assert_eq!(wd.files.get("added"), Some(&GitFileStatus::Added));
+        assert_eq!(wd.files.get("edited"), Some(&GitFileStatus::Modified));
+        assert_eq!(wd.files.get("staged"), None);
+        assert_eq!((wd.staged_count, wd.unstaged_count), (1, 1));
+    }
 }
