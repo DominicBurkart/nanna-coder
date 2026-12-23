@@ -4,6 +4,7 @@ use super::{
     content_hash, AuditContext, AuditError, AuditOutcome, AuditRecord, Auditor, CardSuggestion,
     Reason, ReasonCode, RuleAuditor, SpawnRequest, SpawnVerdict,
 };
+use crate::effects::EffectClass;
 use crate::identity::AgentIdentity;
 use async_trait::async_trait;
 use model::types::{ChatMessage, ChatRequest};
@@ -40,6 +41,13 @@ const TRUNCATED: &str = "[truncated]";
 pub const SUBTASK_OPEN: &str = "<<<SUBTASK_DATA";
 /// Marker that closes the subtask data block in the prompt.
 pub const SUBTASK_CLOSE: &str = "SUBTASK_DATA>>>";
+
+fn effect_line(effect: EffectClass) -> String {
+    match effect {
+        EffectClass::None => "effect_named_in_subtask_text: none (a keyword scan of the subtask text, not a permission; what the spawn may do is set by the max_effect and tools of its identity card)".to_string(),
+        named => format!("requested_effect: {named}"),
+    }
+}
 
 /// An [`Auditor`] that asks a model, after [`RuleAuditor`] has had its say.
 ///
@@ -99,10 +107,10 @@ impl ModelAuditor {
         );
         let _ = writeln!(
             user,
-            "## Proposed spawn\nidentity: {:?}\nloop: {}\nrequested_effect: {}\n",
+            "## Proposed spawn\nidentity: {:?}\nloop: {}\n{}\n",
             clip(&request.identity, MAX_FIELD_CHARS),
             request.dev_loop,
-            request.requested_effect
+            effect_line(request.requested_effect)
         );
         user.push_str("## Identity card\n");
         match context.catalog().get(&request.identity) {
@@ -758,6 +766,16 @@ pub(crate) mod tests {
         assert!(user.contains("id: \"task-1\"\nrepo: \"github.com/example/repo\"\ndescription (data): \"Fix bug X and ship it\""));
         assert!(user
             .contains("identity: \"rust-implementer\"\nloop: inner\nrequested_effect: workspace"));
+        let mut silent = request.clone();
+        silent.requested_effect = EffectClass::None;
+        let silent = ModelAuditor::build_prompt(&silent, &context)[1]
+            .content
+            .clone()
+            .unwrap();
+        assert!(silent.contains(
+            "loop: inner\neffect_named_in_subtask_text: none (a keyword scan of the subtask text, not a permission; what the spawn may do is set by the max_effect and tools of its identity card)\n"
+        ));
+        assert!(!silent.contains("requested_effect"));
         assert!(user.contains("name: rust-implementer\ndescription: Adversarially reviews every proposed agent spawn.\nloop: inner\nmax_effect: repository\ntools: [read_file, write_file, cargo_*]\npaths: []"));
         assert!(user.contains("- deployer (loop outer, max_effect sandbox)"));
         assert!(user.contains("- pr-shepherd (loop middle, max_effect ci)"));
