@@ -26,6 +26,14 @@ fn open(paths: &HubPaths) -> HubRuntime {
     runtime
 }
 
+fn wait_until_free(dir: &Path) {
+    let started = std::time::Instant::now();
+    while HubLock::acquire(dir).is_err() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 fn session_id(task: &str) -> SessionId {
     SessionId::from_task(TaskId(task.to_string()))
 }
@@ -137,6 +145,7 @@ fn release_in_a_later_server_is_refused_whether_it_runs_or_not() {
     assert!(matches!(alive, OperatorError::ReleaseOtherServer));
     assert_eq!(holds(&second, 2), Some(DeliveryState::Quarantined));
     drop(second);
+    wait_until_free(&dir.path().join("hub.server-1"));
     let exited = resolve(&base, 2, ResolveAction::Release).unwrap_err();
     assert_eq!(exited.to_string(), alive.to_string());
     assert_eq!(
@@ -155,6 +164,7 @@ fn drop_waits_for_the_server_that_holds_the_message_and_not_for_the_others() {
     let busy = resolve(&base, 2, ResolveAction::Drop).unwrap_err();
     assert!(matches!(busy, OperatorError::HubInUse));
     drop(second);
+    wait_until_free(&dir.path().join("hub.server-1"));
     let done = resolve(&base, 2, ResolveAction::Drop).unwrap();
     assert_eq!(done, format!("dropped {}: expired", id_of(2)));
     assert_eq!(
@@ -365,6 +375,7 @@ async fn a_task_taken_over_from_a_dead_server_gets_none_of_its_old_messages() {
         put(&hub, waiting);
         drop(first);
     }
+    wait_until_free(&dir.path().join("hub.server-1"));
     let adopter = claim_first(&queue, 1);
     let runtime = open(&base.for_server(adopter.server()));
     let manager = restore_from(&runtime, Box::new(adopter)).await;

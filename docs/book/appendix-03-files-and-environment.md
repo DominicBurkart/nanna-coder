@@ -16,7 +16,7 @@ State sits next to the queue file unless a variable says otherwise:
 | `NANNA_CONFIG_DIR` | Config directory holding `agents/` |
 | `NANNA_QUEUE_PATH` | Queue file |
 | `NANNA_LEASE_PATH` | Leases |
-| `NANNA_SESSIONS_PATH`, `NANNA_MESSAGES_PATH`, `NANNA_ACTIVITY_PATH` | Message hub journals |
+| `NANNA_SESSIONS_PATH`, `NANNA_MESSAGES_PATH`, `NANNA_ACTIVITY_PATH` | Message hub journals. Server `N` above 0 puts its file in `hub.server-N/` beside the named one |
 | `NANNA_BUDGET_PATH` | Budget counts |
 | `NANNA_ESCALATION_PATH` | Escalation log |
 | `NANNA_DELEGATIONS_PATH` | Finished-task records (default in `~/.local/share/nanna/`) |
