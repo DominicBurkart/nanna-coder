@@ -146,8 +146,8 @@ The pipeline is designed for maximum parallelization and efficiency:
 #### Registry Management
 - **Registry**: GitHub Container Registry (ghcr.io)
 - **Tagging Strategy**:
-  - Latest: `latest{-arm64}`
-  - Commit: `{sha}{-arm64}`
+  - Per architecture: `{sha}-amd64`, `{sha}-arm64` (pushed by `build-containers`)
+  - Multi-arch manifests: `latest`, `{sha}` (pushed by `publish-manifests`)
 - **Push Policy**: Skip on pull requests
 - **Authentication**: GitHub token
 

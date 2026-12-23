@@ -48,8 +48,8 @@ Delegated work reaches the harness over MCP on your machine; the harness calls l
   - Audit threshold tested by `calls_at_or_above_repository_are_reviewed_exactly_once_and_refused_on_a_block` (`harness/src/tools.rs`).
 - **Protected paths sit above identities.** Writes to Nanna's own configuration (`.nanna/**` at any depth, and its configuration directory when that lies inside the repository) and to `.git/**` are refused to every agent. No identity can override this set, and write-capable tools, dev container mounts and patch extraction all consult it (`harness/src/protected.rs`).
   - Tested by `every_fixed_pattern_protects_its_example_path` (`harness/src/protected.rs`), `every_write_capable_tool_refuses_every_protected_pattern_under_a_catch_all_scope` (`harness/src/tools.rs`), `test_create_with_container_using_mounts_protected_roots_read_only` (`harness/src/workspace.rs`), `test_extract_changes_refuses_a_short_name_of_a_protected_file` (`harness/src/workspace.rs`).
-- **Repository-level actions are audited, fail closed.** Actions that leave the workspace pass through the action auditor (`harness/src/action_auditor/`), and a failure to review is a refusal, not an approval.
-  - Tested by `auditor_error_becomes_a_logged_block` (`harness/src/action_auditor/gate.rs`), `a_log_write_failure_downgrades_even_an_allow_to_a_block` (`harness/src/action_auditor/gate.rs`), `calls_at_or_above_repository_are_reviewed_exactly_once_and_refused_on_a_block` (`harness/src/tools.rs`), `an_effectful_call_with_no_action_gate_attached_is_refused_by_default` (`harness/src/tools.rs`).
+- **Repository-level actions are audited, fail closed.** Actions that leave the workspace pass through the action auditor (`harness/src/action_auditor/`), and a failure to review is a refusal, not an approval. A `run_command` call in a networked container is reviewed too, although its effect class stays `workspace` (`is_networked_shell` in `harness/src/action_auditor/rules.rs`).
+  - Tested by `auditor_error_becomes_a_logged_block` (`harness/src/action_auditor/gate.rs`), `a_log_write_failure_downgrades_even_an_allow_to_a_block` (`harness/src/action_auditor/gate.rs`), `calls_at_or_above_repository_are_reviewed_exactly_once_and_refused_on_a_block` (`harness/src/tools.rs`), `an_effectful_call_with_no_action_gate_attached_is_refused_by_default` (`harness/src/tools.rs`), `a_networked_shell_runs_only_when_the_review_succeeds_and_allows` (`harness/src/action_auditor/llm.rs`).
 - **Commands run in a dev container or not at all.** For delegated tasks on repositories with `flake.nix` and `.devcontainer/`, `run_command` and the cargo tools execute in a per-task dev container, while the agent loop and file tools run in the harness process on a per-task git worktree (see [Container Topology](#container-topology)). Without that opt-in a delegated task has no command execution tool. `nanna chat`, `nanna agent` and the eval runner work directly in the checkout.
   - Tested by `test_build_tool_registry_for_identity_without_container` (`harness/src/workspace.rs`), `test_build_tool_registry_container_path` (`harness/src/workspace.rs`).
 
@@ -57,9 +57,9 @@ Delegated work reaches the harness over MCP on your machine; the harness calls l
 
 ### Connect an orchestrator
 
-The `mcp-serve` subcommand starts a JSON-RPC 2.0 server over stdio that implements the Model Context Protocol (protocol revision `2025-11-25`), including the [MCP Tasks extension](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) for long-running operations. External orchestrators connect to Nanna exclusively through this MCP interface. The `delegate` CLI subcommand is a first-party client of the same interface (it drives an in-process server over an in-memory channel), so the CLI and external orchestrators exercise identical wire semantics.
+The `mcp-serve` subcommand starts a JSON-RPC 2.0 server over stdio that implements the Model Context Protocol (protocol revision `2025-11-25`), including the [MCP Tasks extension](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks) for long-running operations. External orchestrators connect to Nanna exclusively through this MCP interface; those without MCP Tasks call `assign_task` plainly and wait for the result. The `delegate` CLI subcommand is a first-party client of the same interface (it drives an in-process server over an in-memory channel), so the CLI and external orchestrators exercise identical wire semantics.
 
-Before the first run, put the `nanna` binary on `PATH`, pull a model, and install identity cards, including the required `auditor` card, into `~/.config/nanna/agents/` ([setup](docs/nanna-agents.md)). Then register the server with any MCP client that supports the Tasks extension:
+Before the first run, install with `scripts/install.sh`, or put a `nanna` binary on `PATH`, pull a model and run `nanna init`. Identity cards, including the required `auditor` card, live in `~/.config/nanna/agents/` ([setup](docs/book/ch01-02-installation.md)). Then register the server with any MCP client:
 
 ```json
 {
@@ -98,6 +98,7 @@ sequenceDiagram
 - `NANNA_CONFIG_DIR`: the host configuration directory, else `$XDG_CONFIG_HOME/nanna`, else `~/.config/nanna`.
 - `NANNA_QUEUE_PATH`: the task queue log, `~/.local/state/nanna/queue.jsonl` by default.
 - `NANNA_ESCALATION_PATH`: the escalation log, `escalations.jsonl` beside the queue log by default.
+- `NANNA_AUDIT_TIMEOUT_SECS`: how long a model audit may take, 1 to 3600 seconds, 300 by default. The re-audit of queued tasks at startup uses 20 seconds unless it is set.
 
 ## Harness Control Flow
 

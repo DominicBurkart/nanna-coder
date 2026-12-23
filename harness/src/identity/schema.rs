@@ -593,6 +593,15 @@ impl AgentIdentity {
         class <= self.scope.max_effect
     }
 
+    pub(crate) fn check_untrusted_prompt(&self) -> Result<(), IdentityError> {
+        match &self.identity.system_prompt {
+            SystemPrompt::Path(path) => {
+                super::catalog::check_untrusted(&self.source_dir().join(path))
+            }
+            SystemPrompt::Inline(_) => Ok(()),
+        }
+    }
+
     /// The system prompt text: inline text as written, or the contents of
     /// the prompt file. A file path must canonicalise to a location inside
     /// the identity directory, so symlinks cannot escape it either.
@@ -668,6 +677,12 @@ max_concurrent = 4
 
     pub(crate) fn example() -> AgentIdentity {
         AgentIdentity::from_toml_str(EXAMPLE, "agents/rust-implementer.toml").unwrap()
+    }
+
+    pub(crate) fn runnable_example() -> AgentIdentity {
+        let mut identity = example();
+        identity.identity.system_prompt = SystemPrompt::Inline("Implement the task.".to_string());
+        identity
     }
 
     fn with(replace: &str, by: &str) -> Result<AgentIdentity, IdentityError> {

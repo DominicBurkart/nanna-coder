@@ -8,7 +8,36 @@ use model::ModelProvider;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const MODEL_AUDIT_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MODEL_AUDIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub const AUDIT_TIMEOUT_ENV: &str = "NANNA_AUDIT_TIMEOUT_SECS";
+const AUDIT_TIMEOUT_RANGE_SECS: std::ops::RangeInclusive<u64> = 1..=3600;
+
+pub fn audit_timeout_from(
+    lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<Duration>, String> {
+    let Some(raw) = lookup(AUDIT_TIMEOUT_ENV) else {
+        return Ok(None);
+    };
+    raw.to_str()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|secs| AUDIT_TIMEOUT_RANGE_SECS.contains(secs))
+        .map(|secs| Some(Duration::from_secs(secs)))
+        .ok_or_else(|| {
+            format!(
+                "{AUDIT_TIMEOUT_ENV} must be a whole number of seconds between {} and {}, got {raw:?}",
+                AUDIT_TIMEOUT_RANGE_SECS.start(),
+                AUDIT_TIMEOUT_RANGE_SECS.end(),
+            )
+        })
+}
+
+pub(crate) fn configured_audit_timeout(default: Duration) -> Duration {
+    audit_timeout_from(&|key| std::env::var_os(key))
+        .ok()
+        .flatten()
+        .unwrap_or(default)
+}
 
 #[doc = r#"A [`ModelAuditor`] that can never turn a model failure into an `Allow`.
 
@@ -42,7 +71,7 @@ impl FailClosedModelAuditor {
         Self {
             inner: ModelAuditor::new(provider, model),
             rules: RuleAuditor::new(),
-            timeout: MODEL_AUDIT_TIMEOUT,
+            timeout: configured_audit_timeout(MODEL_AUDIT_TIMEOUT),
         }
     }
 
@@ -126,7 +155,10 @@ impl Auditor for FailClosedModelAuditor {
             Err(_) => self.refuse(
                 request,
                 context,
-                &format!("no reply within {}s", self.timeout.as_secs()),
+                &format!(
+                    "no reply within {}s; raise {AUDIT_TIMEOUT_ENV} if the model is slow",
+                    self.timeout.as_secs()
+                ),
             ),
         }
     }
@@ -383,7 +415,29 @@ mod tests {
         let auditor = FailClosedModelAuditor::new(MockProvider::replying(&[]), MODEL);
         assert_eq!(auditor.timeout(), MODEL_AUDIT_TIMEOUT);
         assert!(MODEL_AUDIT_TIMEOUT >= Duration::from_secs(1));
-        assert!(MODEL_AUDIT_TIMEOUT <= Duration::from_secs(120));
+        assert!(MODEL_AUDIT_TIMEOUT <= model::OllamaConfig::default().timeout);
+    }
+
+    #[test]
+    fn a_cpu_only_audit_fits_within_the_default() {
+        assert_eq!(MODEL_AUDIT_TIMEOUT, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn the_timeout_variable_is_read_within_its_range() {
+        let env =
+            |value: &'static str| move |key: &str| (key == AUDIT_TIMEOUT_ENV).then(|| value.into());
+        assert_eq!(audit_timeout_from(&|_| None), Ok(None));
+        for (raw, secs) in [("1", 1), (" 900 ", 900), ("3600", 3600)] {
+            assert_eq!(
+                audit_timeout_from(&env(raw)),
+                Ok(Some(Duration::from_secs(secs)))
+            );
+        }
+        for raw in ["0", "3601", "-1", "", "1.5", "60s"] {
+            let refused = audit_timeout_from(&env(raw)).unwrap_err();
+            assert!(refused.contains(AUDIT_TIMEOUT_ENV), "{raw}");
+        }
     }
 
     #[tokio::test]

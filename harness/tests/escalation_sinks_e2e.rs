@@ -443,7 +443,7 @@ async fn unreachable_remote_sinks_never_panic_or_admit_the_spawn_and_the_local_r
 }
 
 #[tokio::test]
-async fn with_nothing_configured_only_the_local_record_is_written_and_the_operator_is_warned() {
+async fn with_nothing_configured_only_the_local_record_is_written_without_a_warning() {
     logs();
     let dir = tempfile::tempdir().unwrap();
     let nothing = env(&[]);
@@ -451,7 +451,7 @@ async fn with_nothing_configured_only_the_local_record_is_written_and_the_operat
     let plane = EscalationPlane::from_lookup(log, dir.path(), &nothing).unwrap();
     refused_spawn(&spawn_gate(dir.path(), &plane)).await;
     assert_eq!(records(dir.path()).len(), 1);
-    assert!(logged().contains("no human-facing escalation sink is configured"));
+    assert!(!logged().contains("no human-facing escalation sink is configured"));
 }
 
 #[tokio::test]

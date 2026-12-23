@@ -60,8 +60,13 @@ fn startup_resolution_uses_the_default_registry_and_the_real_provider() {
 }
 
 #[test]
-fn backlog_sync_audits_through_its_helper() {
-    assert!(MAIN.contains("backlog_audit_model(audit_model, &model)"));
+fn backlog_sync_resolves_the_default_model_and_gives_the_auditor_that_binding() {
+    let body = function_body("run_backlog_sync");
+    let args = call_arguments(body, "startup_auditor_model");
+    assert!(args.contains("audit_model"), "{args}");
+    assert!(args.contains("configured_model(model)"), "{args}");
+    assert!(args.contains("DEFAULT_REGISTRY_URL"), "{args}");
+    assert!(call_arguments(body, "backlog_spawn_gate").contains("audit_model.as_str()"));
 }
 
 #[test]

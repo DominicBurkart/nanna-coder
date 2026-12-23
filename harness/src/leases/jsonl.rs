@@ -82,6 +82,7 @@ impl JsonlLeaseStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let _lock = crate::filelock::exclusive(path)?;
         OpenOptions::new().create(true).append(true).open(path)?;
         let table = LeaseTable::from_leases(replay(path)?);
         let mut compacted = String::new();
@@ -108,7 +109,8 @@ impl JsonlLeaseStore {
         op: impl FnOnce(&mut LeaseTable) -> Result<(T, Vec<Record>), LeaseError>,
     ) -> Result<T, LeaseError> {
         let mut table = self.table.lock().unwrap();
-        let mut next = table.clone();
+        let _lock = crate::filelock::exclusive(&self.path)?;
+        let mut next = LeaseTable::from_leases(replay(&self.path)?);
         let (value, records) = op(&mut next)?;
         let mut lines = String::new();
         for record in &records {
@@ -203,13 +205,39 @@ impl LeaseStore for JsonlLeaseStore {
     }
 
     fn snapshot(&self) -> Result<Vec<Lease>, LeaseError> {
-        Ok(self.table.lock().unwrap().snapshot())
+        let read = self.commit(|table| Ok((table.snapshot(), Vec::new())));
+        match read {
+            Err(LeaseError::Io(_)) if !self.path.exists() => {
+                Ok(self.table.lock().unwrap().snapshot())
+            }
+            other => other,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_open_stores_on_one_log_see_each_others_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leases.jsonl");
+        let now = Timestamp::now();
+        let name = LeaseName::deploy("example/repo", "prod");
+        let first = JsonlLeaseStore::open(&path).unwrap();
+        let second = JsonlLeaseStore::open(&path).unwrap();
+        let lease = first
+            .acquire(&name, "a", SignedDuration::from_hours(1), now)
+            .unwrap();
+        assert!(matches!(
+            second.acquire(&name, "b", SignedDuration::from_hours(1), now),
+            Err(LeaseError::Held { .. })
+        ));
+        assert_eq!(second.snapshot().unwrap(), vec![lease.clone()]);
+        second.release(&lease).unwrap();
+        assert!(first.snapshot().unwrap().is_empty());
+    }
 
     fn t0() -> Timestamp {
         "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()

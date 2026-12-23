@@ -22,7 +22,7 @@ pub const AUDITOR_IDENTITY: &str = "auditor";
 /// Repo-relative directory whose identities override the global catalog.
 pub const REPO_AGENTS_DIR: &str = ".nanna/agents";
 
-const REPO_OVERRIDE_MAX_BYTES: u64 = 64 * 1024;
+pub(super) const REPO_OVERRIDE_MAX_BYTES: u64 = 64 * 1024;
 
 /// The host-controlled Nanna configuration directory: `$NANNA_CONFIG_DIR`,
 /// else `$XDG_CONFIG_HOME/nanna`, else `$HOME/.config/nanna`. `None` when
@@ -120,6 +120,16 @@ impl IdentityCatalog {
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, IdentityError> {
         let mut catalog = Self::default();
         for identity in load_dir(dir.as_ref(), false)? {
+            catalog.insert_unique(identity)?;
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn from_sources(sources: &[(&str, &str)]) -> Result<Self, IdentityError> {
+        let mut catalog = Self::default();
+        for (file, source) in sources {
+            let identity = AgentIdentity::from_toml_str(source, file)?;
+            identity.system_prompt_text()?;
             catalog.insert_unique(identity)?;
         }
         Ok(catalog)
@@ -286,6 +296,10 @@ fn load_dir(dir: &Path, untrusted: bool) -> Result<Vec<AgentIdentity>, IdentityE
         if is_reserved(stem) {
             return Err(reserved(file, untrusted));
         }
+        if untrusted {
+            let src = fs::read_to_string(file).map_err(io)?;
+            AgentIdentity::from_toml_str(&src, file)?.check_untrusted_prompt()?;
+        }
         let identity = AgentIdentity::load(file)?;
         if is_reserved(OsStr::new(identity.name())) {
             return Err(reserved(file, untrusted));
@@ -308,7 +322,7 @@ fn reserved(file: &Path, untrusted: bool) -> IdentityError {
     IdentityError::ReservedIdentity { name, file }
 }
 
-fn check_untrusted(path: &Path) -> Result<(), IdentityError> {
+pub(super) fn check_untrusted(path: &Path) -> Result<(), IdentityError> {
     let refuse = |message: String| IdentityError::Parse {
         file: path.to_path_buf(),
         message,
@@ -316,6 +330,9 @@ fn check_untrusted(path: &Path) -> Result<(), IdentityError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(refuse(
             "repo-local identity files may not be symlinks".to_string(),
+        )),
+        Ok(meta) if !meta.is_file() => Err(refuse(
+            "repo-local identity file is not a regular file".to_string(),
         )),
         Ok(meta) if meta.len() > REPO_OVERRIDE_MAX_BYTES => Err(refuse(format!(
             "repo-local identity file exceeds {REPO_OVERRIDE_MAX_BYTES} bytes"
@@ -653,6 +670,61 @@ mod tests {
                 "{field}: {err}"
             );
         }
+    }
+
+    fn load_overrides(repo: &Path) -> Result<IdentityCatalog, IdentityError> {
+        let global = tempfile::tempdir().unwrap();
+        let base = identity_toml("deployer", "outer", "none", "");
+        write(global.path(), "deployer.toml", &base);
+        IdentityCatalog::load(global.path())?.with_repo_overrides(repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_global_prompt_file_may_be_a_symlink_even_under_a_nanna_directory() {
+        let home = tempfile::tempdir().unwrap();
+        deployer_with_prompt_file(home.path());
+        write(home.path(), ".nanna/agents/real.md", "text");
+        let dir = home.path().join(".nanna/agents");
+        std::os::unix::fs::symlink("real.md", dir.join("prompt.md")).unwrap();
+        let catalog = IdentityCatalog::load(&dir).unwrap();
+        let card = catalog.get("deployer").unwrap();
+        assert_eq!(card.system_prompt_text().unwrap(), "text");
+    }
+
+    fn deployer_with_prompt_file(repo: &Path) {
+        let body = identity_toml("deployer", "outer", "none", "")
+            .replace("{ inline = \"Prompt.\" }", "\"prompt.md\"");
+        assert!(body.contains("\"prompt.md\""));
+        write(repo, ".nanna/agents/deployer.toml", &body);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_prompt_file_that_is_a_symlink_is_rejected() {
+        let repo = tempfile::tempdir().unwrap();
+        deployer_with_prompt_file(repo.path());
+        write(repo.path(), ".nanna/agents/real.md", "text");
+        std::os::unix::fs::symlink("real.md", repo.path().join(".nanna/agents/prompt.md")).unwrap();
+        let err = load_overrides(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[test]
+    fn repo_prompt_file_over_the_size_cap_or_not_a_file_is_rejected() {
+        let repo = tempfile::tempdir().unwrap();
+        deployer_with_prompt_file(repo.path());
+        let cap = REPO_OVERRIDE_MAX_BYTES as usize;
+        write(repo.path(), ".nanna/agents/prompt.md", &"a".repeat(cap));
+        assert!(load_overrides(repo.path()).is_ok());
+        write(repo.path(), ".nanna/agents/prompt.md", &"a".repeat(cap + 1));
+        let err = load_overrides(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let prompt = repo.path().join(".nanna/agents/prompt.md");
+        fs::remove_file(&prompt).unwrap();
+        fs::create_dir(&prompt).unwrap();
+        let err = load_overrides(repo.path()).unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
     }
 
     #[test]

@@ -31,6 +31,8 @@
 #   3. Pulls prebuilt nanna-coder harness + ollama images from the registry.
 #   4. Creates a pod and starts the harness + ollama containers.
 #   5. Pulls the Gemma 4 model into the running Ollama container.
+#   6. Writes a `nanna` command to ~/.local/bin (env: NANNA_BIN_DIR) that runs
+#      the harness image against the current repository, then `nanna init`.
 #
 # All steps that need sudo print a clear notification first explaining why.
 # Build-from-source is available via `nix build .#gemma-container` (see README).
@@ -70,6 +72,10 @@ done
 HARNESS_IMAGE="${HARNESS_IMAGE_OVERRIDE:-$REGISTRY/harness:$TAG}"
 OLLAMA_IMAGE="${OLLAMA_IMAGE_OVERRIDE:-$REGISTRY/ollama:$TAG}"
 POD_NAME="nanna-coder-pod"
+BIN_DIR="${NANNA_BIN_DIR:-$HOME/.local/bin}"
+NANNA_CMD="$BIN_DIR/nanna"
+WRAPPER_MARK="nanna_installer_wrapper=1"
+WRAPPER_WRITTEN=0
 
 # ---------- helpers ----------
 
@@ -156,17 +162,6 @@ detect_pkg_mgr() {
   echo "(none — manual podman install required)"
 }
 
-claude_config_path() {
-  # Prefer ~/.claude.json (the canonical user-scoped Claude Code config),
-  # fall back to ~/.claude/settings.json. Both accept a top-level
-  # `mcpServers` object.
-  local p
-  for p in "$HOME/.claude.json" "$HOME/.claude/settings.json"; do
-    [[ -f "$p" ]] && { echo "$p"; return 0; }
-  done
-  return 1
-}
-
 audit_system() {
   AUDIT_PODMAN=no
   AUDIT_PODMAN_VERSION=""
@@ -176,7 +171,7 @@ audit_system() {
   AUDIT_PORT_11434_HOLDER=""
   AUDIT_HARNESS_LOADED=no
   AUDIT_OLLAMA_LOADED=no
-  AUDIT_CLAUDE_CONFIG=""
+  AUDIT_CLAUDE=""
 
   if have podman; then
     AUDIT_PODMAN=yes
@@ -203,7 +198,7 @@ audit_system() {
 
   AUDIT_PORT_8080_HOLDER="$(port_in_use_by 8080)"
   AUDIT_PORT_11434_HOLDER="$(port_in_use_by 11434)"
-  AUDIT_CLAUDE_CONFIG="$(claude_config_path 2>/dev/null || true)"
+  if have claude; then AUDIT_CLAUDE=yes; fi
 }
 
 print_plan() {
@@ -248,16 +243,13 @@ print_plan() {
       printf '  %s✓%s ollama image already loaded locally\n' "$C_GREEN" "$C_RESET"
     fi
   fi
-  if [[ -n "$AUDIT_CLAUDE_CONFIG" ]]; then
+  if [[ -n "$AUDIT_CLAUDE" ]]; then
     if [[ $NO_CLAUDE_MCP -eq 1 ]]; then
-      printf '  %si%s Claude Code config at %s (skipping auto-MCP registration: --no-claude-mcp)\n' \
-        "$C_BLUE" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
-    elif ! have jq; then
-      printf '  %s!%s Claude Code config at %s — jq not installed, MCP auto-registration will be skipped\n' \
-        "$C_YELLOW" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
+      printf '  %si%s Claude Code found (skipping auto-MCP registration: --no-claude-mcp)\n' \
+        "$C_BLUE" "$C_RESET"
     else
-      printf '  %s✓%s Claude Code config at %s (will register nanna-coder as MCP server)\n' \
-        "$C_GREEN" "$C_RESET" "$AUDIT_CLAUDE_CONFIG"
+      printf '  %s✓%s Claude Code found (will register nanna-coder as MCP server)\n' \
+        "$C_GREEN" "$C_RESET"
     fi
   fi
 
@@ -305,9 +297,8 @@ print_plan() {
     if [[ $SKIP_MODEL_PULL -eq 0 ]]; then
       printf '  %d. Pull model %s (multi-GB, the slow step)\n' "$n" "$MODEL"; n=$((n+1))
     fi
-    if [[ -n "$AUDIT_CLAUDE_CONFIG" && $NO_CLAUDE_MCP -eq 0 ]] && have jq; then
-      printf '  %d. Register nanna-coder as MCP server in %s (idempotent; backs up the file first)\n' \
-        "$n" "$AUDIT_CLAUDE_CONFIG"; n=$((n+1))
+    if [[ -n "$AUDIT_CLAUDE" && $NO_CLAUDE_MCP -eq 0 ]]; then
+      printf '  %d. Register nanna-coder as a Claude Code MCP server\n' "$n"; n=$((n+1))
     fi
   else
     printf '  %s·%s --no-start: skipping pod bring-up\n' "$C_BLUE" "$C_RESET"
@@ -317,6 +308,8 @@ print_plan() {
     printf '\n  %sNote:%s the install step needs sudo. The shell will prompt for your password before the privileged command runs.\n' \
       "$C_YELLOW$C_BOLD" "$C_RESET"
   fi
+
+  printf '  %s·%s write the nanna command to %s and run nanna init\n' "$C_BLUE" "$C_RESET" "$NANNA_CMD"
 
   printf '\n%sIdempotency:%s re-running this script is safe — it skips any step\n' \
     "$C_BOLD" "$C_RESET"
@@ -386,61 +379,22 @@ confirm_plan() {
 }
 
 register_claude_mcp() {
-  [[ -z "$AUDIT_CLAUDE_CONFIG" ]] && return 0
+  [[ -z "$AUDIT_CLAUDE" ]] && return 0
   if [[ $NO_CLAUDE_MCP -eq 1 ]]; then
     log "skipping Claude MCP registration (--no-claude-mcp)"
     return 0
   fi
-  if ! have jq; then
-    warn "jq not installed; skipping Claude Code MCP auto-registration."
-    warn "To enable later: install jq, then re-run this script."
+  if [[ $WRAPPER_WRITTEN -ne 1 ]]; then
+    warn "no nanna command was written; skipping Claude Code MCP registration."
     return 0
   fi
-
-  # Build the desired MCP server entry. Stdio transport: Claude Code
-  # spawns `podman run` with -i so the harness's mcp-serve can talk JSON
-  # over stdin/stdout. --rm cleans up the per-invocation container.
-  # --pod attaches to nanna-coder-pod's network namespace so the harness
-  # reaches ollama-service at http://localhost:11434.
-  local entry
-  entry=$(jq -n \
-    --arg pod "$POD_NAME" \
-    --arg img "$HARNESS_IMAGE" \
-    --arg model "$MODEL" \
-    '{
-      command: "podman",
-      args: ["run","--rm","-i","--pod",$pod,$img,"/bin/nanna","mcp-serve","--model",$model]
-    }')
-
-  # Idempotent: if an entry with the same content already exists, skip.
-  local existing
-  existing=$(jq -er '.mcpServers["nanna-coder"] // empty' "$AUDIT_CLAUDE_CONFIG" 2>/dev/null || true)
-  if [[ -n "$existing" ]] \
-     && jq -en --argjson a "$existing" --argjson b "$entry" '$a == $b' >/dev/null 2>&1; then
-    ok "Claude MCP entry for nanna-coder already up-to-date — skipping write"
-    return 0
+  claude mcp remove --scope user nanna-coder </dev/null >/dev/null 2>&1 || true
+  if claude mcp add --scope user nanna-coder -- "$NANNA_CMD" mcp-serve --model "$MODEL" </dev/null; then
+    ok "registered nanna-coder as a Claude Code MCP server"
+  else
+    warn "claude mcp add failed; register it yourself:"
+    warn "  claude mcp add --scope user nanna-coder -- $NANNA_CMD mcp-serve --model $MODEL"
   fi
-
-  # Backup before mutating user state.
-  local backup ts
-  ts=$(date +%Y%m%dT%H%M%S)
-  backup="${AUDIT_CLAUDE_CONFIG}.nanna-coder.bak.${ts}"
-  cp "$AUDIT_CLAUDE_CONFIG" "$backup"
-  log "backed up $AUDIT_CLAUDE_CONFIG -> $backup"
-
-  # Merge: ensure .mcpServers exists, then set our entry. jq's
-  # `(.x // {})` idiom handles both "key missing" and "key is null".
-  local tmp; tmp="$(mktemp)"
-  if ! jq --argjson entry "$entry" \
-        '.mcpServers = (.mcpServers // {}) | .mcpServers["nanna-coder"] = $entry' \
-        "$AUDIT_CLAUDE_CONFIG" > "$tmp"; then
-    rm -f "$tmp"
-    warn "jq failed to update $AUDIT_CLAUDE_CONFIG; original left untouched (backup at $backup)."
-    return 1
-  fi
-  mv "$tmp" "$AUDIT_CLAUDE_CONFIG"
-  ok "registered nanna-coder as MCP server in $AUDIT_CLAUDE_CONFIG"
-  log "  command:  podman run --rm -i --pod $POD_NAME $HARNESS_IMAGE /bin/nanna mcp-serve --model $MODEL"
 }
 
 audit_system
@@ -452,7 +406,9 @@ if [[ $DRY_RUN -eq 1 ]]; then
 fi
 
 confirm_plan
-preflight_port_check
+if [[ $NO_START -eq 0 ]]; then
+  preflight_port_check
+fi
 
 # ---------- 1. podman ----------
 
@@ -504,10 +460,33 @@ ensure_krunkit_macos() {
   brew install krunkit
 }
 
+new_machine_memory_mib() {
+  local want=10240 bytes room
+  bytes="$(sysctl -n hw.memsize 2>/dev/null || true)"
+  if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+    room=$((bytes / 1048576 - 2048))
+    if [[ $room -lt $want ]]; then want=$room; fi
+    if [[ $want -lt 2048 ]]; then want=2048; fi
+  fi
+  echo "$want"
+}
+
+require_machine_memory_for_model() {
+  [[ $NO_START -eq 0 && $SKIP_MODEL_PULL -eq 0 && "$MODEL" == gemma4:e4b ]] || return 0
+  local mib
+  mib="$(podman machine inspect --format '{{.Resources.Memory}}' 2>/dev/null | head -1 || true)"
+  [[ "$mib" =~ ^[0-9]+$ ]] || return 0
+  [[ $mib -lt 8192 ]] || return 0
+  die "the podman machine has $mib MiB of memory; $MODEL needs at least 8192 MiB.
+Give it more, then re-run:
+  podman machine stop; podman machine set --memory 10240; podman machine start
+On a Mac too small for that, re-run with --model <smaller model> or --skip-model-pull."
+}
+
 ensure_podman_machine_macos() {
   if ! podman machine list --format '{{.Name}}' 2>/dev/null | grep -q .; then
     log "initializing podman machine (this can take a few minutes)..."
-    podman machine init
+    podman machine init --memory "$(new_machine_memory_mib)"
   fi
   if ! podman machine list --format '{{.Running}}' 2>/dev/null | grep -qi true; then
     log "starting podman machine..."
@@ -531,6 +510,7 @@ if [[ "$OS" == macos ]]; then
       ensure_krunkit_macos
     fi
     ensure_podman_machine_macos
+    require_machine_memory_for_model
   fi
 fi
 
@@ -597,19 +577,18 @@ fi
 # ---------- 3. start pod ----------
 
 start_pod() {
-  # preflight_port_check() handles teardown of any existing pod before
-  # we get here, so this function can assume a clean slate.
+  # preflight_port_check() only sees an existing pod when podman was already
+  # responsive during the audit, so check again now that it is.
+  if podman pod exists "$POD_NAME" 2>/dev/null; then
+    podman pod stop "$POD_NAME" >/dev/null 2>&1 || true
+    podman pod rm "$POD_NAME" >/dev/null
+  fi
   log "creating pod $POD_NAME (ports 8080, 11434)..."
   podman pod create --name "$POD_NAME" -p 8080:8080 -p 11434:11434
 
   log "starting ollama-service..."
   podman run -d --pod "$POD_NAME" --name ollama-service \
     -v ollama-data:/root/.ollama "$OLLAMA_IMAGE"
-
-  # The harness binary is a CLI, not a long-running daemon, so we don't keep a
-  # harness-service container running. Invoke it on-demand against the pod:
-  #   podman run --rm --pod $POD_NAME -e OLLAMA_URL=http://localhost:11434 \
-  #     $HARNESS_IMAGE /bin/nanna <subcommand> ...
 }
 
 dump_ollama_logs() {
@@ -645,6 +624,136 @@ pull_model() {
   ok "model $MODEL ready"
 }
 
+install_wrapper() {
+  if [[ -e "$NANNA_CMD" ]] && ! grep -qs "$WRAPPER_MARK" "$NANNA_CMD"; then
+    warn "$NANNA_CMD exists and was not written by this installer; leaving it."
+    warn "to install elsewhere: re-run with NANNA_BIN_DIR=<directory>"
+    return 0
+  fi
+  mkdir -p "$BIN_DIR"
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n%s\n' "$WRAPPER_MARK"
+    printf 'image=%q\npod=%q\ndefault_model=%q\n' "$HARNESS_IMAGE" "$POD_NAME" "$MODEL"
+    local manage_machine=0
+    if [[ "$OS" == macos && "${NANNA_SKIP_PODMAN_MACHINE:-0}" != "1" ]]; then
+      manage_machine=1
+    fi
+    printf 'os=%q\nmanage_machine=%q\npodman_dir=%q\n' \
+      "$OS" "$manage_machine" "$(dirname "$(command -v podman)")"
+    cat <<'WRAPPER'
+
+config=${NANNA_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/nanna}
+state=$HOME/.local/state/nanna
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+
+command -v podman >/dev/null 2>&1 || PATH="$PATH:$podman_dir"
+if [[ $manage_machine == 1 ]] && ! podman info >/dev/null 2>&1; then
+  podman machine start </dev/null >&2
+fi
+
+mounted=:
+mounts=()
+mount_at() {
+  case "$mounted" in *":$2:"*) return 0 ;; esac
+  mounted="$mounted$2:"
+  mounts+=(-v "$1:$2")
+}
+
+mount_dir() {
+  local logical physical
+  logical=$(CDPATH= cd -- "$1" && pwd)
+  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  mount_at "$physical" "$logical"
+}
+
+mount_repo() {
+  local top common logical physical inside
+  [[ -d "$1" ]] || return 0
+  top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 0
+  common=$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
+  mount_at "$top" "$top"
+  [[ "$common" == "$top"/* ]] || mount_at "$common" "$common"
+  logical=$(CDPATH= cd -- "$1" && pwd)
+  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  inside=${physical#"$top"}
+  if [[ "$logical" != "$physical" && "$logical" == *"$inside" ]]; then
+    mount_at "$top" "${logical%"$inside"}"
+  else
+    mount_at "$physical" "$logical"
+  fi
+}
+
+mkdir -p "$config" "$state" "$data/nanna"
+mount_dir "$config"
+mount_dir "$state"
+mount_dir "$data/nanna"
+
+workdir=()
+git -C "$PWD" rev-parse --show-toplevel >/dev/null 2>&1 && workdir=(-w "$PWD")
+mount_repo "$PWD"
+
+previous=
+for arg in "$@"; do
+  case "$previous" in --repo-path | --repo | --work-dir) mount_repo "$arg" ;; esac
+  case "$arg" in --repo-path=* | --repo=* | --work-dir=*) mount_repo "${arg#*=}" ;; esac
+  previous=$arg
+done
+
+pod_running=0
+if podman pod exists "$pod" && podman pod start "$pod" >/dev/null 2>&1; then
+  pod_running=1
+  network=(--pod "$pod")
+else
+  network=(--network=host)
+fi
+
+if [[ $os == macos ]]; then
+  url=${NANNA_OLLAMA_URL-}
+  [[ -n $url || $pod_running == 1 ]] || url=http://localhost:11434
+  case "$url" in
+    http://localhost | http://localhost[:/]* | http://127.0.0.1 | http://127.0.0.1[:/]*)
+      url=${url/localhost/host.containers.internal}
+      url=${url/127.0.0.1/host.containers.internal}
+      ;;
+  esac
+  [[ -z $url ]] || export NANNA_OLLAMA_URL="$url"
+fi
+
+forwarded=()
+for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
+  case "$name" in
+    NANNA_CONFIG_DIR | NANNA_MODEL) ;;
+    NANNA_*_PATH)
+      mkdir -p "$(dirname "${!name}")"
+      mount_dir "$(dirname "${!name}")"
+      forwarded+=(-e "$name")
+      ;;
+    NANNA_* | GITHUB_TOKEN) forwarded+=(-e "$name") ;;
+  esac
+done
+
+exec podman run --rm -i "${network[@]}" \
+  --security-opt label=disable --tmpfs /tmp \
+  "${mounts[@]}" ${workdir[@]+"${workdir[@]}"} \
+  -e HOME="$HOME" -e XDG_DATA_HOME="$data" -e NANNA_CONFIG_DIR="$config" \
+  -e NANNA_MODEL="${NANNA_MODEL:-$default_model}" \
+  -e RUST_LOG="${RUST_LOG:-warn}" \
+  ${forwarded[@]+"${forwarded[@]}"} \
+  "$image" /bin/nanna "$@"
+WRAPPER
+  } >"$NANNA_CMD"
+  chmod 0755 "$NANNA_CMD"
+  WRAPPER_WRITTEN=1
+  ok "wrote $NANNA_CMD"
+}
+
+init_cards() {
+  [[ $WRAPPER_WRITTEN -eq 1 ]] || return 0
+  log "writing identity cards (nanna init)"
+  bash "$NANNA_CMD" init </dev/null \
+    || warn "nanna init failed; this image may predate it. Re-run with a newer --tag."
+}
+
 if [[ $NO_START -eq 1 ]]; then
   warn "--no-start set: skipping pod bring-up and model pull"
 else
@@ -656,6 +765,10 @@ else
   else
     pull_model
   fi
+fi
+install_wrapper
+init_cards
+if [[ $NO_START -eq 0 ]]; then
   register_claude_mcp
 fi
 
@@ -666,7 +779,6 @@ cat <<EOF
 ${C_GREEN}${C_BOLD}✓ Nanna Coder installed${C_RESET}
 
   pod:          $POD_NAME
-  harness:      http://localhost:8080
   ollama:       http://localhost:11434
   model:        $([[ $SKIP_MODEL_PULL -eq 1 ]] && echo "(none — pull manually)" || echo "$MODEL")
 
@@ -676,8 +788,9 @@ Common commands:
   podman pod stop $POD_NAME
   podman pod start $POD_NAME
 
-Run the harness CLI against the running pod (one-shot):
-  podman run --rm --pod $POD_NAME \\
-    -e OLLAMA_URL=http://localhost:11434 \\
-    $HARNESS_IMAGE /bin/nanna models
+Delegate a task from inside a git repository with an origin remote:
+  nanna init
+  nanna delegate --identity implementer --repo-path "\$PWD" --description "..."
+$([[ ":$PATH:" == *":$BIN_DIR:"* ]] || echo "
+Add $BIN_DIR to your PATH.")
 EOF

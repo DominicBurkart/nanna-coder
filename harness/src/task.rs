@@ -58,7 +58,7 @@ const DEFAULT_TASK_SYSTEM_PROMPT: &str = "You are a helpful coding assistant. Us
 /// [`crate::agent::agents_md::load`]). Missing files produce no injection;
 /// read errors are logged and swallowed so a broken guidance file never blocks
 /// a task from starting.
-fn guidance_system_prompt(workspace_path: &std::path::Path) -> String {
+fn guidance_system_prompt(base: String, workspace_path: &std::path::Path) -> String {
     match crate::agent::agents_md::load(workspace_path) {
         Ok(Some(doc)) => {
             tracing::info!(
@@ -68,32 +68,78 @@ fn guidance_system_prompt(workspace_path: &std::path::Path) -> String {
                 "Loaded repo-level agent guidance into task system prompt"
             );
             format!(
-                "{}\n\n{}",
-                DEFAULT_TASK_SYSTEM_PROMPT,
+                "{base}\n\n{}",
                 crate::agent::agents_md::format_system_prompt_fragment(&doc)
             )
         }
-        Ok(None) => DEFAULT_TASK_SYSTEM_PROMPT.to_string(),
+        Ok(None) => base,
         Err(e) => {
             tracing::error!(
                 error = %e,
                 "Failed to read AGENTS.md / CLAUDE.md for task; continuing without repo guidance"
             );
-            DEFAULT_TASK_SYSTEM_PROMPT.to_string()
+            base
         }
     }
 }
 
-/// Build the system prompt for a task run: the repo-level guidance prompt
-/// (see [`guidance_system_prompt`]) followed, for a full-stack Rust workspace,
+fn with_project_prompt(prompt: String, workspace_path: &std::path::Path) -> String {
+    use crate::agent::project_prompt::{load, PROMPT_FILE_REL_PATH};
+    match load(workspace_path) {
+        Ok(Some(doc)) if !doc.body.trim().is_empty() => format!(
+            "{prompt}\n\n<repo-guidance source=\"{PROMPT_FILE_REL_PATH}\">\n{}\n</repo-guidance>",
+            doc.body.trim_end()
+        ),
+        Ok(_) => prompt,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "Failed to read .nanna/prompt.md for task; continuing without it"
+            );
+            prompt
+        }
+    }
+}
+
+fn card_system_prompt(
+    identity: &AgentIdentity,
+    repo_path: &Path,
+) -> Result<String, crate::identity::IdentityError> {
+    let repo_local = is_repo_card(identity, repo_path);
+    if repo_local {
+        identity.check_untrusted_prompt()?;
+    }
+    let text = identity.system_prompt_text()?;
+    let text = text.trim_end();
+    Ok(if repo_local {
+        format!("<identity-prompt>\n{text}\n</identity-prompt>")
+    } else {
+        text.to_string()
+    })
+}
+
+fn is_repo_card(identity: &AgentIdentity, repo_path: &Path) -> bool {
+    let dir = identity.source_dir();
+    let root = dir.ancestors().nth(2).and_then(|d| d.canonicalize().ok());
+    dir.ends_with(crate::identity::REPO_AGENTS_DIR) && root == repo_path.canonicalize().ok()
+}
+
+/// Build the system prompt for a task run: the default prompt, the identity
+/// card's prompt, the repo-level guidance (see [`guidance_system_prompt`]) and
+/// `.nanna/prompt.md`, followed, for a full-stack Rust workspace,
 /// by its topology paragraph (#643). A workspace whose manifests cannot be
 /// parsed is logged and gets no topology paragraph, like a broken guidance
 /// file.
 fn build_task_system_prompt(
     workspace_path: &std::path::Path,
     database_provisioned: bool,
+    card_prompt: Option<&str>,
 ) -> String {
-    let prompt = guidance_system_prompt(workspace_path);
+    let base = match card_prompt {
+        Some(card) if !card.trim().is_empty() => format!("{DEFAULT_TASK_SYSTEM_PROMPT}\n\n{card}"),
+        _ => DEFAULT_TASK_SYSTEM_PROMPT.to_string(),
+    };
+    let prompt = with_project_prompt(guidance_system_prompt(base, workspace_path), workspace_path);
     match crate::agent::project_prompt::topology_for_workspace(workspace_path, database_provisioned)
     {
         Ok(Some(topology)) => format!("{prompt}\n\n{topology}"),
@@ -715,16 +761,20 @@ pub struct RestoreParts<'a> {
 enum RestoreAudit<'a> {
     Gate(&'a SpawnGate, std::time::Duration),
     Sessions(&'a SpawnGate, std::time::Duration, Arc<SessionRegistry>),
+    Hold(Option<Arc<SessionRegistry>>),
+    Held(&'a SpawnGate),
     #[cfg(test)]
     Skip,
 }
 
 impl<'a> RestoreAudit<'a> {
-    fn parts(&self) -> Option<(&'a SpawnGate, std::time::Duration)> {
+    fn parts(&self) -> Option<(&'a SpawnGate, Option<std::time::Duration>)> {
         match self {
             RestoreAudit::Gate(gate, deadline) | RestoreAudit::Sessions(gate, deadline, _) => {
-                Some((*gate, *deadline))
+                Some((*gate, Some(*deadline)))
             }
+            RestoreAudit::Held(gate) => Some((*gate, None)),
+            RestoreAudit::Hold(_) => None,
             #[cfg(test)]
             RestoreAudit::Skip => None,
         }
@@ -733,6 +783,7 @@ impl<'a> RestoreAudit<'a> {
     fn sessions(&self) -> Option<Arc<SessionRegistry>> {
         match self {
             RestoreAudit::Sessions(_, _, registry) => Some(Arc::clone(registry)),
+            RestoreAudit::Hold(registry) => registry.clone(),
             _ => None,
         }
     }
@@ -745,6 +796,7 @@ impl<'a> RestoreAudit<'a> {
 /// queue is held in a [`QueueStore`]; [`TaskManager::restore`] rebuilds a
 /// manager from a persisted store so queued work survives a restart.
 pub struct TaskManager {
+    restore_gate: std::sync::Mutex<Option<SpawnGate>>,
     runner: Arc<TaskRunner>,
     dispatcher: Arc<Dispatcher<Arc<TaskRunner>>>,
 }
@@ -857,7 +909,7 @@ impl TaskManager {
             escalations,
             action_gate,
             spawn_gate,
-            RESTORE_AUDIT_DEADLINE,
+            crate::auditor::configured_audit_timeout(RESTORE_AUDIT_DEADLINE),
         )
         .await
     }
@@ -986,53 +1038,127 @@ impl TaskManager {
         Ok(manager)
     }
 
+    /// Keep every restored entry from running until
+    /// [`start_restore_audit`](Self::start_restore_audit) has audited it, and keep its
+    /// session from being closed as an orphan meanwhile.
+    async fn hold_restored(&self) {
+        self.dispatcher.hold_queued().await;
+        if let Some(sessions) = self.runner.session_registry() {
+            for queued in self.dispatcher.held().await {
+                sessions.keep(&SessionId::from_task(queued.id));
+            }
+        }
+    }
+
+    pub(crate) async fn restore_held_sessions(
+        parts: RestoreParts<'_>,
+        registry: Option<Arc<SessionRegistry>>,
+    ) -> Result<Self, QueueStoreError> {
+        Self::restore_inner(
+            parts.max_concurrent_tasks,
+            parts.policy,
+            parts.store,
+            parts.leases,
+            parts.provider,
+            parts.identities,
+            parts.escalations,
+            parts.action_gate,
+            RestoreAudit::Hold(registry),
+        )
+        .await
+    }
+
+    /// Give a manager whose restored entries are held the gate that audits them.
+    pub fn defer_restore_audit(&self, gate: SpawnGate) {
+        *self.restore_gate.lock().unwrap() = Some(gate);
+    }
+
+    /// Audit the held entries one at a time in the background, each with the
+    /// auditor's usual wait, and dispatch those it allows. Returns `None` when
+    /// nothing was deferred. Entries stay held until this runs.
+    ///
+    /// ```
+    /// use nanna::task::TaskManager;
+    ///
+    /// assert!(TaskManager::new(1).start_restore_audit().is_none());
+    /// ```
+    pub fn start_restore_audit(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let gate = self.restore_gate.lock().unwrap().take()?;
+        let manager = Self {
+            runner: Arc::clone(&self.runner),
+            dispatcher: Arc::clone(&self.dispatcher),
+            restore_gate: std::sync::Mutex::new(None),
+        };
+        Some(tokio::spawn(async move {
+            if let Err(e) = manager.admit_restored(&RestoreAudit::Held(&gate)).await {
+                tracing::error!(error = %e, "The restore audit stopped early; unaudited entries stay held");
+            }
+        }))
+    }
+
     async fn admit_restored(&self, audit: &RestoreAudit<'_>) -> Result<(), QueueStoreError> {
+        if matches!(audit, RestoreAudit::Hold(_)) {
+            self.hold_restored().await;
+        }
         let Some((gate, deadline)) = audit.parts() else {
             return Ok(());
         };
-        let deadline_at = tokio::time::Instant::now() + deadline;
+        let deadline_at = deadline.map(|wait| tokio::time::Instant::now() + wait);
         let (mut parked, mut deferred) = (0usize, 0usize);
-        for queued in self.dispatcher.queued().await {
-            let audited = tokio::time::timeout_at(deadline_at, audit_restored(gate, &queued)).await;
-            match audited {
-                Err(_) => {
-                    deferred += 1;
-                    self.park(
+        let entries = match audit {
+            RestoreAudit::Held(_) => self.dispatcher.held().await,
+            _ => self.dispatcher.queued().await,
+        };
+        for queued in entries {
+            let audited = match deadline_at {
+                Some(at) => tokio::time::timeout_at(at, audit_restored(gate, &queued)).await,
+                None => Ok(audit_restored(gate, &queued).await),
+            };
+            if self.dispatcher.is_queued(&queued.id).await {
+                match audited {
+                    Err(_) => {
+                        deferred += 1;
+                        self.park(
                         &queued,
                         "restore audit deadline exceeded; the entry stays queued for the next start"
                             .to_string(),
                         "RestoreAuditDeferred",
                     )
                     .await;
-                }
-                Ok(Ok(identity)) => {
-                    if self.runner.enroll(&queued, &identity, true).is_err() {
-                        parked += 1;
-                        self.park(
-                            &queued,
-                            "the session registry could not record the restored task".to_string(),
-                            "RestoreSessionRegistryFailed",
-                        )
-                        .await;
-                        continue;
                     }
-                    self.runner
-                        .bound
-                        .write()
-                        .await
-                        .insert(queued.id, BoundIdentity::Audited(identity));
-                }
-                Ok(Err(refused)) if refused.is_infrastructure() => {
-                    parked += 1;
-                    self.park(&queued, refused.to_string(), refused.error_type())
-                        .await;
-                }
-                Ok(Err(refused)) => {
-                    self.runner.abandon_session(&queued.id);
-                    self.dispatcher.cancel(&queued.id).await?;
-                    self.runner
-                        .fail(&queued.id, refused.to_string(), refused.error_type())
-                        .await;
+                    Ok(Ok(identity)) => {
+                        if self.runner.enroll(&queued, &identity, true).is_err() {
+                            parked += 1;
+                            self.park(
+                                &queued,
+                                "the session registry could not record the restored task"
+                                    .to_string(),
+                                "RestoreSessionRegistryFailed",
+                            )
+                            .await;
+                            continue;
+                        }
+                        let bound = BoundIdentity::Audited(identity);
+                        self.cap_identity(&queued.id, bound.identity()).await;
+                        self.runner
+                            .bound
+                            .write()
+                            .await
+                            .insert(queued.id.clone(), bound);
+                        self.dispatcher.admit(&queued.id).await;
+                    }
+                    Ok(Err(refused)) if refused.is_infrastructure() => {
+                        parked += 1;
+                        self.park(&queued, refused.to_string(), refused.error_type())
+                            .await;
+                    }
+                    Ok(Err(refused)) => {
+                        self.runner.abandon_session(&queued.id);
+                        self.dispatcher.cancel(&queued.id).await?;
+                        self.runner
+                            .fail(&queued.id, refused.to_string(), refused.error_type())
+                            .await;
+                    }
                 }
             }
         }
@@ -1111,7 +1237,11 @@ impl TaskManager {
         });
         let dispatcher =
             Dispatcher::open(Arc::clone(&runner), policy, store, max_concurrent_tasks)?;
-        Ok(Self { runner, dispatcher })
+        Ok(Self {
+            runner,
+            dispatcher,
+            restore_gate: std::sync::Mutex::new(None),
+        })
     }
 
     /// Record every audited spawn as a hub session in `registry`. Without a registry no
@@ -1584,6 +1714,7 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
             self.runner.enroll(&queued, audited, false)?;
         }
         if let Some(identity) = identity {
+            self.cap_identity(&queued.id, identity.identity()).await;
             self.runner
                 .bound
                 .write()
@@ -1652,11 +1783,13 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
                 .await;
             return task_id;
         }
+        let bound = BoundIdentity::Audited(identity);
+        self.cap_identity(&queued.id, bound.identity()).await;
         self.runner
             .bound
             .write()
             .await
-            .insert(queued.id.clone(), BoundIdentity::Audited(identity));
+            .insert(queued.id.clone(), bound);
         self.submit_task(queued, provider).await
     }
 
@@ -1683,12 +1816,26 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
     ) -> TaskId {
         let task_id = queued.id.clone();
         self.runner.register(&queued, Some(provider)).await;
+        self.cap_registered_identity(&queued).await;
         if let Err(e) = self.dispatcher.enqueue(queued).await {
             self.runner
                 .fail(&task_id, e.to_string(), "QueuePersistFailed")
                 .await;
         }
         task_id
+    }
+
+    async fn cap_identity(&self, id: &TaskId, identity: &AgentIdentity) {
+        let cap = identity.limits.max_concurrent;
+        self.dispatcher.limit_identity(id, cap).await;
+    }
+
+    async fn cap_registered_identity(&self, queued: &QueuedTask) {
+        let identities = self.runner.identities.read().await;
+        let named = queued.identity_hint.as_ref();
+        if let Some(identity) = named.and_then(|name| identities.get(name)) {
+            self.cap_identity(&queued.id, identity).await;
+        }
     }
 
     pub async fn poll(&self, task_id: &TaskId) -> Option<Task> {
@@ -2088,8 +2235,12 @@ impl TaskRunner {
             Arc::clone(&config),
         )));
         let registry = with_model_facing_layers(registry.scoped_for(identity), layers);
-        let run = crate::verify::run_gated(&config, &registry).await;
+        let limit = std::time::Duration::from_secs(identity.limits.max_wall_clock_secs);
+        let run = tokio::time::timeout(limit, crate::verify::run_gated(&config, &registry)).await;
         let audit = registry.action_reviews();
+        let Ok(run) = run else {
+            return wall_clock_status(limit.as_secs(), audit);
+        };
         match run {
             Ok(outcomes) => crate::verify::status_from_outcomes(
                 outcomes,
@@ -2213,7 +2364,11 @@ impl TaskRunner {
         };
         let verifier_checks = match identity.as_ref().filter(|i| crate::verify::is_verifier(i)) {
             Some(verifier) => {
-                match crate::verify::preflight(verifier, &queued.repo_path, queued.max_iterations) {
+                match crate::verify::preflight(
+                    verifier,
+                    &queued.repo_path,
+                    effective_max_iterations(queued.max_iterations, Some(verifier)),
+                ) {
                     Ok(config) => Some((verifier, config)),
                     Err(refusal) => {
                         self.fail(&task_id, refusal.message, refusal.label).await;
@@ -2222,6 +2377,19 @@ impl TaskRunner {
                 }
             }
             None => None,
+        };
+        let card_prompt = match identity
+            .as_ref()
+            .filter(|i| pi.is_none() && !crate::verify::is_verifier(i))
+            .map(|card| card_system_prompt(card, &queued.repo_path))
+            .transpose()
+        {
+            Ok(card_prompt) => card_prompt,
+            Err(e) => {
+                self.fail(&task_id, e.to_string(), "IdentityUnavailable")
+                    .await;
+                return;
+            }
         };
         tracing::info!(
             task_id = %task_id,
@@ -2381,7 +2549,7 @@ impl TaskRunner {
         };
         let entity_store = InMemoryEntityStore::new();
         let agent_config = AgentConfig {
-            max_iterations: queued.max_iterations,
+            max_iterations: effective_max_iterations(queued.max_iterations, identity.as_ref()),
             verbose: false,
             system_prompt: build_task_system_prompt(
                 &workspace.workspace_path,
@@ -2389,6 +2557,7 @@ impl TaskRunner {
                     .sidecar_env()
                     .iter()
                     .any(|(name, _)| name == crate::sidecar::DATABASE_URL_VAR),
+                card_prompt.as_deref(),
             ),
             model_name: queued.model.clone(),
         };
@@ -2423,7 +2592,13 @@ impl TaskRunner {
                 let mut agent =
                     AgentLoop::with_tools(agent_config, entity_store, provider, *tool_registry);
                 agent.set_progress_counter(Arc::clone(&progress_counter));
-                let run_result = agent.run(context).await;
+                let run_result = match wall_clock_limit(identity.as_ref()) {
+                    Some(limit) => match tokio::time::timeout(limit, agent.run(context)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(agent.wall_clock_exceeded(limit)),
+                    },
+                    None => agent.run(context).await,
+                };
                 let action_audit = agent
                     .tool_registry()
                     .map(crate::tools::ToolRegistry::action_reviews)
@@ -2549,6 +2724,34 @@ impl TaskRunner {
     }
 }
 
+fn effective_max_iterations(requested: usize, identity: Option<&AgentIdentity>) -> usize {
+    identity.map_or(requested, |identity| {
+        requested.min(identity.limits.max_iterations)
+    })
+}
+
+fn wall_clock_limit(identity: Option<&AgentIdentity>) -> Option<std::time::Duration> {
+    identity.map(|identity| std::time::Duration::from_secs(identity.limits.max_wall_clock_secs))
+}
+
+fn wall_clock_status(limit_secs: u64, action_audit: Vec<ActionAuditLogEntry>) -> TaskStatus {
+    TaskStatus::Failed {
+        finished_at: Timestamp::now(),
+        error: format!("Wall-clock limit of {limit_secs}s exceeded while running checks"),
+        diagnostics: FailureDiagnostics {
+            error_type: "WallClockExceeded".to_string(),
+            iterations_completed: 0,
+            last_tool_call: None,
+            partial_changes: None,
+            tool_call_history: vec![],
+            last_agent_state: None,
+            conversation_snapshot: None,
+            denials: vec![],
+            action_audit,
+        },
+    }
+}
+
 /// The network policy a task's dev container gets: the identity's ceiling
 /// when running under one, otherwise the ceiling of an unscoped task.
 fn network_policy_for(identity: Option<&AgentIdentity>) -> NetworkPolicy {
@@ -2646,6 +2849,7 @@ fn agent_error_type(error: &AgentError) -> &'static str {
         AgentError::MaxIterationsExceeded { .. } => "MaxIterationsExceeded",
         AgentError::StateError { .. } => "StateError",
         AgentError::TaskCheckFailed { .. } => "TaskCheckFailed",
+        AgentError::WallClockExceeded { .. } => "WallClockExceeded",
     }
 }
 
@@ -3587,7 +3791,7 @@ max_concurrent = 1
     fn test_build_task_system_prompt_no_guidance_returns_default() {
         ensure_tracing_subscriber();
         let dir = tempfile::tempdir().unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert_eq!(prompt, DEFAULT_TASK_SYSTEM_PROMPT);
     }
 
@@ -3596,7 +3800,7 @@ max_concurrent = 1
         ensure_tracing_subscriber();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "# Repo rules\nUse nextest.\n").unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert!(prompt.starts_with(DEFAULT_TASK_SYSTEM_PROMPT));
         assert!(prompt.contains("<repo-guidance source=\"AGENTS.md\">"));
         assert!(prompt.contains("Use nextest."));
@@ -3608,7 +3812,7 @@ max_concurrent = 1
         ensure_tracing_subscriber();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("CLAUDE.md"), "legacy rules").unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert!(prompt.starts_with(DEFAULT_TASK_SYSTEM_PROMPT));
         assert!(prompt.contains("<repo-guidance source=\"CLAUDE.md\">"));
         assert!(prompt.contains("legacy rules"));
@@ -3635,7 +3839,7 @@ max_concurrent = 1
     fn test_build_task_system_prompt_includes_topology_for_full_stack_workspace() {
         ensure_tracing_subscriber();
         let root = fullstack_fixture();
-        let prompt = build_task_system_prompt(&root, true);
+        let prompt = build_task_system_prompt(&root, true, None);
         let topology = crate::agent::project_prompt::topology_for_workspace(&root, true)
             .unwrap()
             .unwrap();
@@ -3651,7 +3855,7 @@ max_concurrent = 1
         let dir = tempfile::tempdir().unwrap();
         copy_dir(&fullstack_fixture(), dir.path());
         std::fs::write(dir.path().join("AGENTS.md"), "# Repo rules\n").unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         let guidance = prompt.find("<repo-guidance").unwrap();
         let topology = prompt.find("full-stack Rust workspace").unwrap();
         assert!(guidance < topology);
@@ -3661,9 +3865,9 @@ max_concurrent = 1
     fn test_build_task_system_prompt_only_claims_database_url_when_provisioned() {
         ensure_tracing_subscriber();
         let root = fullstack_fixture();
-        let provisioned = build_task_system_prompt(&root, true);
+        let provisioned = build_task_system_prompt(&root, true, None);
         assert!(provisioned.contains("points at a database reserved for this task"));
-        let unprovisioned = build_task_system_prompt(&root, false);
+        let unprovisioned = build_task_system_prompt(&root, false, None);
         assert!(unprovisioned.contains("so `DATABASE_URL` is not set"));
         assert!(!unprovisioned.contains("points at a database reserved"));
     }
@@ -3677,7 +3881,7 @@ max_concurrent = 1
             "[package]\nname = \"plain\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert_eq!(prompt, DEFAULT_TASK_SYSTEM_PROMPT);
         assert!(!prompt.contains("full-stack"));
     }
@@ -3687,7 +3891,7 @@ max_concurrent = 1
         ensure_tracing_subscriber();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[workspace\n").unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert_eq!(prompt, DEFAULT_TASK_SYSTEM_PROMPT);
     }
 
@@ -3891,7 +4095,7 @@ max_concurrent = 1
         ensure_tracing_subscriber();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), [0x48u8, 0xFFu8, 0x49u8]).unwrap();
-        let prompt = build_task_system_prompt(dir.path(), true);
+        let prompt = build_task_system_prompt(dir.path(), true, None);
         assert_eq!(prompt, DEFAULT_TASK_SYSTEM_PROMPT);
     }
 
@@ -4674,7 +4878,7 @@ mod identity_tests {
     use model::types::{ChatResponse, Choice, FinishReason, MessageRole};
 
     fn scoped_identity() -> AgentIdentity {
-        let mut identity = crate::identity::example();
+        let mut identity = crate::identity::runnable_example();
         identity.scope.max_effect = EffectClass::Workspace;
         identity.scope.tools = vec!["write_file".parse().unwrap(), "read_file".parse().unwrap()];
         identity
@@ -5111,8 +5315,30 @@ mod identity_tests {
         assert_eq!(network_policy_for(Some(&identity)), NetworkPolicy::Enabled);
     }
 
+    #[test]
+    fn test_the_reviewed_ceiling_decides_the_container_network() {
+        let repo = tempfile::tempdir().unwrap();
+        let task = TaskId("t1".to_string());
+        let queued = queued(repo.path());
+        let mut identity = scoped_identity();
+        for ceiling in EffectClass::ALL {
+            identity.scope.max_effect = ceiling;
+            let subject = action_subject_for(&task, &queued, Some(&identity));
+            assert_eq!(
+                network_policy_for(Some(&identity)),
+                NetworkPolicy::for_ceiling(subject.max_effect),
+                "{ceiling}"
+            );
+        }
+        let subject = action_subject_for(&task, &queued, None);
+        assert_eq!(
+            network_policy_for(None),
+            NetworkPolicy::for_ceiling(subject.max_effect)
+        );
+    }
+
     fn verifier_identity() -> AgentIdentity {
-        let mut identity = crate::identity::example();
+        let mut identity = crate::identity::runnable_example();
         identity.scope.max_effect = EffectClass::Workspace;
         identity.scope.paths = Vec::new();
         identity.scope.tools = vec!["run_checks".parse().unwrap()];
@@ -5233,6 +5459,53 @@ mod identity_tests {
             assert!(runner.0.lock().unwrap().is_empty(), "{effect}");
             assert!(no_worktree_remains(&task), "{effect}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_a_verifier_card_budget_caps_the_callers_iterations() {
+        use crate::verify::test_support::Recording;
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        declare_checks(repo.path(), TWO_CHECKS);
+        let runner = Arc::new(Recording::default());
+        let manager =
+            TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS).with_check_runner(runner.clone());
+        let mut identity = verifier_identity();
+        identity.limits.max_iterations = 1;
+        let (_, task) = run_verifier_as(&manager, repo.path(), identity, 20).await;
+        assert_eq!(failed_with(&task.status).0, "MaxIterationsExceeded");
+        assert!(runner.0.lock().unwrap().is_empty());
+    }
+
+    struct SlowRunner;
+
+    impl crate::verify::CheckRunner for SlowRunner {
+        fn run(
+            &self,
+            _command: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::verify::RawRun, String> {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Err("outlived the card".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_verifier_past_the_card_wall_clock_fails() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        declare_checks(repo.path(), TWO_CHECKS);
+        let manager =
+            TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS).with_check_runner(Arc::new(SlowRunner));
+        let mut identity = verifier_identity();
+        identity.limits.max_wall_clock_secs = 1;
+        let (_, task) = run_verifier_as(&manager, repo.path(), identity, 20).await;
+        let (error_type, error) = failed_with(&task.status);
+        assert_eq!(error_type, "WallClockExceeded");
+        assert!(error.contains("1s"), "{error}");
+        assert_eq!(
+            task_failure_kind(&task.status),
+            crate::failure::FailureKind::WallClock
+        );
+        assert!(no_worktree_remains(&task));
     }
 
     #[test]
@@ -5624,7 +5897,7 @@ mod identity_tests {
     }
 
     fn repository_scoped_identity() -> AgentIdentity {
-        let mut identity = crate::identity::example();
+        let mut identity = crate::identity::runnable_example();
         identity.scope.max_effect = EffectClass::Repository;
         identity.scope.tools = vec!["github_pr_status".parse().unwrap()];
         identity
@@ -5701,7 +5974,7 @@ mod identity_tests {
     }
 
     fn ci_scoped_identity() -> AgentIdentity {
-        let mut identity = crate::identity::example();
+        let mut identity = crate::identity::runnable_example();
         identity.scope.max_effect = EffectClass::Ci;
         identity.scope.tools = vec!["ci_trigger".parse().unwrap()];
         identity
@@ -6433,7 +6706,9 @@ mod identity_tests {
             task_id: &str,
             class: crate::budget::BudgetClass,
         ) -> crate::budget::Usage {
-            if identity != crate::identity::example().name() || Uuid::parse_str(task_id).is_err() {
+            if identity != crate::identity::runnable_example().name()
+                || Uuid::parse_str(task_id).is_err()
+            {
                 return crate::budget::Usage::default();
             }
             match class {
@@ -6649,14 +6924,23 @@ mod identity_tests {
     }
 
     #[tokio::test]
-    async fn a_second_manager_on_the_same_budget_file_is_denied() {
+    async fn two_managers_on_one_budget_file_share_its_ceiling() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("budget.json");
+        let alone = production_manager(Some(dir.path().join("alone.json"))).await;
+        let mut ceiling = 0;
+        while ceiling < 100 && charge_ci(&alone).await.is_ok() {
+            ceiling += 1;
+        }
+        assert!((1..100).contains(&ceiling), "{ceiling}");
+
+        let path = dir.path().join("shared.json");
         let first = production_manager(Some(path.clone())).await;
-        assert!(charge_ci(&first).await.is_ok());
         let second = production_manager(Some(path)).await;
-        assert!(charge_ci(&second).await.is_err());
-        assert!(charge_ci(&first).await.is_ok());
+        let mut allowed = 0;
+        for manager in [&first, &second].into_iter().cycle().take(ceiling * 2) {
+            allowed += usize::from(charge_ci(manager).await.is_ok());
+        }
+        assert_eq!(allowed, ceiling);
     }
 
     #[test]
@@ -7184,6 +7468,137 @@ mod identity_tests {
             tokio::time::sleep(self.0).await;
             Ok(crate::auditor::SpawnVerdict::Allow)
         }
+    }
+
+    #[derive(Default)]
+    struct BlockedAuditor {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::auditor::Auditor for BlockedAuditor {
+        fn name(&self) -> &str {
+            "blocked"
+        }
+
+        async fn review_spawn(
+            &self,
+            _request: &crate::auditor::SpawnRequest,
+            _context: &crate::auditor::AuditContext,
+        ) -> Result<crate::auditor::SpawnVerdict, crate::auditor::AuditError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(crate::auditor::SpawnVerdict::Allow)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_cancelled_while_its_restore_audit_runs_stays_cancelled() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let entry = stored_entry(repo.path(), Some("pr-shepherd"), "Check PR status");
+        let store = InMemoryQueueStore::default();
+        store.insert(&entry).unwrap();
+        let auditor = BlockedAuditor::default();
+        let (started, release) = (auditor.started.clone(), auditor.release.clone());
+        let unused = model_gate(Box::new(BlockedAuditor::default()));
+        let manager = TaskManager::restore_held_sessions(
+            RestoreParts {
+                max_concurrent_tasks: 2,
+                policy: Box::new(HybridPolicy::default()),
+                store: Box::new(store.clone()),
+                leases: Arc::new(InMemoryLeaseStore::default()),
+                provider: untouched_provider(),
+                identities: &fixture_catalog(),
+                escalations: Arc::new(EscalationLog::in_memory()).into(),
+                action_gate: default_action_gate(Arc::new(InMemoryLeaseStore::default())),
+                spawn_gate: &unused,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager.defer_restore_audit(model_gate(Box::new(auditor)));
+        let audit = manager.start_restore_audit().unwrap();
+        started.notified().await;
+        assert!(!manager.dispatcher.is_running(&entry.id).await);
+        manager.cancel(&entry.id).await.unwrap();
+        release.notify_one();
+        audit.await.unwrap();
+        let status = manager.poll(&entry.id).await.unwrap().status;
+        assert!(matches!(status, TaskStatus::Cancelled { .. }), "{status:?}");
+        assert!(!manager.dispatcher.is_running(&entry.id).await);
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    struct KeepsEntries(InMemoryQueueStore);
+
+    impl crate::scheduler::QueueStore for KeepsEntries {
+        fn load(&self) -> Result<Vec<QueuedTask>, QueueStoreError> {
+            self.0.load()
+        }
+        fn insert(&self, task: &QueuedTask) -> Result<(), QueueStoreError> {
+            self.0.insert(task)
+        }
+        fn remove(&self, _id: &TaskId) -> Result<(), QueueStoreError> {
+            Err(QueueStoreError::Rejected("remove".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_background_audit_that_cannot_drop_a_refusal_runs_nothing() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let refused = stored_entry(repo.path(), Some("nobody"), "Check PR status");
+        let waiting = stored_entry(repo.path(), Some("pr-shepherd"), "Check PR status");
+        let store = InMemoryQueueStore::default();
+        store.insert(&refused).unwrap();
+        store.insert(&waiting).unwrap();
+        let unused = model_gate(Box::new(BlockedAuditor::default()));
+        let manager = TaskManager::restore_held_sessions(
+            RestoreParts {
+                max_concurrent_tasks: 2,
+                policy: Box::new(HybridPolicy::default()),
+                store: Box::new(KeepsEntries(store)),
+                leases: Arc::new(InMemoryLeaseStore::default()),
+                provider: untouched_provider(),
+                identities: &fixture_catalog(),
+                escalations: Arc::new(EscalationLog::in_memory()).into(),
+                action_gate: default_action_gate(Arc::new(InMemoryLeaseStore::default())),
+                spawn_gate: &unused,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        manager.defer_restore_audit(model_backed(Some(r#"{"verdict":"allow"}"#)));
+        manager.start_restore_audit().unwrap().await.unwrap();
+        assert!(!manager.dispatcher.is_running(&waiting.id).await);
+        assert!(manager.dispatcher.is_queued(&waiting.id).await);
+    }
+
+    #[tokio::test]
+    async fn a_cards_max_concurrent_holds_back_its_second_task() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        let manager = TaskManager::new(4);
+        let mut identity = repository_scoped_identity();
+        identity.limits.max_concurrent = 1;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let id = manager
+                .submit_with_identity(
+                    "Check PR status".to_string(),
+                    repo.path().to_path_buf(),
+                    "HEAD".to_string(),
+                    "mock".to_string(),
+                    5,
+                    Arc::new(HangingProvider),
+                    Some(identity.clone()),
+                )
+                .await;
+            ids.push(id);
+        }
+        assert!(manager.dispatcher.is_running(&ids[0]).await);
+        assert!(manager.dispatcher.is_queued(&ids[1]).await);
     }
 
     #[tokio::test]
@@ -8990,7 +9405,7 @@ mod spawn_tests {
                 "gemma4:e4b".to_string(),
                 20,
                 provider(),
-                Some(crate::identity::example()),
+                Some(crate::identity::runnable_example()),
             )
             .await;
         assert_persist_failed_and_unbound(&manager, &id).await;
@@ -9115,7 +9530,7 @@ mod spawn_tests {
                 "gemma4:e4b".to_string(),
                 20,
                 provider(),
-                Some(crate::identity::example()),
+                Some(crate::identity::runnable_example()),
             )
             .await;
         let (audited, _) = manager.bound_identity_of(&id).await.unwrap();
@@ -9328,7 +9743,7 @@ mod impact_tests {
             .output()
             .unwrap();
         assert!(remote.status.success());
-        let mut identity = crate::identity::example();
+        let mut identity = crate::identity::runnable_example();
         identity.scope.max_effect = EffectClass::Workspace;
         identity.scope.paths = vec!["**".to_string()];
         identity.scope.tools = vec!["write_file".parse().unwrap()];
@@ -10065,7 +10480,7 @@ mod pi_route_tests {
                 "gemma4:e4b".to_string(),
                 20,
                 provider(),
-                Some(crate::identity::example()),
+                Some(crate::identity::runnable_example()),
             )
             .await;
         let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
@@ -10616,7 +11031,7 @@ mod session_registry_tests {
                 "gemma4:e4b".to_string(),
                 20,
                 provider(),
-                Some(crate::identity::example()),
+                Some(crate::identity::runnable_example()),
             )
             .await;
         assert!(matches!(
@@ -10968,7 +11383,7 @@ mod session_registry_tests {
         status: SessionStatus,
     ) -> SessionRecord {
         let binding = SessionBinding::from_audited(
-            &crate::identity::example(),
+            &crate::identity::runnable_example(),
             entry.id.clone(),
             lineage.clone(),
         );
@@ -11647,3 +12062,478 @@ mod session_registry_tests {
 
 #[cfg(test)]
 mod librarian_e2e_tests;
+
+#[cfg(test)]
+mod identity_limit_tests {
+    use super::identity_tests::tool_call_response;
+    use super::scheduler_tests::{git_repo, queued, GatedProvider};
+    use super::tests::{stop_response, wrap_with_state_machine_responses, MockProvider};
+    use super::*;
+    use crate::identity::IdentityCatalog;
+    use async_trait::async_trait;
+    use model::types::{ChatRequest, ChatResponse, ModelInfo};
+    use model::ModelResult;
+
+    const GLOBAL: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/identities/global"
+    );
+    const NARROWING: &str =
+        include_str!("../tests/fixtures/identities/repo/.nanna/agents/rust-implementer.toml");
+
+    fn card(max_iterations: usize, max_wall_clock_secs: u64) -> AgentIdentity {
+        let catalog = IdentityCatalog::load(GLOBAL).unwrap();
+        let mut identity = catalog.get("rust-implementer").unwrap().clone();
+        identity.limits.max_iterations = max_iterations;
+        identity.limits.max_wall_clock_secs = max_wall_clock_secs;
+        identity
+    }
+
+    fn repo_with_limits(max_iterations: usize, max_wall_clock_secs: u64) -> tempfile::TempDir {
+        let repo = git_repo();
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let body = NARROWING
+            .replace(
+                "max_iterations = 100",
+                &format!("max_iterations = {max_iterations}"),
+            )
+            .replace(
+                "max_wall_clock_secs = 1800",
+                &format!("max_wall_clock_secs = {max_wall_clock_secs}"),
+            );
+        assert!(body
+            .lines()
+            .any(|line| line == format!("max_iterations = {max_iterations}")));
+        assert!(body
+            .lines()
+            .any(|line| line == format!("max_wall_clock_secs = {max_wall_clock_secs}")));
+        let dir = repo.path().join(".nanna/agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rust-implementer.toml"), body).unwrap();
+        repo
+    }
+
+    async fn manager() -> TaskManager {
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        manager
+            .register_catalog(&IdentityCatalog::load(GLOBAL).unwrap())
+            .await;
+        manager
+    }
+
+    async fn finished(manager: &TaskManager, id: &TaskId) -> Task {
+        for _ in 0..20_000 {
+            let task = manager.poll(id).await.unwrap();
+            if task.status.is_terminal() {
+                return task;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("task {id} never finished");
+    }
+
+    fn failed(task: &Task) -> (&str, &FailureDiagnostics) {
+        match &task.status {
+            TaskStatus::Failed { diagnostics, .. } => (&diagnostics.error_type, diagnostics),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    async fn run_with_gate(repo: &Path, requested: usize, hinted: bool) -> Task {
+        let manager = manager().await;
+        let (open, gate) = tokio::sync::watch::channel(true);
+        let provider: Arc<dyn ModelProvider> = Arc::new(GatedProvider { gate });
+        let mut entry = queued(repo);
+        entry.max_iterations = requested;
+        let entry = entry.with_identity_hint(hinted.then(|| "rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        drop(open);
+        task
+    }
+
+    #[test]
+    fn test_the_effective_iterations_are_the_lower_of_the_request_and_the_card() {
+        let identity = card(8, 60);
+        assert_eq!(effective_max_iterations(100, Some(&identity)), 8);
+        assert_eq!(effective_max_iterations(3, Some(&identity)), 3);
+        assert_eq!(effective_max_iterations(8, Some(&identity)), 8);
+        assert_eq!(effective_max_iterations(100, None), 100);
+    }
+
+    #[test]
+    fn test_the_wall_clock_limit_comes_from_the_card_only() {
+        assert_eq!(
+            wall_clock_limit(Some(&card(8, 90))),
+            Some(std::time::Duration::from_secs(90))
+        );
+        assert_eq!(wall_clock_limit(None), None);
+    }
+
+    #[tokio::test]
+    async fn test_a_caller_asking_for_more_iterations_than_the_card_allows_is_capped() {
+        let repo = repo_with_limits(1, 1800);
+        let task = run_with_gate(repo.path(), 50, true).await;
+        assert_eq!(failed(&task).0, "MaxIterationsExceeded");
+    }
+
+    #[tokio::test]
+    async fn test_a_caller_value_below_the_card_maximum_is_used() {
+        let repo = repo_with_limits(100, 1800);
+        let task = run_with_gate(repo.path(), 1, true).await;
+        assert_eq!(failed(&task).0, "MaxIterationsExceeded");
+    }
+
+    #[tokio::test]
+    async fn test_a_task_within_both_limits_completes_under_its_card() {
+        let repo = repo_with_limits(100, 1800);
+        let task = run_with_gate(repo.path(), 10, true).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+
+    #[tokio::test]
+    async fn test_an_unscoped_task_keeps_the_requested_iterations() {
+        let repo = git_repo();
+        let task = run_with_gate(repo.path(), 10, false).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+
+    struct HangsWhenScriptEnds(Arc<MockProvider>);
+
+    #[async_trait]
+    impl ModelProvider for HangsWhenScriptEnds {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            if self.0.remaining() == 0 {
+                std::future::pending::<()>().await;
+            }
+            self.0.chat(request).await
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "hangs"
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_past_the_card_wall_clock_fails_keeping_partial_changes_and_cleaning_up() {
+        let repo = repo_with_limits(100, 30);
+        let manager = manager().await;
+        let mut script = wrap_with_state_machine_responses(vec![tool_call_response(
+            "write_file",
+            serde_json::json!({"path": "api/a.rs", "content": "partial work"}),
+        )]);
+        script.truncate(2);
+        let provider: Arc<dyn ModelProvider> =
+            Arc::new(HangsWhenScriptEnds(MockProvider::new(script)));
+        let entry = queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        let (error_type, diagnostics) = failed(&task);
+        assert_eq!(error_type, "WallClockExceeded");
+        match &task.status {
+            TaskStatus::Failed { error, .. } => assert!(error.contains("30"), "{error}"),
+            other => panic!("{other:?}"),
+        }
+        let partial = diagnostics.partial_changes.as_deref().unwrap_or_default();
+        assert!(partial.contains("api/a.rs"), "{partial:?}");
+        assert!(manager.get_result(&id).await.is_none());
+        assert!(!std::env::temp_dir()
+            .join(format!("nanna-task-{}", id.0))
+            .exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_a_run_that_stops_before_the_wall_clock_is_not_failed() {
+        let repo = repo_with_limits(100, 30);
+        let manager = manager().await;
+        let provider: Arc<dyn ModelProvider> = MockProvider::new(
+            wrap_with_state_machine_responses(vec![stop_response("nothing to change")]),
+        );
+        let entry = queued(repo.path()).with_identity_hint(Some("rust-implementer".to_string()));
+        let id = manager.submit_task(entry, provider).await;
+        let task = finished(&manager, &id).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+    }
+}
+
+#[cfg(test)]
+mod identity_prompt_tests {
+    use super::scheduler_tests::{git_repo, queued};
+    use super::tests::{stop_response, wrap_with_state_machine_responses, MockProvider};
+    use super::*;
+    use crate::identity::{IdentityCatalog, SystemPrompt};
+    use async_trait::async_trait;
+    use model::types::{ChatRequest, ChatResponse, ModelInfo};
+    use model::ModelResult;
+
+    const GLOBAL: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/identities/global"
+    );
+    const NARROWING: &str =
+        include_str!("../tests/fixtures/identities/repo/.nanna/agents/rust-implementer.toml");
+    const REPO_PROMPT_KEY: &str = "system_prompt = ";
+
+    struct Recording {
+        inner: Arc<MockProvider>,
+        system: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for Recording {
+        async fn chat(&self, request: ChatRequest) -> ModelResult<ChatResponse> {
+            for message in &request.messages {
+                if message.role == model::types::MessageRole::System {
+                    let content = message.content.clone().unwrap_or_default();
+                    self.system.lock().unwrap().push(content);
+                }
+            }
+            self.inner.chat(request).await
+        }
+
+        async fn list_models(&self) -> ModelResult<Vec<ModelInfo>> {
+            Ok(vec![])
+        }
+
+        async fn health_check(&self) -> ModelResult<()> {
+            Ok(())
+        }
+
+        fn provider_name(&self) -> &'static str {
+            "recording"
+        }
+    }
+
+    fn git(repo: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    }
+
+    fn repo_with_origin() -> tempfile::TempDir {
+        let repo = git_repo();
+        git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/repo.git",
+            ],
+        );
+        repo
+    }
+
+    fn commit_all(repo: &Path) {
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-m", "files"]);
+    }
+
+    fn write(repo: &Path, relative: &str, content: &str) {
+        let path = repo.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn repo_card(repo: &Path, system_prompt: &str) {
+        let body: String = NARROWING
+            .lines()
+            .map(|line| {
+                if line.starts_with(REPO_PROMPT_KEY) {
+                    format!("{REPO_PROMPT_KEY}{system_prompt}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert!(body.contains(system_prompt));
+        write(repo, ".nanna/agents/rust-implementer.toml", &body);
+    }
+
+    async fn run(repo: &Path, card: Option<AgentIdentity>, hint: Option<&str>) -> (Task, String) {
+        let manager = TaskManager::new(DEFAULT_MAX_CONCURRENT_TASKS);
+        manager
+            .register_catalog(&IdentityCatalog::load(GLOBAL).unwrap())
+            .await;
+        if let Some(card) = card {
+            manager.register_identity(card).await;
+        }
+        let recording = Arc::new(Recording {
+            inner: MockProvider::new(wrap_with_state_machine_responses(vec![stop_response(
+                "done",
+            )])),
+            system: std::sync::Mutex::new(Vec::new()),
+        });
+        let provider: Arc<dyn ModelProvider> = recording.clone();
+        let entry = queued(repo).with_identity_hint(hint.map(str::to_string));
+        let id = manager.submit_task(entry, provider).await;
+        for _ in 0..800 {
+            let task = manager.poll(&id).await.unwrap();
+            if task.status.is_terminal() {
+                let system = recording.system.lock().unwrap().first().cloned();
+                return (task, system.unwrap_or_default());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("task {id} never finished");
+    }
+
+    async fn prompt_of(repo: &Path, hint: Option<&str>) -> String {
+        let (task, system) = run(repo, None, hint).await;
+        assert!(
+            matches!(task.status, TaskStatus::Completed { .. }),
+            "{:?}",
+            task.status
+        );
+        system
+    }
+
+    fn global_card(system_prompt: SystemPrompt) -> AgentIdentity {
+        let catalog = IdentityCatalog::load(GLOBAL).unwrap();
+        let mut identity = catalog.get("rust-implementer").unwrap().clone();
+        identity.identity.system_prompt = system_prompt;
+        identity
+    }
+
+    #[tokio::test]
+    async fn test_an_inline_card_prompt_reaches_the_model_before_repo_guidance() {
+        let repo = repo_with_origin();
+        write(repo.path(), "AGENTS.md", "repo rules\n");
+        commit_all(repo.path());
+        let card = global_card(SystemPrompt::Inline("CARD INSTRUCTIONS".to_string()));
+        let (_, system) = run(repo.path(), Some(card), Some("rust-implementer")).await;
+        assert!(system.starts_with(DEFAULT_TASK_SYSTEM_PROMPT), "{system}");
+        let card = system.find("CARD INSTRUCTIONS").expect("card prompt");
+        assert!(card < system.find("repo rules").unwrap(), "{system}");
+    }
+
+    #[tokio::test]
+    async fn test_a_card_prompt_file_reaches_the_model() {
+        let repo = repo_with_origin();
+        let catalog = IdentityCatalog::load(GLOBAL).unwrap();
+        let expected = catalog
+            .get("rust-implementer")
+            .unwrap()
+            .system_prompt_text()
+            .unwrap();
+        let system = prompt_of(repo.path(), Some("rust-implementer")).await;
+        assert!(system.contains(expected.trim_end()), "{system}");
+    }
+
+    #[tokio::test]
+    async fn test_a_repo_card_prompt_replaces_the_global_one_and_is_marked_as_repo_text() {
+        let repo = repo_with_origin();
+        repo_card(repo.path(), "{ inline = \"REPO CARD\" }");
+        let system = prompt_of(repo.path(), Some("rust-implementer")).await;
+        assert!(
+            system.contains("<identity-prompt>\nREPO CARD\n</identity-prompt>"),
+            "{system}"
+        );
+    }
+
+    #[test]
+    fn test_only_a_card_under_the_tasks_own_repository_counts_as_repo_local() {
+        let repo = repo_with_origin();
+        repo_card(repo.path(), "{ inline = \"p\" }");
+        let card = repo.path().join(".nanna/agents/rust-implementer.toml");
+        let card = AgentIdentity::load(card).unwrap();
+        assert!(is_repo_card(&card, repo.path()));
+        assert!(!is_repo_card(&card, tempfile::tempdir().unwrap().path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlinked_repo_card_prompt_is_refused() {
+        let repo = repo_with_origin();
+        repo_card(repo.path(), "{ inline = \"p\" }");
+        let card = repo.path().join(".nanna/agents/rust-implementer.toml");
+        let card = AgentIdentity::load(card).unwrap();
+        std::fs::write(repo.path().join(".nanna/agents/real.md"), "text").unwrap();
+        std::os::unix::fs::symlink("real.md", repo.path().join(".nanna/agents/prompt.md")).unwrap();
+        let mut linked = card;
+        linked.identity.system_prompt = SystemPrompt::Path("prompt.md".into());
+        let err = card_system_prompt(&linked, repo.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_an_unreadable_card_prompt_fails_the_task() {
+        let repo = repo_with_origin();
+        let card = global_card(SystemPrompt::Path("missing.md".into()));
+        let (task, system) = run(repo.path(), Some(card), Some("rust-implementer")).await;
+        assert!(system.is_empty());
+        match task.status {
+            TaskStatus::Failed { diagnostics, .. } => {
+                assert_eq!(diagnostics.error_type, "IdentityUnavailable");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_committed_project_prompt_reaches_the_model_after_agents_md() {
+        let repo = repo_with_origin();
+        write(repo.path(), "AGENTS.md", "repo rules\n");
+        write(
+            repo.path(),
+            ".nanna/prompt.md",
+            "+++\nframeworks = [\"tokio\"]\n+++\nPROJECT PROMPT\n",
+        );
+        commit_all(repo.path());
+        let system = prompt_of(repo.path(), None).await;
+        assert!(
+            system.contains(
+                "<repo-guidance source=\".nanna/prompt.md\">\nPROJECT PROMPT\n</repo-guidance>"
+            ),
+            "{system}"
+        );
+        assert!(system.find("repo rules").unwrap() < system.find("PROJECT PROMPT").unwrap());
+        assert!(!system.contains("frameworks"), "{system}");
+    }
+
+    #[test]
+    fn test_an_empty_or_malformed_project_prompt_adds_nothing() {
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let repo = tempfile::tempdir().unwrap();
+        for content in ["  \n", "+++\nnot_a_key = 1\n+++\nbody\n"] {
+            write(repo.path(), ".nanna/prompt.md", content);
+            assert_eq!(
+                build_task_system_prompt(repo.path(), true, None),
+                DEFAULT_TASK_SYSTEM_PROMPT
+            );
+        }
+    }
+}
