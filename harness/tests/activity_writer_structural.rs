@@ -205,5 +205,5 @@ fn the_hub_paths_struct_still_names_only_the_sessions_and_messages_journals() {
             }
         }
     }
-    assert_eq!(fields, ["sessions", "messages"]);
+    assert_eq!(fields, ["sessions", "messages", "server"]);
 }

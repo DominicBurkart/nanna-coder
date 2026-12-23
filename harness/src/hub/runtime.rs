@@ -17,14 +17,14 @@ use crate::auditor::{AuditLog, Auditor, FailClosedModelAuditor};
 use crate::escalation::EscalationPlane;
 use crate::identity::AgentIdentity;
 use crate::leases::{Clock, SystemClock};
-use crate::scheduler::QueueStoreError;
+use crate::scheduler::{QueueStoreError, MAX_SERVERS};
 use crate::task::{RestoreParts, TaskManager, RESTORE_AUDIT_DEADLINE};
 use jiff::Timestamp;
 use model::ModelProvider;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
-/// Where the session and message journals live.
+/// Where the session and message journals of one server live.
 ///
 /// ```
 /// use nanna::hub::runtime::HubPaths;
@@ -33,11 +33,26 @@ use std::sync::{Arc, Weak};
 /// let paths = HubPaths::beside(Path::new("/s/queue.jsonl"), None, Some("/m/messages.jsonl"));
 /// assert_eq!(paths.sessions, Path::new("/s/sessions.jsonl"));
 /// assert_eq!(paths.messages, Path::new("/m/messages.jsonl"));
+/// assert_eq!(paths.server, 0);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubPaths {
     pub sessions: PathBuf,
     pub messages: PathBuf,
+    pub server: usize,
+}
+
+fn under_server(path: &Path, server: usize) -> PathBuf {
+    if server == 0 {
+        return path.to_path_buf();
+    }
+    let dir = path.with_file_name(format!("hub.server-{server}"));
+    dir.join(path.file_name().unwrap_or_default())
+}
+
+pub(super) fn absent(path: &Path) -> bool {
+    let found = std::fs::metadata(lock_dir(path));
+    found.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl HubPaths {
@@ -48,8 +63,37 @@ impl HubPaths {
         Self::beside(queue, sessions.as_deref(), messages.as_deref())
     }
 
+    /// The journals of server `server` (see `ClaimedQueueStore::server`), derived from the
+    /// first server's. Server 0 keeps these paths; server `N` keeps each file name in a
+    /// `hub.server-N` subdirectory, so it takes its own locks.
+    ///
+    /// ```
+    /// use nanna::hub::runtime::HubPaths;
+    /// use std::path::Path;
+    ///
+    /// let first = HubPaths::beside(Path::new("/s/queue.jsonl"), None, None);
+    /// assert_eq!(first.for_server(0), first);
+    /// let second = first.for_server(1);
+    /// assert_eq!(second.sessions, Path::new("/s/hub.server-1/sessions.jsonl"));
+    /// assert_eq!(second.messages, Path::new("/s/hub.server-1/messages.jsonl"));
+    /// ```
+    pub fn for_server(&self, server: usize) -> Self {
+        let mut paths = self.clone();
+        paths.sessions = under_server(&self.sessions, server);
+        paths.messages = under_server(&self.messages, server);
+        paths.server = server;
+        paths
+    }
+
+    pub(super) fn every_server(&self) -> Vec<Self> {
+        let others = (1..MAX_SERVERS).map(|server| self.for_server(server));
+        let found = others.filter(|paths| !absent(&paths.sessions) || !absent(&paths.messages));
+        std::iter::once(self.clone()).chain(found).collect()
+    }
+
     /// The activity journal: `activity_env` when it is a non-empty path, else `activity.jsonl`
-    /// beside the sessions journal. `HubPaths` itself does not carry it.
+    /// beside the sessions journal. `HubPaths` itself does not carry it. A later server keeps
+    /// the named file in its own `hub.server-N` subdirectory.
     ///
     /// ```
     /// use nanna::hub::runtime::HubPaths;
@@ -62,7 +106,8 @@ impl HubPaths {
     /// ```
     pub fn activity(&self, activity_env: Option<&str>) -> PathBuf {
         let beside = self.sessions.with_file_name("activity.jsonl");
-        activity_path_from(activity_env, None).unwrap_or(beside)
+        let named = activity_path_from(activity_env, None);
+        named.map_or(beside, |path| under_server(&path, self.server))
     }
 
     /// The journals named by the two environment values, each defaulting to a file next to `queue`.
@@ -73,6 +118,7 @@ impl HubPaths {
                 .unwrap_or_else(|| beside("sessions.jsonl")),
             messages: messages_path_from(messages_env, None)
                 .unwrap_or_else(|| beside("messages.jsonl")),
+            server: 0,
         }
     }
 }
@@ -632,10 +678,38 @@ pub(crate) mod tests {
         HubRuntime::open(paths, open)
     }
 
+    pub(crate) async fn restore_from(
+        runtime: &HubRuntime,
+        store: Box<dyn crate::scheduler::QueueStore>,
+    ) -> TaskManager {
+        let gate = crate::auditor::test_support::fixture_gate();
+        let leases = Arc::new(crate::leases::InMemoryLeaseStore::default());
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/identities/global");
+        let identities = crate::identity::IdentityCatalog::load(&dir).unwrap();
+        let parts = RestoreParts {
+            max_concurrent_tasks: 0,
+            policy: Box::new(crate::scheduler::HybridPolicy::default()),
+            store,
+            leases: leases.clone(),
+            provider: provider(),
+            identities: &identities,
+            escalations: Arc::new(crate::escalation::EscalationLog::in_memory()).into(),
+            action_gate: TaskManager::action_policy_gate(
+                leases,
+                crate::windows::WindowSet::default(),
+                None,
+                crate::action_auditor::ActionAuditLog::in_memory(),
+            ),
+            spawn_gate: &gate,
+        };
+        runtime.restore(parts).await.unwrap()
+    }
+
     pub(crate) fn paths(dir: &Path) -> HubPaths {
         HubPaths {
             sessions: dir.join("sessions.jsonl"),
             messages: dir.join("messages.jsonl"),
+            server: 0,
         }
     }
 
@@ -709,17 +783,20 @@ pub(crate) mod tests {
         let split = HubPaths {
             sessions: a.path().join("sessions.jsonl"),
             messages: b.path().join("messages.jsonl"),
+            server: 0,
         };
         let first = HubRuntime::open(&split, opening());
         assert!(first.is_available());
         let sessions_taken = HubPaths {
             sessions: a.path().join("sessions.jsonl"),
             messages: tempfile::tempdir().unwrap().path().join("m.jsonl"),
+            server: 0,
         };
         assert!(!HubRuntime::open(&sessions_taken, opening()).is_available());
         let messages_taken = HubPaths {
             sessions: tempfile::tempdir().unwrap().path().join("s.jsonl"),
             messages: b.path().join("messages.jsonl"),
+            server: 0,
         };
         assert!(!HubRuntime::open(&messages_taken, opening()).is_available());
     }
@@ -759,6 +836,7 @@ pub(crate) mod tests {
         let split = HubPaths {
             sessions: a.path().join("sessions.jsonl"),
             messages: b.path().join("messages.jsonl"),
+            server: 0,
         };
         let in_b = b.path().join("activity.jsonl");
         let mut locks = stores(&split);
@@ -774,6 +852,7 @@ pub(crate) mod tests {
         let split = HubPaths {
             sessions: a.path().join("sessions.jsonl"),
             messages: b.path().join("messages.jsonl"),
+            server: 0,
         };
         let mut locks = stores(&split);
         assert!(open_activity(&split, None, &mut locks).is_some());
@@ -880,11 +959,13 @@ pub(crate) mod tests {
         let under_a_file = HubPaths {
             sessions: blocker.join("sessions.jsonl"),
             messages: blocker.join("messages.jsonl"),
+            server: 0,
         };
         assert!(!HubRuntime::open(&under_a_file, opening()).is_available());
         let bare = HubPaths {
             sessions: PathBuf::from("sessions.jsonl"),
             messages: PathBuf::from("messages.jsonl"),
+            server: 0,
         };
         assert_eq!(lock_dir(&bare.sessions), Path::new("."));
     }

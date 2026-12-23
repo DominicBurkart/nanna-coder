@@ -236,7 +236,8 @@ enum Commands {
     /// The message hub: sessions of a root, and quarantined messages to list, show, release or drop
     Hub {
         /// Queue log location; the hub journals sit beside it unless
-        /// NANNA_SESSIONS_PATH or NANNA_MESSAGES_PATH name them
+        /// NANNA_SESSIONS_PATH or NANNA_MESSAGES_PATH name them, with those of a second or
+        /// later server in hub.server-N/
         #[arg(long, global = true)]
         queue_path: Option<std::path::PathBuf>,
         /// Print JSON instead of text
@@ -323,14 +324,14 @@ enum QuarantineAction {
         /// Message id from `quarantine list`
         id: String,
     },
-    /// Release one quarantined message to its recipient (terminal only; works only while
-    /// no other nanna process, such as mcp-serve, holds the hub)
+    /// Release one quarantined message to its recipient (terminal only; only in the first
+    /// server's hub, while no other nanna process, such as mcp-serve, holds it)
     Release {
         /// Message id from `quarantine list`
         id: String,
     },
     /// Drop one quarantined message so it is never delivered (terminal only; works only
-    /// while no other nanna process, such as mcp-serve, holds the hub)
+    /// while no nanna process, such as mcp-serve, holds the hub the message is in)
     Drop {
         /// Message id from `quarantine list`
         id: String,
@@ -1688,7 +1689,8 @@ async fn run_backlog_sync(
         .iter()
         .map(|identity| identity.name().to_string())
         .collect::<Vec<_>>();
-    let sink = StoreSink::open(Box::new(store), identities)?;
+    let elsewhere = nanna::scheduler::queued_by_other_servers(&path)?;
+    let sink = StoreSink::open(Box::new(store), identities)?.also_knowing(elsewhere);
     let client = ReqwestGithubClient::github(std::env::var("GITHUB_TOKEN").ok());
     let plane = resolve_escalation_plane(&path)?;
     let audit_model = startup_auditor_model(
@@ -2106,7 +2108,9 @@ async fn build_mcp_task_manager_with_budget(
         spawn_escalation_hook(&plane),
         Some((provider.clone(), model.to_string())),
     )?;
-    let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path);
+    let store = ClaimedQueueStore::claim(queue_path)?;
+    info!("Queue journal: {}", store.path().display());
+    let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path).for_server(store.server());
     let mut opening = nanna::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
     if let Some(bell) = bell {
         opening = opening.with_doorbell(bell);
@@ -2124,8 +2128,6 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    let store = ClaimedQueueStore::claim(queue_path)?;
-    info!("Queue journal: {}", store.path().display());
     let manager = hub
         .restore(nanna::task::RestoreParts {
             max_concurrent_tasks: scheduling.max_concurrent_tasks(),
@@ -3600,6 +3602,36 @@ mod tests {
         .unwrap();
         charge_ci_once(&manager).await.unwrap();
         assert!(dir.path().join("budget.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn two_mcp_task_managers_over_one_queue_both_get_a_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = manager_with_budget(dir.path(), None).await;
+        let second = manager_with_budget(dir.path(), None).await;
+        assert!(first.hub().is_some() && second.hub().is_some());
+        let own = dir.path().join("hub.server-1");
+        assert!(dir.path().join("hub.lock").is_file());
+        assert!(own.join("hub.lock").is_file());
+        assert!(own.join("sessions.jsonl").is_file());
+        assert!(own.join("messages.jsonl").is_file());
+    }
+
+    #[tokio::test]
+    async fn backlog_sync_reads_the_journals_of_the_other_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let sync = || {
+            run_backlog_sync(
+                nanna::backlog::BacklogConfig::default(),
+                Some(queue.clone()),
+                (Some("m".to_string()), None),
+            )
+        };
+        sync().await.unwrap();
+        std::fs::create_dir(dir.path().join("queue.jsonl.server-1")).unwrap();
+        let refused = sync().await.unwrap_err();
+        assert!(refused.to_string().contains("I/O error"), "{refused}");
     }
 
     #[tokio::test]

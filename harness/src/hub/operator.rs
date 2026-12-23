@@ -43,8 +43,10 @@ pub enum OperatorError {
     AgentSession,
     #[error("no quarantined message with that id")]
     NotQuarantined,
-    #[error("the hub is in use by a running nanna process; stop it (release and drop only work while mcp-serve is stopped) and retry")]
+    #[error("the hub is in use by a running nanna process; stop it (release and drop only work while the mcp-serve holding the message is stopped) and retry")]
     HubInUse,
+    #[error("release refused: the message is in the hub of a second or later server, where a release could not be delivered; it stays held, drop it instead")]
+    ReleaseOtherServer,
     #[error("no hub state directory at {0}")]
     HubMissing(String),
     #[error("no sessions are known for that root id")]
@@ -202,6 +204,11 @@ pub fn send_from_terminal(
     req: OperatorSend,
 ) -> Result<SendReceipt, HubError> {
     send_checked(OperatorGrant::from_environment(), hub, root, req)
+}
+
+#[cfg(test)]
+pub(crate) fn test_grant() -> OperatorGrant {
+    OperatorGrant(())
 }
 
 #[cfg(test)]
@@ -604,8 +611,10 @@ fn confirmation(action: ResolveAction, state: DeliveryState, id: &str, json: boo
 }
 
 /// `nanna hub quarantine release <id>` and `drop <id>` for the human the grant proves. The
-/// command takes the exclusive hub lock itself, so it works only while no other nanna process
-/// (`mcp-serve`) holds the hub and refuses with [`OperatorError::HubInUse`] otherwise. It then
+/// command finds the server whose hub holds the message and takes that hub's exclusive lock, so
+/// it works only while no nanna process (`mcp-serve`) holds it and refuses with
+/// [`OperatorError::HubInUse`] otherwise. `release` in the hub of a second or later server is
+/// always refused with [`OperatorError::ReleaseOtherServer`]. It then
 /// resolves through [`MessageHub::resolve_quarantine`] and prints the id and the new state only,
 /// never any text. An unparsable id, an unknown id and an id that is not quarantined all give
 /// [`OperatorError::NotQuarantined`] and change nothing.
@@ -639,9 +648,14 @@ pub(crate) fn resolve_report_with(
     let parsed = uuid::Uuid::from_str(id).map_err(|_| OperatorError::NotQuarantined)?;
     present(&paths.sessions)?;
     present(&paths.messages)?;
-    let runtime = HubRuntime::open_offline(paths).map_err(offline_error)?;
-    let hub = runtime.hub().ok_or(OperatorError::HubInUse)?;
     let message = MessageId::from_uuid(parsed);
+    let found = ReadOnlyHub::open(paths).holder(message)?;
+    let holder = found.ok_or(OperatorError::NotQuarantined)?;
+    if action == ResolveAction::Release && holder.server > 0 {
+        return Err(OperatorError::ReleaseOtherServer);
+    }
+    let runtime = HubRuntime::open_offline(&holder).map_err(offline_error)?;
+    let hub = runtime.hub().ok_or(OperatorError::HubInUse)?;
     let state = hub.resolve_quarantine(grant, message, action)?;
     Ok(confirmation(action, state, &parsed.to_string(), json))
 }
