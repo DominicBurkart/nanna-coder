@@ -54,6 +54,7 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("CiStatusTool", Solo::Read),
     ("CiTriggerTool", Solo::CiWorkflow),
     ("EchoTool", Solo::Local),
+    ("FinishTool", Solo::Local),
     ("GitCommitTool", Solo::Local),
     ("GitDiffTool", Solo::Local),
     ("GitHubPrStatusTool", Solo::Read),
@@ -67,6 +68,8 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("GithubPrPromoteTool", Solo::RefusedPromote),
     ("HubTool", Solo::Local),
     ("IndexTool", Solo::Local),
+    ("GrepTool", Solo::Local),
+    ("ListDirectoryTool", Solo::Local),
     ("ListDirTool", Solo::Local),
     ("QaBrowserTool", Solo::Local),
     ("QaEndpointsTool", Solo::Local),
@@ -167,7 +170,7 @@ const GH_REFUSED: &[(&str, &str)] = &[("pr", "merge")];
 const PINNED_LIMITS: &[&str] = &[
     "only files under src/ are scanned; tests, benches, examples and build scripts are not",
     "test-only code (cfg(test) items and inline modules) is not scanned",
-    "tools are found by the syntax `impl Tool for Type`; a tool registered through a macro, a blanket impl or generated code is not seen",
+    "tools are found by the syntax `impl Tool for Type` or `impl TypedTool for Type`; a tool registered through a macro, a blanket impl or generated code is not seen",
     "string needles are literal tokens; a needle assembled at run time with format!, concat! or byte arithmetic is not seen",
     "the gh allow-list is read from the arms of the one `match (top, sub)` in `inspect_gh`; a second dispatch elsewhere is not seen",
     "the shell forms are a fixed enumeration; a form not listed here is covered only by the action auditor's own suites",
@@ -372,7 +375,7 @@ fn tool_aliases(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
         tool_aliases(&path.tree, out);
     }
     if let syn::UseTree::Rename(rename) = tree {
-        if rename.ident == "Tool" {
+        if rename.ident == "Tool" || rename.ident == "TypedTool" {
             out.insert(rename.rename.to_string());
         }
     }
@@ -471,7 +474,7 @@ fn client_violations(backlog: &str) -> Vec<String> {
 fn tool_names(files: &[(String, String)]) -> BTreeSet<String> {
     let scans: Vec<Scan> = files.iter().map(|(_, source)| scan(source)).collect();
     let aliases: BTreeSet<String> = scans.iter().flat_map(|s| s.tool_aliases.iter().cloned()).collect();
-    let known = |name: &String| name == "Tool" || aliases.contains(name);
+    let known = |name: &String| name == "Tool" || name == "TypedTool" || aliases.contains(name);
     scans.iter().flat_map(|s| s.impls.iter()).filter(|(t, _)| known(t)).map(|(_, n)| n.clone()).collect()
 }
 
@@ -747,6 +750,7 @@ fn a_new_tool_anywhere_in_src_fails_until_it_is_classified() {
             "mod extra { impl Tool for GithubPrReadyTool {} }",
         ),
         ("src/ci_tools.rs", "impl Tool for CiMergeTool {}"),
+        ("src/core_tools/finish.rs", "impl TypedTool for ShipTool {}"),
         (
             "src/qa/tools.rs",
             "impl nanna::tools::Tool for QaShipTool {}",

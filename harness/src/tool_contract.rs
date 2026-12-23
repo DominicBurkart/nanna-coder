@@ -152,6 +152,14 @@ impl<T: TypedTool> Tool for Typed<T> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishClaim {
+    pub summary: String,
+    pub files_changed: Vec<String>,
+}
+
+pub type FinishSlot = std::sync::Arc<std::sync::Mutex<Option<FinishClaim>>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +417,20 @@ mod tests {
 
         assert_eq!(Tool::name(&typed), "echo_typed");
         assert_eq!(typed.effect_class(), EffectClass::None);
+    }
+
+    #[test]
+    fn a_finish_slot_starts_empty_and_holds_the_claim() {
+        let slot = FinishSlot::default();
+        assert!(slot.lock().unwrap().is_none());
+
+        *slot.lock().unwrap() = Some(FinishClaim {
+            summary: "added the attribute".to_string(),
+            files_changed: vec!["src/main.rs".to_string()],
+        });
+
+        let claim = slot.lock().unwrap().clone().unwrap();
+        assert_eq!(claim.files_changed, ["src/main.rs"]);
     }
 
     #[test]
