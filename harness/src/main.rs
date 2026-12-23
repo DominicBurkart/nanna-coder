@@ -225,6 +225,11 @@ enum Commands {
         #[command(subcommand)]
         command: DeployCommands,
     },
+    #[command(about = "Build a repository's dev container image in containers (podman only)")]
+    DevImage {
+        #[command(subcommand)]
+        command: DevImageCommands,
+    },
     /// Inspect the state-asset manifest (.nanna/effects.toml)
     Effects {
         #[command(subcommand)]
@@ -397,6 +402,17 @@ enum AgentsAction {
 enum GraphFormat {
     Text,
     Mermaid,
+}
+
+#[derive(Subcommand)]
+enum DevImageCommands {
+    #[command(about = "Build devContainerImage from a commit and print the image ID")]
+    Build {
+        #[arg(long, help = "Commit to build; uncommitted changes are ignored")]
+        commit: String,
+        #[arg(long, default_value = ".", help = "Path inside the repository")]
+        repo_path: std::path::PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -819,6 +835,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("error: {err}");
                 std::process::exit(1);
             }
+        }
+        Commands::DevImage {
+            command: DevImageCommands::Build { commit, repo_path },
+        } => {
+            let image = nanna::dev_image::build(
+                &nanna::dev_image::Podman::default(),
+                &repo_path,
+                &commit,
+                &nanna::dev_image::default_work_base(),
+            )?;
+            eprintln!("tagged {} from commit {}", image.tag, image.commit);
+            println!("{}", image.id);
         }
         Commands::Impact {
             diff,
@@ -3001,6 +3029,21 @@ mod tests {
         assert_eq!(outcome, 7);
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(telemetry.get_buffered_metrics_count(), 0);
+    }
+
+    #[test]
+    fn dev_image_build_needs_a_commit_and_defaults_to_the_current_repository() {
+        assert!(Cli::try_parse_from(["nanna", "dev-image", "build"]).is_err());
+        let cli = Cli::try_parse_from(["nanna", "dev-image", "build", "--commit", "HEAD"]);
+        match cli.unwrap().command {
+            Commands::DevImage {
+                command: DevImageCommands::Build { commit, repo_path },
+            } => {
+                assert_eq!(commit, "HEAD");
+                assert_eq!(repo_path, std::path::PathBuf::from("."));
+            }
+            _ => panic!("expected dev-image build"),
+        }
     }
 
     #[test]

@@ -513,3 +513,27 @@ fn supply_chain_deny_job_stays_blocking() {
     );
     assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
 }
+
+#[test]
+fn dev_image_job_stays_blocking() {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let start = ci.find("\n  dev-image:\n").expect("dev-image job");
+    let end = ci
+        .find("\n  cache-maintenance:\n")
+        .expect("cache-maintenance job");
+    let job = &ci[start..end];
+    for forbidden in ["if:", "continue-on-error"] {
+        assert!(
+            !job.lines().any(|l| l
+                .trim_start()
+                .trim_start_matches("- ")
+                .starts_with(forbidden)),
+            "{forbidden} in: {job}"
+        );
+    }
+    let run = job
+        .lines()
+        .any(|l| l.trim() == "tests/dev-image/e2e.sh target/debug/nanna");
+    assert!(run, "{job}");
+    assert!(gate_job_text().lines().any(|l| l.trim() == "- dev-image"));
+}
