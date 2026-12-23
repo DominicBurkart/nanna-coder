@@ -52,9 +52,10 @@ pub use metrics::QueueMetrics;
 pub use park::parked_until;
 pub use policy::{HybridPolicy, PolicyError, SchedulingPolicy, Selection, Side, SlotState};
 pub use queue::TaskQueue;
+pub(crate) use store::MAX_SERVERS;
 pub use store::{
-    default_queue_path, queue_path_from, ClaimedQueueStore, InMemoryQueueStore, JsonlQueueStore,
-    QueueStore, QueueStoreError, QUEUE_PATH_ENV,
+    default_queue_path, queue_path_from, queued_by_other_servers, ClaimedQueueStore,
+    InMemoryQueueStore, JsonlQueueStore, QueueStore, QueueStoreError, QUEUE_PATH_ENV,
 };
 
 use crate::task::TaskId;

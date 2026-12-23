@@ -1464,6 +1464,7 @@ mod tests {
         let paths = HubPaths {
             sessions: dir.path().join("sessions.jsonl"),
             messages: dir.path().join("messages.jsonl"),
+            server: 0,
         };
         let mut runtime = None;
         for _ in 0..40 {

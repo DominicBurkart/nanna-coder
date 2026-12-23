@@ -13,7 +13,8 @@ production actions may happen.
 `NANNA_ESCALATION_GITHUB_TOKEN`, or `NANNA_ESCALATION_WEBHOOK_URL`. An incident
 holds production work until you run `nanna escalation resolve <id>`.
 
-**Messages.** Tasks can message each other through the hub. You can inspect it:
+**Messages.** Tasks on one server can message each other through its hub. You
+can inspect the hubs of [all servers](ch05-02-several-servers.md):
 
 ```console
 $ nanna hub sessions --root <id>
