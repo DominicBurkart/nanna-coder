@@ -148,6 +148,7 @@ fn release_in_a_later_server_is_refused_whether_it_runs_or_not() {
     wait_until_free(&dir.path().join("hub.server-1"));
     let exited = resolve(&base, 2, ResolveAction::Release).unwrap_err();
     assert_eq!(exited.to_string(), alive.to_string());
+    wait_until_free(&dir.path().join("hub.server-1"));
     assert_eq!(
         holds(&open(&base.for_server(1)), 2),
         Some(DeliveryState::Quarantined)
@@ -167,6 +168,7 @@ fn drop_waits_for_the_server_that_holds_the_message_and_not_for_the_others() {
     wait_until_free(&dir.path().join("hub.server-1"));
     let done = resolve(&base, 2, ResolveAction::Drop).unwrap();
     assert_eq!(done, format!("dropped {}: expired", id_of(2)));
+    wait_until_free(&dir.path().join("hub.server-1"));
     assert_eq!(
         holds(&open(&base.for_server(1)), 2),
         Some(DeliveryState::Expired)
