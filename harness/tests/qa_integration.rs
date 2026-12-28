@@ -1,7 +1,7 @@
 //! Container integration tests for `qa_endpoints` and `qa_browser` on the
 //! full-stack fixture. All tests are `#[ignore]` and skip when no runtime is
 //! available; run them with
-//! `cargo test -p harness --test qa_integration -- --ignored --test-threads=1`.
+//! `cargo test -p nanna --test qa_integration -- --ignored --test-threads=1`.
 //!
 //! The dev image is the [`apprun_integration`] stand-in plus headless
 //! Chromium (the package the generated flake adds for this profile).

@@ -16,7 +16,7 @@ use crate::qa::{MANIFEST_SOURCE_DERIVED, MANIFEST_SOURCE_REPO};
 use crate::sidecar::CommandRunner;
 use crate::tools::{Tool, ToolError, ToolRegistry, ToolResult};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::types::{SchemaType, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ pub struct SandboxHandle {
     pub repo: String,
     pub pr: u64,
     pub url: String,
-    pub deployed_at: DateTime<Utc>,
+    pub deployed_at: Timestamp,
     #[serde(default)]
     pub identity: Option<String>,
 }
@@ -194,7 +194,7 @@ impl SandboxTarget for FakeSandboxTarget {
             repo: repo.to_string(),
             pr,
             url: format!("http://{addr}"),
-            deployed_at: Utc::now(),
+            deployed_at: Timestamp::now(),
             identity: None,
         };
         self.servers
@@ -303,7 +303,10 @@ fn valid_image_tag(s: &str) -> bool {
 }
 
 fn lifetime_minutes(handle: &SandboxHandle) -> f64 {
-    let elapsed = (Utc::now() - handle.deployed_at).num_seconds() as f64 / 60.0;
+    let elapsed = Timestamp::now()
+        .duration_since(handle.deployed_at)
+        .as_secs() as f64
+        / 60.0;
     elapsed.clamp(0.0, MAX_SANDBOX_MINUTES)
 }
 
@@ -460,7 +463,7 @@ impl SandboxDeployTool {
                 &ctx.task_id,
                 repo,
                 BudgetClass::Sandbox,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await?;
         Ok(())
@@ -505,7 +508,7 @@ impl SandboxDeployTool {
                 &handle.repo,
                 BudgetClass::Sandbox,
                 lifetime_minutes(handle),
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
         {
@@ -524,7 +527,7 @@ impl SandboxDeployTool {
                 repo,
                 BudgetClass::Sandbox,
                 ASSUMED_FAILED_DEPLOY_MINUTES,
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
         {
@@ -680,7 +683,7 @@ impl Tool for SandboxTeardownTool {
                 &handle.repo,
                 BudgetClass::Sandbox,
                 lifetime_minutes(&handle),
-                Utc::now(),
+                Timestamp::now(),
             )
             .await
         {
@@ -725,7 +728,7 @@ pub(crate) fn teardown_forgotten(
         &handle.repo,
         BudgetClass::Sandbox,
         lifetime_minutes(&handle),
-        Utc::now(),
+        Timestamp::now(),
     ) {
         tracing::warn!(
             "task {task_id}: the forgotten sandbox's lifetime could not be recorded: {e}"
@@ -1407,7 +1410,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: Utc::now() - chrono::Duration::minutes(minutes),
+                deployed_at: Timestamp::now() - jiff::SignedDuration::from_mins(minutes),
                 identity: identity.map(str::to_string),
             },
         );
@@ -1903,7 +1906,7 @@ mod tests {
                 repo: "o/n".to_string(),
                 pr: 7,
                 url: "http://127.0.0.1:1".to_string(),
-                deployed_at: Utc::now(),
+                deployed_at: Timestamp::now(),
                 identity: None,
             },
         );
@@ -1931,7 +1934,7 @@ mod tests {
             &self,
             identity: &str,
             class: BudgetClass,
-            day: chrono::NaiveDate,
+            day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             self.0.day_usage(identity, class, day)
         }
@@ -1940,7 +1943,7 @@ mod tests {
             &self,
             repo: &str,
             class: BudgetClass,
-            day: chrono::NaiveDate,
+            day: jiff::civil::Date,
         ) -> crate::budget::Usage {
             self.0.repo_day_usage(repo, class, day)
         }
@@ -2146,7 +2149,7 @@ mod tests {
                 "scripted",
                 Arc::new(crate::windows::WindowSet::parse(windows).unwrap()),
                 Arc::clone(&self.leases) as Arc<dyn crate::leases::LeaseStore>,
-                chrono::Duration::minutes(10),
+                jiff::SignedDuration::from_mins(10),
             );
             let gate = Arc::new(crate::action_auditor::ActionGate::new(
                 Arc::new(auditor),
@@ -2228,7 +2231,7 @@ mod tests {
                     repo: "o/n".to_string(),
                     pr: 7,
                     url: "http://127.0.0.1:1".to_string(),
-                    deployed_at: Utc::now(),
+                    deployed_at: Timestamp::now(),
                     identity: None,
                 },
             );
@@ -2258,9 +2261,9 @@ mod tests {
     }
 
     fn shut_all_week() -> String {
-        let today = Utc::now().date_naive();
+        let today = crate::timestamps::utc_date(Timestamp::now());
         let holidays: Vec<String> = (-1..=1)
-            .map(|offset| (today + chrono::Duration::days(offset)).to_string())
+            .map(|offset| (today + jiff::SignedDuration::from_hours(offset * 24)).to_string())
             .collect();
         format!(
             "[[window]]\nname = \"shut\"\ntimezone = \"UTC\"\ndays = [\"mon\", \"tue\", \"wed\", \"thu\", \"fri\", \"sat\", \"sun\"]\nstart = \"00:00\"\nend = \"23:59\"\napplies_to = [\"sandbox\"]\nholidays = {holidays:?}\n"
@@ -2582,7 +2585,7 @@ mod tests {
     impl SandboxTarget for AgedTarget {
         fn deploy(&self, repo: &str, pr: u64, image: &str) -> Result<SandboxHandle, SandboxError> {
             let mut handle = self.0.deploy(repo, pr, image)?;
-            handle.deployed_at = Utc::now() - chrono::Duration::minutes(12);
+            handle.deployed_at = Timestamp::now() - jiff::SignedDuration::from_mins(12);
             Ok(handle)
         }
 
@@ -2596,7 +2599,7 @@ mod tests {
             store,
             repo,
             BudgetClass::Sandbox,
-            Utc::now().date_naive(),
+            crate::timestamps::utc_date(Timestamp::now()),
         )
         .minutes
     }

@@ -4,14 +4,8 @@
 all-features = true
 
 [advisories]
-db-path = "/var/tmp/cargo-advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Temporarily ignored advisories - tracked in GitHub issues
-ignore = [
-  # RUSTSEC-2025-0134: rustls-pemfile unmaintained
-  # TODO: https://github.com/DominicBurkart/nanna-coder/issues/40
-  "RUSTSEC-2025-0134",
-]
+yanked = "deny"
 
 [licenses]
 # List of explicitly allowed licenses
@@ -39,9 +33,9 @@ license-files = [{ path = "LICENSE.md", hash = 0x5a019257 }]
 [bans]
 # Lint level for when multiple versions of the same crate are detected
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
 
 [sources]
-unknown-registry = "warn"
-unknown-git = "warn"
+unknown-registry = "deny"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

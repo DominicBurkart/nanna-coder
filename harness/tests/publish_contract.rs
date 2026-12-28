@@ -67,12 +67,25 @@ fn requirement_pins(req: &str, version: &str) -> bool {
 #[test]
 fn workspace_publishes_exactly_the_four_release_crates() {
     let meta = metadata();
-    let names: BTreeSet<String> = packages(&meta)
+    let published: BTreeSet<String> = packages(&meta)
         .iter()
+        .filter(|p| p["publish"].is_null())
         .map(|p| p["name"].as_str().expect("name").to_string())
         .collect();
     let expected: BTreeSet<String> = PUBLISHED.iter().map(|s| s.to_string()).collect();
-    assert_eq!(names, expected);
+    assert_eq!(published, expected);
+}
+
+#[test]
+fn every_other_workspace_package_is_marked_unpublishable() {
+    let meta = metadata();
+    for package in packages(&meta) {
+        let name = package["name"].as_str().expect("name");
+        if PUBLISHED.contains(&name) {
+            continue;
+        }
+        assert_eq!(package["publish"], serde_json::json!([]), "{name}");
+    }
 }
 
 #[test]
@@ -225,4 +238,118 @@ fn eval_binaries_stay_behind_the_eval_runner_feature() {
             target["name"]
         );
     }
+}
+
+const FULLSTACK_FIXTURE_PACKAGE: &str = "api";
+
+fn instruction_files() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let mut files: Vec<PathBuf> = [
+        "README.md",
+        "TESTING.md",
+        "CONTRIBUTING.md",
+        "AGENTS.md",
+        "harness/src/action_auditor/message_eval.rs",
+    ]
+    .iter()
+    .map(|name| root.join(name))
+    .filter(|path| path.is_file())
+    .collect();
+    for (dir, extension) in [
+        (".github/workflows", "yml"),
+        ("docs", "md"),
+        ("scripts", "sh"),
+        ("nix", "nix"),
+        ("harness/examples", "rs"),
+        ("harness/tests", "rs"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+            continue;
+        };
+        files.extend(entries.map(|e| e.expect("entry").path()).filter(|path| {
+            path.extension().is_some_and(|e| e == extension)
+                && !path.ends_with("tests/publish_contract.rs")
+                && !path.ends_with("tests/tool_coverage_tests.rs")
+        }));
+    }
+    files
+}
+
+fn cargo_selections(text: &str) -> Vec<(&str, &str)> {
+    let mut selections = Vec::new();
+    for line in text.lines() {
+        let mut words = line
+            .split(|c: char| c.is_whitespace() || "\"'`,[]()&;|".contains(c))
+            .filter(|w| !w.is_empty())
+            .skip_while(|w| *w != "cargo");
+        while let Some(word) = words.next() {
+            if word == "--" {
+                break;
+            }
+            let (flag, inline) = match word.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (word, None),
+            };
+            if !matches!(flag, "-p" | "--package" | "--bin") {
+                continue;
+            }
+            let Some(value) = inline.or_else(|| words.next()) else {
+                continue;
+            };
+            if value
+                .chars()
+                .all(|c| c.is_alphanumeric() || "-_".contains(c))
+            {
+                selections.push((flag, value));
+            }
+        }
+    }
+    selections
+}
+
+#[test]
+fn cargo_selections_reads_every_spelling() {
+    let text = "run `cargo test -p a --bin=b -- --package c`.\n\
+                [\"cargo\", \"run\", \"--bin\", \"d\", \"--\", \"--help\"]\n\
+                mkdir -p e\n\
+                cargo build --package $NAME";
+    assert_eq!(
+        cargo_selections(text),
+        [("-p", "a"), ("--bin", "b"), ("--bin", "d")]
+    );
+}
+
+#[test]
+fn documented_cargo_commands_name_existing_packages_and_binaries() {
+    let meta = metadata();
+    let names: BTreeSet<&str> = packages(&meta)
+        .iter()
+        .map(|p| p["name"].as_str().expect("name"))
+        .chain([FULLSTACK_FIXTURE_PACKAGE])
+        .collect();
+    let bins: BTreeSet<&str> = packages(&meta)
+        .iter()
+        .flat_map(|p| p["targets"].as_array().expect("targets"))
+        .filter(|t| {
+            t["kind"]
+                .as_array()
+                .is_some_and(|k| k.iter().any(|k| k == "bin"))
+        })
+        .map(|t| t["name"].as_str().expect("target name"))
+        .collect();
+    let mut stale = Vec::new();
+    for path in instruction_files() {
+        let text = std::fs::read_to_string(&path).expect("instruction file");
+        for (flag, value) in cargo_selections(&text) {
+            let known = if flag == "--bin" { &bins } else { &names };
+            if !known.contains(value) {
+                stale.push(format!("{}: {flag} {value}", path.display()));
+            }
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "stale cargo commands:\n{}",
+        stale.join("\n")
+    );
 }

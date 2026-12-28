@@ -16,7 +16,7 @@ use crate::scope::{
 };
 use crate::task::TaskId;
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use model::types::{FunctionDefinition, JsonSchema, PropertySchema, SchemaType, ToolDefinition};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -494,7 +494,7 @@ impl ToolRegistry {
                         image: None,
                         paths: &subject.paths,
                     },
-                    now: Utc::now(),
+                    now: Timestamp::now(),
                     task: &subject.description,
                 };
                 gate.run_gate(&review, &ctx).await
@@ -770,7 +770,7 @@ impl Tool for EchoTool {
 
         Ok(json!({
             "echoed": message,
-            "timestamp": chrono::Utc::now().to_rfc3339()
+            "timestamp": crate::timestamps::rfc3339(jiff::Timestamp::now())
         }))
     }
 
@@ -3023,9 +3023,20 @@ pub(crate) fn parse_github_remote(url: &str) -> Option<(String, String)> {
     None
 }
 
+const GITHUB_API_BASE: &str = "https://api.github.com";
+
 /// Fetch PR data from the GitHub REST API. Returns partial data on success,
 /// or an error message string on failure.
 fn fetch_github_pr_data(
+    workspace_root: &Path,
+    local_data: &PrStatusData,
+    token: &str,
+) -> Result<PrStatusData, String> {
+    fetch_github_pr_data_from(GITHUB_API_BASE, workspace_root, local_data, token)
+}
+
+fn fetch_github_pr_data_from(
+    api_base: &str,
     workspace_root: &Path,
     local_data: &PrStatusData,
     token: &str,
@@ -3055,8 +3066,6 @@ fn fetch_github_pr_data(
         .ok_or_else(|| "no branch detected".to_string())?;
 
     let client = reqwest::blocking::Client::new();
-    let api_base = "https://api.github.com";
-
     // Find PR for current branch
     let pr_url = format!(
         "{}/repos/{}/{}/pulls?head={}:{}&state=open",
@@ -3115,10 +3124,10 @@ fn fetch_github_pr_data(
 
     // Staleness
     if let Some(updated_at) = pr_json.get("updated_at").and_then(|v| v.as_str()) {
-        if let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) {
-            let now = chrono::Utc::now();
-            let duration = now.signed_duration_since(updated);
-            gh_data.staleness_days = Some(duration.num_days() as u64);
+        if let Ok(updated) = updated_at.parse::<jiff::Timestamp>() {
+            let now = jiff::Timestamp::now();
+            let duration = now.duration_since(updated);
+            gh_data.staleness_days = Some((duration.as_hours() / 24) as u64);
         }
     }
 
@@ -3595,7 +3604,7 @@ mod tests {
             "p99 breached",
         )
         .with_id("inc-1");
-        log.hold(&incident, chrono::Utc::now()).unwrap();
+        log.hold(&incident, jiff::Timestamp::now()).unwrap();
         log
     }
 
@@ -3658,7 +3667,8 @@ mod tests {
         let registry = gated(log.clone(), Some("example/repo"));
         assert!(registry.execute("deploy", json!({})).await.is_err());
         let grant = crate::escalation::ResolveGrant::check(true, None).unwrap();
-        log.resolve(&grant, "inc-1", chrono::Utc::now()).unwrap();
+        log.resolve(&grant, "inc-1", jiff::Timestamp::now())
+            .unwrap();
         assert!(registry.execute("deploy", json!({})).await.is_ok());
         let mut ungated =
             ToolRegistry::new().with_action_gate(allow_gate(), subject(EffectClass::Production));
@@ -3681,6 +3691,40 @@ mod tests {
         ("search", EffectClass::None),
         ("write_file", EffectClass::Workspace),
     ];
+
+    #[test]
+    fn pr_staleness_counts_whole_days_since_the_last_update() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        git2::Repository::init(dir.path())
+            .unwrap()
+            .remote("origin", "https://github.com/o/r.git")
+            .unwrap();
+        let updated = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(49);
+        let body = serde_json::json!([{ "number": 7, "updated_at": updated.to_string() }]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let body = body.to_string();
+                let length = body.len();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+            }
+        });
+        let local = PrStatusData {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        };
+
+        let data = fetch_github_pr_data_from(&api_base, dir.path(), &local, "token").unwrap();
+
+        assert_eq!(data.pr_number, Some(7));
+        assert_eq!(data.staleness_days, Some(2));
+        let no_remote = tempfile::tempdir().unwrap();
+        assert!(fetch_github_pr_data(no_remote.path(), &local, "token").is_err());
+    }
 
     #[test]
     fn every_default_tool_declares_the_expected_effect_class() {
@@ -5983,7 +6027,7 @@ mod tests {
             .any(|line| line.contains("needs a human")));
         assert!(!escalation.suggested_action.is_empty());
         assert!(!log.production_held("example/repo"));
-        assert_eq!(log.snapshot(chrono::Utc::now()).tracked, 1);
+        assert_eq!(log.snapshot(jiff::Timestamp::now()).tracked, 1);
     }
 
     #[tokio::test]
@@ -6097,7 +6141,7 @@ mod tests {
         let rules = crate::action_auditor::RuleActionAuditor::new(
             Arc::new(crate::windows::WindowSet::default()),
             Arc::new(crate::leases::InMemoryLeaseStore::default()),
-            chrono::Duration::minutes(10),
+            jiff::SignedDuration::from_mins(10),
         )
         .with_inspector(inspector);
         let gate = Arc::new(ActionGate::new(

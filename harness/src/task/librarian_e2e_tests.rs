@@ -504,7 +504,9 @@ mod e2e {
             let lineage = Lineage::root_child(RootId::mcp(self.other));
             let task = TaskId(SOURCE.to_string());
             let binding = bound(&identity, task.clone(), lineage);
-            registry.register(&binding, subtask, Utc::now()).unwrap();
+            registry
+                .register(&binding, subtask, jiff::Timestamp::now())
+                .unwrap();
             task.0
         }
 
@@ -785,8 +787,12 @@ mod e2e {
         let lineage = Lineage::root_child(RootId::mcp(world.root));
         let caller = bound(&identity, TaskId("caller".to_string()), lineage.clone());
         let peer = bound(&identity, TaskId("peer".to_string()), lineage);
-        registry.register(&caller, "work", Utc::now()).unwrap();
-        registry.register(&peer, "the parser", Utc::now()).unwrap();
+        registry
+            .register(&caller, "work", jiff::Timestamp::now())
+            .unwrap();
+        registry
+            .register(&peer, "the parser", jiff::Timestamp::now())
+            .unwrap();
         let hub = world.runtime.hub().unwrap();
         let asked =
             crate::hub::query_flow::QueryRequest::new("which session works on the parser", 5);

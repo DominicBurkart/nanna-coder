@@ -2,7 +2,7 @@ use super::lineage::{Lineage, SessionId};
 use super::summary::Summary;
 use crate::effects::EffectClass;
 use crate::identity::DevLoop;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Lifecycle state of a session.
@@ -82,7 +82,7 @@ pub enum SessionKind {
 /// existed) loads as `None` rather than failing the replay.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::effects::EffectClass;
 /// use nanna::hub::lineage::{Lineage, RootId, SessionId};
 /// use nanna::hub::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
@@ -90,7 +90,7 @@ pub enum SessionKind {
 /// use nanna::task::TaskId;
 /// use uuid::Uuid;
 ///
-/// let now = Utc::now();
+/// let now = Timestamp::now();
 /// let record = SessionRecord {
 ///     id: SessionId::from_task(TaskId("t-1".into())),
 ///     lineage: Lineage::root_child(RootId::mcp(Uuid::nil())),
@@ -134,9 +134,9 @@ pub struct SessionRecord {
     pub result_summary: Option<String>,
     pub touched_paths: Vec<String>,
     pub status: SessionStatus,
-    pub created_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub last_activity: Timestamp,
+    pub ended_at: Option<Timestamp>,
 }
 
 /// What a session may read, recorded when it is registered from its audited identity card.
@@ -269,7 +269,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn record() -> SessionRecord {
-        let now = Utc::now();
+        let now = Timestamp::now();
         SessionRecord {
             id: SessionId::from_task(TaskId("t".into())),
             lineage: Lineage::root_child(RootId::mcp(uuid::Uuid::nil())),

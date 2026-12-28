@@ -3,7 +3,7 @@ use super::session::{ReadScope, SessionKind, SessionRecord, SessionStatus};
 use super::store::{ActiveSession, SessionStore, StoreError};
 use super::summary::Summary;
 use crate::action_auditor::{is_credential_path, IdentifierOracle, NullOracle, RuleMessageAuditor};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -53,7 +53,7 @@ pub const ORPHAN_SUMMARY: &str = "failed: orphaned";
 /// text derived from other sessions.
 pub const LIBRARIAN_SUMMARY: &str = "[reply withheld]";
 
-fn is_orphan(tracked: &HashSet<SessionId>, entry: &ActiveSession, started: DateTime<Utc>) -> bool {
+fn is_orphan(tracked: &HashSet<SessionId>, entry: &ActiveSession, started: Timestamp) -> bool {
     !tracked.contains(&entry.id) && entry.last_activity < started
 }
 
@@ -142,8 +142,8 @@ impl SessionRegistry {
         binding: &SessionBinding,
         kind: SessionKind,
         subtask: String,
-        at: DateTime<Utc>,
-        created_at: DateTime<Utc>,
+        at: Timestamp,
+        created_at: Timestamp,
     ) -> SessionRecord {
         let card = binding.identity();
         SessionRecord {
@@ -179,7 +179,7 @@ impl SessionRegistry {
         &self,
         binding: &SessionBinding,
         subtask: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let subtask = self.vet_bounded(subtask);
         self.register_kind(binding, SessionKind::Agent, subtask, at)
@@ -192,7 +192,7 @@ impl SessionRegistry {
         &self,
         binding: &SessionBinding,
         query_chars: usize,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let subtask = format!("[query withheld; {query_chars} chars]");
         self.register_kind(binding, SessionKind::Librarian, subtask, at)
@@ -203,7 +203,7 @@ impl SessionRegistry {
         binding: &SessionBinding,
         kind: SessionKind,
         subtask: String,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let mut tracked = self.lock();
         if self.store.get(binding.session().clone())?.is_some() {
@@ -221,7 +221,7 @@ impl SessionRegistry {
         &self,
         binding: &SessionBinding,
         subtask: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let mut tracked = self.lock();
         let created_at = match self.store.get(binding.session().clone())? {
@@ -277,7 +277,7 @@ impl SessionRegistry {
     ///
     /// let registry = SessionRegistry::new(Arc::new(InMemorySessionStore::new()));
     /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("t".into()));
-    /// let at = chrono::Utc::now();
+    /// let at = jiff::Timestamp::now();
     /// assert!(registry.set_status(&id, SessionStatus::Running, at).is_err());
     /// assert!(registry.set_status(&id, SessionStatus::Completed, at).is_err());
     /// ```
@@ -285,7 +285,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         to: SessionStatus,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let _guard = self.lock();
         if matches!(
@@ -326,9 +326,9 @@ impl SessionRegistry {
     ///
     /// let registry = SessionRegistry::new(Arc::new(InMemorySessionStore::new()));
     /// let id = nanna::hub::lineage::SessionId::from_task(nanna::task::TaskId("t".into()));
-    /// assert!(registry.leave_waiting(&id, chrono::Utc::now()).is_err());
+    /// assert!(registry.leave_waiting(&id, jiff::Timestamp::now()).is_err());
     /// ```
-    pub fn leave_waiting(&self, id: &SessionId, at: DateTime<Utc>) -> Result<bool, RegistryError> {
+    pub fn leave_waiting(&self, id: &SessionId, at: Timestamp) -> Result<bool, RegistryError> {
         let _guard = self.lock();
         let moved = self.edit(id, |mut record| {
             if record.status != SessionStatus::WaitingOnMessages {
@@ -352,7 +352,7 @@ impl SessionRegistry {
         id: &SessionId,
         to: SessionStatus,
         summary: Option<&str>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let mut tracked = self.lock();
         self.finish_locked(&mut tracked, id, to, summary, at)
@@ -364,7 +364,7 @@ impl SessionRegistry {
         id: &SessionId,
         to: SessionStatus,
         summary: Option<&str>,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         if to.is_active() {
             return Err(RegistryError::NotTerminal);
@@ -392,12 +392,12 @@ impl SessionRegistry {
     }
 
     /// Cancel the session.
-    pub fn cancel(&self, id: &SessionId, at: DateTime<Utc>) -> Result<(), RegistryError> {
+    pub fn cancel(&self, id: &SessionId, at: Timestamp) -> Result<(), RegistryError> {
         self.finish(id, SessionStatus::Cancelled, None, at)
     }
 
     /// Fail a session left active by an earlier process. Returns whether a record changed.
-    pub fn abandon(&self, id: &SessionId, at: DateTime<Utc>) -> Result<bool, RegistryError> {
+    pub fn abandon(&self, id: &SessionId, at: Timestamp) -> Result<bool, RegistryError> {
         match self.finish(id, SessionStatus::Failed, None, at) {
             Ok(()) => Ok(true),
             Err(RegistryError::Unknown) | Err(RegistryError::IllegalTransition { .. }) => Ok(false),
@@ -420,8 +420,8 @@ impl SessionRegistry {
     /// registered every restored session.
     pub(crate) fn sweep_orphans(
         &self,
-        started: DateTime<Utc>,
-        at: DateTime<Utc>,
+        started: Timestamp,
+        at: Timestamp,
     ) -> Result<Vec<SessionId>, RegistryError> {
         let mut tracked = self.lock();
         let listed = self.store.active()?;
@@ -439,7 +439,7 @@ impl SessionRegistry {
         &self,
         tracked: &mut HashSet<SessionId>,
         id: &SessionId,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<bool, RegistryError> {
         match self.finish_locked(tracked, id, SessionStatus::Failed, Some(ORPHAN_SUMMARY), at) {
             Ok(()) => Ok(true),
@@ -454,7 +454,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         paths: &[String],
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<(), RegistryError> {
         let _guard = self.lock();
         self.edit(id, |mut record| {
@@ -485,7 +485,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         text: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<Summary>, RegistryError> {
         self.put_note(id, None, text, at)
     }
@@ -496,7 +496,7 @@ impl SessionRegistry {
         &self,
         caller: &SessionBinding,
         text: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<Summary>, RegistryError> {
         self.put_note(caller.session(), Some(caller.lineage()), text, at)
     }
@@ -506,7 +506,7 @@ impl SessionRegistry {
         id: &SessionId,
         owner: Option<&Lineage>,
         text: &str,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<Option<Summary>, RegistryError> {
         let _guard = self.lock();
         let mut stored = None;
@@ -593,7 +593,7 @@ pub(crate) mod test_support {
             &self,
             id: SessionId,
             s: SessionStatus,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), StoreError> {
             Self::gate(&self.writes)?;
             self.inner.set_status(id, s, at)
@@ -602,7 +602,7 @@ pub(crate) mod test_support {
             Self::gate(&self.writes)?;
             self.inner.set_note(id, note)
         }
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
         fn active(&self) -> Result<Vec<ActiveSession>, StoreError> {
@@ -619,7 +619,6 @@ mod tests {
     use crate::hub::lineage::{Lineage, RootId};
     use crate::hub::store::{ActiveSession, InMemorySessionStore, Retention};
     use crate::task::TaskId;
-    use chrono::TimeZone;
     use proptest::prelude::*;
     use std::sync::atomic::Ordering;
     use uuid::Uuid;
@@ -628,8 +627,8 @@ mod tests {
         format!("{}_{}", "ghp", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
     }
 
-    fn at(secs: i64) -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000 + secs, 0).unwrap()
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
     fn sid(name: &str) -> SessionId {
@@ -1754,14 +1753,14 @@ mod tests {
             &self,
             id: SessionId,
             s: SessionStatus,
-            at: DateTime<Utc>,
+            at: Timestamp,
         ) -> Result<(), StoreError> {
             self.inner.set_status(id, s, at)
         }
         fn set_note(&self, id: SessionId, note: Summary) -> Result<(), StoreError> {
             self.inner.set_note(id, note)
         }
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
         fn active(&self) -> Result<Vec<ActiveSession>, StoreError> {
@@ -2396,7 +2395,7 @@ mod tests {
             seeded(&inner, "gone", SessionStatus::Running, 0);
             let manager = Arc::new(SessionRegistry::new(inner.clone()));
             let forget = Retention {
-                completed_session_ttl: chrono::Duration::zero(),
+                completed_session_ttl: jiff::SignedDuration::ZERO,
                 ..Retention::default()
             };
             let store = inner.clone();

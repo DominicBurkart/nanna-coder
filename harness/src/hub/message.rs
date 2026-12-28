@@ -1,7 +1,7 @@
 use super::lineage::{RootId, SessionId};
 use super::notice::Notices;
 use crate::auditor::ReasonCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
@@ -290,13 +290,13 @@ pub struct VerdictRef {
 /// ```
 /// use nanna::hub::message::Release;
 ///
-/// let release = Release { at: chrono::Utc::now() };
+/// let release = Release { at: jiff::Timestamp::now() };
 /// let json = serde_json::to_string(&release).unwrap();
 /// assert_eq!(serde_json::from_str::<Release>(&json).unwrap(), release);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// One message addressed to one session. Fan-out is one record per
@@ -306,7 +306,7 @@ pub struct Release {
 /// prints sizes and ids, never subject, body or sender-chosen text.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::hub::lineage::{RootId, SessionId};
 /// use nanna::hub::message::*;
 /// use nanna::task::TaskId;
@@ -325,7 +325,7 @@ pub struct Release {
 ///     thread_depth: 0,
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Pending,
-///     sent_at: Utc::now(),
+///     sent_at: Timestamp::now(),
 ///     held: vec![],
 ///     released: None,
 /// };
@@ -346,7 +346,7 @@ pub struct StoredMessage {
     pub thread_depth: u8,
     pub outbound_verdict: VerdictRef,
     pub state: DeliveryState,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held: Vec<ReasonCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,7 +424,7 @@ mod tests {
                 content_hash: 1,
             },
             state: DeliveryState::Pending,
-            sent_at: Utc::now(),
+            sent_at: Timestamp::now(),
             held: Vec::new(),
             released: None,
         }
@@ -476,7 +476,9 @@ mod tests {
     fn hold_codes_and_the_marker_round_trip_and_old_json_loads_without_them() {
         let mut message = stored();
         message.held = vec![ReasonCode::SecretLeak, ReasonCode::CrossScopeSteering];
-        message.released = Some(Release { at: Utc::now() });
+        message.released = Some(Release {
+            at: Timestamp::now(),
+        });
         let json = serde_json::to_value(&message).unwrap();
         let codes = serde_json::json!(["secret_leak", "cross_scope_steering"]);
         assert_eq!(json["held"], codes);

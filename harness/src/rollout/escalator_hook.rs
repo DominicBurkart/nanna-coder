@@ -125,19 +125,19 @@ mod tests {
         EvidenceSample, HealthBreach, HealthObservation, HealthThreshold,
     };
     use crate::rollout::incident::Postmortem;
-    use chrono::{Duration, TimeZone, Utc};
+    use jiff::{SignedDuration, Timestamp};
 
     fn hook(fail: bool) -> (EscalatorHook, Arc<RecordingSink>, Arc<EscalationLog>) {
         let log = Arc::new(EscalationLog::in_memory());
         let sink = Arc::new(RecordingSink::new("rec", fail));
         let clock = Arc::new(SimulatedClock::new(
-            Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap(),
+            "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap(),
         ));
         let escalator = Arc::new(Escalator::new(
             log.clone(),
             sink.clone(),
             clock,
-            Duration::minutes(30),
+            SignedDuration::from_mins(30),
         ));
         (EscalatorHook::new(escalator, "example/repo"), sink, log)
     }

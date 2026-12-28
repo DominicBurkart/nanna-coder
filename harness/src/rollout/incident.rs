@@ -20,7 +20,7 @@ use super::health::{
     worst_endpoints, EvidenceSample, HealthBreach, HealthError, HealthSource, EVIDENCE_CAP,
 };
 use super::log::RolloutTransition;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::Deserialize;
 use std::fmt;
 
@@ -67,7 +67,7 @@ impl fmt::Display for ProposedAction {
 pub async fn collect_evidence(
     health: &dyn HealthSource,
     slot: &Slot,
-    window: Duration,
+    window: SignedDuration,
 ) -> Result<Vec<EvidenceSample>, HealthError> {
     let sample = health.sample(slot, window).await?;
     Ok(worst_endpoints(&sample, EVIDENCE_CAP))
@@ -440,9 +440,10 @@ mod tests {
             p99_latency_ms: 10,
             endpoint_statuses: [("/health/v1".to_string(), 503u16)].into_iter().collect(),
         });
-        let evidence = collect_evidence(&source, &Slot::new("slot-0"), Duration::minutes(1))
-            .await
-            .unwrap();
+        let evidence =
+            collect_evidence(&source, &Slot::new("slot-0"), SignedDuration::from_mins(1))
+                .await
+                .unwrap();
         assert_eq!(
             evidence,
             vec![EvidenceSample {
@@ -471,7 +472,7 @@ mod tests {
         );
         record.state = RolloutState::Step(0);
         log.append(None, &mut record).unwrap();
-        let later = t0() + Duration::minutes(5);
+        let later = t0() + SignedDuration::from_mins(5);
         record
             .transition(
                 RolloutState::Baking {

@@ -66,10 +66,10 @@ pub struct EntityMetadata {
     pub entity_type: EntityType,
 
     /// Creation timestamp
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 
     /// Last modification timestamp
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: jiff::Timestamp,
 
     /// Version (for optimistic locking)
     pub version: u64,
@@ -81,7 +81,7 @@ pub struct EntityMetadata {
 impl EntityMetadata {
     /// Create new metadata for an entity
     pub fn new(entity_type: EntityType) -> Self {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         Self {
             id: Uuid::new_v4().to_string(),
             entity_type,
@@ -240,8 +240,8 @@ pub struct EntityQuery {
 
 #[derive(Debug, Clone)]
 pub struct TimeRange {
-    pub start: chrono::DateTime<chrono::Utc>,
-    pub end: chrono::DateTime<chrono::Utc>,
+    pub start: jiff::Timestamp,
+    pub end: jiff::Timestamp,
 }
 
 /// Query result
@@ -620,7 +620,7 @@ mod kani_proofs {
     // Note: a prior `metadata_version_starts_at_one` harness was removed
     // because it was a tautology (`let version: u64 = 1; assert!(version > 0)`)
     // that never actually touched `EntityMetadata::new`. `EntityMetadata::new`
-    // uses chrono/uuid which are impractical to model under Kani today; the
+    // uses jiff/uuid which are impractical to model under Kani today; the
     // `version == 1` invariant is instead covered by the unit test
     // `test_entity_metadata_creation` below.
 }
@@ -750,9 +750,9 @@ mod tests {
 
     #[test]
     fn test_entity_metadata_new() {
-        let before = chrono::Utc::now();
+        let before = jiff::Timestamp::now();
         let mut metadata = EntityMetadata::new(EntityType::Ast);
-        let after = chrono::Utc::now();
+        let after = jiff::Timestamp::now();
 
         assert_eq!(metadata.version, 1);
         assert_eq!(metadata.entity_type, EntityType::Ast);
@@ -761,7 +761,7 @@ mod tests {
         // ID must be a valid UUID v4 ("random") — rejects v1, v3, v5, and nil UUIDs.
         let parsed = uuid::Uuid::parse_str(&metadata.id).expect("should be valid UUID");
         assert_eq!(parsed.get_version(), Some(uuid::Version::Random)); // v4
-        metadata.updated_at = chrono::Utc::now();
+        metadata.updated_at = jiff::Timestamp::now();
         assert!(
             metadata.updated_at >= metadata.created_at,
             "updated_at must not precede created_at after mutation"

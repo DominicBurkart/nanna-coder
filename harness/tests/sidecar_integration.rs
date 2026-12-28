@@ -1,7 +1,7 @@
 //! Container integration tests for the Postgres sidecar and the full-stack
 //! dev container. All tests are `#[ignore]` and skip when no runtime is
 //! available; run them with
-//! `cargo test -p harness --test sidecar_integration -- --ignored --test-threads=1`.
+//! `cargo test -p nanna --test sidecar_integration -- --ignored --test-threads=1`.
 
 use image_builder::build_dev_container;
 use nanna::container::NetworkPolicy;

@@ -201,7 +201,7 @@ deploy_local() {
         --env RUST_LOG=info \
         --network host \
         nanna-coder-harness:latest \
-        harness chat --model "$OLLAMA_MODEL" --tools
+        nanna chat --model "$OLLAMA_MODEL" --tools
 
     log_success "Local deployment started successfully!"
     log_info "Services available at:"
@@ -255,7 +255,7 @@ deploy_pod() {
         --env OLLAMA_URL=http://localhost:11434 \
         --env RUST_LOG=info \
         nanna-coder-harness:latest \
-        harness chat --model "$OLLAMA_MODEL" --tools
+        nanna chat --model "$OLLAMA_MODEL" --tools
 
     log_success "Pod deployment started successfully!"
     log_info "Pod status:"

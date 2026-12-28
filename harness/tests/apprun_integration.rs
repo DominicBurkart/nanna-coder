@@ -1,7 +1,7 @@
 //! Container integration tests for `app_start`, `app_logs` and `app_stop`
 //! on the full-stack fixture. All tests are `#[ignore]` and skip when no
 //! runtime is available; run them with
-//! `cargo test -p harness --test apprun_integration -- --ignored --test-threads=1`.
+//! `cargo test -p nanna --test apprun_integration -- --ignored --test-threads=1`.
 //!
 //! The dev image is a stand-in for the generated flake image: the official
 //! Rust image plus the wasm target, a trunk release binary and the fixture's

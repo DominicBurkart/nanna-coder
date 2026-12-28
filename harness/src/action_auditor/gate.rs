@@ -88,7 +88,7 @@ impl fmt::Display for ActionDenied {
 /// let auditor = RuleActionAuditor::new(
 ///     Arc::new(WindowSet::default()),
 ///     Arc::new(InMemoryLeaseStore::default()),
-///     chrono::Duration::minutes(10),
+///     jiff::SignedDuration::from_mins(10),
 /// );
 /// let gate = ActionGate::new(Arc::new(auditor), ActionAuditLog::in_memory());
 ///
@@ -104,7 +104,7 @@ impl fmt::Display for ActionDenied {
 ///     max_effect: EffectClass::Workspace,
 ///     window: None,
 ///     lease: LeaseContext::default(),
-///     now: chrono::Utc::now(),
+///     now: jiff::Timestamp::now(),
 ///     task: "",
 /// };
 /// let verdict = gate.run_gate(&review, &ctx).await;
@@ -137,7 +137,7 @@ impl ActionGate {
     /// let auditor = RuleActionAuditor::new(
     ///     Arc::new(WindowSet::default()),
     ///     Arc::new(InMemoryLeaseStore::default()),
-    ///     chrono::Duration::minutes(10),
+    ///     jiff::SignedDuration::from_mins(10),
     /// );
     /// let gate = ActionGate::new(Arc::new(auditor), ActionAuditLog::in_memory());
     /// assert!(gate.set_sink(Arc::new(NullSink)));
@@ -212,7 +212,7 @@ mod tests {
             max_effect: EffectClass::Repository,
             window: None,
             lease: LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         }
     }

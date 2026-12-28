@@ -3,7 +3,7 @@
 //! Provides structured types for capturing SWE-bench evaluation outcomes,
 //! including per-instance resolution status, token usage, and timing data.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Configuration describing a SWE-bench benchmark run.
@@ -18,7 +18,7 @@ pub struct SweBenchRunConfig {
     /// Model used for the run, if applicable
     pub model_name: Option<String>,
     /// When the run started
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 /// Token usage counters for a single instance.
@@ -174,7 +174,7 @@ mod tests {
                 bench_name: "swebench_verified".to_string(),
                 scenario: "claude_code__x86_laptop".to_string(),
                 model_name: Some("claude-sonnet-4-20250514".to_string()),
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
             },
             instances,
         }

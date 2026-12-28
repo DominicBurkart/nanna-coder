@@ -39,7 +39,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
     let head = repo.head()?;
     let default_branch = if head.is_branch() {
         head.shorthand()
-            .ok_or_else(|| GitOperationError::InvalidUtf8("branch name".to_string()))?
+            .map_err(|_| GitOperationError::InvalidUtf8("branch name".to_string()))?
             .to_string()
     } else {
         "main".to_string() // Fallback
@@ -49,7 +49,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
     let origin = repo.find_remote("origin").ok();
     let remote_url = origin
         .as_ref()
-        .and_then(|r| r.url())
+        .and_then(|r| r.url().ok())
         .unwrap_or("unknown")
         .to_string();
 
@@ -57,9 +57,9 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     // Get all remotes
     let remotes = repo.remotes()?;
-    for name in remotes.iter().flatten() {
+    for name in remotes.iter().flatten().flatten() {
         if let Ok(remote) = repo.find_remote(name) {
-            if let Some(url) = remote.url() {
+            if let Ok(url) = remote.url() {
                 git_repo.add_remote(name.to_string(), url.to_string());
             }
         }
@@ -67,7 +67,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     for submodule in repo.submodules()?.iter() {
         if let Some(path) = submodule.path().to_str() {
-            if let Some(url) = submodule.url() {
+            if let Ok(Some(url)) = submodule.url() {
                 git_repo.add_submodule(path.to_string(), url.to_string());
             }
         }
@@ -89,7 +89,7 @@ pub fn read_current_branch(path: impl AsRef<Path>) -> GitOperationResult<GitBran
 
     let branch_name = head
         .shorthand()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("branch name".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("branch name".to_string()))?
         .to_string();
 
     let target = head.target().ok_or(GitOperationError::NoHeadCommit)?;
@@ -137,16 +137,16 @@ fn read_commit(repo: &Repository, oid: git2::Oid) -> GitOperationResult<GitCommi
     let author = commit_obj.author();
     let author_name = author
         .name()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("author name".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("author name".to_string()))?
         .to_string();
     let author_email = author
         .email()
-        .ok_or_else(|| GitOperationError::InvalidUtf8("author email".to_string()))?
+        .map_err(|_| GitOperationError::InvalidUtf8("author email".to_string()))?
         .to_string();
 
     let timestamp_seconds = commit_obj.time().seconds();
-    let timestamp = chrono::DateTime::from_timestamp(timestamp_seconds, 0)
-        .ok_or_else(|| GitOperationError::InvalidUtf8("timestamp".to_string()))?;
+    let timestamp = jiff::Timestamp::from_second(timestamp_seconds)
+        .map_err(|_| GitOperationError::InvalidUtf8("timestamp".to_string()))?;
 
     let mut git_commit =
         GitCommit::new(oid.to_string(), title, author_name, author_email, timestamp);
@@ -173,7 +173,7 @@ pub fn read_working_directory(path: impl AsRef<Path>) -> GitOperationResult<GitW
     for entry in statuses.iter() {
         let path = entry
             .path()
-            .ok_or_else(|| GitOperationError::InvalidUtf8("file path".to_string()))?;
+            .map_err(|_| GitOperationError::InvalidUtf8("file path".to_string()))?;
 
         let status = match entry.status() {
             s if s.contains(Status::INDEX_NEW) => GitFileStatus::Added,
@@ -323,6 +323,24 @@ mod tests {
     // when running in CI/local development environment
 
     #[test]
+    fn a_commit_time_beyond_the_calendar_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let signature = "a <a@example.invalid> 400000000000 +0000";
+        let raw = format!("tree {tree}\nauthor {signature}\ncommitter {signature}\n\nfar future\n");
+        let oid = repo
+            .odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, raw.as_bytes())
+            .unwrap();
+
+        let error = read_commit(&repo, oid).unwrap_err();
+
+        assert!(error.to_string().contains("timestamp"));
+    }
+
+    #[test]
     fn test_read_repository() {
         // Skip in Nix sandbox where .git is not available
         if !has_git_repo() {
@@ -458,5 +476,102 @@ mod tests {
     fn test_invalid_diff_sha() {
         let result = read_diff(get_repo_root(), "invalid_sha_1", "invalid_sha_2");
         assert!(result.is_err(), "Should fail for invalid SHAs");
+    }
+
+    fn write_commit(repo: &Repository, author: &[u8]) -> git2::Oid {
+        let tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let mut raw = format!("tree {tree}\nauthor ").into_bytes();
+        raw.extend_from_slice(author);
+        raw.extend_from_slice(b" 0 +0000\ncommitter c <c@example.com> 0 +0000\n\nmessage\n");
+        repo.odb()
+            .unwrap()
+            .write(git2::ObjectType::Commit, &raw)
+            .unwrap()
+    }
+
+    fn repo_with_head(head: &[u8], author: &[u8]) -> (tempfile::TempDir, Repository) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let oid = write_commit(&repo, author);
+        let mut packed = format!("{oid} ").into_bytes();
+        packed.extend_from_slice(head);
+        packed.push(b'\n');
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+        let mut symbolic = b"ref: ".to_vec();
+        symbolic.extend_from_slice(head);
+        symbolic.push(b'\n');
+        std::fs::write(repo.path().join("HEAD"), symbolic).unwrap();
+        (dir, repo)
+    }
+
+    fn assert_invalid_utf8<T: std::fmt::Debug>(result: GitOperationResult<T>, what: &str) {
+        match result {
+            Err(GitOperationError::InvalidUtf8(field)) => assert_eq!(field, what),
+            other => panic!("expected invalid UTF-8 {what}, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_branch_name_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/b\xff", b"a <a@example.com>");
+
+        assert_invalid_utf8(read_repository(dir.path()), "branch name");
+        assert_invalid_utf8(read_current_branch(dir.path()), "branch name");
+    }
+
+    #[test]
+    fn non_utf8_author_name_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a\xff <a@example.com>");
+
+        assert_invalid_utf8(read_head_commit(dir.path()), "author name");
+    }
+
+    #[test]
+    fn non_utf8_author_email_is_reported() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a <a\xff@example.com>");
+
+        assert_invalid_utf8(read_head_commit(dir.path()), "author email");
+    }
+
+    #[test]
+    fn non_utf8_file_path_is_reported() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: 0,
+            id: repo.blob(b"").unwrap(),
+            flags: 0,
+            flags_extended: 0,
+            path: b"f\xff".to_vec(),
+        };
+        let mut index = repo.index().unwrap();
+        index.add(&entry).unwrap();
+        index.write().unwrap();
+
+        assert_invalid_utf8(read_working_directory(dir.path()), "file path");
+    }
+
+    #[test]
+    fn submodule_urls_are_read() {
+        let (dir, _repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"dep\"]\n\tpath = dep\n\turl = https://example.com/dep.git\n",
+        )
+        .unwrap();
+
+        let repository = read_repository(dir.path()).unwrap();
+
+        assert_eq!(
+            repository.submodules.get("dep").map(String::as_str),
+            Some("https://example.com/dep.git")
+        );
     }
 }

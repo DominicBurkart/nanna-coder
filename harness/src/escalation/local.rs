@@ -92,7 +92,7 @@ mod tests {
             summary,
         )
         .with_id("fixed-id")
-        .at(chrono::DateTime::UNIX_EPOCH)
+        .at(jiff::Timestamp::UNIX_EPOCH)
         .with_evidence(vec![format!("Authorization: Bearer {TOKEN}")])
     }
 

@@ -1,6 +1,6 @@
 use crate::effects::EffectClass;
 use crate::escalation::{Escalation, EscalationSource, Escalator, Severity};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -271,7 +271,7 @@ pub struct ChargeKey<'a> {
     pub task_id: &'a str,
     pub repo: &'a str,
     pub class: BudgetClass,
-    pub day: NaiveDate,
+    pub day: Date,
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -295,8 +295,8 @@ impl BudgetError {
 
 pub trait BudgetStore: Send + Sync {
     fn task_usage(&self, identity: &str, task_id: &str, class: BudgetClass) -> Usage;
-    fn day_usage(&self, identity: &str, class: BudgetClass, day: NaiveDate) -> Usage;
-    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: NaiveDate) -> Usage;
+    fn day_usage(&self, identity: &str, class: BudgetClass, day: Date) -> Usage;
+    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: Date) -> Usage;
     fn record(&self, key: &ChargeKey<'_>, delta: Usage) -> Result<(), BudgetError>;
     fn try_charge(&self, key: &ChargeKey<'_>, limits: &BudgetLimits) -> Result<(), BudgetError>;
     fn note_run(&self, repo: &str, run_id: u64) -> Result<(), BudgetError>;
@@ -307,8 +307,8 @@ pub trait BudgetStore: Send + Sync {
 #[derive(Debug, Default, Clone)]
 struct Ledger {
     tasks: HashMap<(String, String, BudgetClass), Usage>,
-    days: HashMap<(String, BudgetClass, NaiveDate), Usage>,
-    repos: HashMap<(String, BudgetClass, NaiveDate), Usage>,
+    days: HashMap<(String, BudgetClass, Date), Usage>,
+    repos: HashMap<(String, BudgetClass, Date), Usage>,
     charged_runs: HashSet<(String, u64)>,
     pending_runs: BTreeSet<(String, u64)>,
 }
@@ -316,8 +316,8 @@ struct Ledger {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct LedgerSnapshot {
     tasks: Vec<(String, String, BudgetClass, Usage)>,
-    days: Vec<(String, BudgetClass, NaiveDate, Usage)>,
-    repos: Vec<(String, BudgetClass, NaiveDate, Usage)>,
+    days: Vec<(String, BudgetClass, Date, Usage)>,
+    repos: Vec<(String, BudgetClass, Date, Usage)>,
     charged_runs: Vec<(String, u64)>,
     pending_runs: Vec<(String, u64)>,
 }
@@ -355,14 +355,14 @@ impl Ledger {
             .unwrap_or_default()
     }
 
-    fn day(&self, identity: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn day(&self, identity: &str, class: BudgetClass, day: Date) -> Usage {
         self.days
             .get(&(identity.to_string(), class, day))
             .copied()
             .unwrap_or_default()
     }
 
-    fn repo_day(&self, repo: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn repo_day(&self, repo: &str, class: BudgetClass, day: Date) -> Usage {
         self.repos
             .get(&(repo.to_string(), class, day))
             .copied()
@@ -541,11 +541,11 @@ impl BudgetStore for InMemoryBudgetStore {
         self.ledger().task(identity, task_id, class)
     }
 
-    fn day_usage(&self, identity: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn day_usage(&self, identity: &str, class: BudgetClass, day: Date) -> Usage {
         self.ledger().day(identity, class, day)
     }
 
-    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: Date) -> Usage {
         self.ledger().repo_day(repo, class, day)
     }
 
@@ -730,11 +730,11 @@ impl BudgetStore for FileBudgetStore {
         self.read(|l| l.task(identity, task_id, class))
     }
 
-    fn day_usage(&self, identity: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn day_usage(&self, identity: &str, class: BudgetClass, day: Date) -> Usage {
         self.read(|l| l.day(identity, class, day))
     }
 
-    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: NaiveDate) -> Usage {
+    fn repo_day_usage(&self, repo: &str, class: BudgetClass, day: Date) -> Usage {
         self.read(|l| l.repo_day(repo, class, day))
     }
 
@@ -783,7 +783,7 @@ let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 runtime.block_on(async {
     let accountant = CostAccountant::deny_all(Arc::new(InMemoryBudgetStore::new()));
     let denied = accountant
-        .charge_count("id", "t1", "o/n", BudgetClass::Ci, chrono::Utc::now())
+        .charge_count("id", "t1", "o/n", BudgetClass::Ci, jiff::Timestamp::now())
         .await
         .unwrap_err();
     let denied = denied.exceeded().unwrap();
@@ -839,7 +839,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         identity: &str,
         task_id: &str,
         class: BudgetClass,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         let Some(telemetry) = self.telemetry.get() else {
             return;
@@ -848,7 +848,9 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
             identity: identity.to_string(),
             class,
             task: self.store.task_usage(identity, task_id, class),
-            day: self.store.day_usage(identity, class, now.date_naive()),
+            day: self
+                .store
+                .day_usage(identity, class, crate::timestamps::utc_date(now)),
             limits: self.config.limits(class).narrowed(ceiling),
         }
         .record(telemetry);
@@ -894,7 +896,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         task_id: &str,
         repo: &str,
         class: BudgetClass,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         self.charge_count_within(
             &BudgetLimits::UNLIMITED,
@@ -914,7 +916,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         task_id: &str,
         repo: &str,
         class: BudgetClass,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         let decided = self
             .decide_charge(ceiling, identity, task_id, repo, class, now)
@@ -930,7 +932,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         task_id: &str,
         repo: &str,
         class: BudgetClass,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         let limits = self.config.limits(class).narrowed(ceiling);
         let key = ChargeKey {
@@ -938,7 +940,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
             task_id,
             repo,
             class,
-            day: now.date_naive(),
+            day: crate::timestamps::utc_date(now),
         };
         match self.store.try_charge(&key, &limits) {
             Ok(()) => Ok(self.task_summary(identity, task_id)),
@@ -956,7 +958,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         repo: &str,
         class: BudgetClass,
         minutes: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         let decided = self.apply_minutes_sync(identity, task_id, repo, class, minutes, now);
         self.emit(&BudgetLimits::UNLIMITED, identity, task_id, class, now);
@@ -970,14 +972,14 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         repo: &str,
         class: BudgetClass,
         minutes: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         let key = ChargeKey {
             identity,
             task_id,
             repo,
             class,
-            day: now.date_naive(),
+            day: crate::timestamps::utc_date(now),
         };
         self.store.record(&key, Usage { count: 0, minutes })?;
         Ok(self.task_summary(identity, task_id))
@@ -990,7 +992,7 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         repo: &str,
         class: BudgetClass,
         minutes: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
         let decided = self
             .apply_minutes(identity, task_id, repo, class, minutes, now)
@@ -1006,9 +1008,9 @@ assert_eq!(telemetry.get_buffered_metrics_count(), 0);
         repo: &str,
         class: BudgetClass,
         minutes: f64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<BudgetReport, BudgetError> {
-        let day = now.date_naive();
+        let day = crate::timestamps::utc_date(now);
         let key = ChargeKey {
             identity,
             task_id,
@@ -1071,7 +1073,7 @@ mod tests {
         DeliveryReceipt, EscalationError, EscalationLog, EscalationSink, FanoutSink,
     };
     use crate::leases::SystemClock;
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
 
     struct FailingSink;
 
@@ -1108,8 +1110,8 @@ mod tests {
         CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 26, 12, 0, 0).unwrap()
+    fn now() -> Timestamp {
+        "2026-09-26T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     #[test]
@@ -1361,7 +1363,7 @@ mod tests {
             Arc::clone(&log),
             Arc::new(FanoutSink(vec![])),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         let accountant = CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
             .with_escalator(escalator);
@@ -1373,7 +1375,7 @@ mod tests {
             .unwrap()
             .clone();
         assert_eq!(err.dimension, BudgetDimension::Count);
-        let snapshot = log.snapshot(Utc::now());
+        let snapshot = log.snapshot(Timestamp::now());
         assert_eq!(snapshot.tracked, 1);
     }
 
@@ -1417,7 +1419,7 @@ mod tests {
             Arc::clone(&log),
             Arc::new(FanoutSink(vec![])),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         let accountant = CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
             .with_escalator(escalator);
@@ -1429,7 +1431,7 @@ mod tests {
             .record_minutes("id", "t1", "o/n", BudgetClass::Ci, 5.0, now())
             .await
             .unwrap();
-        let snapshot = log.snapshot(Utc::now());
+        let snapshot = log.snapshot(Timestamp::now());
         assert_eq!(
             snapshot.tracked, 1,
             "both breaches must dedupe to the same key despite different `used` values"
@@ -1450,7 +1452,7 @@ mod tests {
             Arc::clone(&log),
             Arc::new(FanoutSink(vec![])),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         let accountant = CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
             .with_escalator(escalator);
@@ -1458,7 +1460,7 @@ mod tests {
             .record_minutes("id", "t1", "o/n", BudgetClass::Ci, 5.0, now())
             .await
             .unwrap();
-        let snapshot = log.snapshot(Utc::now());
+        let snapshot = log.snapshot(Timestamp::now());
         assert_eq!(snapshot.tracked, 1);
     }
 
@@ -1476,7 +1478,7 @@ mod tests {
             log,
             Arc::new(FailingSink),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         let accountant = CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
             .with_escalator(escalator);
@@ -1582,10 +1584,11 @@ mod tests {
     #[test]
     fn in_memory_store_isolates_tasks_days_and_identities() {
         let store = InMemoryBudgetStore::new();
-        let day = Utc
-            .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+        let day = "2026-01-01T00:00:00Z"
+            .parse::<Timestamp>()
             .unwrap()
-            .date_naive();
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date();
         store
             .record(
                 &ChargeKey {
@@ -1624,7 +1627,7 @@ mod tests {
             }
         );
         assert_eq!(
-            store.day_usage("id", BudgetClass::Ci, day.succ_opt().unwrap()),
+            store.day_usage("id", BudgetClass::Ci, day.tomorrow().unwrap()),
             Usage::default()
         );
         assert_eq!(
@@ -1664,7 +1667,7 @@ mod tests {
         let store = Arc::new(InMemoryBudgetStore::new());
         let limits = limited_count(5, 1000).ci;
         let barrier = Arc::new(std::sync::Barrier::new(32));
-        let day = now().date_naive();
+        let day = crate::timestamps::utc_date(now());
         let handles: Vec<_> = (0..32)
             .map(|_| {
                 let store = Arc::clone(&store);
@@ -1931,7 +1934,7 @@ mod tests {
             Arc::new(EscalationLog::in_memory()),
             Arc::new(FanoutSink(vec![Box::new(CapturingSink(Arc::clone(&sink)))])),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         (
             CostAccountant::new(Arc::new(InMemoryBudgetStore::new()), config)
@@ -2065,7 +2068,7 @@ mod tests {
             task_id: "t1",
             repo: "o/n",
             class: BudgetClass::Ci,
-            day: now().date_naive(),
+            day: crate::timestamps::utc_date(now()),
         };
         let limits = BudgetLimits {
             max_count_per_task: Some(1),
@@ -2137,7 +2140,7 @@ mod tests {
                 .unwrap();
         }
         let reopened = reopen(&path);
-        let day = now().date_naive();
+        let day = crate::timestamps::utc_date(now());
         assert_eq!(
             reopened
                 .task_usage("id", "t1", BudgetClass::Sandbox)
@@ -2163,7 +2166,7 @@ mod tests {
             task_id,
             repo: "o/n",
             class: BudgetClass::Ci,
-            day: NaiveDate::from_ymd_opt(2026, 9, 26).unwrap(),
+            day: Date::new(2026, 9, 26).unwrap(),
         }
     }
 
@@ -2317,7 +2320,7 @@ mod tests {
             Arc::new(EscalationLog::in_memory()),
             Arc::new(FanoutSink(vec![Box::new(CapturingSink(Arc::clone(&sink)))])),
             Arc::new(SystemClock),
-            chrono::Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         ));
         let accountant = CostAccountant::new(
             Arc::new(FileBudgetStore::open(&path).unwrap()),

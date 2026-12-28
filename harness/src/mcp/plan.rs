@@ -7,7 +7,7 @@ use crate::planner::{
     audit_plan, NodeFailure, PlanAuditError, PlanError, PlanRefusal, Planner, Spawn,
 };
 use crate::task::TaskManager;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use model::ModelProvider;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -62,8 +62,8 @@ pub enum RegistryError {
 #[derive(Debug, Clone)]
 pub struct PlanView {
     pub status: PlanStatus,
-    pub created: DateTime<Utc>,
-    pub updated: DateTime<Utc>,
+    pub created: Timestamp,
+    pub updated: Timestamp,
 }
 
 #[derive(Debug)]
@@ -81,8 +81,8 @@ enum Slot {
 #[derive(Debug)]
 struct Entry {
     slot: Slot,
-    created: DateTime<Utc>,
-    updated: DateTime<Utc>,
+    created: Timestamp,
+    updated: Timestamp,
 }
 
 #[derive(Debug, Default)]
@@ -149,7 +149,7 @@ impl PlanRegistry {
             return Err(RegistryError::TooManyRunning(running));
         }
         let (cancel, receiver) = watch::channel(false);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let slot = Slot::Running {
             cancel,
             cancel_requested: false,
@@ -180,7 +180,7 @@ impl PlanRegistry {
             status,
             result: capped(result),
         };
-        entry.updated = Utc::now();
+        entry.updated = Timestamp::now();
         inner.finished.push_back(id.to_string());
         while inner.finished.len() > MAX_RETAINED_PLANS {
             if let Some(oldest) = inner.finished.pop_front() {
@@ -311,8 +311,8 @@ pub fn view_to_wire(id: &str, view: &PlanView) -> Value {
     json!({
         "taskId": id,
         "status": view.status.wire(),
-        "createdAt": view.created.to_rfc3339(),
-        "lastUpdatedAt": view.updated.to_rfc3339(),
+        "createdAt": crate::timestamps::rfc3339(view.created),
+        "lastUpdatedAt": crate::timestamps::rfc3339(view.updated),
         "ttl": Value::Null,
         "pollInterval": super::handlers::POLL_INTERVAL_MS,
     })

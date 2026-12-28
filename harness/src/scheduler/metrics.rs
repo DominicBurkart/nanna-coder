@@ -1,6 +1,6 @@
 use super::{QueueStore, QueueStoreError, TaskQueue};
 use crate::telemetry::TelemetrySystem;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -47,7 +47,7 @@ impl QueueMetrics {
     /// Depth metrics for a persisted queue that no dispatcher is serving
     /// (for example from the `health` command); running and dispatch counts
     /// are zero.
-    pub fn from_store(store: &dyn QueueStore, now: DateTime<Utc>) -> Result<Self, QueueStoreError> {
+    pub fn from_store(store: &dyn QueueStore, now: Timestamp) -> Result<Self, QueueStoreError> {
         let queue = TaskQueue::from_entries(store.load()?);
         Ok(Self::from_queue(&queue, 0, 0, 0, now))
     }
@@ -57,7 +57,7 @@ impl QueueMetrics {
         running: usize,
         dispatched_newest: u64,
         dispatched_oldest: u64,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         Self {
             queued: queue.len(),
@@ -65,7 +65,7 @@ impl QueueMetrics {
             running,
             oldest_age_seconds: queue
                 .oldest_age(now)
-                .map(|age| age.num_milliseconds() as f64 / 1000.0),
+                .map(|age| age.as_millis() as f64 / 1000.0),
             dispatched_newest,
             dispatched_oldest,
         }
@@ -131,11 +131,11 @@ mod tests {
     #[test]
     fn from_store_reports_depth_and_age() {
         let store = InMemoryQueueStore::default();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut old = QueuedTask::new("old", PathBuf::from("/r"), "HEAD", "m", 1);
-        old.submitted_at = now - chrono::Duration::seconds(90);
+        old.submitted_at = now - jiff::SignedDuration::from_secs(90);
         let parked = QueuedTask::new("parked", PathBuf::from("/r"), "HEAD", "m", 1)
-            .with_not_before(Some(now + chrono::Duration::hours(1)));
+            .with_not_before(Some(now + jiff::SignedDuration::from_hours(1)));
         store.insert(&old).unwrap();
         store.insert(&parked).unwrap();
         let metrics = QueueMetrics::from_store(&store, now).unwrap();
@@ -148,7 +148,8 @@ mod tests {
 
     #[test]
     fn empty_store_has_no_age() {
-        let metrics = QueueMetrics::from_store(&InMemoryQueueStore::default(), Utc::now()).unwrap();
+        let metrics =
+            QueueMetrics::from_store(&InMemoryQueueStore::default(), Timestamp::now()).unwrap();
         assert_eq!(metrics.oldest_age_seconds, None);
         assert!(metrics.to_json()["oldest_age_seconds"].is_null());
         assert!(metrics.to_string().contains("oldest_age=none"));
@@ -163,6 +164,6 @@ mod tests {
         let path = dir.path().join("queue.jsonl");
         std::fs::write(&path, "garbage\n").unwrap();
         let store = crate::scheduler::JsonlQueueStore::open(&path).unwrap();
-        assert!(QueueMetrics::from_store(&store, Utc::now()).is_err());
+        assert!(QueueMetrics::from_store(&store, Timestamp::now()).is_err());
     }
 }

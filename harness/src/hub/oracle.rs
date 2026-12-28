@@ -450,7 +450,7 @@ mod tests {
             thread_depth: 0,
             outbound_verdict: verdict,
             state: DeliveryState::Pending,
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
             held: Vec::new(),
             released: None,
         }
@@ -475,7 +475,7 @@ mod tests {
                 Lineage::root_child(root.clone()),
             );
             registry
-                .register(&binding, "t", chrono::Utc::now())
+                .register(&binding, "t", jiff::Timestamp::now())
                 .unwrap();
         }
         let (own_msg, foreign_msg) = (MessageId::new(), MessageId::new());

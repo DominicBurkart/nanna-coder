@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::IsTerminal;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::error::HubError;
 use super::lineage::RootId;
@@ -243,7 +243,7 @@ pub struct QuarantineView {
     pub original_hash: u64,
     pub subject_len: usize,
     pub body_len: usize,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
     pub human_released: bool,
 }
 
@@ -362,7 +362,7 @@ fn detail_of(found: Option<StoredMessage>) -> Result<QuarantineDetail, OperatorE
 /// id and an id that is not in `Quarantined` give the same error.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::hub::lineage::{RootId, SessionId};
 /// use nanna::hub::message::*;
 /// use nanna::hub::operator::{quarantine_show, render_detail};
@@ -385,7 +385,7 @@ fn detail_of(found: Option<StoredMessage>) -> Result<QuarantineDetail, OperatorE
 ///     thread_depth: 0,
 ///     outbound_verdict: VerdictRef { log_id: "v".into(), content_hash: 1 },
 ///     state: DeliveryState::Quarantined,
-///     sent_at: Utc::now(),
+///     sent_at: Timestamp::now(),
 ///     held: vec![nanna::auditor::ReasonCode::PromptInjection],
 ///     released: None,
 /// };
@@ -413,7 +413,7 @@ fn fields_of(view: &QuarantineView) -> Vec<(&'static str, String)> {
         ("hash", format!("{:016x}", view.original_hash)),
         ("subject_len", view.subject_len.to_string()),
         ("body_len", view.body_len.to_string()),
-        ("sent", view.sent_at.to_rfc3339()),
+        ("sent", crate::timestamps::rfc3339(view.sent_at)),
         ("released", view.human_released.to_string()),
     ]
 }
@@ -703,7 +703,7 @@ impl MessageHub {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),
@@ -893,7 +893,7 @@ mod tests {
                 content_hash: 0xabc,
             },
             state,
-            sent_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap_or_default(),
+            sent_at: jiff::Timestamp::from_second(1_700_000_000).unwrap_or_default(),
             held: vec![ReasonCode::PromptInjection, ReasonCode::SecretLeak],
             released: None,
         }
@@ -963,7 +963,7 @@ mod tests {
         ) -> Result<StoredMessage, StoreError> {
             Err(StoreError::Locked)
         }
-        fn prune(&self, _now: DateTime<Utc>, _policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, _now: Timestamp, _policy: &Retention) -> Result<usize, StoreError> {
             Err(StoreError::Locked)
         }
     }
@@ -1048,7 +1048,9 @@ mod tests {
     #[test]
     fn a_release_marker_shows_as_released() {
         let mut m = held(20, "s", "b");
-        m.released = Some(Release { at: Utc::now() });
+        m.released = Some(Release {
+            at: Timestamp::now(),
+        });
         let view = view_of(&m);
         assert!(view.human_released);
         assert!(render_list(&[view]).ends_with(" released=true"));
@@ -1209,7 +1211,9 @@ mod tests {
         assert!(Failing.set_state(id, DeliveryState::Pending).is_err());
         let (from, to) = (DeliveryState::Quarantined, DeliveryState::Expired);
         assert!(Failing.transition(id, from, to, None).is_err());
-        assert!(Failing.prune(Utc::now(), &Retention::default()).is_err());
+        assert!(Failing
+            .prune(Timestamp::now(), &Retention::default())
+            .is_err());
     }
 
     fn arbitrary_text() -> impl Strategy<Value = String> {
@@ -1500,8 +1504,8 @@ mod resolve_tests {
     use crate::leases::{Clock, SimulatedClock};
     use crate::task::TaskId;
     use async_trait::async_trait;
-    use chrono::{DateTime, Duration, TimeZone, Utc};
     use futures::FutureExt;
+    use jiff::{SignedDuration, Timestamp};
     use proptest::prelude::*;
     use std::collections::{BTreeSet, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -1533,8 +1537,8 @@ mod resolve_tests {
         OperatorGrant::check(true, false).unwrap()
     }
 
-    fn start() -> DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     struct Scripted {
@@ -1756,7 +1760,7 @@ mod resolve_tests {
             self.inner.transition(id, from, to, release)
         }
 
-        fn prune(&self, now: DateTime<Utc>, policy: &Retention) -> Result<usize, StoreError> {
+        fn prune(&self, now: Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
     }
@@ -2479,7 +2483,7 @@ mod resolve_tests {
                 });
             }
             Op::Prune => {
-                let later = start() + Duration::days(30);
+                let later = start() + SignedDuration::from_hours(30 * 24);
                 rig.messages.prune(later, &Retention::default()).unwrap();
                 for entry in model.iter_mut() {
                     if entry.state != Mark::Quarantined {

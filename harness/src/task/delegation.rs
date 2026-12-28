@@ -2,8 +2,8 @@ use super::{TaskId, TaskManager, TaskStatus};
 use crate::scheduler::{LaunchTarget, QueuedTask};
 use crate::telemetry::JsonlExporter;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use model::provider::{ModelProvider, ModelResult};
 use model::types::{ChatRequest, ChatResponse, ModelInfo};
 use serde::Serialize;
@@ -231,8 +231,8 @@ struct Record {
     caller: Caller,
     model: String,
     harness_revision: String,
-    submitted_at: DateTime<Utc>,
-    finished_at: DateTime<Utc>,
+    submitted_at: Timestamp,
+    finished_at: Timestamp,
     outcome: &'static str,
     #[serde(flatten)]
     metrics: RunMetrics,
@@ -365,7 +365,7 @@ impl Ledger {
             model: queued.model.clone(),
             harness_revision: harness_revision(),
             submitted_at: queued.submitted_at,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             outcome,
             metrics,
             sizes,
@@ -526,7 +526,7 @@ mod tests {
     use crate::task::tests::{stop_response, MockProvider};
     use crate::task::FailureDiagnostics;
     use async_trait::async_trait;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use model::provider::ModelResult;
     use model::types::{ChatMessage, ChatRequest, ChatResponse, ModelInfo, Usage};
     use serde_json::json;
@@ -681,7 +681,7 @@ mod tests {
                     assert_eq!(expected, "date-time");
                     value
                         .as_str()
-                        .is_none_or(|text| DateTime::parse_from_rfc3339(text).is_ok())
+                        .is_none_or(|text| text.parse::<Timestamp>().is_ok())
                 }
                 "required" => value.as_object().is_none_or(|object| {
                     expected
@@ -1050,7 +1050,7 @@ mod tests {
 
     fn failed(error_type: &str) -> TaskStatus {
         TaskStatus::Failed {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: "secreterror /secret/path".to_string(),
             diagnostics: FailureDiagnostics {
                 error_type: error_type.to_string(),
@@ -1101,7 +1101,7 @@ mod tests {
             terminal_reason: "StateError".to_string(),
         };
         let cancelled = TaskStatus::Cancelled {
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             iterations_completed: 2,
         };
         for status in [failed("StateError"), cancelled] {

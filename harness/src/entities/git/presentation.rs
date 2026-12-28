@@ -206,7 +206,7 @@ pub fn to_minified_toml(state: &GitStateToml) -> Result<String, toml::ser::Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn create_test_repo() -> GitRepository {
         let mut repo = GitRepository::new(
@@ -230,7 +230,7 @@ mod tests {
             "Merge pull request #29 from DominicBurkart/cache-warm-fix".to_string(),
             "Dominic Burkart".to_string(),
             "dominic@example.com".to_string(),
-            Utc::now(),
+            Timestamp::now(),
         );
         commit.description = "Fix cache warming in CI workflow".to_string();
         commit
@@ -261,7 +261,7 @@ mod tests {
                 .to_string(),
             "Dominic Burkart".to_string(),
             "dominic@example.com".to_string(),
-            Utc::now(),
+            Timestamp::now(),
         );
         commit.description = "Also a long description that should be truncated".to_string();
 
@@ -430,7 +430,7 @@ mod tests {
             "Add feature 🚀🎉✨💡🔥 with emoji support for international users".to_string(),
             "Developer".to_string(),
             "dev@example.com".to_string(),
-            Utc::now(),
+            Timestamp::now(),
         );
         commit.description = "Description with 日本語 中文 한국어 and emoji 🌟".to_string();
 

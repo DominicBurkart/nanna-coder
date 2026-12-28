@@ -1,4 +1,4 @@
-use chrono::Utc;
+use jiff::Timestamp;
 use nanna::auditor::ReasonCode;
 use nanna::effects::EffectClass;
 use nanna::escalation::AGENT_SESSION_ENV;
@@ -48,14 +48,14 @@ fn held(n: u128, identity: &str, subject: &str, body: &str) -> StoredMessage {
             content_hash: 7,
         },
         state: DeliveryState::Quarantined,
-        sent_at: Utc::now(),
+        sent_at: Timestamp::now(),
         held: vec![ReasonCode::PromptInjection],
         released: None,
     }
 }
 
 fn session(task: &str, identity: &str, root: RootId) -> SessionRecord {
-    let now = Utc::now();
+    let now = Timestamp::now();
     SessionRecord {
         id: SessionId::from_task(TaskId(task.into())),
         lineage: Lineage::root_child(root),

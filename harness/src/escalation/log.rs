@@ -1,7 +1,7 @@
 use super::{Escalation, EscalationError};
 use crate::scheduler::default_queue_path;
 use crate::telemetry::TelemetrySystem;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -83,12 +83,12 @@ pub struct IncidentHold {
     pub escalation_id: String,
     pub repo: String,
     pub summary: String,
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
 }
 
 impl IncidentHold {
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({ "escalation_id": self.escalation_id, "repo": self.repo, "summary": self.summary, "since": self.since.to_rfc3339() })
+        serde_json::json!({ "escalation_id": self.escalation_id, "repo": self.repo, "summary": self.summary, "since": crate::timestamps::rfc3339(self.since) })
     }
 }
 
@@ -100,10 +100,10 @@ pub struct KeyState {
     pub last_id: String,
     /// Occurrences seen, delivered or collapsed.
     pub count: u64,
-    pub first_seen: DateTime<Utc>,
-    pub last_seen: DateTime<Utc>,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
     /// When a sink last accepted this key; `None` until the first delivery.
-    pub last_delivered: Option<DateTime<Utc>>,
+    pub last_delivered: Option<Timestamp>,
 }
 
 /// Rate-limit decision for one more occurrence of a key.
@@ -165,12 +165,12 @@ impl LogTable {
 /// gives a log with no file for tests and the default [`crate::task::TaskManager`].
 ///
 /// ```
-/// use chrono::{Duration, TimeZone, Utc};
+/// use jiff::{SignedDuration, Timestamp};
 /// use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let path = dir.path().join("escalations.jsonl");
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let incident = Escalation::new(Severity::Incident, EscalationSource::Rollout, "example/repo", "p99 breached").with_id("inc-1");
 ///
 /// let log = EscalationLog::open(&path).unwrap();
@@ -179,7 +179,7 @@ impl LogTable {
 ///
 /// let reopened = EscalationLog::open(&path).unwrap();
 /// assert!(reopened.production_held("example/repo"));
-/// assert_eq!(reopened.resolve(&nanna::escalation::ResolveGrant::check(true, None).unwrap(), "inc-1", t0 + Duration::hours(1)).unwrap().repo, "example/repo");
+/// assert_eq!(reopened.resolve(&nanna::escalation::ResolveGrant::check(true, None).unwrap(), "inc-1", t0 + SignedDuration::from_hours(1)).unwrap().repo, "example/repo");
 /// assert!(!EscalationLog::open(&path).unwrap().production_held("example/repo"));
 /// ```
 #[derive(Debug, Clone)]
@@ -231,7 +231,7 @@ impl EscalationLog {
     /// Whether one more occurrence of `key` at `now` should reach the
     /// sinks: yes for a key never delivered, or whose last delivery is at
     /// least `window` ago; otherwise it collapses into the counter.
-    pub fn occurrence(&self, key: &str, now: DateTime<Utc>, window: Duration) -> Occurrence {
+    pub fn occurrence(&self, key: &str, now: Timestamp, window: SignedDuration) -> Occurrence {
         let table = self.table.lock().unwrap();
         let Some(state) = table.keys.get(key) else {
             return Occurrence {
@@ -239,7 +239,9 @@ impl EscalationLog {
                 deliver: true,
             };
         };
-        let deliver = state.last_delivered.is_none_or(|at| now - at >= window);
+        let deliver = state
+            .last_delivered
+            .is_none_or(|at| now.duration_since(at) >= window);
         Occurrence {
             number: state.count + 1,
             deliver,
@@ -251,7 +253,7 @@ impl EscalationLog {
     pub fn record(
         &self,
         escalation: &Escalation,
-        now: DateTime<Utc>,
+        now: Timestamp,
         delivered: bool,
     ) -> Result<KeyState, EscalationError> {
         let key = escalation.dedupe_key();
@@ -281,7 +283,7 @@ impl EscalationLog {
     pub fn hold(
         &self,
         escalation: &Escalation,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<IncidentHold, EscalationError> {
         let hold = IncidentHold {
             escalation_id: escalation.id.clone(),
@@ -300,14 +302,14 @@ impl EscalationLog {
         &self,
         _grant: &ResolveGrant,
         escalation_id: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<IncidentHold, EscalationError> {
         let hold = self.table.lock().unwrap().holds.get(escalation_id).cloned();
         let hold = hold.ok_or_else(|| EscalationError::UnknownHold(escalation_id.to_string()))?;
         self.commit(Record::Resolve {
             escalation_id: escalation_id.to_string(),
         })?;
-        tracing::info!(repo = %hold.repo, escalation = escalation_id, held_for = %(now - hold.since), "Incident hold resolved");
+        tracing::info!(repo = %hold.repo, escalation = escalation_id, held_for = %now.duration_since(hold.since), "Incident hold resolved");
         Ok(hold)
     }
 
@@ -340,7 +342,7 @@ impl EscalationLog {
     }
 
     /// Counts and holds as of `now`.
-    pub fn snapshot(&self, now: DateTime<Utc>) -> EscalationSnapshot {
+    pub fn snapshot(&self, now: Timestamp) -> EscalationSnapshot {
         let states = self.states();
         EscalationSnapshot {
             tracked: states.len(),
@@ -388,12 +390,12 @@ fn replay(path: &Path) -> Result<LogTable, EscalationError> {
 /// and telemetry.
 ///
 /// ```
-/// use chrono::{TimeZone, Utc};
+/// use jiff::Timestamp;
 /// use nanna::escalation::{Escalation, EscalationLog, EscalationSource, Severity};
 /// use nanna::telemetry::TelemetrySystem;
 ///
 /// let log = EscalationLog::in_memory();
-/// let t0 = Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap();
+/// let t0 = "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap();
 /// let incident = Escalation::new(Severity::Incident, EscalationSource::Incident, "example/repo", "down").with_id("inc-1");
 /// log.record(&incident, t0, true).unwrap();
 /// log.hold(&incident, t0).unwrap();
@@ -413,7 +415,7 @@ pub struct EscalationSnapshot {
     pub occurrences: u64,
     /// Live incident holds.
     pub holds: Vec<IncidentHold>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 impl EscalationSnapshot {
@@ -434,7 +436,7 @@ impl EscalationSnapshot {
     /// JSON form for health output and MCP metadata.
     pub fn to_json(&self) -> serde_json::Value {
         let holds: Vec<serde_json::Value> = self.holds.iter().map(IncidentHold::to_json).collect();
-        serde_json::json!({ "tracked": self.tracked, "occurrences": self.occurrences, "holds": holds, "production_held": self.production_held(), "at": self.at.to_rfc3339() })
+        serde_json::json!({ "tracked": self.tracked, "occurrences": self.occurrences, "holds": holds, "production_held": self.production_held(), "at": crate::timestamps::rfc3339(self.at) })
     }
 }
 
@@ -454,10 +456,9 @@ impl fmt::Display for EscalationSnapshot {
 mod tests {
     use super::*;
     use crate::escalation::{EscalationSource, Severity};
-    use chrono::TimeZone;
 
-    fn t0() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 24, 12, 0, 0).unwrap()
+    fn t0() -> Timestamp {
+        "2026-09-24T12:00:00Z".parse::<Timestamp>().unwrap()
     }
 
     fn incident(id: &str, repo: &str) -> Escalation {
@@ -476,7 +477,7 @@ mod tests {
         assert!(log.path().is_none());
         let e = incident("a", "example/repo");
         let key = e.dedupe_key();
-        let window = Duration::minutes(10);
+        let window = SignedDuration::from_mins(10);
         assert_eq!(
             log.occurrence(&key, t0(), window),
             Occurrence {
@@ -487,30 +488,38 @@ mod tests {
         let state = log.record(&e, t0(), false).unwrap();
         assert_eq!((state.count, state.last_delivered), (1, None));
         assert_eq!(
-            log.occurrence(&key, t0() + Duration::minutes(1), window),
+            log.occurrence(&key, t0() + SignedDuration::from_mins(1), window),
             Occurrence {
                 number: 2,
                 deliver: true
             }
         );
-        log.record(&e, t0() + Duration::minutes(1), true).unwrap();
+        log.record(&e, t0() + SignedDuration::from_mins(1), true)
+            .unwrap();
         assert_eq!(
-            log.occurrence(&key, t0() + Duration::minutes(5), window),
+            log.occurrence(&key, t0() + SignedDuration::from_mins(5), window),
             Occurrence {
                 number: 3,
                 deliver: false
             }
         );
         let state = log
-            .record(&e.clone().with_id("b"), t0() + Duration::minutes(5), false)
+            .record(
+                &e.clone().with_id("b"),
+                t0() + SignedDuration::from_mins(5),
+                false,
+            )
             .unwrap();
         assert_eq!(
             (state.count, state.last_id.as_str(), state.first_seen),
             (3, "b", t0())
         );
-        assert_eq!(state.last_delivered, Some(t0() + Duration::minutes(1)));
         assert_eq!(
-            log.occurrence(&key, t0() + Duration::minutes(11), window),
+            state.last_delivered,
+            Some(t0() + SignedDuration::from_mins(1))
+        );
+        assert_eq!(
+            log.occurrence(&key, t0() + SignedDuration::from_mins(11), window),
             Occurrence {
                 number: 4,
                 deliver: true
@@ -602,7 +611,8 @@ mod tests {
         assert_eq!(log.path(), Some(path.as_path()));
         let a = incident("a", "example/repo");
         log.record(&a, t0(), true).unwrap();
-        log.record(&a, t0() + Duration::minutes(1), false).unwrap();
+        log.record(&a, t0() + SignedDuration::from_mins(1), false)
+            .unwrap();
         log.hold(&a, t0()).unwrap();
         log.hold(&incident("b", "example/other"), t0()).unwrap();
         log.resolve(&grant(), "b", t0()).unwrap();
@@ -679,12 +689,15 @@ mod tests {
         let log = EscalationLog::in_memory();
         assert_eq!(log.production_hold(None), None);
         assert_eq!(log.production_hold(Some("example/repo")), None);
-        log.hold(&incident("late", "example/repo"), t0() + Duration::hours(1))
-            .unwrap();
+        log.hold(
+            &incident("late", "example/repo"),
+            t0() + SignedDuration::from_hours(1),
+        )
+        .unwrap();
         log.hold(&incident("early", "example/repo"), t0()).unwrap();
         log.hold(
             &incident("other", "example/other"),
-            t0() - Duration::hours(1),
+            t0() - SignedDuration::from_hours(1),
         )
         .unwrap();
         assert_eq!(

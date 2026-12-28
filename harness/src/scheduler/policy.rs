@@ -1,5 +1,5 @@
 use super::QueuedTask;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -124,12 +124,7 @@ pub struct Selection {
 /// [`QueuedTask::is_ready`] is false at `now`.
 pub trait SchedulingPolicy: Send + Sync {
     /// Select an entry for a free slot, or `None` if nothing may start now.
-    fn next(
-        &self,
-        queue: &[QueuedTask],
-        slots: &SlotState,
-        now: DateTime<Utc>,
-    ) -> Option<Selection>;
+    fn next(&self, queue: &[QueuedTask], slots: &SlotState, now: Timestamp) -> Option<Selection>;
 }
 
 /// Hybrid FIFO/LIFO policy: `N` slots are split into a newest-first cursor
@@ -169,7 +164,7 @@ pub trait SchedulingPolicy: Send + Sync {
 /// cursors, so one backlog cannot occupy every slot.
 ///
 /// ```
-/// use chrono::Utc;
+/// use jiff::Timestamp;
 /// use nanna::scheduler::{HybridPolicy, QueuedTask, SchedulingPolicy, Side, SlotState};
 /// use std::path::PathBuf;
 ///
@@ -181,7 +176,7 @@ pub trait SchedulingPolicy: Send + Sync {
 ///     .collect();
 /// let mut slots = SlotState::new(4);
 /// slots.occupy(Side::Oldest, &PathBuf::from("/busy"));
-/// assert_eq!(policy.next(&queue, &slots, Utc::now()), None);
+/// assert_eq!(policy.next(&queue, &slots, Timestamp::now()), None);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridPolicy {
@@ -233,7 +228,7 @@ impl HybridPolicy {
         (newest, max_concurrent - newest)
     }
 
-    fn eligible(&self, task: &QueuedTask, slots: &SlotState, now: DateTime<Utc>) -> bool {
+    fn eligible(&self, task: &QueuedTask, slots: &SlotState, now: Timestamp) -> bool {
         task.is_ready(now)
             && self
                 .max_per_repo
@@ -242,12 +237,7 @@ impl HybridPolicy {
 }
 
 impl SchedulingPolicy for HybridPolicy {
-    fn next(
-        &self,
-        queue: &[QueuedTask],
-        slots: &SlotState,
-        now: DateTime<Utc>,
-    ) -> Option<Selection> {
+    fn next(&self, queue: &[QueuedTask], slots: &SlotState, now: Timestamp) -> Option<Selection> {
         if slots.free() == 0 {
             return None;
         }
@@ -275,17 +265,17 @@ impl SchedulingPolicy for HybridPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use proptest::prelude::*;
 
     fn task(repo: &str, offset_secs: i64) -> QueuedTask {
         let mut t = QueuedTask::new("t", PathBuf::from(repo), "HEAD", "m", 1);
-        t.submitted_at = DateTime::<Utc>::from_timestamp(1_700_000_000 + offset_secs, 0).unwrap();
+        t.submitted_at = Timestamp::from_second(1_700_000_000 + offset_secs).unwrap();
         t
     }
 
-    fn now() -> DateTime<Utc> {
-        DateTime::<Utc>::from_timestamp(1_700_100_000, 0).unwrap()
+    fn now() -> Timestamp {
+        Timestamp::from_second(1_700_100_000).unwrap()
     }
 
     #[test]
@@ -410,7 +400,7 @@ mod tests {
     #[test]
     fn parked_entries_are_skipped_by_both_cursors() {
         let policy = HybridPolicy::default();
-        let later = now() + Duration::hours(1);
+        let later = now() + SignedDuration::from_hours(1);
         let queue = vec![
             task("/r", 0).with_not_before(Some(later)),
             task("/r", 1),
@@ -488,7 +478,7 @@ mod tests {
                         counter += 1;
                         let mut t = task(&format!("/repo{repo}"), counter);
                         if parked {
-                            t.not_before = Some(clock + Duration::minutes(1));
+                            t.not_before = Some(clock + SignedDuration::from_mins(1));
                         }
                         queue.push(t);
                     }
@@ -498,7 +488,7 @@ mod tests {
                             slots.release(side, &repo);
                         }
                     }
-                    Op::Advance => clock += Duration::minutes(2),
+                    Op::Advance => clock += SignedDuration::from_mins(2),
                 }
                 while let Some(sel) = policy.next(queue.entries(), &slots, clock) {
                     let taken = queue.remove_at(sel.index);

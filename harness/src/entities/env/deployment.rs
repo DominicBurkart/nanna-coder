@@ -6,7 +6,7 @@
 
 use crate::entities::{Entity, EntityMetadata, EntityResult, EntityType};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -140,7 +140,7 @@ pub struct DeploymentApproval {
     pub approver: String,
 
     /// When the approval was recorded.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 
     /// Checklist of items the approver attested to.
     pub checklist: Vec<ApprovalItem>,
@@ -233,7 +233,7 @@ mod tests {
         let approval = DeploymentApproval {
             deployment_id: m.metadata.id.clone(),
             approver: "alice".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             checklist: vec![ApprovalItem {
                 requirement: "runbook updated".to_string(),
                 verified: true,
@@ -246,7 +246,7 @@ mod tests {
         let bad = DeploymentApproval {
             deployment_id: m.metadata.id.clone(),
             approver: "bob".to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             checklist: vec![ApprovalItem {
                 requirement: "smoke tests".to_string(),
                 verified: false,

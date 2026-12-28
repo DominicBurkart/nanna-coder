@@ -135,7 +135,7 @@ impl SpawnRequest {
 pub(crate) mod tests {
     use super::*;
     use crate::task::{TaskId, TaskStatus};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use std::path::PathBuf;
 
     pub(crate) fn request(
@@ -159,7 +159,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_summary_is_derived_from_a_task() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let task = Task {
             id: TaskId("abc".to_string()),
             description: "Do the thing".to_string(),

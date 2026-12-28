@@ -235,6 +235,37 @@ fn removed(fake: &FakePodman) -> bool {
     fake.calls().contains(&format!("rm -f --volumes {NAME}"))
 }
 
+fn recorded(fake: &FakePodman, file: &str) -> bool {
+    std::fs::read_to_string(fake.dir().join(file)).is_ok_and(|text| text.ends_with('\n'))
+}
+
+async fn run_to_deadline(
+    exec: &PodmanPiExecutor,
+    launch: PiLaunch<'_>,
+    fake: &FakePodman,
+    reached: &str,
+) -> PiRunOutcome {
+    let (outcome, ()) = tokio::join!(exec.run(launch), async {
+        until(reached, || recorded(fake, reached)).await;
+        tokio::time::pause();
+    });
+    tokio::time::resume();
+    outcome
+}
+
+async fn cancel_once_reached(
+    exec: &PodmanPiExecutor,
+    launch: PiLaunch<'_>,
+    fake: &FakePodman,
+    reached: &str,
+) {
+    let finished = tokio::select! {
+        _ = exec.run(launch) => true,
+        () = until(reached, || recorded(fake, reached)) => false,
+    };
+    assert!(!finished);
+}
+
 #[test]
 fn the_create_argv_is_exact() {
     let rig = rig(two_tools());
@@ -825,9 +856,14 @@ async fn failing_run(
 
 #[tokio::test]
 async fn the_deadline_ends_the_run_and_removes_the_container() {
-    let (outcome, fake, _) =
-        failing_run(&["hang"], vec![], two_tools(), Duration::from_millis(400)).await;
-    assert!(is_state_error(&outcome, "wall-clock limit of 0s"));
+    let fake = FakePodman::install_scripted_async(SCRIPT).await;
+    std::fs::write(fake.dir().join("hang"), "").unwrap();
+    let root = private_root();
+    let mut rig = rig(two_tools());
+    let exec = executor(root.path());
+    let launch = rig.launch(TASK, NAME, Duration::from_secs(60));
+    let outcome = run_to_deadline(&exec, launch, &fake, "prompt.txt").await;
+    assert!(is_state_error(&outcome, "wall-clock limit of 60s"));
     assert!(removed(&fake));
 }
 
@@ -839,8 +875,7 @@ async fn cancelling_the_run_mid_flight_still_removes_the_container() {
     let mut rig = rig(two_tools());
     let exec = executor(root.path());
     let launch = rig.launch(TASK, NAME, Duration::from_secs(60));
-    let cancelled = tokio::time::timeout(Duration::from_millis(500), exec.run(launch)).await;
-    assert!(cancelled.is_err());
+    cancel_once_reached(&exec, launch, &fake, "prompt.txt").await;
     assert!(fake.calls().iter().any(|c| c.starts_with("start --attach")));
     assert!(removed(&fake));
     assert!(!root.path().join("broker.sock").exists());
@@ -925,7 +960,10 @@ async fn a_failing_create_is_reported_and_cleaned_up() {
 
 #[tokio::test]
 async fn an_unspawnable_start_is_reported() {
-    let fake = FakePodman::install_scripted_async("case \"$1\" in start) exit 3;; esac").await;
+    let fake = FakePodman::install_scripted_async(
+        "case \"$1\" in cp) cat >/dev/null;; start) exit 3;; esac",
+    )
+    .await;
     let root = private_root();
     let mut rig = rig(two_tools());
     let exec = executor(root.path());
@@ -1056,14 +1094,19 @@ async fn a_huge_final_message_is_clipped_in_the_result_summary() {
 #[tokio::test]
 async fn a_create_or_copy_that_hangs_is_cut_off_at_the_deadline_and_cleaned_up() {
     for marker in ["hang-create", "hang-cp"] {
-        let (outcome, fake, _) =
-            failing_run(&[marker], vec![], two_tools(), Duration::from_millis(500)).await;
+        let fake = FakePodman::install_scripted_async(SCRIPT).await;
+        std::fs::write(fake.dir().join(marker), "").unwrap();
+        let root = private_root();
+        let mut rig = rig(two_tools());
+        let exec = executor(root.path());
+        let launch = rig.launch(TASK, NAME, Duration::from_secs(60));
+        let pid_file = marker.replace("hang-", "") + ".pid";
+        let outcome = run_to_deadline(&exec, launch, &fake, &pid_file).await;
         assert!(
             is_state_error(&outcome, "exceeded the wall-clock limit"),
             "{marker}"
         );
         assert!(removed(&fake), "{marker}");
-        let pid_file = marker.replace("hang-", "") + ".pid";
         assert!(
             process_gone(&fake.dir().join(&pid_file)).await,
             "the timed-out {marker} client outlived the run"
@@ -1097,8 +1140,7 @@ async fn cancelling_the_run_kills_the_attached_client_process() {
     let mut rig = rig(two_tools());
     let exec = executor(root.path());
     let launch = rig.launch(TASK, NAME, Duration::from_secs(60));
-    let cancelled = tokio::time::timeout(Duration::from_millis(700), exec.run(launch)).await;
-    assert!(cancelled.is_err());
+    cancel_once_reached(&exec, launch, &fake, "prompt.txt").await;
     let gone = process_gone(&fake.dir().join("start.pid")).await;
     assert!(gone, "the attached podman client outlived the run");
 }
@@ -1119,7 +1161,7 @@ async fn an_unreadable_or_oversized_request_gets_a_bad_request_reply_and_the_run
     let mut rig = rig(two_tools());
     let socket = root.path().join("broker.sock");
     let exec = executor(root.path());
-    let launch = rig.launch(TASK, NAME, Duration::from_secs(20));
+    let launch = rig.launch(TASK, NAME, Duration::from_secs(120));
     let mut oversized = vec![b'a'; MAX_REQUEST_BYTES + 10];
     oversized.push(b'\n');
     let (outcome, (invalid, large, good)) = tokio::join!(exec.run(launch), async {
@@ -1342,17 +1384,19 @@ async fn a_halt_keeps_the_tool_calls_made_before_it() {
             system_start(&["read_file", "search", "t_escalate"]),
             tool_start("c1", "read_file"),
             tool_end("c1", "read_file", "contents"),
+            turn_start(),
         ],
         &[],
     );
     let mut tools = two_tools();
     tools.extend(escalating());
     let mut rig = rig(tools);
+    let progress = Arc::clone(&rig.progress);
     let socket = root.path().join("broker.sock");
     let exec = executor(root.path());
     let launch = rig.launch(TASK, NAME, Duration::from_secs(20));
     let (outcome, reply) = tokio::join!(exec.run(launch), async {
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        until("the recorded call", || progress.load(Ordering::SeqCst) == 2).await;
         call_broker(&socket, r#"{"tool":"t_escalate","args":{}}"#).await
     });
     assert!(reply.contains("\"halt\":true"), "{reply}");
@@ -1366,14 +1410,15 @@ async fn a_halt_keeps_the_tool_calls_made_before_it() {
 
 #[tokio::test]
 async fn the_executor_guard_gives_a_hung_removal_the_removal_limit_and_then_kills_it() {
+    let fake = FakePodman::install_scripted_async(SCRIPT).await;
+    std::fs::write(fake.dir().join("fail-create"), "").unwrap();
+    std::fs::write(fake.dir().join("hang-rm"), "").unwrap();
+    let root = private_root();
+    let mut rig = rig(two_tools());
+    let exec = executor(root.path());
+    let launch = rig.launch(TASK, NAME, Duration::from_secs(20));
     let started = std::time::Instant::now();
-    let (outcome, fake, _) = failing_run(
-        &["fail-create", "hang-rm"],
-        vec![],
-        two_tools(),
-        Duration::from_secs(20),
-    )
-    .await;
+    let outcome = exec.run(launch).await;
     let elapsed = started.elapsed();
     assert!(is_state_error(&outcome, "podman create failed"));
     assert!(removed(&fake));
@@ -1525,8 +1570,8 @@ async fn a_runtime_that_never_reads_the_prompt_is_cut_off_at_the_deadline() {
     let root = private_root();
     let mut rig = rig_with_subtask(two_tools(), &"x".repeat(300_000));
     let exec = executor(root.path());
-    let launch = rig.launch(TASK, NAME, Duration::from_secs(2));
-    let outcome = exec.run(launch).await;
+    let launch = rig.launch(TASK, NAME, Duration::from_secs(60));
+    let outcome = run_to_deadline(&exec, launch, &fake, "start.pid").await;
     assert!(is_state_error(&outcome, "writing the prompt failed"));
     assert!(removed(&fake));
 }
@@ -1637,7 +1682,7 @@ fn run_session() -> crate::hub::lineage::SessionId {
 async fn until(what: &str, mut ready: impl FnMut() -> bool) {
     let mut tries = 0;
     let mut done = ready();
-    while !done && tries < 600 {
+    while !done && tries < 3000 {
         tokio::time::sleep(Duration::from_millis(10)).await;
         tries += 1;
         done = ready();
@@ -2083,8 +2128,8 @@ mod hub_path {
             .unwrap();
         let reply: Value = serde_json::from_str(&reply).unwrap();
         assert_eq!((reply["ok"].as_bool(), halt), (Some(true), None));
-        let waited = hub.clock.now() - before;
-        assert!(waited >= chrono::Duration::seconds(60), "{waited}");
+        let waited = hub.clock.now().duration_since(before);
+        assert!(waited >= jiff::SignedDuration::from_secs(60), "{waited}");
         assert_eq!(hub.auditor.calls(), 0);
     }
 }

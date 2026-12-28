@@ -98,7 +98,7 @@ impl NannaMcpServer {
     ///     sessions,
     ///     Arc::new(InMemoryMessageStore::new()),
     ///     Arc::new(auditor),
-    ///     Arc::new(SimulatedClock::new(chrono::Utc::now())),
+    ///     Arc::new(SimulatedClock::new(jiff::Timestamp::now())),
     ///     HubLimits::default(),
     ///     registry,
     ///     Arc::new(Quiet),
@@ -1172,8 +1172,8 @@ mod tests {
             .acquire(
                 &name,
                 &task_id,
-                chrono::Duration::hours(1),
-                chrono::Utc::now(),
+                jiff::SignedDuration::from_hours(1),
+                jiff::Timestamp::now(),
             )
             .unwrap();
         let listed = server
@@ -1205,7 +1205,7 @@ mod tests {
         server
             .task_manager
             .escalations()
-            .hold(&incident, chrono::Utc::now())
+            .hold(&incident, jiff::Timestamp::now())
             .unwrap();
         let held = server
             .handle_request(method_call(23, "tasks/list", serde_json::json!({})))
@@ -1240,16 +1240,16 @@ mod tests {
             &self,
             _name: &crate::leases::LeaseName,
             _holder: &str,
-            _ttl: chrono::Duration,
-            _now: chrono::DateTime<chrono::Utc>,
+            _ttl: jiff::SignedDuration,
+            _now: jiff::Timestamp,
         ) -> Result<crate::leases::Lease, crate::leases::LeaseError> {
             Err(crate::leases::LeaseError::Io("broken".to_string()))
         }
         fn renew(
             &self,
             _lease: &crate::leases::Lease,
-            _ttl: chrono::Duration,
-            _now: chrono::DateTime<chrono::Utc>,
+            _ttl: jiff::SignedDuration,
+            _now: jiff::Timestamp,
         ) -> Result<crate::leases::Lease, crate::leases::LeaseError> {
             Err(crate::leases::LeaseError::Io("broken".to_string()))
         }
@@ -1264,7 +1264,7 @@ mod tests {
         }
         fn expired(
             &self,
-            _now: chrono::DateTime<chrono::Utc>,
+            _now: jiff::Timestamp,
         ) -> Result<Vec<crate::leases::Lease>, crate::leases::LeaseError> {
             Err(crate::leases::LeaseError::Io("broken".to_string()))
         }

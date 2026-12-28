@@ -25,7 +25,7 @@ pub const ACTION_AUDIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// let rules = RuleActionAuditor::new(
 ///     Arc::new(WindowSet::default()),
 ///     Arc::new(InMemoryLeaseStore::default()),
-///     chrono::Duration::minutes(10),
+///     jiff::SignedDuration::from_mins(10),
 /// );
 /// let auditor = FailClosedActionAuditor::new(rules);
 /// assert_eq!(auditor.timeout(), ACTION_AUDIT_TIMEOUT);
@@ -95,7 +95,7 @@ mod tests {
             max_effect: EffectClass::Repository,
             window: None,
             lease: LeaseContext::default(),
-            now: chrono::Utc::now(),
+            now: jiff::Timestamp::now(),
             task: "",
         }
     }

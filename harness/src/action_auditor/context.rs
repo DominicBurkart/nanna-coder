@@ -2,7 +2,7 @@
 
 use crate::effects::EffectClass;
 use crate::leases::LeaseContext;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Everything an [`ActionAuditor`](super::ActionAuditor) may consult beyond
 /// the [`ActionReview`](super::ActionReview) itself: the identity's effect
@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 ///     max_effect: EffectClass::Sandbox,
 ///     window: Some("business-hours"),
 ///     lease: LeaseContext { repo: "example/repo", pr: Some(7), ..LeaseContext::default() },
-///     now: chrono::Utc::now(),
+///     now: jiff::Timestamp::now(),
 ///     task: "Fix the login bug",
 /// };
 /// assert_eq!(ctx.max_effect, EffectClass::Sandbox);
@@ -35,7 +35,7 @@ pub struct ActionContext<'a> {
     /// needs.
     pub lease: LeaseContext<'a>,
     /// The instant window and lease checks are evaluated at.
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     /// The task description the calling agent was given, untrusted text.
     pub task: &'a str,
 }
@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn context_carries_the_fields_it_was_built_with() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let lease = LeaseContext {
             repo: "example/repo",
             branch: Some("main"),

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::outcome::{first_failure, passed_summary, CheckOutcome, CheckStatus, ExecError};
 use crate::action_auditor::ActionAuditLogEntry;
@@ -148,7 +148,7 @@ pub fn status_from_outcomes(
     model: String,
     budget: BudgetReport,
     action_audit: Vec<ActionAuditLogEntry>,
-    finished_at: DateTime<Utc>,
+    finished_at: Timestamp,
 ) -> TaskStatus {
     let history = records(&outcomes);
     let iterations = outcomes
@@ -194,7 +194,7 @@ pub fn status_from_outcomes(
     }
 }
 
-pub fn status_requires_container(finished_at: DateTime<Utc>) -> TaskStatus {
+pub fn status_requires_container(finished_at: Timestamp) -> TaskStatus {
     TaskStatus::Failed {
         finished_at,
         error: REQUIRES_CONTAINER_MESSAGE.to_string(),
@@ -205,7 +205,7 @@ pub fn status_requires_container(finished_at: DateTime<Utc>) -> TaskStatus {
 pub fn status_from_exec_error(
     error: ExecError,
     action_audit: Vec<ActionAuditLogEntry>,
-    finished_at: DateTime<Utc>,
+    finished_at: Timestamp,
 ) -> TaskStatus {
     let history = records(&error.completed);
     let label = if error.denied {
@@ -270,8 +270,8 @@ max_concurrent = 1
         AgentIdentity::from_toml_str(&toml, "verifier.toml").unwrap()
     }
 
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> Timestamp {
+        Timestamp::now()
     }
 
     #[test]

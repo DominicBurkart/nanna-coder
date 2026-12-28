@@ -702,7 +702,7 @@ mod tests {
                 content_hash: 1,
             },
             state: DeliveryState::Pending,
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
             held: Vec::new(),
             released: None,
         }

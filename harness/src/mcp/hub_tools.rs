@@ -474,7 +474,7 @@ mod tests {
     use crate::mcp::NannaMcpServer;
     use crate::pr_tools::FenceLabel;
     use crate::task::{TaskId, TaskManager};
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
     use proptest::prelude::*;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -488,8 +488,8 @@ mod tests {
         registry: Arc<SessionRegistry>,
     }
 
-    fn start() -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(1_700_000_000, 0).unwrap()
+    fn start() -> jiff::Timestamp {
+        Timestamp::from_second(1_700_000_000).unwrap()
     }
 
     fn rig_over(sessions: Arc<dyn SessionStore>) -> Rig {
@@ -1385,11 +1385,7 @@ mod tests {
         ) -> Result<StoredMessage, StoreError> {
             self.inner.transition(id, from, to, release)
         }
-        fn prune(
-            &self,
-            now: chrono::DateTime<Utc>,
-            policy: &Retention,
-        ) -> Result<usize, StoreError> {
+        fn prune(&self, now: jiff::Timestamp, policy: &Retention) -> Result<usize, StoreError> {
             self.inner.prune(now, policy)
         }
     }

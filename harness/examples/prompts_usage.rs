@@ -1,6 +1,6 @@
 //! Example demonstrating the LLM prompt templates
 //!
-//! Run with: cargo run --package harness --example prompts_usage
+//! Run with: cargo run --package nanna --example prompts_usage
 
 use nanna::agent::prompts::{CompletionPrompt, DecisionPrompt, PlanningPrompt};
 

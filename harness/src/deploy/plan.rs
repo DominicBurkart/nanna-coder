@@ -2,7 +2,7 @@ use super::template::{DeployTemplate, Health, RiskClass, Rollback, Shadow, Strat
 use super::{is_production_env, repo_identity, DeployError};
 use crate::leases::LeaseName;
 use crate::windows::WindowSet;
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -180,9 +180,11 @@ pub struct DeployStep {
     /// Share of live traffic served by the new version once the step is applied.
     pub traffic_percent: u8,
     /// Minimum time to hold the step before advancing.
-    pub min_duration: Duration,
+    #[serde(with = "crate::timestamps::seconds_nanos")]
+    pub min_duration: SignedDuration,
     /// Observation period during which health is polled after the step is applied.
-    pub bake_time: Duration,
+    #[serde(with = "crate::timestamps::seconds_nanos")]
+    pub bake_time: SignedDuration,
     /// Conditions that must hold before the step starts.
     pub preconditions: Vec<Precondition>,
 }
@@ -193,8 +195,8 @@ impl DeployStep {
             "index": self.index,
             "kind": self.kind.name(),
             "traffic_percent": self.traffic_percent,
-            "min_duration_seconds": self.min_duration.num_seconds(),
-            "bake_time_seconds": self.bake_time.num_seconds(),
+            "min_duration_seconds": self.min_duration.as_secs(),
+            "bake_time_seconds": self.bake_time.as_secs(),
             "preconditions": self.preconditions.iter().map(Precondition::to_json).collect::<Vec<_>>(),
         });
         if let StepKind::Shadow { mirror_percent } = self.kind {
@@ -246,8 +248,8 @@ impl DeployPlan {
     }
 
     /// Sum of every step's hold and bake time.
-    pub fn total_min_duration(&self) -> Duration {
-        self.steps.iter().fold(Duration::zero(), |acc, s| {
+    pub fn total_min_duration(&self) -> SignedDuration {
+        self.steps.iter().fold(SignedDuration::ZERO, |acc, s| {
             acc + s.min_duration + s.bake_time
         })
     }
@@ -336,7 +338,7 @@ impl DeployPlan {
             "strategy": self.strategy.name(),
             "lease": self.lease,
             "on_breach": self.rollback.on_breach.name(),
-            "total_min_duration_seconds": self.total_min_duration().num_seconds(),
+            "total_min_duration_seconds": self.total_min_duration().as_secs(),
             "steps": self.steps.iter().map(DeployStep::to_json).collect::<Vec<_>>(),
         });
         if !enforcement.is_complete() {
@@ -455,8 +457,8 @@ impl fmt::Display for DeployPlan {
 }
 
 /// Render a duration as days, hours and minutes, e.g. `1d 4h 30m`.
-pub fn format_duration(duration: Duration) -> String {
-    let minutes = duration.num_minutes();
+pub fn format_duration(duration: SignedDuration) -> String {
+    let minutes = duration.as_mins();
     let parts = [
         (minutes / 1_440, "d"),
         (minutes % 1_440 / 60, "h"),
@@ -568,7 +570,7 @@ impl DeployTemplate {
         let bake_time = self
             .health
             .as_ref()
-            .map_or_else(Duration::zero, |h| h.bake_time);
+            .map_or(SignedDuration::ZERO, |h| h.bake_time);
         let hold = self.rollout.min_step_duration;
         let step = |kind, traffic_percent, min_duration, bake_time| DeployStep {
             index: 0,
@@ -586,7 +588,7 @@ impl DeployTemplate {
                     StepKind::Retire,
                     100,
                     self.rollback.retain_for,
-                    Duration::zero(),
+                    SignedDuration::ZERO,
                 ));
             }
             Strategy::Instant | Strategy::Gradual | Strategy::ShadowThenGradual => {
@@ -676,8 +678,8 @@ mod tests {
             [0, 1, 2]
         );
         for step in &plan.steps {
-            assert_eq!(step.min_duration, Duration::hours(8));
-            assert_eq!(step.bake_time, Duration::minutes(30));
+            assert_eq!(step.min_duration, SignedDuration::from_hours(8));
+            assert_eq!(step.bake_time, SignedDuration::from_mins(30));
             assert_eq!(
                 step.preconditions,
                 [
@@ -691,7 +693,7 @@ mod tests {
         }
         assert_eq!(
             plan.total_min_duration(),
-            Duration::hours(25) + Duration::minutes(30)
+            SignedDuration::from_hours(25) + SignedDuration::from_mins(30)
         );
     }
 
@@ -755,15 +757,15 @@ mod tests {
         let plan = DeployTemplate::parse(src).unwrap().plan("sandbox").unwrap();
         assert_eq!(kinds(&plan), [StepKind::Traffic]);
         assert_eq!(percents(&plan), [100]);
-        assert_eq!(plan.steps[0].min_duration, Duration::zero());
-        assert_eq!(plan.steps[0].bake_time, Duration::zero());
+        assert_eq!(plan.steps[0].min_duration, SignedDuration::ZERO);
+        assert_eq!(plan.steps[0].bake_time, SignedDuration::ZERO);
         assert_eq!(
             plan.steps[0].preconditions,
             [Precondition::LeaseHeld(
                 "deploy:r.invalid/app:sandbox".into()
             )]
         );
-        assert_eq!(plan.total_min_duration(), Duration::zero());
+        assert_eq!(plan.total_min_duration(), SignedDuration::ZERO);
     }
 
     #[test]
@@ -778,10 +780,13 @@ mod tests {
         let plan = t.plan("production").unwrap();
         assert_eq!(kinds(&plan), [StepKind::Swap, StepKind::Retire]);
         assert_eq!(percents(&plan), [100, 100]);
-        assert_eq!(plan.steps[0].min_duration, Duration::hours(1));
-        assert_eq!(plan.steps[0].bake_time, Duration::minutes(30));
-        assert_eq!(plan.steps[1].min_duration, Duration::days(2));
-        assert_eq!(plan.steps[1].bake_time, Duration::zero());
+        assert_eq!(plan.steps[0].min_duration, SignedDuration::from_hours(1));
+        assert_eq!(plan.steps[0].bake_time, SignedDuration::from_mins(30));
+        assert_eq!(
+            plan.steps[1].min_duration,
+            SignedDuration::from_hours(2 * 24)
+        );
+        assert_eq!(plan.steps[1].bake_time, SignedDuration::ZERO);
         assert_eq!(plan.steps[1].index, 1);
         assert_eq!(plan.steps[1].preconditions, plan.steps[0].preconditions);
     }
@@ -799,13 +804,13 @@ mod tests {
         assert_eq!(plan.steps.len(), 8);
         assert_eq!(plan.steps[0].kind, StepKind::Shadow { mirror_percent: 15 });
         assert_eq!(plan.steps[0].traffic_percent, 0);
-        assert_eq!(plan.steps[0].min_duration, Duration::days(1));
-        assert_eq!(plan.steps[0].bake_time, Duration::minutes(30));
+        assert_eq!(plan.steps[0].min_duration, SignedDuration::from_hours(24));
+        assert_eq!(plan.steps[0].bake_time, SignedDuration::from_mins(30));
         assert_eq!(percents(&plan)[1..], [1, 5, 10, 25, 50, 75, 100]);
         assert!(plan.steps[1..].iter().all(|s| s.kind == StepKind::Traffic));
         assert_eq!(
             plan.total_min_duration(),
-            Duration::days(8) + Duration::hours(4)
+            SignedDuration::from_hours(8 * 24) + SignedDuration::from_hours(4)
         );
     }
 
@@ -925,16 +930,16 @@ minimum total: 1d 1h 30m
 
     #[test]
     fn formats_durations() {
-        assert_eq!(format_duration(Duration::zero()), "0m");
-        assert_eq!(format_duration(Duration::minutes(30)), "30m");
-        assert_eq!(format_duration(Duration::hours(8)), "8h");
-        assert_eq!(format_duration(Duration::days(2)), "2d");
+        assert_eq!(format_duration(SignedDuration::ZERO), "0m");
+        assert_eq!(format_duration(SignedDuration::from_mins(30)), "30m");
+        assert_eq!(format_duration(SignedDuration::from_hours(8)), "8h");
+        assert_eq!(format_duration(SignedDuration::from_hours(2 * 24)), "2d");
         assert_eq!(
-            format_duration(Duration::days(1) + Duration::minutes(5)),
+            format_duration(SignedDuration::from_hours(24) + SignedDuration::from_mins(5)),
             "1d 5m"
         );
         assert_eq!(
-            format_duration(Duration::hours(25) + Duration::minutes(30)),
+            format_duration(SignedDuration::from_hours(25) + SignedDuration::from_mins(30)),
             "1d 1h 30m"
         );
     }
@@ -1183,12 +1188,18 @@ minimum total: 1d 1h 30m
                 panic!("first precondition is the lease");
             };
             assert_eq!(*name, plan.lease);
-            crate::rollout::RolloutRecord::new("r", plan.clone(), "i:2", "i:1", chrono::Utc::now())
-                .lease_name()
-                .unwrap()
+            crate::rollout::RolloutRecord::new(
+                "r",
+                plan.clone(),
+                "i:2",
+                "i:1",
+                jiff::Timestamp::now(),
+            )
+            .lease_name()
+            .unwrap()
         };
-        let now = chrono::Utc::now();
-        let ttl = Duration::hours(1);
+        let now = jiff::Timestamp::now();
+        let ttl = SignedDuration::from_hours(1);
         use crate::leases::LeaseStore;
         store.acquire(&lease(&one), "a", ttl, now).unwrap();
         assert!(store.acquire(&lease(&again), "b", ttl, now).is_err());
@@ -1371,7 +1382,7 @@ minimum total: 1d 1h 30m
                 let max = if matches!(strategy, Strategy::Instant | Strategy::BlueGreen) { 1 } else { 10 };
                 arb_steps(min).prop_filter("step count", move |steps| steps.len() <= max).prop_map(move |steps| {
                     let n = i64::try_from(steps.len()).unwrap();
-                    let hours = (min_span(class).num_hours() + n - 1) / n + extra_hours;
+                    let hours = (min_span(class).as_hours() + n - 1) / n + extra_hours;
                     let envs = if production { "[\"sandbox\", \"production\"]" } else { "[\"sandbox\", \"staging\"]" };
                     let steps = steps.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
                     let shadow = if strategy == Strategy::ShadowThenGradual { format!("[shadow]\nenabled = true\nmirror_percent = {mirror}\ncompare = [\"status\"]\n") } else { String::new() };
