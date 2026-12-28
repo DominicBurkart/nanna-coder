@@ -159,7 +159,7 @@ fn work_dir_is_private_and_removed() {
     };
     assert!(!path.exists());
     assert!(matches!(
-        WorkDir::create(&base.path().join("a:b")),
+        WorkDir::create(&base.path().join("aa:b")),
         Err(DevImageError::WorkDir(_))
     ));
 }
@@ -172,8 +172,8 @@ struct Layout {
 fn layout_with(edit: impl FnOnce(&mut serde_json::Value)) -> Layout {
     let dir = TempDir::new().unwrap();
     let config = "c".repeat(64);
-    let manifest =
-        serde_json::json!({"config": {"digest": format!("sha256:{config}")}}).to_string();
+    let manifest = serde_json::json!({"config": {"digest": format!("sha256:{config}")}});
+    let manifest = manifest.to_string();
     let digest = hex_digest(manifest.as_bytes());
     std::fs::create_dir_all(dir.path().join("blobs/sha256")).unwrap();
     std::fs::write(dir.path().join("blobs/sha256").join(&digest), manifest).unwrap();
