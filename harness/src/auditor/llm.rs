@@ -44,7 +44,7 @@ pub const SUBTASK_CLOSE: &str = "SUBTASK_DATA>>>";
 
 fn effect_line(effect: EffectClass) -> String {
     match effect {
-        EffectClass::None => "effect_named_in_subtask_text: none (a keyword scan of the subtask text, not a permission; what the spawn may do is set by the max_effect and tools of its identity card)".to_string(),
+        EffectClass::None => "requested_effect: none declared or detected (not a permission; what the spawn may do is set by the max_effect and tools of its identity card)".to_string(),
         named => format!("requested_effect: {named}"),
     }
 }
@@ -773,9 +773,8 @@ pub(crate) mod tests {
             .clone()
             .unwrap();
         assert!(silent.contains(
-            "loop: inner\neffect_named_in_subtask_text: none (a keyword scan of the subtask text, not a permission; what the spawn may do is set by the max_effect and tools of its identity card)\n"
+            "loop: inner\nrequested_effect: none declared or detected (not a permission; what the spawn may do is set by the max_effect and tools of its identity card)\n"
         ));
-        assert!(!silent.contains("requested_effect"));
         assert!(user.contains("name: rust-implementer\ndescription: Adversarially reviews every proposed agent spawn.\nloop: inner\nmax_effect: repository\ntools: [read_file, write_file, cargo_*]\npaths: []"));
         assert!(user.contains("- deployer (loop outer, max_effect sandbox)"));
         assert!(user.contains("- pr-shepherd (loop middle, max_effect ci)"));
