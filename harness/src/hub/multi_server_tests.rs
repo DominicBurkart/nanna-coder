@@ -74,7 +74,8 @@ fn resolve(paths: &HubPaths, n: u128, action: ResolveAction) -> Result<String, O
 }
 
 fn seed(paths: &HubPaths, messages: Vec<StoredMessage>, sessions: Vec<SessionRecord>) {
-    let lock = HubLock::acquire(paths.sessions.parent().unwrap()).unwrap();
+    let hub = paths.sessions.parent().unwrap();
+    let lock = HubLock::acquire(hub).unwrap();
     let store = JsonlMessageStore::open(&paths.messages, &lock).unwrap();
     for stored in messages {
         store.append(stored).unwrap();
@@ -83,6 +84,8 @@ fn seed(paths: &HubPaths, messages: Vec<StoredMessage>, sessions: Vec<SessionRec
     for session in sessions {
         table.upsert(session).unwrap();
     }
+    drop((store, table, lock));
+    wait_until_free(hub);
 }
 
 #[test]
