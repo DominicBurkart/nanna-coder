@@ -211,12 +211,12 @@ up to 60 s while it waits.
 A runtime that silently ignores a lockdown flag fails open, and
 `IsolationPolicy` cannot see argv semantics. After start, the executor must
 query the runtime's registered tools (pi RPC) and abort the run unless
-`verify_runtime_tools(plan, reported)` succeeds. The comparison function exists and is tested; `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm`. **Lockdown is not verified until the executor has run against real pi** (`NANNA_PI_BIN` integration test).
+`verify_runtime_tools(plan, reported)` succeeds. The comparison function exists and is tested; `Broker::arm` calls it, and `PodmanPiExecutor` calls `arm`. **Lockdown is not verified until the executor has run against real pi** (`NANNA_PI_BIN` integration test, still outstanding: DominicBurkart/nanna-coder#924).
 
 ## Limits and scope are carried, not yet enforced
 
 `LaunchPlan.limits` and `LaunchPlan.scope` must equal the agent's
-(`IsolationPolicy` rejects a plan that differs). This catches an adapter that forgets them; `PiAdapter` copies them, so for pi the check is a guard for future adapters. `PodmanPiExecutor` enforces the wall-clock deadline and the turn limit. Pi has no iteration cap, so
+(`IsolationPolicy` rejects a plan that differs). This catches an adapter that forgets them; `PiAdapter` copies them, so for pi the check is a guard for future adapters. `PodmanPiExecutor` enforces the wall-clock deadline and the turn limit. The executor entry point takes a `PiLaunch`, which requires a bound workspace and a deadline, so a run cannot start without them. Pi has no iteration cap, so
 the executor counts turns against `max_iterations` and enforces
 `max_wall_clock_secs`; the registry and its tools enforce `scope`. `max_concurrent` is the
 scheduler's.
@@ -401,7 +401,7 @@ Further findings from the container run:
 - With a read-only agent directory the prompt returns `success: false`
   (`EROFS`), and pi then does **not** exit.
 
-Constraints these findings put on the executor (none implemented):
+Constraints these findings put on the executor (not all implemented):
 
 - There are three failure signals, and the executor must handle each: (a) a
   prompt response with `success: false` means abort, kill the container and do
