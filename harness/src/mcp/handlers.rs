@@ -226,6 +226,9 @@ pub async fn handle_onboard_repo(params: &Value) -> Result<Value, String> {
     Ok(serde_json::json!({
         "project_name": result.profile.project_name,
         "flake_path": result.flake_path.to_string_lossy(),
+        "devcontainer_path": result
+            .devcontainer_path
+            .map(|path| path.to_string_lossy().into_owned()),
         "nix_packages": result.profile.nix_packages,
         "tools": tools,
     }))

@@ -372,8 +372,9 @@ pub struct BacklogSource {
     pub query: String,
     /// Identity hint attached to every ingested task.
     pub identity: String,
-    /// Model the tasks run with.
-    pub model: String,
+    /// The model the caller expects. Tasks run on the identity card's model;
+    /// a different value here refuses them.
+    pub model: Option<String>,
     /// Iteration budget per task.
     pub max_iterations: usize,
 }
@@ -533,7 +534,7 @@ pub fn describe_issue(repo: &str, issue: &GithubIssue) -> String {
 ///         branch: "main".into(),
 ///         query: "label:nanna".into(),
 ///         identity: "sdlc-dev".into(),
-///         model: "m".into(),
+///         model: None,
 ///         max_iterations: 10,
 ///     }],
 ///     max_per_repo: None,
@@ -620,11 +621,21 @@ pub async fn backlog_sync(
                     continue;
                 }
             };
+            if let Some(model) = source.model.as_ref().filter(|m| *m != proof.model()) {
+                report.refused.push(RefusedIssue {
+                    origin,
+                    reason: format!(
+                        "model `{model}` is not the model `{}` on the identity card",
+                        proof.model()
+                    ),
+                });
+                continue;
+            }
             let task = QueuedTask::new(
                 description,
                 source.repo_path.clone(),
                 source.branch.clone(),
-                source.model.clone(),
+                proof.model().to_string(),
                 source.max_iterations,
             )
             .with_identity_hint(Some(source.identity.clone()))
@@ -1890,7 +1901,7 @@ mod tests {
             branch: "main".to_string(),
             query: "label:nanna".to_string(),
             identity: "rust-implementer".to_string(),
-            model: "m".to_string(),
+            model: None,
             max_iterations: 5,
         }
     }
@@ -1900,6 +1911,46 @@ mod tests {
             sources,
             max_per_repo,
         }
+    }
+
+    #[tokio::test]
+    async fn sync_runs_tasks_on_the_card_model_and_refuses_any_other() {
+        let github = MockGithub {
+            issues: HashMap::from([("o/n".to_string(), vec![issue(1)])]),
+            pulls: HashMap::new(),
+            ..Default::default()
+        };
+        let store = InMemoryQueueStore::default();
+        let sink = StoreSink::open(Box::new(store.clone()), known_identities()).unwrap();
+        let mut other = source("o/n", "/repo");
+        other.model = Some("some-other-model".to_string());
+
+        let refused = backlog_sync(&github, &sink, &config(vec![other], None), &fixture_gate())
+            .await
+            .unwrap();
+        assert!(refused.enqueued.is_empty());
+        assert!(refused.refused[0].reason.contains("some-other-model"));
+        assert!(refused.refused[0].reason.contains("gemma4:e4b"));
+        assert!(store.load().unwrap().is_empty());
+
+        let cfg = config(vec![source("o/n", "/repo")], None);
+        backlog_sync(&github, &sink, &cfg, &fixture_gate())
+            .await
+            .unwrap();
+        assert_eq!(store.load().unwrap()[0].model, "gemma4:e4b");
+
+        let mut same = source("o/n", "/repo");
+        same.model = Some("gemma4:e4b".to_string());
+        let fresh = StoreSink::open(Box::new(InMemoryQueueStore::default()), known_identities());
+        let report = backlog_sync(
+            &github,
+            &fresh.unwrap(),
+            &config(vec![same], None),
+            &fixture_gate(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.enqueued.len(), 1);
     }
 
     #[test]

@@ -1,24 +1,47 @@
-# macOS podman-machine bring-up: why CI can't do it, and what can
+# macOS podman-machine bring-up in CI
 
 ## The short version
 
-GitHub-hosted `arm64` macOS runners (`macos-15`, `macos-26`, and the
-`macos-latest` alias, which now points to `macos-26` arm64 — `macos-14`
-is deprecated) cannot run a podman machine, full stop. This is
-not a packaging problem — no combination of podman machine provider
-(`applehv`/vfkit, `qemu`, `libkrun`/krunkit) will ever work there,
-because those runners don't expose Hypervisor.framework / nested
-virtualization to the guest at all. `.github/workflows/install-test.yml`
-`macos-smoke` reflects that: it verifies `scripts/install.sh` detects
-macOS correctly and drives podman machine bring-up far enough to hit
-the real, known failure, instead of quietly dying on an unrelated
-packaging bug (which is what was happening before this was fixed —
-`brew install podman libkrun` failed because `libkrun` was never a real
-Homebrew formula name).
+CI runs a podman machine on Intel Macs only. The `macos-intel-bringup` job in
+`.github/workflows/install-test.yml` uses `macos-15-intel`. There it installs
+podman 5.8.11 from the upstream `.pkg`, runs `scripts/install.sh` piped into
+`/bin/bash` (3.2), loads the harness and ollama images built from the commit,
+runs `nanna init`, delegates a task to a fake Ollama on the Mac
+(`scripts/ci/fake_ollama.py`, reached through `host.containers.internal`) and
+applies the patch. It uses a fake model and `--no-claude-mcp`, so it tests
+neither real inference nor Claude Code registration.
+
+In [the first run](https://github.com/DominicBurkart/nanna-coder/actions/runs/50623135391/job/156211927127)
+(2026-12-20), the delegation from a repository under `$HOME` passed.
+
+The job failed on one point:
+
+- From a repository under `$TMPDIR`, the `nanna` wrapper fails with
+  `workdir "/var/folders/..." does not exist on container`. `/var` is a symlink
+  to `/private/var`: the wrapper mounts the physical path and sets the logical
+  one as the working directory.
+
+It records a second point as a warning and works around it:
+
+- `scripts/install.sh` cannot install podman on an Intel Mac, because
+  Homebrew's formula requires arm64. The job installs the `.pkg` itself. Podman 6 ships no Intel package, hence the 5.8
+  pin.
+
+The published `ghcr.io` images at the time of that run had no `nanna init`. The
+installer only warns when `nanna init` fails, so it still reported success. The
+job checks for that failure with the commit's images, not with the published
+ones.
+
+The job is not part of `install-test-gate`, because Intel runners can queue for
+a long time. A failure shows as its own check.
+
+GitHub-hosted `arm64` macOS runners cannot run a podman machine, because they
+expose no Hypervisor.framework to the guest. There, `macos-smoke` only checks
+that the installer gets as far as starting the machine.
 
 ## What was actually broken
 
-The job's failure was masking three separate problems:
+The `macos-smoke` job's failure was masking three separate problems:
 
 1. **A typo'd formula name.** `brew install podman libkrun` failed in
    ~30 seconds because no Homebrew formula named `libkrun` has ever
@@ -33,7 +56,7 @@ The job's failure was masking three separate problems:
    non-core dependency (krunkit) on a core formula (podman)") and
    instead reverted the default back to `applehv`
    ([homebrew-core#292238](https://github.com/Homebrew/homebrew-core/pull/292238)).
-   Confirmed independently by two real runs: a `macos-intel-probe`
+   Confirmed independently by two real runs: an Intel runner
    build log shows Homebrew downloading
    `Patches/podman/revert-libkrun-default.patch`, and a `macos-smoke`
    run's `podman machine list --format '{{.Name}} {{.VMType}}'` reports
@@ -114,43 +137,13 @@ Hypervisor.framework access these runners don't expose, so trying
 Hypervisor.framework on arm64"), so it was never going to be usable on
 an Intel runner regardless of the above.
 
-### Intel-hosted runners: virtualization works, Homebrew's podman doesn't support Intel macOS at all any more
+## Intel-hosted runners
 
-GitHub's docs hedge the nested-virtualization limitation as an `arm64`
-constraint. **Confirmed empirically** by the first real
-`macos-intel-probe` run on `macos-15-intel`: `sysctl kern.hv_support`
-returns `1` — Hypervisor.framework genuinely *is* available on this
-runner (`kern.hv_support` reported "unknown oid" on the arm64 runner in
-the same workflow run — see the caveat in `macos-smoke`'s own log about
-not over-generalizing that to all Apple Silicon). This is a real,
-citable difference between the two architectures on GitHub's hosted
-fleet, not a wording ambiguity.
-
-But Homebrew's `podman` formula is unusable on Intel macOS regardless.
-First attempt (plain `brew install podman`) failed with
-`podman: no bottle available!`, flagged "Tier 3". Second attempt
-(`brew install --build-from-source podman`, since Tier 3 formulae are
-still formally buildable) failed harder and more definitively:
-
-```
-podman: The arm64 architecture is required for this software.
-##[error]podman: An unsatisfied requirement failed this build.
-```
-
-Homebrew's `podman` formula now hard-requires `arch: :arm64` — it isn't
-a missing-bottle inconvenience, it's a formula-level block. **This means
-no real Intel Mac user can install podman via Homebrew's official
-formula today, independent of CI or GitHub Actions entirely** — this is
-a maintainer-facing finding, not just a CI one. Getting a working Intel
-lane (in CI or for a real user) would need a source outside Homebrew's
-main formula — e.g. podman's own official `.pkg`/tarball releases from
-[github.com/containers/podman/releases](https://github.com/containers/podman/releases) —
-which is untried and out of scope for this PR; see "What's still open"
-in the PR description.
-
-`macos-intel-probe` is intentionally **not** wired into
-`install-test-gate`. Its real value going forward is the `kern.hv_support`
-diagnostic, not (yet) a working bring-up.
+`sysctl kern.hv_support` returns `1` on `macos-15-intel`, and `podman machine`
+starts there. Homebrew's `podman` formula fails with `The arm64 architecture is
+required for this software`, so Intel Mac users need the upstream `.pkg` from
+[podman 5.8.11](https://github.com/containers/podman/releases/tag/v5.8.11)
+(podman 6 ships no Intel package).
 
 ## What would actually give a real signal
 
@@ -286,10 +279,8 @@ above is the personal-account equivalent.
 None of this is set up by this PR. It's documented here as a
 well-specified option for the maintainer to decide on, not attempted.
 
-## If GitHub ever changes this
+## If arm64 runners gain virtualization
 
-`macos-smoke`'s classification step (see the job's own comments in
-`install-test.yml`) emits an `::warning::` and exits 0 if podman machine
-bring-up ever unexpectedly succeeds — that's the signal to revisit this
-document and restore a real `macos-full-bringup` job. Likewise for
-`macos-intel-probe` on the Intel side.
+`macos-smoke` (see the job's comments in `install-test.yml`) emits a
+`::warning::` and exits 0 if podman machine bring-up succeeds on arm64. That is
+the signal to run the full bring-up there too.
