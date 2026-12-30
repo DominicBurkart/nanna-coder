@@ -6,7 +6,7 @@
 use super::types::{
     GitBranch, GitCommit, GitDiff, GitFileStatus, GitRepository, GitWorkingDirectory,
 };
-use git2::{BranchType, Repository, Status};
+use git2::{BranchType, Repository, Status, StatusOptions};
 use std::path::Path;
 use thiserror::Error;
 
@@ -57,7 +57,7 @@ pub fn read_repository(path: impl AsRef<Path>) -> GitOperationResult<GitReposito
 
     // Get all remotes
     let remotes = repo.remotes()?;
-    for name in remotes.iter().flatten().flatten() {
+    for name in remotes.iter().flatten() {
         if let Ok(remote) = repo.find_remote(name) {
             if let Ok(url) = remote.url() {
                 git_repo.add_remote(name.to_string(), url.to_string());
@@ -100,7 +100,7 @@ pub fn read_current_branch(path: impl AsRef<Path>) -> GitOperationResult<GitBran
     // Get upstream tracking info
     let git_branch = repo.find_branch(&branch_name, BranchType::Local)?;
     if let Ok(upstream) = git_branch.upstream() {
-        if let Some(upstream_name) = upstream.name()? {
+        if let Ok(upstream_name) = std::str::from_utf8(upstream.name_bytes()?) {
             let upstream_oid = upstream
                 .get()
                 .target()
@@ -169,7 +169,13 @@ pub fn read_working_directory(path: impl AsRef<Path>) -> GitOperationResult<GitW
     let mut wd = GitWorkingDirectory::new();
 
     // Get status for each file
-    let statuses = repo.statuses(None)?;
+    let mut options = StatusOptions::new();
+    options
+        .include_ignored(true)
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .update_index(false);
+    let statuses = repo.statuses(Some(&mut options))?;
     for entry in statuses.iter() {
         let path = entry
             .path()
@@ -201,7 +207,7 @@ pub fn read_local_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Git
 
     for branch_result in repo.branches(Some(BranchType::Local))? {
         let (branch, _branch_type) = branch_result?;
-        if let Some(name) = branch.name()? {
+        if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
             let oid = branch
                 .get()
                 .target()
@@ -212,7 +218,7 @@ pub fn read_local_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Git
 
             // Get upstream info
             if let Ok(upstream) = branch.upstream() {
-                if let Some(upstream_name) = upstream.name()? {
+                if let Ok(upstream_name) = std::str::from_utf8(upstream.name_bytes()?) {
                     let upstream_oid = upstream
                         .get()
                         .target()
@@ -236,7 +242,7 @@ pub fn read_remote_branches(path: impl AsRef<Path>) -> GitOperationResult<Vec<Gi
 
     for branch_result in repo.branches(Some(BranchType::Remote))? {
         let (branch, _branch_type) = branch_result?;
-        if let Some(full_name) = branch.name()? {
+        if let Ok(full_name) = std::str::from_utf8(branch.name_bytes()?) {
             // Parse "origin/branch-name" into remote and branch name
             let parts: Vec<&str> = full_name.splitn(2, '/').collect();
             if parts.len() == 2 {
@@ -573,5 +579,146 @@ mod tests {
             repository.submodules.get("dep").map(String::as_str),
             Some("https://example.com/dep.git")
         );
+    }
+
+    #[test]
+    fn non_utf8_branch_names_are_skipped_when_listing() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        let mut packed = format!("{oid} refs/heads/main\n{oid} refs/heads/z").into_bytes();
+        packed.extend_from_slice(b"\xff\n");
+        let remote = format!("{oid} refs/remotes/origin/ok\n{oid} refs/remotes/origin/z");
+        packed.extend_from_slice(remote.as_bytes());
+        packed.extend_from_slice(b"\xff\n");
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+
+        let local = read_local_branches(dir.path()).unwrap();
+        let remote = read_remote_branches(dir.path()).unwrap();
+
+        let local: Vec<&str> = local.iter().map(|b| b.name.as_str()).collect();
+        let remote: Vec<&str> = remote.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(local, ["main"]);
+        assert_eq!(remote, ["ok"]);
+    }
+
+    #[test]
+    fn upstream_tracking_and_remotes_are_read() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        let url = "https://example.com/repo.git";
+        repo.remote("origin", url).unwrap();
+        repo.reference("refs/remotes/origin/main", oid, false, "test")
+            .unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("branch.main.remote", "origin").unwrap();
+        config
+            .set_str("branch.main.merge", "refs/heads/main")
+            .unwrap();
+
+        let current = read_current_branch(dir.path()).unwrap();
+        let local = read_local_branches(dir.path()).unwrap();
+        let repository = read_repository(dir.path()).unwrap();
+
+        assert_eq!(current.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((current.ahead, current.behind), (Some(0), Some(0)));
+        assert_eq!(local[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!(
+            repository.remotes.get("origin").map(String::as_str),
+            Some(url)
+        );
+    }
+
+    fn repo_with_stale_index() -> (tempfile::TempDir, Vec<u8>) {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let tracked = dir.path().join("tracked");
+        std::fs::write(&tracked, "same\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("tracked")).unwrap();
+        index.write().unwrap();
+        let file = std::fs::File::options().write(true).open(&tracked).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        file.set_modified(old).unwrap();
+        let before = std::fs::read(repo.path().join("index")).unwrap();
+        (dir, before)
+    }
+
+    #[test]
+    fn reading_the_working_directory_leaves_the_index_untouched() {
+        let (dir, before) = repo_with_stale_index();
+        std::fs::write(dir.path().join(".gitignore"), "ignored\n").unwrap();
+        std::fs::write(dir.path().join("ignored"), "x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub").join("new"), "x").unwrap();
+
+        let wd = read_working_directory(dir.path()).unwrap();
+
+        let seen = format!("{wd:?}");
+        assert!(seen.contains("ignored"), "{seen}");
+        assert!(seen.contains("sub/new"), "{seen}");
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/index")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn diffing_against_a_revision_leaves_the_index_untouched() {
+        let (dir, before) = repo_with_stale_index();
+
+        crate::impact::diff_against(dir.path(), "HEAD").unwrap();
+
+        assert_eq!(
+            std::fs::read(dir.path().join(".git/index")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn non_utf8_upstream_name_is_skipped() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        let oid = repo.head().unwrap().target().unwrap();
+        repo.remote("origin", "https://example.com/repo.git")
+            .unwrap();
+        let mut packed = format!("{oid} refs/heads/main\n{oid} refs/remotes/origin/z").into_bytes();
+        packed.extend_from_slice(b"\xff\n");
+        std::fs::write(repo.path().join("packed-refs"), packed).unwrap();
+        let mut config = std::fs::read(repo.path().join("config")).unwrap();
+        config.extend_from_slice(
+            b"[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/z\xff\n",
+        );
+        std::fs::write(repo.path().join("config"), config).unwrap();
+
+        let current = read_current_branch(dir.path()).unwrap();
+        let local = read_local_branches(dir.path()).unwrap();
+
+        assert_eq!(current.upstream, None);
+        assert_eq!(local[0].upstream, None);
+    }
+
+    #[test]
+    fn staged_and_modified_files_are_told_apart() {
+        let (dir, repo) = repo_with_head(b"refs/heads/main", b"a <a@example.com>");
+        std::fs::write(dir.path().join("staged"), "a\n").unwrap();
+        std::fs::write(dir.path().join("edited"), "a\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("staged")).unwrap();
+        index.add_path(std::path::Path::new("edited")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let who = git2::Signature::now("a", "a@example.com").unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "both", &tree, &[&parent])
+            .unwrap();
+        std::fs::write(dir.path().join("edited"), "changed\n").unwrap();
+        std::fs::write(dir.path().join("added"), "new\n").unwrap();
+        index.add_path(std::path::Path::new("added")).unwrap();
+        index.write().unwrap();
+
+        let wd = read_working_directory(dir.path()).unwrap();
+
+        assert_eq!(wd.files.get("added"), Some(&GitFileStatus::Added));
+        assert_eq!(wd.files.get("edited"), Some(&GitFileStatus::Modified));
+        assert_eq!(wd.files.get("staged"), None);
+        assert_eq!((wd.staged_count, wd.unstaged_count), (1, 1));
     }
 }
