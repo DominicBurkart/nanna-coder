@@ -21,6 +21,7 @@
 #                       Doesn't install anything. Used by CI to validate the script
 #                       across platforms without depending on container runtimes.
 #   --yes               Don't prompt; assume yes for sudo notices.
+#   --no-codex-mcp      Don't add nanna-coder to Codex's config.toml even if Codex is found.
 #   --no-claude-mcp     Don't register nanna-coder as a Claude Code MCP server even
 #                       if a Claude Code config is detected.
 #   -h, --help          Show this help.
@@ -50,6 +51,8 @@ NO_PULL=0
 DRY_RUN=0
 ASSUME_YES=0
 NO_CLAUDE_MCP=0
+NO_CODEX_MCP=0
+CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +67,7 @@ while [[ $# -gt 0 ]]; do
     --ollama-image)    OLLAMA_IMAGE_OVERRIDE="$2"; shift 2;;
     --yes|-y)          ASSUME_YES=1; shift;;
     --no-claude-mcp)   NO_CLAUDE_MCP=1; shift;;
+    --no-codex-mcp)    NO_CODEX_MCP=1; shift;;
     -h|--help)         sed -n '2,32p' "$0" 2>/dev/null || true; exit 0;;
     *) echo "unknown flag: $1" >&2; exit 64;;
   esac
@@ -172,6 +176,7 @@ audit_system() {
   AUDIT_HARNESS_LOADED=no
   AUDIT_OLLAMA_LOADED=no
   AUDIT_CLAUDE=""
+  AUDIT_CODEX=""
 
   if have podman; then
     AUDIT_PODMAN=yes
@@ -199,6 +204,7 @@ audit_system() {
   AUDIT_PORT_8080_HOLDER="$(port_in_use_by 8080)"
   AUDIT_PORT_11434_HOLDER="$(port_in_use_by 11434)"
   if have claude; then AUDIT_CLAUDE=yes; fi
+  if have codex || [[ -d "$(dirname "$CODEX_CONFIG")" ]]; then AUDIT_CODEX=yes; fi
 }
 
 print_plan() {
@@ -252,6 +258,13 @@ print_plan() {
         "$C_GREEN" "$C_RESET"
     fi
   fi
+  if [[ -n "$AUDIT_CODEX" ]]; then
+    if [[ $NO_CODEX_MCP -eq 1 ]]; then
+      printf '  %si%s Codex found (skipping config: --no-codex-mcp)\n' "$C_BLUE" "$C_RESET"
+    else
+      printf '  %s✓%s Codex found (will add nanna-coder to %s)\n' "$C_GREEN" "$C_RESET" "$CODEX_CONFIG"
+    fi
+  fi
 
   printf '\n%sPlan:%s\n' "$C_BOLD" "$C_RESET"
   local n=1 sudo_needed=0
@@ -299,6 +312,9 @@ print_plan() {
     fi
     if [[ -n "$AUDIT_CLAUDE" && $NO_CLAUDE_MCP -eq 0 ]]; then
       printf '  %d. Register nanna-coder as a Claude Code MCP server\n' "$n"; n=$((n+1))
+    fi
+    if [[ -n "$AUDIT_CODEX" && $NO_CODEX_MCP -eq 0 ]]; then
+      printf '  %d. Add nanna-coder to %s\n' "$n" "$CODEX_CONFIG"; n=$((n+1))
     fi
   else
     printf '  %s·%s --no-start: skipping pod bring-up\n' "$C_BLUE" "$C_RESET"
@@ -395,6 +411,35 @@ register_claude_mcp() {
     warn "claude mcp add failed; register it yourself:"
     warn "  claude mcp add --scope user nanna-coder -- $NANNA_CMD mcp-serve --model $MODEL"
   fi
+}
+
+register_codex_mcp() {
+  [[ -z "$AUDIT_CODEX" ]] && return 0
+  if [[ $NO_CODEX_MCP -eq 1 ]]; then
+    log "skipping Codex config (--no-codex-mcp)"
+    return 0
+  fi
+  if [[ $WRAPPER_WRITTEN -ne 1 ]]; then
+    warn "no nanna command was written; skipping the Codex config."
+    return 0
+  fi
+  if grep -qs 'nanna-coder' "$CODEX_CONFIG"; then
+    if awk '/^[[:space:]]*\[/ { inside = /nanna-coder/ } inside && /^[[:space:]]*tool_timeout_sec/ { found = 1 } END { exit !found }' "$CODEX_CONFIG"; then
+      ok "Codex already lists nanna-coder in $CODEX_CONFIG"
+    else
+      warn "nanna-coder in $CODEX_CONFIG has no tool_timeout_sec, so Codex stops its calls at 60 seconds."
+      warn "add this line to that entry: tool_timeout_sec = 3600"
+    fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$CODEX_CONFIG")"
+  {
+    printf '\n[mcp_servers.nanna-coder]\n'
+    printf 'command = "%s"\n' "$NANNA_CMD"
+    printf 'args = ["mcp-serve", "--model", "%s"]\n' "$MODEL"
+    printf 'tool_timeout_sec = 3600\n'
+  } >>"$CODEX_CONFIG"
+  ok "added nanna-coder to $CODEX_CONFIG, allowing tool calls of up to an hour (Codex stops them at 60 seconds by default)"
 }
 
 audit_system
@@ -692,6 +737,28 @@ workdir=()
 git -C "$PWD" rev-parse --show-toplevel >/dev/null 2>&1 && workdir=(-w "$PWD")
 mount_repo "$PWD"
 
+allowed="$config/repositories"
+case "${1:-}" in
+  mcp-serve)
+    if [[ -f "$allowed" ]]; then
+      while IFS= read -r repo; do mount_repo "$repo"; done <"$allowed"
+    fi
+    ;;
+  init)
+    target=$PWD
+    previous=
+    for arg in "$@"; do
+      [[ "$previous" == --repo-path ]] && target=$arg
+      case "$arg" in --repo-path=*) target=${arg#*=} ;; esac
+      previous=$arg
+    done
+    if git -C "$target" remote get-url origin >/dev/null 2>&1; then
+      top=$(git -C "$target" rev-parse --show-toplevel)
+      grep -qxF -- "$top" "$allowed" 2>/dev/null || printf '%s\n' "$top" >>"$allowed"
+    fi
+    ;;
+esac
+
 previous=
 for arg in "$@"; do
   case "$previous" in --repo-path | --repo | --work-dir) mount_repo "$arg" ;; esac
@@ -770,6 +837,7 @@ install_wrapper
 init_cards
 if [[ $NO_START -eq 0 ]]; then
   register_claude_mcp
+  register_codex_mcp
 fi
 
 # ---------- done ----------

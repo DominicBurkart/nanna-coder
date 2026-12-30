@@ -98,6 +98,7 @@ normally, not that the change is right.
 ## Summary
 
 You allowed a repository, delegated a task in it, and applied the patch. Next,
-[let your coding agent do the delegating](ch02-01-from-your-agent.md).
+[let your coding agent do the delegating](ch02-01-from-your-agent.md): Claude
+Code, Codex and pi are all set up.
 
 Next: [Delegate from your coding agent](ch02-01-from-your-agent.md)
