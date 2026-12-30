@@ -90,7 +90,11 @@ impl SinkSettings {
                 return Err(SinkConfigError::InvalidRepo);
             }
         }
-        let token = match read(lookup, ESCALATION_GITHUB_TOKEN_ENV)? {
+        let own_token = read(lookup, ESCALATION_GITHUB_TOKEN_ENV)?;
+        if repo.is_none() && own_token.is_some() {
+            tracing::warn!("{ESCALATION_GITHUB_TOKEN_ENV} is set without {ESCALATION_REPO_ENV}, so no escalation issues are opened");
+        }
+        let token = match own_token {
             Some(token) => Some(token),
             None => read(lookup, GITHUB_TOKEN_ENV)?,
         };
@@ -150,7 +154,7 @@ impl SinkSettings {
             remote.push(Box::new(WebhookSink::new(url.clone())));
         }
         if remote.is_empty() {
-            tracing::warn!("no human-facing escalation sink is configured (set {ESCALATION_REPO_ENV} and a token, or {ESCALATION_WEBHOOK_URL_ENV}); escalations are only written to the local record");
+            tracing::debug!("no human-facing escalation sink is configured (set {ESCALATION_REPO_ENV} and a token, or {ESCALATION_WEBHOOK_URL_ENV}); escalations are only written to the local record");
             return Arc::new(FanoutSink(vec![local]));
         }
         let capped = remote_limiter(Arc::new(FanoutSink(remote)), clock);
@@ -516,5 +520,60 @@ mod tests {
             vec!["direct", "through"]
         );
         let _hook = plane.spawn_hook();
+    }
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged_while(run: impl FnOnce()) -> String {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn building_with_no_sink_configured_does_not_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        let logged = logged_while(|| {
+            SinkSettings::default().build(
+                dir.path().join("records.jsonl"),
+                "https://api.github.com",
+                Arc::new(crate::leases::SystemClock),
+            );
+        });
+        assert!(!logged.contains("WARN"), "{logged}");
+        assert!(logged.contains("DEBUG"), "{logged}");
+    }
+
+    #[test]
+    fn an_escalation_token_without_a_repository_warns_but_a_general_token_does_not() {
+        let only = |name: &'static str| {
+            logged_while(|| {
+                let lookup = |key: &str| (key == name).then(|| OsString::from("secret-token"));
+                SinkSettings::from_lookup(&lookup).unwrap();
+            })
+        };
+        let own = only(ESCALATION_GITHUB_TOKEN_ENV);
+        assert!(own.contains("WARN"), "{own}");
+        assert!(!own.contains("secret-token"), "{own}");
+        let general = only(GITHUB_TOKEN_ENV);
+        assert!(!general.contains("WARN"), "{general}");
     }
 }
