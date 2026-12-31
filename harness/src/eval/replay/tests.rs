@@ -220,7 +220,12 @@ fn exit_codes_map_to_verdicts() {
 #[test]
 fn a_checkout_has_the_committed_line_endings_whatever_the_user_configured() {
     let fixture = Fixture::new();
-    sh(&fixture.repo(), &["config", "core.autocrlf", "true"]);
+    std::fs::write(fixture.repo().join(".gitattributes"), "* text=auto\n").unwrap();
+    sh(&fixture.repo(), &["add", "-A"]);
+    sh(&fixture.repo(), &["commit", "-qm", "attributes"]);
+    for (key, value) in [("core.autocrlf", "true"), ("core.eol", "crlf")] {
+        sh(&fixture.repo(), &["config", key, value]);
+    }
     std::fs::remove_file(fixture.repo().join("file.txt")).unwrap();
     git(&fixture.repo(), &["checkout", "--", "file.txt"]).unwrap();
     let text = std::fs::read(fixture.repo().join("file.txt")).unwrap();
