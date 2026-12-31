@@ -436,7 +436,8 @@ fn docker_checks_run_as_the_owner_of_the_tree() {
         .check(tree.path(), tree.path())
         .unwrap();
     let calls = fake.calls.lock().unwrap();
-    assert!(calls[1].iter().any(|a| a.starts_with("--user=")));
+    let names_owner = calls[1].iter().any(|a| a.starts_with("--user="));
+    assert_eq!(names_owner, cfg!(unix), "{:?}", calls[1]);
 }
 
 #[test]
