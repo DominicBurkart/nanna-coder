@@ -563,6 +563,18 @@ fn scoped_capabilities_describe_tools_with_their_effect() {
 }
 
 #[test]
+fn scoped_capabilities_keep_a_typed_tools_required_arguments() {
+    let identity = Card::new("\"read_file\"", "none").identity();
+    let mut registry = crate::tools::ToolRegistry::new();
+    registry.register(Box::new(crate::tool_contract::Typed(
+        crate::core_tools::read::ReadFileTool::new(PathBuf::from("."), None),
+    )));
+    let grant = ScopedCapabilities::scope(registry, &identity);
+    let required = &grant.specs()[0].parameters["required"];
+    assert_eq!(required, &serde_json::json!(["path"]));
+}
+
+#[test]
 fn handshake_reports_unexpected_and_missing_tools() {
     let available = vec![
         CapabilitySpec::new("read_file", "d", serde_json::json!({}), EffectClass::None),

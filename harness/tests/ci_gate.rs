@@ -51,10 +51,11 @@ fn run_gate(needs: &str, event: &str, git_ref: &str, jobs: Option<Value>) -> Ver
     }
 }
 
-const JOBS: [&str; 6] = [
+const JOBS: [&str; 7] = [
     "test-matrix",
     "build-matrix",
     "build-containers",
+    "publish-manifests",
     "security-scan",
     "cache-maintenance",
     "release",
@@ -512,4 +513,74 @@ fn supply_chain_deny_job_stays_blocking() {
         "{job}"
     );
     assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
+}
+
+fn job_text(name: &str) -> String {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let header = format!("\n  {name}:\n");
+    let start = ci.find(&header).unwrap_or_else(|| panic!("no job {name}")) + header.len();
+    ci[start..]
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn containers_are_built_natively_for_both_architectures() {
+    let job = job_text("build-containers");
+    for needle in [
+        "arch: [x86_64, aarch64]",
+        "runner: ubuntu-latest",
+        "runner: ubuntu-24.04-arm",
+        "platform: amd64",
+        "platform: arm64",
+        "runs-on: ${{ matrix.runner }}",
+    ] {
+        assert!(job.contains(needle), "missing {needle}: {job}");
+    }
+}
+
+#[test]
+fn per_architecture_legs_never_publish_shared_tags() {
+    let job = job_text("build-containers");
+    assert!(!job.contains("${REGISTRY_NAME}:latest"), "{job}");
+    for after in job.split(":${{ github.sha }}").skip(1) {
+        assert!(after.starts_with("-${{ matrix.platform }}"), "{job}");
+    }
+}
+
+#[test]
+fn manifest_job_publishes_both_architectures_under_shared_tags() {
+    let job = job_text("publish-manifests");
+    for needle in [
+        "needs: build-containers",
+        "if: github.event_name != 'pull_request'",
+        "image: [harness, ollama]",
+        "imagetools create",
+        "\"$ref:$GITHUB_SHA\"",
+        "\"$ref:latest\"",
+        "\"$ref:$GITHUB_SHA-amd64\"",
+        "\"$ref:$GITHUB_SHA-arm64\"",
+    ] {
+        assert!(job.contains(needle), "missing {needle}: {job}");
+    }
+}
+
+#[test]
+fn security_scan_waits_for_the_manifest() {
+    assert!(job_text("security-scan").contains("needs: publish-manifests"));
+}
+
+#[test]
+fn manifest_publication_may_be_skipped_only_on_pull_request() {
+    let mut n = pr_needs();
+    n["publish-manifests"] = json!({"result": "skipped"});
+    let v = pr(n.clone());
+    assert!(v.ok, "{}", v.output);
+    n["security-scan"]["result"] = json!("success");
+    n["cache-maintenance"]["result"] = json!("success");
+    let v = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(!v.ok, "{}", v.output);
+    assert!(v.output.contains("publish-manifests"), "{}", v.output);
 }

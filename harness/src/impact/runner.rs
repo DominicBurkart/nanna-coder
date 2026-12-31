@@ -49,7 +49,8 @@ pub fn diff_against(repo: &Path, rev: &str) -> Result<String, ImpactError> {
     let mut options = git2::DiffOptions::new();
     options
         .show_untracked_content(true)
-        .recurse_untracked_dirs(true);
+        .recurse_untracked_dirs(true)
+        .update_index(false);
     let diff = repository.diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))?;
     let mut out = String::new();
     let printed = diff.print(git2::DiffFormat::Patch, |_, _, line| {

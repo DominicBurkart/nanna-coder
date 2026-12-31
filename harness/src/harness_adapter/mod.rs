@@ -283,8 +283,7 @@ impl ScopedCapabilities {
             .filter_map(|def| {
                 let effect = registry.effect_class_of(&def.function.name)?;
                 Some(CapabilitySpec {
-                    parameters: serde_json::to_value(&def.function.parameters)
-                        .unwrap_or(serde_json::Value::Null),
+                    parameters: def.function.wire_parameters(),
                     name: def.function.name,
                     description: def.function.description,
                     effect,

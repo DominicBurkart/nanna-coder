@@ -1,3 +1,4 @@
+publish-manifests pull_request *
 security-scan pull_request *
 cache-maintenance pull_request *
 release pull_request *

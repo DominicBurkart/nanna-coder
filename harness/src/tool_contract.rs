@@ -318,6 +318,67 @@ mod tests {
     }
 
     #[test]
+    fn every_remaining_error_maps_to_its_code() {
+        let denial = ScopeDenial {
+            identity: "rust-implementer".to_string(),
+            tool: "write_file".to_string(),
+            reason: DenialReason::ProtectedPath {
+                rule: ".git/**".to_string(),
+                path: ".git/config".to_string(),
+            },
+        };
+        let serialization = serde_json::from_str::<Value>("{").unwrap_err();
+        let cases = [
+            (
+                ToolError::Serialization(serialization),
+                ErrorCode::InvalidArgs,
+            ),
+            (
+                ToolError::ExecutionFailed {
+                    message: "boom".to_string(),
+                },
+                ErrorCode::ExecFailed,
+            ),
+            (
+                ToolError::PathSecurityViolation {
+                    message: "escape".to_string(),
+                },
+                ErrorCode::OutOfScope,
+            ),
+            (ToolError::ScopeDenied(denial), ErrorCode::Denied),
+            (
+                ToolError::ProtectedPath(crate::protected::ProtectedPathViolation {
+                    path: ".git/config".to_string(),
+                    rule: ".git/**".to_string(),
+                }),
+                ErrorCode::Denied,
+            ),
+            (
+                ToolError::ProductionHeld {
+                    repo: "o/r".to_string(),
+                    escalation_id: "e1".to_string(),
+                    summary: "incident".to_string(),
+                },
+                ErrorCode::Denied,
+            ),
+            (
+                ToolError::ActionDenied(crate::action_auditor::ActionDenied::Block {
+                    reasons: Vec::new(),
+                }),
+                ErrorCode::Denied,
+            ),
+            (
+                ToolError::Budget(crate::budget::BudgetError::InvalidMinutes(-1.0)),
+                ErrorCode::Denied,
+            ),
+        ];
+
+        for (error, code) in cases {
+            assert_eq!(ToolOutcome::from(&error).error_code, Some(code), "{error}");
+        }
+    }
+
+    #[test]
     fn a_typed_tool_schema_forbids_extra_properties_and_lists_required_fields() {
         let definition = Typed(EchoTyped).definition();
 

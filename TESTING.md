@@ -35,6 +35,9 @@ cargo nextest run --workspace --lib --all-features
 # integration (some need containers / Ollama)
 cargo nextest run --workspace --test '*' --all-features
 
+# Claude Code can delegate over MCP (needs a signed-in `claude`; spends API tokens)
+cargo test -p nanna --test mcp_claude_code -- --ignored
+
 # shell-based security & integration
 ./tests/run-all-tests.sh
 
