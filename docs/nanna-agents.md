@@ -112,7 +112,7 @@ a dev container only when the repository has both `flake.nix` and a
 `.devcontainer/` directory (`harness/src/task.rs` checks only that both paths
 exist, so removing the `.devcontainer/` marker sends this repository's own
 tasks down the non-container path); nothing else is read from `.devcontainer/`, and
-`onboard_repo` generates only `flake.nix`. This repository has both
+`onboard_repo` writes both for a pure Cargo project. This repository has both
 (`.devcontainer/devcontainer.json` is a minimal marker, `flake.nix` exposes
 `devContainerImage`), so its tasks run through the container model. The
 container model is not bypassed: tools that need the

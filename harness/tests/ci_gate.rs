@@ -51,10 +51,11 @@ fn run_gate(needs: &str, event: &str, git_ref: &str, jobs: Option<Value>) -> Ver
     }
 }
 
-const JOBS: [&str; 6] = [
+const JOBS: [&str; 7] = [
     "test-matrix",
     "build-matrix",
     "build-containers",
+    "publish-manifests",
     "security-scan",
     "cache-maintenance",
     "release",
@@ -485,7 +486,7 @@ fn comment_style_line_in_allow_list_grants_nothing() {
     assert!(!out.status.success());
 }
 
-fn job_text(ci: &str, job: &str) -> String {
+fn job_block(ci: &str, job: &str) -> String {
     let header = format!("  {job}:");
     let mut out = String::new();
     let mut inside = false;
@@ -545,7 +546,7 @@ fn step_position_names_the_missing_step() {
 #[test]
 fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed() {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
-    let job = job_text(&ci, "build-containers");
+    let job = job_block(&ci, "build-containers");
     let all = steps(&job);
     let scan = step_position(&all, "Scan container image for vulnerabilities (Trivy)");
     let push = step_position(&all, "Push container images");
@@ -560,7 +561,16 @@ fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed(
     assert!(step.contains("'nanna-coder-ollama:latest'"), "{step}");
     assert!(job.contains("image: [harness, ollama]"), "{job}");
     assert!(!job.contains("continue-on-error"), "{job}");
-    assert!(!job.contains("|| true"), "{job}");
+    let pull = "Verify container image runs on this architecture";
+    let checked = &all[step_position(&all, pull)];
+    assert!(
+        checked.contains("cannot pull the default model"),
+        "{checked}"
+    );
+    assert!(checked.contains("exit 1"), "{checked}");
+    for other in all.iter().filter(|s| *s != checked) {
+        assert!(!other.contains("|| true"), "{other}");
+    }
     let list =
         std::fs::read_to_string(repo_root().join(".github/workflows/ci-gate-allowed-skips.txt"))
             .unwrap();
@@ -573,7 +583,7 @@ fn container_images_are_scanned_by_a_blocking_trivy_step_before_they_are_pushed(
 #[test]
 fn harness_scan_must_list_rust_packages_before_the_image_is_pushed() {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
-    let all = steps(&job_text(&ci, "build-containers"));
+    let all = steps(&job_block(&ci, "build-containers"));
     let list = step_position(&all, "List the packages Trivy detects in the harness image");
     let require = step_position(&all, "Require Rust packages in the harness image scan");
     let push = step_position(&all, "Push container images");
@@ -595,7 +605,7 @@ fn harness_scan_must_list_rust_packages_before_the_image_is_pushed() {
 #[test]
 fn registry_scan_reports_everything_in_sarif_and_fails_on_fixable_high_or_critical() {
     let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
-    let job = job_text(&ci, "security-scan");
+    let job = job_block(&ci, "security-scan");
     let all = steps(&job);
     let report = step_position(&all, "Report all vulnerabilities as SARIF");
     let upload = step_position(&all, "Upload Trivy scan results");
@@ -645,4 +655,74 @@ fn supply_chain_deny_job_stays_blocking() {
         "{job}"
     );
     assert!(gate_job_text().contains("\n      - supply-chain-deny\n"));
+}
+
+fn job_text(name: &str) -> String {
+    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    let header = format!("\n  {name}:\n");
+    let start = ci.find(&header).unwrap_or_else(|| panic!("no job {name}")) + header.len();
+    ci[start..]
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn containers_are_built_natively_for_both_architectures() {
+    let job = job_text("build-containers");
+    for needle in [
+        "arch: [x86_64, aarch64]",
+        "runner: ubuntu-latest",
+        "runner: ubuntu-24.04-arm",
+        "platform: amd64",
+        "platform: arm64",
+        "runs-on: ${{ matrix.runner }}",
+    ] {
+        assert!(job.contains(needle), "missing {needle}: {job}");
+    }
+}
+
+#[test]
+fn per_architecture_legs_never_publish_shared_tags() {
+    let job = job_text("build-containers");
+    assert!(!job.contains("${REGISTRY_NAME}:latest"), "{job}");
+    for after in job.split(":${{ github.sha }}").skip(1) {
+        assert!(after.starts_with("-${{ matrix.platform }}"), "{job}");
+    }
+}
+
+#[test]
+fn manifest_job_publishes_both_architectures_under_shared_tags() {
+    let job = job_text("publish-manifests");
+    for needle in [
+        "needs: build-containers",
+        "if: github.event_name != 'pull_request'",
+        "image: [harness, ollama]",
+        "imagetools create",
+        "\"$ref:$GITHUB_SHA\"",
+        "\"$ref:latest\"",
+        "\"$ref:$GITHUB_SHA-amd64\"",
+        "\"$ref:$GITHUB_SHA-arm64\"",
+    ] {
+        assert!(job.contains(needle), "missing {needle}: {job}");
+    }
+}
+
+#[test]
+fn security_scan_waits_for_the_manifest() {
+    assert!(job_text("security-scan").contains("needs: publish-manifests"));
+}
+
+#[test]
+fn manifest_publication_may_be_skipped_only_on_pull_request() {
+    let mut n = pr_needs();
+    n["publish-manifests"] = json!({"result": "skipped"});
+    let v = pr(n.clone());
+    assert!(v.ok, "{}", v.output);
+    n["security-scan"]["result"] = json!("success");
+    n["cache-maintenance"]["result"] = json!("success");
+    let v = run_gate(&n.to_string(), "push", "refs/heads/main", None);
+    assert!(!v.ok, "{}", v.output);
+    assert!(v.output.contains("publish-manifests"), "{}", v.output);
 }

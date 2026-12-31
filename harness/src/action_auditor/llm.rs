@@ -2,7 +2,7 @@
 //! the ceiling (`Repository`/`Ci`) or the window and lease checks
 //! (`Sandbox`/`Production`) for a call.
 
-use super::rules::RuleOutcome;
+use super::rules::{is_networked_shell, RuleOutcome};
 use super::{ActionAuditError, ActionAuditor, ActionContext, ActionReview, ActionVerdict};
 use crate::auditor::{Reason, ReasonCode};
 use crate::leases::LeaseStore;
@@ -81,10 +81,11 @@ fn data_field(text: &str, cap: usize) -> String {
 }
 
 /// An [`ActionAuditor`] that asks a model for every `Repository`, `Ci`,
-/// `Sandbox` and `Production` call whose [`RuleActionAuditor`] pre-checks
+/// `Sandbox` and `Production` call, and every `run_command` call whose
+/// container has a network, whose [`RuleActionAuditor`] pre-checks
 /// (effect ceiling, then availability window and lease) already passed.
 ///
-/// `None`/`Workspace` calls are decided by the rule pass alone, and every class is first checked against the ceiling. The same
+/// Other `None`/`Workspace` calls are decided by the rule pass alone, and every class is first checked against the ceiling. The same
 /// configured model reviews every class; there is no separate smaller model
 /// for `Repository`/`Ci`. A rule `Block` — an over-ceiling call, a closed
 /// window, an unavailable lease —
@@ -143,6 +144,12 @@ impl ModelActionAuditor {
             data_field(context.window.unwrap_or("(none)"), SHORT_CAP),
             context.max_effect,
         );
+        if is_networked_shell(review, context) {
+            let _ = writeln!(
+                user,
+                "network: enabled (this shell command can reach the network)\n"
+            );
+        }
         let paths = context
             .lease
             .paths
@@ -570,6 +577,138 @@ mod tests {
             .unwrap();
         assert!(verdict.is_allow());
         assert_eq!(provider.calls(), 0);
+    }
+
+    const NETWORKED: [EffectClass; 4] = [
+        EffectClass::Repository,
+        EffectClass::Ci,
+        EffectClass::Sandbox,
+        EffectClass::Production,
+    ];
+
+    fn shell(command: &str) -> ActionReview {
+        let mut shell = review("run_command", EffectClass::Workspace);
+        shell.args = serde_json::json!({ "command": command });
+        shell
+    }
+
+    #[tokio::test]
+    async fn every_shell_call_on_a_networked_card_is_reviewed_by_the_model() {
+        for ceiling in NETWORKED {
+            let allow = r#"{"verdict":"allow"}"#;
+            let (auditor, provider, store) = store_auditor(&[allow, allow]);
+            for _ in 0..2 {
+                let verdict = auditor
+                    .review_action(&shell("ls"), &repository_ctx(ceiling))
+                    .await
+                    .unwrap();
+                assert!(verdict.is_allow(), "{ceiling}");
+            }
+            assert_eq!(provider.calls(), 2, "{ceiling}");
+            assert!(store.snapshot().unwrap().is_empty(), "{ceiling}");
+            let sent = &provider.requests.lock().unwrap()[0];
+            let user = sent.messages[1].content.as_deref().unwrap();
+            assert!(user.contains("network: enabled"), "{ceiling}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shell_on_a_card_without_a_network_never_reaches_the_model() {
+        let (auditor, provider) = auditor(&[]);
+        let context = repository_ctx(EffectClass::Workspace);
+        let verdict = auditor.review_action(&shell("ls"), &context).await.unwrap();
+        assert!(verdict.is_allow());
+        assert_eq!(provider.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_a_networked_shell_prompt_mentions_the_network() {
+        let context = repository_ctx(EffectClass::Repository);
+        for (tool, class) in [
+            ("github_pr_status", EffectClass::Repository),
+            ("write_file", EffectClass::Workspace),
+        ] {
+            let messages = ModelActionAuditor::build_prompt(&review(tool, class), &context);
+            let user = messages[1].content.as_deref().unwrap();
+            assert!(!user.contains("network: enabled"), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_the_rules_refuse_never_reaches_the_model() {
+        let (auditor, provider) = auditor(&[r#"{"verdict":"allow"}"#]);
+        let verdict = auditor
+            .review_action(
+                &shell("cat ~/.ssh/id_rsa"),
+                &repository_ctx(EffectClass::Repository),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verdict.kind(), crate::auditor::VerdictKind::Block);
+        assert_eq!(provider.calls(), 0);
+    }
+
+    struct CountingShell(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl crate::tools::Tool for CountingShell {
+        fn definition(&self) -> model::types::ToolDefinition {
+            crate::tools::Tool::definition(&crate::tools::EchoTool::new())
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+        ) -> crate::tools::ToolResult<serde_json::Value> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::Value::Null)
+        }
+
+        fn name(&self) -> &str {
+            "run_command"
+        }
+
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::Workspace
+        }
+    }
+
+    #[tokio::test]
+    async fn a_networked_shell_runs_only_when_the_review_succeeds_and_allows() {
+        let block = r#"{"verdict":"block","reasons":[{"code":"other","detail":"no"}]}"#;
+        let cases: [(&[&str], usize); 4] = [
+            (&[r#"{"verdict":"allow"}"#], 1),
+            (&[block], 0),
+            (&["not json"], 0),
+            (&[], 0),
+        ];
+        for (replies, expected) in cases {
+            let (auditor, provider) = auditor(replies);
+            let gate = Arc::new(crate::action_auditor::ActionGate::new(
+                Arc::new(auditor),
+                crate::action_auditor::ActionAuditLog::in_memory(),
+            ));
+            let subject = crate::tools::ActionSubject {
+                task_id: crate::task::TaskId("t1".to_string()),
+                max_effect: EffectClass::Repository,
+                window: None,
+                repo: "example/repo".to_string(),
+                branch: None,
+                pr: None,
+                environment: None,
+                paths: Vec::new(),
+                description: String::new(),
+            };
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut registry = crate::tools::ToolRegistry::new().with_action_gate(gate, subject);
+            registry.register(Box::new(CountingShell(ran.clone())));
+            let outcome = registry
+                .execute("run_command", serde_json::json!({ "command": "ls" }))
+                .await;
+            assert_eq!(outcome.is_ok(), expected == 1, "{replies:?}");
+            assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), expected);
+            assert_eq!(provider.calls(), 1, "{replies:?}");
+        }
     }
 
     #[tokio::test]

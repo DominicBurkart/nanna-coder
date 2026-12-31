@@ -11,8 +11,7 @@
     # cadence is too much churn for a server we just need a recent
     # version of. This input is consumed via an overlay that replaces
     # `pkgs.ollama` only; everything else stays on the main pin.
-    # Pinned to a commit until nixos-unstable ships a fixed ollama.
-    nixpkgs-ollama.url = "github:NixOS/nixpkgs/15c528c82ac37ef32130759e3119aa0e4b8bc36e";
+    nixpkgs-ollama.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -37,21 +36,6 @@
   };
 
   outputs = { self, nixpkgs, nixpkgs-ollama, flake-utils, rust-overlay, crane, nix2container, cachix }:
-    let
-      ollamaFor = system:
-        let
-          ollamaPkgs = import nixpkgs-ollama { inherit system; config.allowUnfree = false; };
-        in
-        ollamaPkgs.ollama.overrideAttrs (old: {
-          patches = (old.patches or [ ]) ++ [
-            (ollamaPkgs.fetchpatch {
-              url = "https://github.com/ollama/ollama/commit/d285a1ceff6d10dab9b15e8a795f8822a43edc9c.patch";
-              hash = "sha256-vYdJWLai6o0qIGXj7XYT0Ji9l/76GCj8DCyLs+rbvYU=";
-            })
-          ];
-          vendorHash = "sha256-UHzfIaiEKZJ2woVBxlrk6fr9jtYO5oziC3ZObU2k1aQ=";
-        });
-    in
     # Support multiple systems for cross-platform CI
     nixpkgs.lib.recursiveUpdate (flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ] (system:
       let
@@ -63,7 +47,7 @@
           # ~6 months old (see input docstring); ollama on that pin is
           # 0.11.10 which predates Gemma 4 support and returns HTTP
           # 412 on any pull of the project's default `gemma4:e4b`.
-          (final: prev: { ollama = ollamaFor system; })
+          (final: prev: { ollama = nixpkgs-ollama.legacyPackages.${system}.ollama; })
           # Pin security tools to versions with CVSS 4.0 support
           (final: prev: {
             cargo-audit = prev.rustPlatform.buildRustPackage rec {
@@ -139,6 +123,7 @@
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
             (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
+            (pkgs.lib.hasSuffix "/scripts/install.sh" path) ||
             (pkgs.lib.hasInfix "/docs/" path) ||
             (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
             (pkgs.lib.hasInfix "/LICENSE-" path) ||
@@ -310,7 +295,7 @@
             inherit system;
             overlays = [
               (import rust-overlay)
-              (final: prev: { ollama = ollamaFor system; })
+              (final: prev: { ollama = nixpkgs-ollama.legacyPackages.${system}.ollama; })
             ];
             config.allowUnfree = false;
           };
@@ -338,6 +323,7 @@
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
               (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
+              (pkgs.lib.hasSuffix "/scripts/install.sh" path) ||
               (pkgs.lib.hasInfix "/docs/" path) ||
               (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
               (pkgs.lib.hasInfix "/LICENSE-" path) ||
@@ -386,7 +372,7 @@
                     nativeCheckInputs = [ pkgs.jq ];
                     cargoBuildCommand = "cargo auditable build --release --bin nanna";
                   })
-                  pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils
+                  pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils pkgs.git
                 ];
                 pathsToLink = [ "/bin" "/etc" "/share" ];
               };
