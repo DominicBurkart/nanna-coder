@@ -3623,12 +3623,22 @@ mod tests {
         assert!(own.join("messages.jsonl").is_file());
     }
 
-    #[test]
-    fn backlog_sync_reads_the_journals_of_the_other_servers() {
+    #[tokio::test]
+    async fn backlog_sync_reads_the_journals_of_the_other_servers() {
+        use nanna::backlog::BacklogSink;
+        use nanna::scheduler::{JsonlQueueStore, QueueStore, QueuedTask};
         let dir = tempfile::tempdir().unwrap();
         let queue = dir.path().join("queue.jsonl");
-        assert!(backlog_sink(&queue, Vec::new()).is_ok());
-        std::fs::create_dir(dir.path().join("queue.jsonl.server-1")).unwrap();
+        let other = dir.path().join("queue.jsonl.server-1");
+        let task = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 1);
+        JsonlQueueStore::open(&other)
+            .unwrap()
+            .insert(&task)
+            .unwrap();
+        let sink = backlog_sink(&queue, Vec::new()).unwrap();
+        assert_eq!(sink.known().await.unwrap().len(), 1);
+        std::fs::remove_file(&other).unwrap();
+        std::fs::create_dir(&other).unwrap();
         let refused = backlog_sink(&queue, Vec::new()).err().unwrap();
         assert!(refused.to_string().contains("I/O error"), "{refused}");
     }
