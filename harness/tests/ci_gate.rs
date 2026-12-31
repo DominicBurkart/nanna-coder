@@ -516,7 +516,12 @@ fn supply_chain_deny_job_stays_blocking() {
 }
 
 fn job_text(name: &str) -> String {
-    let ci = std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).unwrap();
+    workflow_job_text("ci.yml", name)
+}
+
+fn workflow_job_text(workflow: &str, name: &str) -> String {
+    let path = repo_root().join(".github/workflows").join(workflow);
+    let ci = std::fs::read_to_string(path).unwrap();
     let header = format!("\n  {name}:\n");
     let start = ci.find(&header).unwrap_or_else(|| panic!("no job {name}")) + header.len();
     ci[start..]
@@ -583,4 +588,21 @@ fn manifest_publication_may_be_skipped_only_on_pull_request() {
     let v = run_gate(&n.to_string(), "push", "refs/heads/main", None);
     assert!(!v.ok, "{}", v.output);
     assert!(v.output.contains("publish-manifests"), "{}", v.output);
+}
+
+#[test]
+fn the_install_test_delegates_natively_on_both_linux_architectures() {
+    for name in ["build-images", "linux-bringup"] {
+        let job = workflow_job_text("install-test.yml", name);
+        for needle in [
+            "runs-on: ${{ matrix.runner }}",
+            "- arch: x86_64\n            runner: ubuntu-latest\n",
+            "- arch: aarch64\n            runner: ubuntu-24.04-arm\n",
+        ] {
+            assert!(job.contains(needle), "missing {needle}: {job}");
+        }
+    }
+    let bringup = workflow_job_text("install-test.yml", "linux-bringup");
+    assert!(bringup.contains("bash scripts/ci/delegate_demo.sh"));
+    assert!(!bringup.contains("continue-on-error"), "{bringup}");
 }

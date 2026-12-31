@@ -51,8 +51,18 @@ jobs:
           Write-Host "install.ps1 parses cleanly"
 
   build-images:
-    name: Build harness + ollama images (x86_64-linux)
-    runs-on: ubuntu-latest
+    name: Build harness + ollama images (${{ matrix.arch }}-linux)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            images: container-images
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            images: container-images-aarch64
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -89,23 +99,33 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: container-images
+          name: ${{ matrix.images }}
           path: _images/*.tar
           retention-days: 1
           if-no-files-found: error
 
   linux-bringup:
-    name: Linux full bring-up
-    runs-on: ubuntu-latest
+    name: Linux full bring-up (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            images: container-images
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            images: container-images-aarch64
     needs: build-images
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: container-images
+          name: ${{ matrix.images }}
           path: _images
       - name: Install podman + load images
         run: |
@@ -140,6 +160,24 @@ jobs:
           echo "ollama did not come up in 60s"
           podman logs ollama-service || true
           exit 1
+      - name: Delegate through the installed command and apply the patch
+        run: |
+          set -euo pipefail
+          nohup python3 scripts/ci/fake_ollama.py 18434 >fake-ollama.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS --max-time 2 http://localhost:18434/api/tags && break
+            sleep 1
+          done
+          test "$(podman run --rm --entrypoint /bin/uname nanna-coder-ollama:latest -m)" = "${{ matrix.arch }}"
+          export PATH="$HOME/.local/bin:$PATH"
+          bash scripts/ci/delegate_demo.sh "$HOME/e2e/demo"
+      - name: Failure diagnostics
+        if: failure()
+        run: |
+          podman ps -a || true
+          podman logs --tail 50 ollama-service || true
+          podman run --rm --pod nanna-coder-pod --entrypoint /bin/bash nanna-coder-ollama:latest -c 'cat /etc/hosts' || true
+          cat fake-ollama.log || true
       - name: Tear down
         if: always()
         run: |
@@ -329,7 +367,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$CLEAN_PATH:$HOME/.local/bin"
-          /bin/bash scripts/ci/macos_delegate.sh "$HOME/e2e-home/demo"
+          /bin/bash scripts/ci/delegate_demo.sh "$HOME/e2e-home/demo"
 
       - name: Delegate from a repository under $TMPDIR (a symlinked path on macOS)
         if: success() || failure()
@@ -338,7 +376,7 @@ jobs:
           export PATH="$CLEAN_PATH:$HOME/.local/bin"
           dir=$(mktemp -d)
           echo "logical: $dir  physical: $(cd "$dir" && pwd -P)"
-          /bin/bash scripts/ci/macos_delegate.sh "$dir/demo"
+          /bin/bash scripts/ci/delegate_demo.sh "$dir/demo"
 
       - name: Failure diagnostics
         if: failure()
