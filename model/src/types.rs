@@ -101,16 +101,22 @@ pub struct FunctionDefinition {
     pub raw_parameters: Option<serde_json::Value>,
 }
 
+impl FunctionDefinition {
+    pub fn wire_parameters(&self) -> serde_json::Value {
+        match &self.raw_parameters {
+            Some(raw) => raw.clone(),
+            None => serde_json::to_value(&self.parameters).unwrap_or(serde_json::Value::Null),
+        }
+    }
+}
+
 impl Serialize for FunctionDefinition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut state = serializer.serialize_struct("FunctionDefinition", 3)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("description", &self.description)?;
-        match &self.raw_parameters {
-            Some(raw) => state.serialize_field("parameters", raw)?,
-            None => state.serialize_field("parameters", &self.parameters)?,
-        }
+        state.serialize_field("parameters", &self.wire_parameters())?;
         state.end()
     }
 }
