@@ -11,25 +11,39 @@ runs `nanna init`, delegates a task to a fake Ollama on the Mac
 applies the patch. It uses a fake model and `--no-claude-mcp`, so it tests
 neither real inference nor Claude Code registration.
 
-In [the first run](https://github.com/DominicBurkart/nanna-coder/actions/runs/50623135391/job/156211927127)
-(2026-12-20), the delegation from a repository under `$HOME` passed.
+The job passed in
+[run 51129621416](https://github.com/DominicBurkart/nanna-coder/actions/runs/51129621416)
+(2026-12-22, commit `27eaa100`), including delegation from a repository under
+`$HOME` and one under `$TMPDIR`. `/var` is a symlink to `/private/var`, so the
+second covers a logical working directory that differs from the physical one.
 
-The job failed on one point:
+The podman VM on these runners is slow. Times from that run:
 
-- From a repository under `$TMPDIR`, the `nanna` wrapper fails with
-  `workdir "/var/folders/..." does not exist on container`. `/var` is a symlink
-  to `/private/var`: the wrapper mounts the physical path and sets the logical
-  one as the working directory.
+| Step | Time |
+| --- | --- |
+| One-line install with the published images | 34.5 min |
+| Load the images built from the commit | 6 min |
+| Whole job | 43 min |
 
-It records a second point as a warning and works around it:
+The harness image used to include the Rust toolchain: 2.36 GB of layers, against
+387 MB without it. The flake overrode `installPhase`, which skipped the crane
+hooks that strip references to the toolchain. In
+[run 50631853607](https://github.com/DominicBurkart/nanna-coder/actions/runs/50631853607),
+loading the large images was still running after 25 minutes when the 45-minute
+limit cancelled the job. `disallowedReferences` in `flake.nix` now fails the
+image build if the toolchain returns.
 
-- `scripts/install.sh` cannot install podman on an Intel Mac, because
-  Homebrew's formula requires arm64. The job installs the `.pkg` itself. Podman 6 ships no Intel package, hence the 5.8
-  pin.
+As of 2026-12-22, the first step in the table pulls the large harness image, so
+the job's limit is 60 minutes. Once a build from `main` has published the small
+image, lower the limit to 45.
 
-The published `ghcr.io` images at the time of that run had no `nanna init`. The
-installer only warns when `nanna init` fails, so it still reported success. The
-job checks for that failure with the commit's images, not with the published
+`scripts/install.sh` cannot install podman on an Intel Mac, because Homebrew's
+formula requires arm64. The job records this as a warning and installs the
+`.pkg` itself. Podman 6 ships no Intel package, hence the 5.8 pin.
+
+The published `ghcr.io` images have no `nanna init` yet. The installer only
+warns when `nanna init` fails, so it still reports success. The job fails if
+`nanna init` fails with the commit's images. It does not check the published
 ones.
 
 The job is not part of `install-test-gate`, because Intel runners can queue for
@@ -145,7 +159,7 @@ required for this software`, so Intel Mac users need the upstream `.pkg` from
 [podman 5.8.11](https://github.com/containers/podman/releases/tag/v5.8.11)
 (podman 6 ships no Intel package).
 
-## What would actually give a real signal
+## What would actually give a real signal on Apple Silicon
 
 ### Option A: the maintainer's own Apple Silicon hardware
 
