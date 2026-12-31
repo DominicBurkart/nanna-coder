@@ -40,7 +40,6 @@
     nixpkgs.lib.recursiveUpdate (flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ] (system:
       let
         # Reproducible overlays with pinned versions
-        ollamaPkgs = import nixpkgs-ollama { inherit system; config.allowUnfree = false; };
         overlays = [
           (import rust-overlay)
           # Replace the main nixpkgs ollama with the version from
@@ -48,7 +47,7 @@
           # ~6 months old (see input docstring); ollama on that pin is
           # 0.11.10 which predates Gemma 4 support and returns HTTP
           # 412 on any pull of the project's default `gemma4:e4b`.
-          (final: prev: { ollama = ollamaPkgs.ollama; })
+          (final: prev: { ollama = nixpkgs-ollama.legacyPackages.${system}.ollama; })
           # Pin security tools to versions with CVSS 4.0 support
           (final: prev: {
             cargo-audit = prev.rustPlatform.buildRustPackage rec {
@@ -120,6 +119,7 @@
             (pkgs.lib.hasInfix "/tests/fixtures/" path) ||
             (pkgs.lib.hasSuffix "/.github/CODEOWNERS" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci.yml" path) ||
+            (pkgs.lib.hasSuffix "/.github/workflows/ci-integration.yml" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate.sh" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
@@ -320,6 +320,7 @@
               (pkgs.lib.hasInfix "/tests/fixtures/" path) ||
               (pkgs.lib.hasSuffix "/.github/CODEOWNERS" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci.yml" path) ||
+              (pkgs.lib.hasSuffix "/.github/workflows/ci-integration.yml" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate.sh" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
@@ -351,15 +352,11 @@
           harness = craneLib.buildPackage {
             inherit src cargoArtifacts;
             buildInputs = commonBuildInputs;
-            nativeBuildInputs = commonNativeBuildInputs;
+            nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
             nativeCheckInputs = [ pkgs.jq ];
-            cargoBuildCommand = "cargo build --release --bin nanna";
+            cargoBuildCommand = "cargo auditable build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
             cargoTestCommand = "cargo test --package nanna";
-            installPhaseCommand = ''
-              mkdir -p $out/bin
-              cp target/release/nanna $out/bin/
-            '';
           };
 
           # Container images (Linux only)
@@ -373,14 +370,10 @@
                   (craneLib.buildPackage {
                     inherit src cargoArtifacts;
                     buildInputs = commonBuildInputs;
-                    nativeBuildInputs = commonNativeBuildInputs;
+                    nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
                     nativeCheckInputs = [ pkgs.jq ];
                     disallowedReferences = [ rustToolchain ];
-                    cargoBuildCommand = "cargo build --release --bin nanna";
-                    installPhaseCommand = ''
-                      mkdir -p $out/bin
-                      cp target/release/nanna $out/bin/
-                    '';
+                    cargoBuildCommand = "cargo auditable build --release --bin nanna";
                   })
                   pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils pkgs.git
                 ];
@@ -431,13 +424,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhaseCommand = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { };
 
@@ -447,13 +436,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhaseCommand = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { model = "XiaomiMiMo/MiMo-V2-Flash"; };
 
@@ -463,13 +448,9 @@
             harness = (craneLib.buildPackage {
               inherit src cargoArtifacts;
               buildInputs = commonBuildInputs;
-              nativeBuildInputs = commonNativeBuildInputs;
+              nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
               nativeCheckInputs = [ pkgs.jq ];
-              cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhaseCommand = ''
-                mkdir -p $out/bin
-                cp target/release/nanna $out/bin/
-              '';
+              cargoBuildCommand = "cargo auditable build --release --bin nanna";
             });
           }).vllmImage { model = "Qwen/Qwen3-Coder-30B-A3B-Instruct"; };
 
