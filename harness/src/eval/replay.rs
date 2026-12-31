@@ -70,6 +70,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new("git");
     command
         .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.autocrlf=false"])
         .args(args)
         .current_dir(dir);
     for (name, _) in std::env::vars_os() {
