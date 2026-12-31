@@ -462,7 +462,7 @@ fn a_container_that_will_not_start_is_an_error_and_is_still_removed() {
 }
 
 #[test]
-fn the_check_is_executed_inside_the_named_container() {
+fn a_check_without_a_container_runtime_is_an_error() {
     let handle = ContainerHandle {
         name: "c".to_string(),
         runtime: ContainerRuntime::None,

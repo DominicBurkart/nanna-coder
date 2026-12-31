@@ -245,6 +245,15 @@ fn run_scores_every_case_in_a_networkless_container_and_compare_reads_it_back() 
         runs.iter().all(|line| line.contains("--network=none")),
         "{calls}"
     );
+    for run in &runs {
+        let name = run.split(' ').find(|word| word.starts_with("nanna-eval-"));
+        let name = name.unwrap();
+        let checked = calls.lines().any(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            words[0] == "exec" && words.contains(&name) && line.contains("-w /work ")
+        });
+        assert!(checked, "no exec in /work of {name}: {calls}");
+    }
     assert_eq!(
         std::fs::read_to_string(bench.path("repo/src/lib.rs")).unwrap(),
         "pub fn add() {}\n"
