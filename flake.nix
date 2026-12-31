@@ -372,6 +372,7 @@
                     buildInputs = commonBuildInputs;
                     nativeBuildInputs = commonNativeBuildInputs ++ [ pkgs.cargo-auditable ];
                     nativeCheckInputs = [ pkgs.jq ];
+                    disallowedReferences = [ rustToolchain ];
                     cargoBuildCommand = "cargo auditable build --release --bin nanna";
                   })
                   pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils pkgs.git
