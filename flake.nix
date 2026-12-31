@@ -124,6 +124,7 @@
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
             (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
+            (pkgs.lib.hasSuffix "/scripts/install.sh" path) ||
             (pkgs.lib.hasInfix "/docs/" path) ||
             (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
             (pkgs.lib.hasInfix "/LICENSE-" path) ||
@@ -293,7 +294,10 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ (import rust-overlay) ];
+            overlays = [
+              (import rust-overlay)
+              (final: prev: { ollama = nixpkgs-ollama.legacyPackages.${system}.ollama; })
+            ];
             config.allowUnfree = false;
           };
           rustToolchain = pkgs.rust-bin.stable."1.87.0".default.override {
@@ -320,6 +324,7 @@
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
               (pkgs.lib.hasSuffix "/AGENTS.md" path) ||
+              (pkgs.lib.hasSuffix "/scripts/install.sh" path) ||
               (pkgs.lib.hasInfix "/docs/" path) ||
               (pkgs.lib.hasInfix "/evals/scorecards/" path) ||
               (pkgs.lib.hasInfix "/LICENSE-" path) ||
@@ -351,7 +356,7 @@
             cargoBuildCommand = "cargo build --release --bin nanna";
             cargoCheckCommand = "cargo check --bin nanna";
             cargoTestCommand = "cargo test --package nanna";
-            installPhase = ''
+            installPhaseCommand = ''
               mkdir -p $out/bin
               cp target/release/nanna $out/bin/
             '';
@@ -370,13 +375,14 @@
                     buildInputs = commonBuildInputs;
                     nativeBuildInputs = commonNativeBuildInputs;
                     nativeCheckInputs = [ pkgs.jq ];
+                    disallowedReferences = [ rustToolchain ];
                     cargoBuildCommand = "cargo build --release --bin nanna";
-                    installPhase = ''
+                    installPhaseCommand = ''
                       mkdir -p $out/bin
                       cp target/release/nanna $out/bin/
                     '';
                   })
-                  pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils
+                  pkgs.cacert pkgs.tzdata pkgs.bash pkgs.coreutils pkgs.git
                 ];
                 pathsToLink = [ "/bin" "/etc" "/share" ];
               };
@@ -428,7 +434,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -444,7 +450,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';
@@ -460,7 +466,7 @@
               nativeBuildInputs = commonNativeBuildInputs;
               nativeCheckInputs = [ pkgs.jq ];
               cargoBuildCommand = "cargo build --release --bin nanna";
-              installPhase = ''
+              installPhaseCommand = ''
                 mkdir -p $out/bin
                 cp target/release/nanna $out/bin/
               '';

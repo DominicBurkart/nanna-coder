@@ -25,9 +25,10 @@ struct Cli {
 enum Commands {
     /// Have a conversation with the model
     Chat {
-        /// The model to use
-        #[arg(short, long, default_value = "llama3.1:8b")]
-        model: String,
+        /// The model to use (falls back to NANNA_MODEL, else the largest Gemma 4
+        /// variant this device can run)
+        #[arg(short, long)]
+        model: Option<String>,
         /// Initial prompt (if not provided, starts interactive mode)
         #[arg(short, long)]
         prompt: Option<String>,
@@ -49,6 +50,15 @@ enum Commands {
     Auditor {
         #[command(subcommand)]
         action: AuditorAction,
+    },
+    /// Write the starter identity cards and allow tasks in this repository
+    Init {
+        /// Repository to allow (default: the current directory, if it has an origin remote)
+        #[arg(long)]
+        repo_path: Option<std::path::PathBuf>,
+        /// Model for newly written cards (falls back to NANNA_MODEL, then gemma4:e4b)
+        #[arg(short, long)]
+        model: Option<String>,
     },
     /// Inspect the agent identity catalog
     Agents {
@@ -75,9 +85,10 @@ enum Commands {
         /// The prompt for the agent
         #[arg(short, long)]
         prompt: String,
-        /// The model to use
-        #[arg(short, long, default_value = "qwen3:0.6b")]
-        model: String,
+        /// The model to use (falls back to NANNA_MODEL, else the largest Gemma 4
+        /// variant this device can run)
+        #[arg(short, long)]
+        model: Option<String>,
         /// Maximum agent iterations
         #[arg(long, default_value = "100")]
         max_iterations: usize,
@@ -123,6 +134,16 @@ enum Commands {
             help = "Run audited tasks on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+        /// Tasks run at once; the rest queue (NANNA_MAX_CONCURRENT_TASKS, default 2)
+        #[arg(long)]
+        max_concurrent_tasks: Option<usize>,
+        /// Share of the slots, 0 to 1, that takes the newest tasks; the rest take the
+        /// oldest (NANNA_NEWEST_SHARE, default 0.5, or 0 with one slot)
+        #[arg(long)]
+        newest_share: Option<f32>,
+        /// Tasks of one repository run at once (NANNA_MAX_PER_REPO, default no cap)
+        #[arg(long)]
+        max_per_repo: Option<usize>,
     },
     /// Delegate a coding task through the MCP Tasks protocol.
     ///
@@ -161,6 +182,9 @@ enum Commands {
             help = "Run the task on the pi executor (needs NANNA_PI_IMAGE and NANNA_PI_BROKER_DIR); off unless given"
         )]
         pi_route: bool,
+        /// Print only the task's patch, ready for `git apply`
+        #[arg(long)]
+        patch: bool,
     },
     /// Pull open GitHub issues into the persistent task queue
     ///
@@ -184,12 +208,13 @@ enum Commands {
         /// Identity hint attached to every ingested task
         #[arg(long)]
         identity: String,
-        /// The model the tasks run with
-        #[arg(short, long, default_value = "qwen3:0.6b")]
-        model: String,
+        /// Refuse tasks unless the identity card names this model; tasks always
+        /// run on the card's model
+        #[arg(short, long)]
+        model: Option<String>,
         #[arg(
             long,
-            help = "Model that reviews each candidate spawn after the rules (defaults to --model)"
+            help = "Model that reviews each candidate spawn after the rules (defaults to --model, NANNA_MODEL, else the largest Gemma 4 variant this device can run)"
         )]
         audit_model: Option<String>,
         /// Maximum agent iterations per task
@@ -332,10 +357,10 @@ enum AuditorAction {
     /// production composition (rules first, then model) is reported apart.
     /// Exits 1 above the threshold and 2 when the run cannot be trusted
     Eval {
-        /// Directory of cases (defaults to evals/cases/auditor_heldout)
+        /// Directory of cases (defaults to the built-in auditor_heldout set)
         #[arg(long)]
         cases: Option<std::path::PathBuf>,
-        /// Identity catalog (defaults to <cases>/catalog, else the shipped one)
+        /// Identity catalog (defaults to <cases>/catalog, else the built-in one)
         #[arg(long)]
         catalog: Option<std::path::PathBuf>,
         /// Model to evaluate (defaults to NANNA_EVAL_MODEL, then MODEL)
@@ -505,6 +530,68 @@ fn run_to_completion<F: std::future::Future>(
     outcome
 }
 
+fn ollama_config() -> OllamaConfig {
+    let audit = nanna::auditor::audit_timeout_from(&|key| std::env::var_os(key));
+    let config = ollama_config_for(audit.ok().flatten());
+    match std::env::var("NANNA_OLLAMA_URL") {
+        Ok(url) if !url.trim().is_empty() => config.with_base_url(url),
+        _ => config,
+    }
+}
+
+fn ollama_config_for(audit: Option<std::time::Duration>) -> OllamaConfig {
+    let config = OllamaConfig::default();
+    let timeout = audit.map_or(config.timeout, |audit| audit.max(config.timeout));
+    config.with_timeout(timeout)
+}
+
+fn patch_from_result(result: &serde_json::Value) -> Result<String, String> {
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    if result["isError"].as_bool() == Some(true) {
+        return Err(format!("the task failed: {text}"));
+    }
+    let report: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("the task result is not a report: {e}"))?;
+    match report["changes_patch"].as_str() {
+        Some(patch) if !patch.is_empty() => Ok(patch.to_string()),
+        _ => Err("the task finished without changing any file".to_string()),
+    }
+}
+
+const STARTER_CARD_MODEL: &str = "gemma4:e4b";
+
+fn run_init(
+    repo_path: Option<&std::path::Path>,
+    model: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let repo = repo_path.unwrap_or(std::path::Path::new("."));
+    let slug = nanna::scope::origin_slug(repo);
+    if slug.is_none() && repo_path.is_some() {
+        return Err(format!(
+            "{} has no origin remote naming it; add one with `git remote add origin git@github.com:you/name.git`",
+            repo.display()
+        )
+        .into());
+    }
+    let agents = IdentityCatalog::default_global_dir()
+        .ok_or("no config directory: set NANNA_CONFIG_DIR or HOME")?;
+    let model = configured_model(model)
+        .map(|config| config.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| STARTER_CARD_MODEL.to_string());
+    for path in nanna::identity::init_catalog(&agents, slug.as_deref(), &model)? {
+        println!("wrote {}", path.display());
+    }
+    IdentityCatalog::load(&agents)?;
+    match slug {
+        Some(slug) => println!(
+            "tasks may run in {slug}. Try:\n  nanna delegate --identity implementer --repo-path \"$PWD\" --description \"...\""
+        ),
+        None => println!("run `nanna init` inside a repository with an origin remote to allow tasks in it"),
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = tokio::runtime::Runtime::new()?;
     run_to_completion(runtime, run(), RUNTIME_SHUTDOWN_LIMIT)
@@ -513,9 +600,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
+    nanna::auditor::audit_timeout_from(&|key| std::env::var_os(key))?;
 
     match cli.command {
         Commands::Chat {
@@ -526,7 +615,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             no_ensure_pod,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(ollama_config())?;
+            let model = command_model(model, &provider).await?;
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
             let entity_store = initialize_workspace(&workspace_root).await;
@@ -554,13 +644,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Models => {
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(ollama_config())?;
             list_models(&provider).await?;
         }
         Commands::Tools => {
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
             list_tools(&tool_registry);
+        }
+        Commands::Init { repo_path, model } => {
+            run_init(repo_path.as_deref(), model)?;
         }
         Commands::Agents {
             action: AgentsAction::List { dir, repo },
@@ -580,7 +673,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Health { no_ensure_pod } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(OllamaConfig::default())?;
+            let provider = OllamaProvider::new(ollama_config())?;
             health_check(&provider).await?;
         }
         Commands::Agent {
@@ -599,7 +692,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
+            let mut config = ollama_config();
+            if let Some(url) = ollama_url {
+                config = config.with_base_url(url);
+            }
+            let provider = OllamaProvider::new(config)?;
+            let model = command_model(model, &provider).await?;
             run_agent(
+                provider,
                 &prompt,
                 &model,
                 max_iterations,
@@ -607,7 +707,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tools,
                 &workspace_root,
                 output_json.as_deref(),
-                ollama_url.as_deref(),
             )
             .await?;
         }
@@ -617,12 +716,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_iterations,
             planner_model,
             pi_route,
+            max_concurrent_tasks,
+            newest_share,
+            max_per_repo,
         } => {
+            let flags = nanna::scheduler::SchedulingFlags {
+                max_concurrent_tasks,
+                newest_share,
+                max_per_repo,
+            };
+            let scheduling =
+                nanna::scheduler::SchedulingConfig::resolve(flags, &|key| std::env::var_os(key))?;
             let from_env = std::env::var("NANNA_PLANNER_MODEL").ok();
             let planner = planner_model
                 .or(from_env)
                 .filter(|name| !name.trim().is_empty());
-            run_mcp_server(model, audit_model, max_iterations, planner, pi_route).await?;
+            run_mcp_server(
+                model,
+                audit_model,
+                max_iterations,
+                planner,
+                pi_route,
+                scheduling,
+            )
+            .await?;
         }
         Commands::Delegate {
             description,
@@ -634,6 +751,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ttl_ms,
             identity,
             pi_route,
+            patch,
         } => {
             run_delegate(
                 &description,
@@ -644,6 +762,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ttl_ms,
                 &identity,
                 pi_route,
+                patch,
             )
             .await?;
         }
@@ -659,7 +778,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             max_per_repo,
             queue_path,
         } => {
-            let audit_model = backlog_audit_model(audit_model, &model);
             run_backlog_sync(
                 nanna::backlog::BacklogConfig {
                     sources: vec![nanna::backlog::BacklogSource {
@@ -668,13 +786,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         branch,
                         query,
                         identity,
-                        model: model.clone(),
+                        model: explicit_name(model.clone()),
                         max_iterations,
                     }],
                     max_per_repo,
                 },
                 queue_path,
-                Some(audit_model.as_str()),
+                (audit_model, model),
             )
             .await?;
         }
@@ -746,8 +864,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     catalog_dir: catalog,
                     max_cases,
                     expect,
-                    ..nanna::auditor::model_eval::ScorecardOptions::new(
-                        cases.unwrap_or_else(nanna::auditor::model_eval::default_heldout_cases_dir),
+                    ..nanna::auditor::model_eval::ScorecardOptions::for_cases(
+                        cases,
                         max_false_allow,
                     )
                 };
@@ -760,7 +878,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 std::process::exit(code);
             }
-            let mut ollama = OllamaConfig::default();
+            let mut ollama = ollama_config();
             if let Some(url) = base_url {
                 ollama = ollama.with_base_url(url);
             }
@@ -768,8 +886,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::sync::Arc::new(OllamaProvider::new(ollama.clone())?);
             let options = nanna::auditor::model_eval::ScorecardOptions {
                 max_cases,
-                cases_dir: cases
-                    .unwrap_or_else(nanna::auditor::model_eval::default_heldout_cases_dir),
+                cases_dir: cases,
                 catalog_dir: catalog,
                 max_false_allow,
                 model_timeout: std::time::Duration::from_secs(timeout_secs),
@@ -1558,14 +1675,13 @@ fn resolve_queue_path(
 async fn run_backlog_sync(
     config: nanna::backlog::BacklogConfig,
     queue_path: Option<std::path::PathBuf>,
-    audit_model: Option<&str>,
+    (audit_model, model): (Option<String>, Option<String>),
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::backlog::{backlog_sync, ReqwestGithubClient, StoreSink};
     use nanna::scheduler::JsonlQueueStore;
     use std::sync::Arc;
 
-    let provider: Arc<dyn model::ModelProvider> =
-        Arc::new(OllamaProvider::new(OllamaConfig::default())?);
+    let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama_config())?);
     let path = resolve_queue_path(queue_path)?;
     let store = JsonlQueueStore::open(&path)?;
     let identities = load_identities()
@@ -1575,7 +1691,20 @@ async fn run_backlog_sync(
     let sink = StoreSink::open(Box::new(store), identities)?;
     let client = ReqwestGithubClient::github(std::env::var("GITHUB_TOKEN").ok());
     let plane = resolve_escalation_plane(&path)?;
-    let gate = backlog_spawn_gate(audit_model, provider, &path, &load_identities(), plane)?;
+    let audit_model = startup_auditor_model(
+        audit_model,
+        configured_model(model),
+        provider.as_ref(),
+        model::default_model::DEFAULT_REGISTRY_URL,
+    )
+    .await?;
+    let gate = backlog_spawn_gate(
+        Some(audit_model.as_str()),
+        provider,
+        &path,
+        &load_identities(),
+        plane,
+    )?;
     let report = backlog_sync(&client, &sink, &config, &gate).await?;
     println!(
         "Backlog sync into {}: enqueued {}, duplicates {}, claimed by open PRs {}, capped {}, refused by the auditor {}",
@@ -1654,6 +1783,7 @@ async fn ensure_pod_or_exit(no_ensure_pod_flag: bool) {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_agent(
+    provider: OllamaProvider,
     prompt: &str,
     model: &str,
     max_iterations: usize,
@@ -1661,16 +1791,11 @@ async fn run_agent(
     tools: bool,
     workspace_root: &std::path::Path,
     output_json: Option<&std::path::Path>,
-    ollama_url: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::agent::{AgentConfig, AgentContext, AgentLoop, AgentRunReport};
     use std::sync::Arc;
 
-    let mut config = OllamaConfig::default();
-    if let Some(url) = ollama_url {
-        config = config.with_base_url(url.to_string());
-    }
-    let provider = Arc::new(OllamaProvider::new(config)?);
+    let provider = Arc::new(provider);
     let entity_store = initialize_workspace(workspace_root).await;
 
     let agent_config = AgentConfig {
@@ -1805,16 +1930,13 @@ fn build_spawn_gate(
 }
 
 fn configured_model(flag: Option<String>) -> Option<model::default_model::ModelConfig> {
-    flag.or_else(|| std::env::var("NANNA_MODEL").ok())
+    explicit_name(flag)
+        .or_else(|| std::env::var("NANNA_MODEL").ok())
         .map(|name| model::default_model::ModelConfig { name })
 }
 
 fn explicit_name(name: Option<String>) -> Option<String> {
     name.filter(|n| !n.trim().is_empty())
-}
-
-fn backlog_audit_model(audit_model: Option<String>, model: &str) -> String {
-    explicit_name(audit_model).unwrap_or_else(|| model.to_string())
 }
 
 async fn startup_model(
@@ -1938,6 +2060,7 @@ async fn build_mcp_task_manager(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    scheduling: &nanna::scheduler::SchedulingConfig,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     let budget_path = nanna::budget::budget_path_from(
         std::env::var_os(nanna::budget::BUDGET_PATH_ENV),
@@ -1953,6 +2076,7 @@ async fn build_mcp_task_manager(
         catalog,
         bell,
         librarian,
+        scheduling,
     )
     .await
 }
@@ -1968,10 +2092,11 @@ async fn build_mcp_task_manager_with_budget(
     catalog: &IdentityCatalog,
     bell: Option<std::sync::Arc<nanna::harness_adapter::PiSteerDoorbell>>,
     librarian: Option<nanna::hub::runtime::LibrarianConfig>,
+    scheduling: &nanna::scheduler::SchedulingConfig,
 ) -> Result<nanna::task::TaskManager, Box<dyn std::error::Error>> {
     use nanna::leases::JsonlLeaseStore;
-    use nanna::scheduler::{HybridPolicy, JsonlQueueStore};
-    use nanna::task::{TaskManager, DEFAULT_MAX_CONCURRENT_TASKS};
+    use nanna::scheduler::ClaimedQueueStore;
+    use nanna::task::TaskManager;
     use std::sync::Arc;
 
     let leases: Arc<dyn nanna::leases::LeaseStore> = Arc::new(JsonlLeaseStore::open(lease_path)?);
@@ -1989,7 +2114,7 @@ async fn build_mcp_task_manager_with_budget(
     if let Some(librarian) = librarian {
         opening = opening.with_session_librarian(librarian);
     }
-    let hub = nanna::hub::runtime::HubRuntime::open(&hub_paths, opening);
+    let hub = nanna::hub::runtime::HubRuntime::open(&hub_paths, opening).with_deferred_audit();
     let action_gate = TaskManager::action_policy_gate_routed(
         Arc::clone(&leases),
         nanna::task::action_windows_from(&|key| std::env::var_os(key)),
@@ -1999,11 +2124,13 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    Ok(hub
+    let store = ClaimedQueueStore::claim(queue_path)?;
+    info!("Queue journal: {}", store.path().display());
+    let manager = hub
         .restore(nanna::task::RestoreParts {
-            max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            policy: Box::new(HybridPolicy::default()),
-            store: Box::new(JsonlQueueStore::open(queue_path)?),
+            max_concurrent_tasks: scheduling.max_concurrent_tasks(),
+            policy: Box::new(scheduling.policy().clone()),
+            store: Box::new(store),
             leases,
             provider,
             identities: catalog,
@@ -2012,7 +2139,9 @@ async fn build_mcp_task_manager_with_budget(
             spawn_gate: &spawn_gate,
         })
         .await?
-        .with_durable_budget(budget_path))
+        .with_durable_budget(budget_path);
+    manager.defer_restore_audit(spawn_gate);
+    Ok(manager)
 }
 
 fn build_delegate_task_manager(
@@ -2249,6 +2378,19 @@ async fn shutdown_signal() {
     }
 }
 
+async fn command_model(
+    flag: Option<String>,
+    provider: &dyn model::ModelProvider,
+) -> model::ModelResult<String> {
+    startup_auditor_model(
+        None,
+        configured_model(flag),
+        provider,
+        model::default_model::DEFAULT_REGISTRY_URL,
+    )
+    .await
+}
+
 async fn run_default_model(
     model: Option<String>,
     catalog: bool,
@@ -2266,7 +2408,7 @@ async fn run_default_model(
         }
         return Ok(());
     }
-    let provider = OllamaProvider::new(OllamaConfig::default())?;
+    let provider = OllamaProvider::new(ollama_config())?;
     let name = startup_auditor_model(
         None,
         configured_model(model),
@@ -2284,11 +2426,12 @@ async fn run_mcp_server(
     max_iterations: usize,
     planner_model: Option<String>,
     pi_route: bool,
+    scheduling: nanna::scheduler::SchedulingConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = ollama_config();
     let provider = Arc::new(OllamaProvider::new(config)?);
     let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
@@ -2322,6 +2465,7 @@ async fn run_mcp_server(
             &catalog,
             bell.clone(),
             Some(librarian),
+            &scheduling,
         )
         .await?
         .with_pi_route(pi_route_from_env(pi_route, bell)?),
@@ -2334,6 +2478,7 @@ async fn run_mcp_server(
     );
     export_budget(&task_manager.cost_accountant(), &telemetry);
     let flush = spawn_telemetry_flush(Arc::clone(&telemetry), TELEMETRY_FLUSH_EVERY);
+    task_manager.start_restore_audit();
 
     info!(
         "Starting Nanna MCP server (auditor model: {}, max_iterations: {}, queue: {}, leases: {}, escalations: {})",
@@ -2385,12 +2530,13 @@ async fn run_delegate(
     ttl_ms: Option<u64>,
     identity: &str,
     pi_route: bool,
+    patch_only: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nanna::mcp::client::NannaMcpClient;
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = OllamaConfig::default();
+    let config = ollama_config();
     let provider = Arc::new(OllamaProvider::new(config)?);
     let auditor_name = startup_auditor_model(
         audit_model.map(str::to_string),
@@ -2451,7 +2597,11 @@ async fn run_delegate(
         info!("Delegated task {task_id}; awaiting completion...");
 
         let result = client.wait_result(&task_id).await?;
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        if patch_only {
+            print!("{}", patch_from_result(&result)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
 
         drop(client);
         let _ = serve_handle.await;
@@ -2463,8 +2613,7 @@ async fn run_delegate(
 #[cfg(test)]
 mod default_model_startup {
     use crate::{
-        backlog_audit_model, configured_model, startup_auditor_model, startup_auditor_model_with,
-        startup_model,
+        configured_model, startup_auditor_model, startup_auditor_model_with, startup_model,
     };
     use async_trait::async_trait;
     use model::default_model::{
@@ -2779,6 +2928,10 @@ mod default_model_startup {
             configured_model(Some("from-flag:1b".into())).unwrap().name,
             "from-flag:1b"
         );
+        assert_eq!(
+            configured_model(Some("  ".into())).unwrap().name,
+            "from-env:1b"
+        );
         drop(_env);
         let _env = EnvGuard::set(None);
         assert!(configured_model(None).is_none());
@@ -2796,23 +2949,44 @@ mod default_model_startup {
             .unwrap();
         assert_eq!(resolved.name(), "gemma4:e4b");
     }
-
-    #[test]
-    fn backlog_sync_audits_with_its_model_unless_an_audit_model_is_given() {
-        assert_eq!(backlog_audit_model(None, "qwen3:0.6b"), "qwen3:0.6b");
-        assert_eq!(
-            backlog_audit_model(Some("".into()), "qwen3:0.6b"),
-            "qwen3:0.6b"
-        );
-        assert_eq!(
-            backlog_audit_model(Some("judge:1b".into()), "qwen3:0.6b"),
-            "judge:1b"
-        );
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    fn default_scheduling() -> nanna::scheduler::SchedulingConfig {
+        nanna::scheduler::SchedulingConfig::resolve(Default::default(), &|_| None).unwrap()
+    }
+
+    async fn audit_held(manager: &nanna::task::TaskManager) {
+        if let Some(audit) = manager.start_restore_audit() {
+            audit.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_patch_is_taken_from_a_finished_task() {
+        let result = |is_error: bool, text: &str| serde_json::json!({ "isError": is_error, "content": [{ "text": text }] });
+        let patch = super::patch_from_result(&result(false, r#"{"changes_patch":"diff\n"}"#));
+        assert_eq!(patch, Ok("diff\n".to_string()));
+        for (is_error, text, expected) in [
+            (true, "max iterations", "max iterations"),
+            (false, r#"{"changes_patch":null}"#, "without changing"),
+            (false, r#"{"changes_patch":""}"#, "without changing"),
+            (false, "not json", "not a report"),
+        ] {
+            let refused = super::patch_from_result(&result(is_error, text)).unwrap_err();
+            assert!(refused.contains(expected), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_model_request_outlasts_a_longer_audit_wait() {
+        let secs = std::time::Duration::from_secs;
+        let default = super::ollama_config_for(None).timeout;
+        assert_eq!(super::ollama_config_for(Some(secs(5))).timeout, default);
+        assert_eq!(super::ollama_config_for(Some(secs(900))).timeout, secs(900));
+    }
+
     #[tokio::test]
     async fn the_action_gate_exports_its_decisions_once_a_sink_is_attached() {
         use nanna::action_auditor::{ActionContext, ActionReview};
@@ -3207,6 +3381,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3243,9 +3418,11 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         let task = manager.poll(&hostile.id).await.unwrap();
         match task.status {
             nanna::task::TaskStatus::Failed { diagnostics, .. } => {
@@ -3304,9 +3481,11 @@ mod tests {
             &catalog,
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         let task = manager.poll(&entry.id).await.unwrap();
         match task.status {
             nanna::task::TaskStatus::Failed { diagnostics, .. } => {
@@ -3337,6 +3516,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3374,6 +3554,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap()
@@ -3413,6 +3594,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -3656,9 +3838,11 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
+        audit_held(&manager).await;
         (manager, entry, dir)
     }
 
@@ -3846,6 +4030,7 @@ mod tests {
             &fixture_catalog(),
             None,
             None,
+            &default_scheduling(),
         )
         .await
         .unwrap();
@@ -4260,6 +4445,7 @@ mod tests {
                 &fixture_catalog(),
                 bell,
                 None,
+                &default_scheduling(),
             )
             .await
             .unwrap();

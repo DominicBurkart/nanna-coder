@@ -575,8 +575,10 @@ impl BudgetStore for InMemoryBudgetStore {
 pub struct FileBudgetStore {
     path: PathBuf,
     ledger: Mutex<Ledger>,
-    _lock: std::fs::File,
 }
+
+const LOCK_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const LOCK_RETRY_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 
 pub const BUDGET_PATH_ENV: &str = "NANNA_BUDGET_PATH";
 
@@ -637,10 +639,21 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl FileBudgetStore {
+    /// Open the ledger at `path`. Any number of processes may hold it open: each change is
+    /// made under a file lock on the ledger as it is on disk, so they share its ceilings.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, BudgetStoreError> {
         let path = path.into();
-        let lock = Self::acquire_lock(&path)?;
-        let ledger = match std::fs::read(&path) {
+        let _lock = Self::acquire_lock(&path)?;
+        let ledger = Self::load(&path)?.unwrap_or_default();
+        Ok(Self {
+            path,
+            ledger: Mutex::new(ledger),
+        })
+    }
+
+    fn load(path: &std::path::Path) -> Result<Option<Ledger>, BudgetStoreError> {
+        let path = path.to_path_buf();
+        match std::fs::read(&path) {
             Ok(bytes) => {
                 let snapshot: LedgerSnapshot = match serde_json::from_slice(&bytes) {
                     Ok(snapshot) => snapshot,
@@ -648,20 +661,12 @@ impl FileBudgetStore {
                 };
                 snapshot
                     .validate()
-                    .map_err(|reason| BudgetStoreError::Invalid {
-                        path: path.clone(),
-                        reason,
-                    })?;
-                Ledger::from_snapshot(snapshot)
+                    .map_err(|reason| BudgetStoreError::Invalid { path, reason })?;
+                Ok(Some(Ledger::from_snapshot(snapshot)))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
-            Err(source) => return Err(BudgetStoreError::Io { path, source }),
-        };
-        Ok(Self {
-            path,
-            ledger: Mutex::new(ledger),
-            _lock: lock,
-        })
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(BudgetStoreError::Io { path, source }),
+        }
     }
 
     fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, BudgetStoreError> {
@@ -683,7 +688,16 @@ impl FileBudgetStore {
             .write(true)
             .open(&lock_path)
             .map_err(io)?;
-        lock_outcome(path, &lock_path, fs4::FileExt::try_lock(&file)).map(|()| file)
+        let attempt = || lock_outcome(path, &lock_path, fs4::FileExt::try_lock(&file));
+        let started = std::time::Instant::now();
+        let mut outcome = attempt();
+        while matches!(outcome, Err(BudgetStoreError::Locked { .. }))
+            && started.elapsed() < LOCK_WAIT_LIMIT
+        {
+            std::thread::sleep(LOCK_RETRY_EVERY);
+            outcome = attempt();
+        }
+        outcome.map(|()| file)
     }
 
     fn persist(&self, ledger: &Ledger) -> std::io::Result<()> {
@@ -706,6 +720,14 @@ impl FileBudgetStore {
         f: impl FnOnce(&mut Ledger) -> (Result<R, BudgetError>, bool),
     ) -> Result<R, BudgetError> {
         let mut ledger = self.ledger.lock().expect("budget ledger poisoned");
+        let unsaved = |message: String| BudgetError::Persist {
+            path: self.path.clone(),
+            message,
+        };
+        let _lock = Self::acquire_lock(&self.path).map_err(|e| unsaved(e.to_string()))?;
+        if let Some(current) = Self::load(&self.path).map_err(|e| unsaved(e.to_string()))? {
+            *ledger = current;
+        }
         let before = ledger.clone();
         let (result, changed) = f(&mut ledger);
         if changed {
@@ -721,7 +743,12 @@ impl FileBudgetStore {
     }
 
     fn read<R>(&self, f: impl FnOnce(&Ledger) -> R) -> R {
-        f(&self.ledger.lock().expect("budget ledger poisoned"))
+        let mut ledger = self.ledger.lock().expect("budget ledger poisoned");
+        match Self::load(&self.path) {
+            Ok(current) => current.into_iter().for_each(|current| *ledger = current),
+            Err(e) => tracing::error!("reading the last known budget ledger: {e}"),
+        }
+        f(&ledger)
     }
 }
 
@@ -1777,16 +1804,70 @@ mod tests {
     }
 
     #[test]
-    fn a_second_open_of_the_same_store_is_refused_while_the_first_is_alive() {
+    fn two_open_stores_on_one_file_share_one_ceiling() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.json");
         let first = FileBudgetStore::open(&path).unwrap();
+        let second = FileBudgetStore::open(&path).unwrap();
+        let key = |task| ChargeKey {
+            identity: "id",
+            task_id: task,
+            repo: "o/n",
+            class: BudgetClass::Ci,
+            day: now().to_zoned(jiff::tz::TimeZone::UTC).date(),
+        };
+        let limits = BudgetLimits {
+            max_count_per_day: Some(2),
+            ..BudgetLimits::UNLIMITED
+        };
+        first.try_charge(&key("a"), &limits).unwrap();
+        second.try_charge(&key("b"), &limits).unwrap();
+        assert!(first.try_charge(&key("c"), &limits).is_err());
+        assert!(second.try_charge(&key("d"), &limits).is_err());
+        assert_eq!(
+            first
+                .day_usage(
+                    "id",
+                    BudgetClass::Ci,
+                    now().to_zoned(jiff::tz::TimeZone::UTC).date()
+                )
+                .count,
+            2
+        );
+    }
+
+    #[test]
+    fn a_held_file_lock_refuses_the_charge_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+        let store = FileBudgetStore::open(&path).unwrap();
+        let held = crate::filelock::exclusive(&path).unwrap();
         assert!(matches!(
             FileBudgetStore::open(&path),
             Err(BudgetStoreError::Locked { .. })
         ));
-        drop(first);
-        assert!(FileBudgetStore::open(&path).is_ok());
+        assert!(matches!(
+            store.note_run("o/n", 1),
+            Err(BudgetError::Persist { .. })
+        ));
+        drop(held);
+        store.note_run("o/n", 1).unwrap();
+    }
+
+    #[test]
+    fn a_ledger_corrupted_under_a_live_store_refuses_further_charges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("budget.json");
+        let store = FileBudgetStore::open(&path).unwrap();
+        store.note_run("o/n", 1).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(matches!(
+            store.note_run("o/n", 2),
+            Err(BudgetError::Persist { .. })
+        ));
+        assert_eq!(store.pending_runs("o/n"), vec![1]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(store.pending_runs("o/n"), vec![1]);
     }
 
     #[test]

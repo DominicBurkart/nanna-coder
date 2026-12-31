@@ -203,6 +203,7 @@ impl EscalationLog {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let _lock = crate::filelock::exclusive(path)?;
         OpenOptions::new().create(true).append(true).open(path)?;
         let table = replay(path)?;
         fs::write(path, lines(&table.records())?)?;
@@ -217,9 +218,24 @@ impl EscalationLog {
         self.path.as_deref()
     }
 
+    fn current(&self) -> std::sync::MutexGuard<'_, LogTable> {
+        let mut table = self.table.lock().unwrap();
+        if let Some(path) = &self.path {
+            let shared = crate::filelock::exclusive(path)
+                .map_err(EscalationError::from)
+                .and_then(|_lock| replay(path));
+            match shared {
+                Ok(on_disk) => *table = on_disk,
+                Err(e) => tracing::error!("reading the last known escalation log: {e}"),
+            }
+        }
+        table
+    }
+
     fn commit(&self, record: Record) -> Result<(), EscalationError> {
         let mut table = self.table.lock().unwrap();
         if let Some(path) = &self.path {
+            let _lock = crate::filelock::exclusive(path)?;
             let mut file = OpenOptions::new().append(true).open(path)?;
             file.write_all(lines(&[record_ref(&record)])?.as_bytes())?;
             file.flush()?;
@@ -232,7 +248,7 @@ impl EscalationLog {
     /// sinks: yes for a key never delivered, or whose last delivery is at
     /// least `window` ago; otherwise it collapses into the counter.
     pub fn occurrence(&self, key: &str, now: Timestamp, window: SignedDuration) -> Occurrence {
-        let table = self.table.lock().unwrap();
+        let table = self.current();
         let Some(state) = table.keys.get(key) else {
             return Occurrence {
                 number: 1,
@@ -257,7 +273,7 @@ impl EscalationLog {
         delivered: bool,
     ) -> Result<KeyState, EscalationError> {
         let key = escalation.dedupe_key();
-        let previous = self.table.lock().unwrap().keys.get(&key).cloned();
+        let previous = self.current().keys.get(&key).cloned();
         let mut state = previous.unwrap_or(KeyState {
             key,
             last_id: escalation.id.clone(),
@@ -304,7 +320,7 @@ impl EscalationLog {
         escalation_id: &str,
         now: Timestamp,
     ) -> Result<IncidentHold, EscalationError> {
-        let hold = self.table.lock().unwrap().holds.get(escalation_id).cloned();
+        let hold = self.current().holds.get(escalation_id).cloned();
         let hold = hold.ok_or_else(|| EscalationError::UnknownHold(escalation_id.to_string()))?;
         self.commit(Record::Resolve {
             escalation_id: escalation_id.to_string(),
@@ -321,9 +337,7 @@ impl EscalationLog {
     /// The oldest hold parking production work for `repo`, or for any
     /// repository when `repo` is `None`.
     pub fn production_hold(&self, repo: Option<&str>) -> Option<IncidentHold> {
-        self.table
-            .lock()
-            .unwrap()
+        self.current()
             .holds
             .values()
             .filter(|h| repo.is_none_or(|r| h.repo == r))
@@ -333,12 +347,12 @@ impl EscalationLog {
 
     /// Every live hold, by escalation id.
     pub fn holds(&self) -> Vec<IncidentHold> {
-        self.table.lock().unwrap().holds.values().cloned().collect()
+        self.current().holds.values().cloned().collect()
     }
 
     /// Every tracked key, in key order.
     pub fn states(&self) -> Vec<KeyState> {
-        self.table.lock().unwrap().keys.values().cloned().collect()
+        self.current().keys.values().cloned().collect()
     }
 
     /// Counts and holds as of `now`.
@@ -605,6 +619,24 @@ mod tests {
 
     #[test]
     fn jsonl_round_trip_replays_and_compacts() {
+        let shared = tempfile::tempdir().unwrap();
+        let file = shared.path().join("escalations.jsonl");
+        let (first, second) = (
+            EscalationLog::open(&file).unwrap(),
+            EscalationLog::open(&file).unwrap(),
+        );
+        let outage = Escalation::new(
+            Severity::Incident,
+            EscalationSource::Rollout,
+            "o/shared",
+            "down",
+        )
+        .with_id("inc-shared");
+        first.hold(&outage, jiff::Timestamp::now()).unwrap();
+        assert!(second.production_held("o/shared"));
+        fs::write(&file, "{not json}\n").unwrap();
+        assert!(second.production_held("o/shared"));
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("escalations.jsonl");
         let log = EscalationLog::open(&path).unwrap();

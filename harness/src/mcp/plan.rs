@@ -339,12 +339,12 @@ pub fn result_to_call_tool_result(id: &str, status: PlanStatus, result: &Value) 
 /// ```
 /// let definition = nanna::mcp::plan::tool_definition();
 /// assert_eq!(definition["name"], "plan_task");
-/// assert_eq!(definition["execution"]["taskSupport"], "required");
+/// assert_eq!(definition["execution"]["taskSupport"], "optional");
 /// ```
 pub fn tool_definition() -> Value {
     json!({
         "name": "plan_task",
-        "description": "Plan a task into subtasks over the identity catalog, submit every subtask to the spawn auditor, and run the approved plan as a set of scoped agents in dependency order. Task-augmented: invoke with a `task` field and fetch the result with tasks/result.",
+        "description": "Plan a task into subtasks over the identity catalog, submit every subtask to the spawn auditor, and run the approved plan as a set of scoped agents in dependency order. A plain call returns when the plan finishes; with a `task` field (MCP Tasks) it returns a plan id at once.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -356,7 +356,7 @@ pub fn tool_definition() -> Value {
             },
             "required": ["description", "repo_path"]
         },
-        "execution": { "taskSupport": "required" }
+        "execution": { "taskSupport": "optional" }
     })
 }
 
@@ -845,7 +845,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_task_is_listed_and_requires_task_augmentation_with_a_planner_model() {
+    async fn an_abandoned_plain_plan_call_cancels_its_plan() {
+        let registry = Arc::new(PlanRegistry::default());
+        let id = PlanRegistry::new_id();
+        let cancel = registry.register(&id).unwrap();
+        let guard = crate::mcp::CancelOnDrop::plan(Arc::clone(&registry), &id);
+        drop(guard);
+        assert!(*cancel.borrow());
+        drop(crate::mcp::CancelOnDrop::plan(registry, "plan-unknown"));
+    }
+
+    #[tokio::test]
+    async fn a_plain_plan_task_call_returns_when_the_plan_finishes() {
+        let server = server(Some(two_node_reply()), true);
+        let repo = repo_with_origin("https://github.com/example/repo.git");
+        let mut request = plan_call(repo.path(), json!({ "budget_secs": 1 }));
+        request.as_object_mut().unwrap().remove("task");
+        let response = call(&server, "tools/call", request).await;
+        assert!(response["error"].is_null(), "{response}");
+        assert!(
+            response["result"]["content"][0]["text"].is_string(),
+            "{response}"
+        );
+        assert!(response["result"]["isError"].is_boolean(), "{response}");
+    }
+
+    #[tokio::test]
+    async fn plan_task_is_listed_with_optional_task_support_with_a_planner_model() {
         let server = server(Some(two_node_reply()), true);
         let listed = call(&server, "tools/list", json!({})).await;
         let names: Vec<&str> = listed["result"]["tools"]
@@ -855,9 +881,13 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert!(names.contains(&"plan_task"));
-        let plain_call = json!({ "name": "plan_task", "arguments": {} });
-        let response = call(&server, "tools/call", plain_call).await;
-        assert_eq!(response["error"]["code"], -32601);
+        let plan_tool = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "plan_task")
+            .unwrap();
+        assert_eq!(plan_tool["execution"]["taskSupport"], "optional");
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@
 //! assert_eq!(queue.entries()[second.index].description, "task 2");
 //! ```
 
+mod config;
 mod dispatch;
 mod metrics;
 mod park;
@@ -42,14 +43,18 @@ mod policy;
 mod queue;
 mod store;
 
+pub use config::{
+    SchedulingConfig, SchedulingError, SchedulingFlags, DEFAULT_SERVER_CONCURRENCY,
+    MAX_CONCURRENT_TASKS_ENV, MAX_PER_REPO_ENV, NEWEST_SHARE_ENV,
+};
 pub use dispatch::{BoxFuture, CancelOutcome, Dispatcher, Launcher};
 pub use metrics::QueueMetrics;
 pub use park::parked_until;
 pub use policy::{HybridPolicy, PolicyError, SchedulingPolicy, Selection, Side, SlotState};
 pub use queue::TaskQueue;
 pub use store::{
-    default_queue_path, queue_path_from, InMemoryQueueStore, JsonlQueueStore, QueueStore,
-    QueueStoreError, QUEUE_PATH_ENV,
+    default_queue_path, queue_path_from, ClaimedQueueStore, InMemoryQueueStore, JsonlQueueStore,
+    QueueStore, QueueStoreError, QUEUE_PATH_ENV,
 };
 
 use crate::task::TaskId;

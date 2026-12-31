@@ -215,6 +215,12 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Count `id` as live, so that the orphan sweep leaves it alone while its task waits to
+    /// be audited again.
+    pub(crate) fn keep(&self, id: &SessionId) {
+        self.lock().insert(id.clone());
+    }
+
     /// Register a session whose task was restored from the queue. A stored active record is reset
     /// to `Pending` and keeps its `created_at`; a stored terminal record is refused.
     pub fn reregister(

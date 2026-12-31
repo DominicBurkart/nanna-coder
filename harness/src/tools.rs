@@ -362,8 +362,9 @@ impl ToolRegistry {
     /// only chokepoint tool calls pass through, so the review is structural
     /// rather than something each `Tool` implementation must remember.
     /// `run_command` is also reviewed, whatever its effect class, and is
-    /// refused when no gate is attached; other calls below `Repository`
-    /// reach the tool with no action review.
+    /// refused when no gate is attached; under a ceiling whose container has
+    /// a network the reviewing model must allow each `run_command` call.
+    /// Other calls below `Repository` reach the tool with no action review.
     pub async fn execute(&self, name: &str, args: Value) -> ToolResult<Value> {
         let outcome = match (self.tools.get(name), &self.identity) {
             (Some(tool), _) => {
