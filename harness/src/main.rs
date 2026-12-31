@@ -1673,24 +1673,30 @@ fn resolve_queue_path(
         })
 }
 
+fn backlog_sink(
+    path: &std::path::Path,
+    identities: Vec<String>,
+) -> Result<nanna::backlog::StoreSink, Box<dyn std::error::Error>> {
+    let store = nanna::scheduler::JsonlQueueStore::open(path)?;
+    let elsewhere = nanna::scheduler::queued_by_other_servers(path)?;
+    Ok(nanna::backlog::StoreSink::open(Box::new(store), identities)?.also_knowing(elsewhere))
+}
+
 async fn run_backlog_sync(
     config: nanna::backlog::BacklogConfig,
     queue_path: Option<std::path::PathBuf>,
     (audit_model, model): (Option<String>, Option<String>),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nanna::backlog::{backlog_sync, ReqwestGithubClient, StoreSink};
-    use nanna::scheduler::JsonlQueueStore;
+    use nanna::backlog::{backlog_sync, ReqwestGithubClient};
     use std::sync::Arc;
 
     let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama_config())?);
     let path = resolve_queue_path(queue_path)?;
-    let store = JsonlQueueStore::open(&path)?;
     let identities = load_identities()
         .iter()
         .map(|identity| identity.name().to_string())
         .collect::<Vec<_>>();
-    let elsewhere = nanna::scheduler::queued_by_other_servers(&path)?;
-    let sink = StoreSink::open(Box::new(store), identities)?.also_knowing(elsewhere);
+    let sink = backlog_sink(&path, identities)?;
     let client = ReqwestGithubClient::github(std::env::var("GITHUB_TOKEN").ok());
     let plane = resolve_escalation_plane(&path)?;
     let audit_model = startup_auditor_model(
@@ -3617,20 +3623,13 @@ mod tests {
         assert!(own.join("messages.jsonl").is_file());
     }
 
-    #[tokio::test]
-    async fn backlog_sync_reads_the_journals_of_the_other_servers() {
+    #[test]
+    fn backlog_sync_reads_the_journals_of_the_other_servers() {
         let dir = tempfile::tempdir().unwrap();
         let queue = dir.path().join("queue.jsonl");
-        let sync = || {
-            run_backlog_sync(
-                nanna::backlog::BacklogConfig::default(),
-                Some(queue.clone()),
-                (Some("m".to_string()), None),
-            )
-        };
-        sync().await.unwrap();
+        assert!(backlog_sink(&queue, Vec::new()).is_ok());
         std::fs::create_dir(dir.path().join("queue.jsonl.server-1")).unwrap();
-        let refused = sync().await.unwrap_err();
+        let refused = backlog_sink(&queue, Vec::new()).err().unwrap();
         assert!(refused.to_string().contains("I/O error"), "{refused}");
     }
 
