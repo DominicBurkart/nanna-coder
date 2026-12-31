@@ -70,6 +70,8 @@ fn requests_sent(
         .env("NANNA_MODEL", nanna_model)
         .env("NANNA_CONFIG_DIR", work.path().join("config"))
         .env_remove("NANNA_NUM_CTX")
+        .env_remove("NANNA_MODEL_TIMEOUT_SECS")
+        .env_remove("NANNA_AUDIT_TIMEOUT_SECS")
         .envs(envs.iter().copied())
         .output()
         .unwrap();
@@ -119,6 +121,8 @@ fn an_unusable_num_ctx_stops_the_command_and_names_the_variable() {
     let out = Command::new(env!("CARGO_BIN_EXE_nanna"))
         .args(["chat", "--no-ensure-pod", "--prompt", "hello"])
         .env("NANNA_NUM_CTX", "lots")
+        .env_remove("NANNA_MODEL_TIMEOUT_SECS")
+        .env_remove("NANNA_AUDIT_TIMEOUT_SECS")
         .output()
         .unwrap();
     assert!(!out.status.success());
