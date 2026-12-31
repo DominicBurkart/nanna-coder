@@ -26,6 +26,10 @@
   - [Several servers at once](ch05-02-several-servers.md)
   - [Budgets, escalations and messages](ch05-03-budgets-and-escalations.md)
 
+- [What a change touches](ch06-00-change-impact.md)
+  - [Measuring a change](ch06-01-impact.md)
+  - [Planning a rollout](ch06-02-deployment.md)
+
 - [Appendix](appendix-00.md)
   - [Commands](appendix-01-commands.md)
   - [Identity card fields](appendix-02-card-fields.md)
