@@ -27,10 +27,14 @@ mod record;
 mod request;
 pub(crate) mod rules;
 pub mod shard;
+mod shipped;
 mod verdict;
 
 pub use context::AuditContext;
-pub use fail_closed::{FailClosedModelAuditor, MODEL_AUDIT_TIMEOUT};
+pub(crate) use fail_closed::configured_audit_timeout;
+pub use fail_closed::{
+    audit_timeout_from, FailClosedModelAuditor, AUDIT_TIMEOUT_ENV, MODEL_AUDIT_TIMEOUT,
+};
 pub use gate::{
     Allowed, Gate, NoopEscalationHook, Refused, SpawnEscalation, SpawnEscalationHook, SpawnGate,
 };
