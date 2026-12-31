@@ -66,15 +66,9 @@ fn fake_ollama(chats: Arc<AtomicUsize>) -> String {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let answer = serde_json::from_slice::<Value>(&body)
-                    .map_or_else(
-                        |_| json!({ "models": [] }),
-                        |request| {
-                            chats.fetch_add(1, Ordering::SeqCst);
-                            reply(&request)
-                        },
-                    )
-                    .to_string();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                chats.fetch_add(1, Ordering::SeqCst);
+                let answer = reply(&request).to_string();
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",

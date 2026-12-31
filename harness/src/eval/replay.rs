@@ -67,17 +67,14 @@ pub struct Case {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    use crate::hub::oracle;
     let mut command = Command::new("git");
     command
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(["-c", "core.autocrlf=false", "-c", "core.eol=lf"])
         .args(args)
         .current_dir(dir);
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(name);
-        }
-    }
+    oracle::scrub_git_env(&mut command, oracle::process_git_env_names());
     let out = command
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
@@ -408,8 +405,8 @@ fn prepare(case: &Case, repo: &Path, root: &Path, patch: &str) -> Result<(), (Ve
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&check, std::fs::Permissions::from_mode(0o755))
-            .map_err(io_failure)?;
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&check, executable).map_err(io_failure)?;
     }
     let source = repo.to_string_lossy();
     let target = tree.to_string_lossy();

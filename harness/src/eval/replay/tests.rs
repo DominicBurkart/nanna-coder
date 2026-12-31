@@ -438,6 +438,13 @@ fn docker_checks_run_as_the_owner_of_the_tree() {
     let calls = fake.calls.lock().unwrap();
     let names_owner = calls[1].iter().any(|a| a.starts_with("--user="));
     assert_eq!(names_owner, cfg!(unix), "{:?}", calls[1]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(tree.path()).unwrap();
+        let owner = format!("--user={}:{}", meta.uid(), meta.gid());
+        assert!(calls[1].contains(&owner), "{:?}", calls[1]);
+    }
 }
 
 #[test]
