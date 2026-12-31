@@ -156,8 +156,7 @@ simulations log to a temporary directory.
 They read `rollouts.jsonl`, next to the
 [queue file](appendix-03-files-and-environment.md), or the file named by
 `NANNA_ROLLOUT_PATH`. `release` also refuses to run
-outside an interactive terminal or inside an agent session. The `nanna` command
-that the installer writes does not pass a terminal into its container, so
-`release` is always refused there.
+outside an interactive terminal or inside an agent session. Run it without pipes
+or redirects. With the installed `nanna`, that includes `2>`.
 
 Next: [Appendix](appendix-00.md)
