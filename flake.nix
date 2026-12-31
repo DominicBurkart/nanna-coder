@@ -119,6 +119,7 @@
             (pkgs.lib.hasInfix "/tests/fixtures/" path) ||
             (pkgs.lib.hasSuffix "/.github/CODEOWNERS" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci.yml" path) ||
+            (pkgs.lib.hasSuffix "/.github/workflows/ci-integration.yml" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate.sh" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
             (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
@@ -319,6 +320,7 @@
               (pkgs.lib.hasInfix "/tests/fixtures/" path) ||
               (pkgs.lib.hasSuffix "/.github/CODEOWNERS" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci.yml" path) ||
+              (pkgs.lib.hasSuffix "/.github/workflows/ci-integration.yml" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate.sh" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/ci-gate-allowed-skips.txt" path) ||
               (pkgs.lib.hasSuffix "/.github/workflows/protected-paths-guard.yml" path) ||
