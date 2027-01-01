@@ -11655,6 +11655,7 @@ mod session_registry_tests {
             let paths = HubPaths {
                 sessions: dir.path().join("sessions.jsonl"),
                 messages: dir.path().join("messages.jsonl"),
+                server: 0,
             };
             let opened = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
             assert!(opened.is_available());
@@ -12019,6 +12020,7 @@ mod session_registry_tests {
             let paths = HubPaths {
                 sessions: dir.path().join("sessions.jsonl"),
                 messages: dir.path().join("messages.jsonl"),
+                server: 0,
             };
             let first = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
             let second = HubRuntime::open(&paths, crate::hub::runtime::tests::opening());
