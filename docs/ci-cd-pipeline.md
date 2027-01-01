@@ -23,7 +23,6 @@ The pipeline is designed for maximum parallelization and efficiency:
 │ Build Matrix (Parallel)                                    │
 │ ├── x86_64-linux (Nix)                                     │
 │ ├── aarch64-linux (Nix cross-compilation)                  │
-│ ├── x86_64-darwin (Cargo)                                  │
 │ └── aarch64-darwin (Cargo cross-compilation)               │
 ├─────────────────────────────────────────────────────────────┤
 │ Container Matrix (Parallel)                                │
@@ -107,7 +106,7 @@ The pipeline is designed for maximum parallelization and efficiency:
 
 **Purpose**: Multi-platform binary compilation
 **Strategy**: Cross-platform with fallback support
-**Targets**: x86_64-linux, aarch64-linux, x86_64-darwin, aarch64-darwin
+**Targets**: x86_64-linux, aarch64-linux, aarch64-darwin
 
 #### Build Strategies
 
@@ -116,7 +115,6 @@ The pipeline is designed for maximum parallelization and efficiency:
 - **aarch64-linux**: Nix cross-compilation with fallback
 
 **macOS Targets** (macOS runner):
-- **x86_64-darwin**: Native Cargo build (`cargo build --release`)
 - **aarch64-darwin**: Cargo cross-compilation (`--target aarch64-apple-darwin`)
 
 #### Artifact Management
@@ -181,7 +179,6 @@ The pipeline is designed for maximum parallelization and efficiency:
 #### Release Targets
 - **x86_64-linux**: Primary Linux target
 - **aarch64-linux**: ARM64 Linux support
-- **x86_64-darwin**: Intel macOS support
 - **aarch64-darwin**: Apple Silicon support
 
 #### Release Process
