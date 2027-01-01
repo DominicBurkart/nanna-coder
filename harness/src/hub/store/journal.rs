@@ -57,6 +57,12 @@ fn lock_outcome(attempt: Result<(), fs4::TryLockError>) -> Result<(), StoreError
     }
 }
 
+impl Drop for HubLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self._file);
+    }
+}
+
 impl HubLock {
     /// Create `dir` if needed and take the exclusive lock on `dir/hub.lock`.
     ///
@@ -246,6 +252,16 @@ mod tests {
             self.bytes.truncate(len as usize);
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_even_while_a_child_still_has_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = HubLock::acquire(dir.path()).unwrap();
+        let inherited = lock._file.try_clone().unwrap();
+        drop(lock);
+        assert!(HubLock::acquire(dir.path()).is_ok());
+        drop(inherited);
     }
 
     #[test]
