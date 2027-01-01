@@ -192,8 +192,16 @@ jobs:
           podman pod rm   nanna-coder-pod || true
 
   installed-dev-containers:
-    name: Installed command checks in a dev container (podman)
-    runs-on: ubuntu-latest
+    name: Installed command checks in a dev container (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            podman: "5"
+          - runner: ubuntu-24.04
+            podman: "4.9"
     needs: build-images
     timeout-minutes: 60
     steps:
@@ -207,7 +215,9 @@ jobs:
       - name: Install the nanna command with this commit's images
         run: |
           set -euo pipefail
-          podman --version
+          version=$(podman --version)
+          echo "$version"
+          [[ $version == "podman version ${{ matrix.podman }}."* ]]
           podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupControllers}}'
           podman load -i _images/harness.tar
           podman load -i _images/ollama.tar

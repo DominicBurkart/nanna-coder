@@ -69,9 +69,10 @@ check the work of such a card, apply its patch to a branch and assign that
 branch to a [verifier](#a-verifier-that-consults-no-model) (source build only).
 
 The container has no network at a `workspace` ceiling, so dependencies must
-already be in the image, and not under `/tmp`, which starts empty. At a `repository` or higher ceiling the
-auditor model [reviews every call](ch03-02-limiting-a-task.md), and with a
-`nanna` built from source the container has a network.
+already be in the image, and not under `/tmp`, which starts empty. At a
+`repository` or higher ceiling the auditor model
+[reviews every call](ch03-02-limiting-a-task.md), and with a `nanna` built from
+source the container has a network.
 
 `cargo_build` and `cargo_test` need a C linker in the image. If an older nanna
 wrote your flake, add `pkgs.stdenv.cc` to its `devContainerPackages`.
