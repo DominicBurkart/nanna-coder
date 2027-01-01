@@ -95,8 +95,9 @@ registry and maps the result. `ArmedBroker::handle` runs, in this order:
 2. `ToolRegistry::execute`: look the tool up in the scoped registry (a name
    outside the scope is `ScopeDenied`, recorded); then the **production hold**
    for `Production` calls; then the **action gate** (the auditor's per-action
-   review, #876) for calls of class `Repository` and above and for
-   `run_command` only, and no other call is reviewed; then the tool.
+   review, #876) for calls of class `Repository` and above, for
+   `run_command`, for message tools, and, under an identity whose container has
+   a network, for the cargo and capability tools; then the tool.
 3. Inside the tool: `scope.paths` / `read_paths` and protected paths.
    `read_file`, `write_file`, `list_directory` and `search` are built with
    `::scoped(root, scope)` and carry the identity's `PathScope`; `write_file`
@@ -181,8 +182,8 @@ leaves room for the envelope) and U+2028/U+2029 are escaped in every reply line;
 executor must still frame on LF only.
 
 `ToolRegistry::scoped_for(identity)` landed with #669 and also withholds
-tools that cannot honour path scope (`run_command` for path-restricted
-identities). `ScopedCapabilities::scope(base_registry, &identity)` calls it and
+tools that cannot honour path scope (`run_command` and the cargo and capability
+tools, for path-restricted identities). `ScopedCapabilities::scope(base_registry, &identity)` calls it and
 binds the result to the identity's name **and whole scope**; there is no public
 constructor from an arbitrary registry. `ResolvedAgent::resolve` grants exactly
 that set and refuses it unless name and scope both equal the identity being
