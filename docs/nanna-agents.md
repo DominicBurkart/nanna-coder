@@ -71,7 +71,10 @@ the repository effect class; the pull-request tools it lists are the ones on
 nanna main. `pr-shepherd` has no `github_pr_promote`: nanna-coder has no
 solo gate, and only the maintainer marks its pull requests ready. `docs-writer` is limited to markdown by using `docs/**/*.md`
 instead of `docs/**`, so the yaml, python and evidence files under `docs/` are
-not writable. `AGENTS.md` is not in its write paths. Because every card restricts paths, none receives `run_command`.
+not writable. `AGENTS.md` is not in its write paths. Because every card restricts
+paths, none receives `run_command` or a `cargo_*` tool: `rust-implementer` and
+`pr-shepherd` list `cargo_check` and `cargo_test`, but nanna withholds them (see
+[Identities](identities.md#scope-limits)).
 Tool names are exact because the narrowing check compares strings, so
 `cargo_*` in a base would not cover `cargo_check` in an override.
 
@@ -115,9 +118,9 @@ tasks down the non-container path); nothing else is read from `.devcontainer/`, 
 `onboard_repo` writes both for a pure Cargo project. This repository has both
 (`.devcontainer/devcontainer.json` is a minimal marker, `flake.nix` exposes
 `devContainerImage`), so its tasks run through the container model. The
-container model is not bypassed: tools that need the
-container registry, including the `cargo_*` tools, are available only to a task
-run through it.
+container model is not bypassed: `run_command` and the `cargo_*` tools exist only
+for a task run through it, under a card that does not restrict paths. None of the
+four cards above qualifies.
 
 ## Limits
 
