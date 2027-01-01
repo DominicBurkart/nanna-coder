@@ -80,17 +80,25 @@ $ nanna delegate --identity implementer --repo-path "$PWD" --patch \
 
 ## Build from source instead
 
-The containerized `nanna` cannot build a repository's
-[dev container](ch03-05-containers-and-checks.md), or start the check containers
-of [`nanna eval`](ch04-02-eval-set.md). For those, and on Windows,
-build it with a [Rust toolchain](https://rustup.rs), a C compiler, `pkg-config`
-and the OpenSSL headers:
+The installed `nanna` can run `cargo check`, `cargo build` and `cargo test` in a
+repository's [dev container](ch03-05-containers-and-checks.md), but only for
+`nanna delegate`. Build from source if you are on Windows, or need:
+
+- the other tools listed there;
+- a verifier card;
+- [`nanna eval`](ch04-02-eval-set.md).
+
+You need a [Rust toolchain](https://rustup.rs), a C compiler, `pkg-config` and
+the OpenSSL headers:
 
 ```console
 $ git clone https://github.com/DominicBurkart/nanna-coder.git
 $ cd nanna-coder
 $ cargo install --locked --path harness
 ```
+
+For a repository with a dev container, this `nanna` builds the image itself when
+a task starts, which needs Nix and Podman.
 
 ## Update
 

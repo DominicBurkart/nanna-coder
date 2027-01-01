@@ -318,6 +318,40 @@ fn committed_content_is_written_without_git_metadata() {
 }
 
 #[test]
+fn staging_writes_the_committed_tree_and_names_its_commit() {
+    let (repo, commit) = repository(&[("flake.nix", b"committed", 0o100644)]);
+    let into = TempDir::new().unwrap();
+    let target = into.path().join("src");
+    let git_dir = repo.path().join(".git");
+    assert_eq!(stage(&git_dir, &commit, &target).unwrap(), commit);
+    let staged = std::fs::read(target.join("flake.nix")).unwrap();
+    assert_eq!(staged, b"committed");
+    assert!(stage(&git_dir, &commit, &target).is_err());
+    assert!(stage(into.path(), "HEAD", &target).is_err());
+    let (repo, _) = repository(&[("README", b"", 0o100644)]);
+    let refused = stage(repo.path(), "HEAD", &into.path().join("other"));
+    assert!(matches!(refused, Err(DevImageError::NoFlake(_))));
+}
+
+#[test]
+fn an_exported_layout_is_named_by_its_config_digest() {
+    let layout = layout_with(|_| {});
+    assert_eq!(exported_image_id(layout.dir.path()).unwrap(), layout.config);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_exporter_script_passes_the_expression_as_one_argument() {
+    let script = exporter_script();
+    assert!(script.ends_with(EXPORTER_SCRIPT));
+    let quoted = script.strip_suffix(EXPORTER_SCRIPT).unwrap();
+    let print = format!("{quoted}printf '%s.%s' \"$#\" \"$1\"");
+    let run = Command::new("sh").args(["-c", &print]).output().unwrap();
+    let printed = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(printed, format!("1.{EXPORTER_EXPRESSION}"));
+}
+
+#[test]
 fn tree_names_that_escape_or_fake_git_metadata_are_refused() {
     for name in [
         &b""[..],

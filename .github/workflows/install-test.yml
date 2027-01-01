@@ -18,7 +18,11 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update -y && sudo apt-get install -y shellcheck
-      - run: shellcheck -x scripts/install.sh
+      - run: shellcheck -x scripts/install.sh scripts/ci/render_wrapper.sh tests/installed-dev/e2e.sh
+      - name: shellcheck the command the installer writes
+        run: |
+          bash scripts/ci/render_wrapper.sh "$RUNNER_TEMP/nanna"
+          shellcheck -s bash -e SC2034 "$RUNNER_TEMP/nanna"
 
   ps1-lint:
     name: PSScriptAnalyzer install.ps1
@@ -186,6 +190,39 @@ jobs:
         run: |
           podman pod stop nanna-coder-pod || true
           podman pod rm   nanna-coder-pod || true
+
+  installed-dev-containers:
+    name: Installed command checks in a dev container (podman)
+    runs-on: ubuntu-latest
+    needs: build-images
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: container-images
+          path: _images
+      - name: Install the nanna command with this commit's images
+        run: |
+          set -euo pipefail
+          podman --version
+          podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupControllers}}'
+          podman load -i _images/harness.tar
+          podman load -i _images/ollama.tar
+          bash scripts/install.sh --no-pull --skip-model-pull --yes --no-claude-mcp \
+            --harness-image nanna-coder-harness:latest \
+            --ollama-image nanna-coder-ollama:latest
+      - name: Build a dev container and check in it without Nix on the host
+        run: |
+          set -euo pipefail
+          if command -v nix; then exit 1; fi
+          export PATH="$HOME/.local/bin:$PATH"
+          tests/installed-dev/e2e.sh
+      - name: Tear down
+        if: always()
+        run: podman pod rm -f nanna-coder-pod || true
 
   fast-checks-passed:
     name: Fast checks passed (gates macOS/Windows runners)
@@ -540,6 +577,7 @@ jobs:
       - ps1-parse
       - build-images
       - linux-bringup
+      - installed-dev-containers
       - fast-checks-passed
       - macos-smoke
       - windows-bringup
@@ -586,7 +624,7 @@ jobs:
       #
       # macos-intel-bringup is left out of `needs:` because of Intel queue times.
       # Its result is still visible as its own check on the PR.
-      - if: ${{ needs.fast-checks-passed.result != 'success' || needs.macos-smoke.result != 'success' || needs.windows-bringup.result != 'success' }}
+      - if: ${{ needs.fast-checks-passed.result != 'success' || needs.installed-dev-containers.result != 'success' || needs.macos-smoke.result != 'success' || needs.windows-bringup.result != 'success' }}
         run: |
           echo "::error::Required install-test job failed"
           exit 1

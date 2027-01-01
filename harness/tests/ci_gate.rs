@@ -610,6 +610,21 @@ fn the_install_test_delegates_natively_on_both_linux_architectures() {
 }
 
 #[test]
+fn the_installed_command_is_checked_with_real_containers_and_blocks() {
+    let job = workflow_job_text("install-test.yml", "installed-dev-containers");
+    assert!(job.contains("runs-on: ubuntu-latest\n"));
+    let run = |line: &str| line.trim() == "tests/installed-dev/e2e.sh";
+    assert!(job.lines().any(run), "{job}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+    assert_eq!(job.matches(" if: ").count(), 1, "{job}");
+    let gate = workflow_job_text("install-test.yml", "install-test-gate");
+    let needed = "needs.installed-dev-containers.result != 'success'";
+    assert!(gate.contains(needed), "{gate}");
+    let lint = workflow_job_text("install-test.yml", "shellcheck");
+    assert!(lint.contains("scripts/ci/render_wrapper.sh \"$RUNNER_TEMP/nanna\""));
+}
+
+#[test]
 fn dev_image_job_stays_blocking() {
     let job = job_text("dev-image");
     for forbidden in ["if:", "continue-on-error"] {

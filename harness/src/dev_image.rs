@@ -429,6 +429,35 @@ impl Drop for WorkDir {
     }
 }
 
+fn committed<'r>(
+    repo: &'r Repository,
+    revision: &str,
+) -> Result<(String, Tree<'r>), DevImageError> {
+    let commit = repo.revparse_single(revision)?.peel_to_commit()?;
+    let tree = commit.tree()?;
+    let commit = commit.id().to_string();
+    if tree.get_name("flake.nix").is_none() {
+        return Err(DevImageError::NoFlake(commit));
+    }
+    Ok((commit, tree))
+}
+
+pub fn exporter_script() -> String {
+    let expression = EXPORTER_EXPRESSION.replace('\'', r"'\''");
+    format!("set -- '{expression}'\n{EXPORTER_SCRIPT}")
+}
+
+pub fn stage(repo_path: &Path, revision: &str, into: &Path) -> Result<String, DevImageError> {
+    let repo = Repository::discover(repo_path)?;
+    let (commit, tree) = committed(&repo, revision)?;
+    write_tree(&repo, &tree, into)?;
+    Ok(commit)
+}
+
+pub fn exported_image_id(layout: &Path) -> Result<String, DevImageError> {
+    checked_image_id(layout)
+}
+
 /// Build `devContainerImage` of `revision` in the repository containing
 /// `repo_path` and store it in podman. Uncommitted changes are not built.
 pub fn build(
@@ -438,12 +467,7 @@ pub fn build(
     work_base: &Path,
 ) -> Result<DevImage, DevImageError> {
     let repo = Repository::discover(repo_path)?;
-    let commit = repo.revparse_single(revision)?.peel_to_commit()?;
-    let tree = commit.tree()?;
-    let commit = commit.id().to_string();
-    if tree.get_name("flake.nix").is_none() {
-        return Err(DevImageError::NoFlake(commit));
-    }
+    let (commit, tree) = committed(&repo, revision)?;
     let repository = repository_id(&repo.commondir().canonicalize()?);
 
     let work = WorkDir::create(work_base)?;

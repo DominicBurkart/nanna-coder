@@ -34,7 +34,7 @@ const SHIPPED_ONLY_SITES: [(&str, &str, &str); 16] = [
         "create_tool_registry_in_checkout",
         "ProtectedPaths::for_repo",
     ),
-    ("src/workspace.rs", "create", "ProtectedPaths::for_repo"),
+    ("src/workspace.rs", "create_at", "ProtectedPaths::for_repo"),
     (
         "src/workspace.rs",
         "create_with_container_using",

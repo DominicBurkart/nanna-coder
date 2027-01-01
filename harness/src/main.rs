@@ -483,6 +483,19 @@ enum DevImageCommands {
         #[arg(long, default_value = ".", help = "Path inside the repository")]
         repo_path: std::path::PathBuf,
     },
+    #[command(hide = true)]
+    ExporterScript,
+    #[command(hide = true)]
+    Stage {
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        repo_path: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    #[command(hide = true)]
+    Check { layout: std::path::PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -1020,6 +1033,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("tagged {} from commit {}", image.tag, image.commit);
             println!("{}", image.id);
         }
+        Commands::DevImage {
+            command: DevImageCommands::ExporterScript,
+        } => print!("{}", nanna::dev_image::exporter_script()),
+        Commands::DevImage {
+            command:
+                DevImageCommands::Stage {
+                    commit,
+                    repo_path,
+                    into,
+                },
+        } => println!("{}", nanna::dev_image::stage(&repo_path, &commit, &into)?),
+        Commands::DevImage {
+            command: DevImageCommands::Check { layout },
+        } => println!("{}", nanna::dev_image::exported_image_id(&layout)?),
         Commands::Impact {
             diff,
             repo_path,
@@ -2638,7 +2665,10 @@ async fn run_delegate(
     let plane = resolve_escalation_plane(&queue_path)?;
     let task_manager = Arc::new(
         build_delegate_task_manager(provider.clone(), Some(auditor_name.as_str()), plane.clone())
-            .with_pi_route(pi_route_from_env(pi_route, None)?),
+            .with_pi_route(pi_route_from_env(pi_route, None)?)
+            .with_host_checks(nanna::dev_check::HostChecks::from_env(&|key| {
+                std::env::var_os(key)
+            })),
     );
     let telemetry = export_action_audit(
         &task_manager.action_gate(),

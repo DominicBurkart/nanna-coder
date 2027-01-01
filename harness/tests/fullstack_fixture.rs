@@ -136,6 +136,7 @@ const EXPECTED_FLAKE_PACKAGES: &str = r#"        devContainerPackages = [
           pkgs.coreutils
           pkgs.git
           pkgs.cacert
+          pkgs.stdenv.cc
           pkgs.trunk
           pkgs.wasm-bindgen-cli
           pkgs.curl
