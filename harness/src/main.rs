@@ -186,6 +186,11 @@ enum Commands {
         #[arg(long)]
         patch: bool,
     },
+    #[command(about = "Score a configuration on your own cases and compare the results")]
+    Eval {
+        #[command(subcommand)]
+        action: EvalAction,
+    },
     /// Pull open GitHub issues into the persistent task queue
     ///
     /// Issues already queued (by number) or already claimed by an open pull
@@ -236,7 +241,8 @@ enum Commands {
     /// The message hub: sessions of a root, and quarantined messages to list, show, release or drop
     Hub {
         /// Queue log location; the hub journals sit beside it unless
-        /// NANNA_SESSIONS_PATH or NANNA_MESSAGES_PATH name them
+        /// NANNA_SESSIONS_PATH or NANNA_MESSAGES_PATH name them, with those of a second or
+        /// later server in hub.server-N/
         #[arg(long, global = true)]
         queue_path: Option<std::path::PathBuf>,
         /// Print JSON instead of text
@@ -289,6 +295,45 @@ enum Commands {
 }
 
 #[derive(Subcommand)]
+enum EvalAction {
+    #[command(
+        about = "Run every case under an identity card and check each patch in a container without a network"
+    )]
+    Run {
+        #[arg(long, help = "Directory of cases, each holding base, task and check")]
+        cases: std::path::PathBuf,
+        #[arg(long, help = "Git repository the cases are taken from")]
+        repo_path: std::path::PathBuf,
+        #[arg(short, long, help = "Identity card the tasks run under")]
+        identity: String,
+        #[arg(long, help = "Local container image the checks run in")]
+        image: String,
+        #[arg(long, help = "New directory for the results")]
+        out: std::path::PathBuf,
+        #[arg(long, default_value = "3", help = "Times each case is run")]
+        repeat: usize,
+        #[arg(
+            long,
+            help = "Model that audits spawns and actions (defaults to the default model)"
+        )]
+        audit_model: Option<String>,
+        #[arg(
+            long,
+            default_value = "100",
+            help = "Maximum agent iterations per task"
+        )]
+        max_iterations: usize,
+        #[arg(long, default_value = "600", help = "Seconds each check may take")]
+        check_timeout_secs: u64,
+    },
+    #[command(about = "Compare two result directories case by case")]
+    Compare {
+        baseline: std::path::PathBuf,
+        candidate: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum EscalationAction {
     /// Clear the incident hold set by an `incident` escalation so
     /// production-class work for its repository can resume
@@ -328,14 +373,14 @@ enum QuarantineAction {
         /// Message id from `quarantine list`
         id: String,
     },
-    /// Release one quarantined message to its recipient (terminal only; works only while
-    /// no other nanna process, such as mcp-serve, holds the hub)
+    /// Release one quarantined message to its recipient (terminal only; only in the first
+    /// server's hub, while no other nanna process, such as mcp-serve, holds it)
     Release {
         /// Message id from `quarantine list`
         id: String,
     },
     /// Drop one quarantined message so it is never delivered (terminal only; works only
-    /// while no other nanna process, such as mcp-serve, holds the hub)
+    /// while no nanna process, such as mcp-serve, holds the hub the message is in)
     Drop {
         /// Message id from `quarantine list`
         id: String,
@@ -769,7 +814,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             pi_route,
             patch,
         } => {
-            run_delegate(
+            let result = run_delegate(
                 &description,
                 &repo_path,
                 &branch,
@@ -778,9 +823,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ttl_ms,
                 &identity,
                 pi_route,
-                patch,
             )
             .await?;
+            if patch {
+                print!("{}", patch_from_result(&result)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+        }
+        Commands::Eval { action } => {
+            if let Err(err) = run_eval_command(action).await {
+                eprintln!("error: {err}");
+                std::process::exit(1);
+            }
         }
         Commands::BacklogSync {
             repo,
@@ -1700,23 +1755,30 @@ fn resolve_queue_path(
         })
 }
 
+fn backlog_sink(
+    path: &std::path::Path,
+    identities: Vec<String>,
+) -> Result<nanna::backlog::StoreSink, Box<dyn std::error::Error>> {
+    let store = nanna::scheduler::JsonlQueueStore::open(path)?;
+    let elsewhere = nanna::scheduler::queued_by_other_servers(path)?;
+    Ok(nanna::backlog::StoreSink::open(Box::new(store), identities)?.also_knowing(elsewhere))
+}
+
 async fn run_backlog_sync(
     config: nanna::backlog::BacklogConfig,
     queue_path: Option<std::path::PathBuf>,
     (audit_model, model): (Option<String>, Option<String>),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nanna::backlog::{backlog_sync, ReqwestGithubClient, StoreSink};
-    use nanna::scheduler::JsonlQueueStore;
+    use nanna::backlog::{backlog_sync, ReqwestGithubClient};
     use std::sync::Arc;
 
     let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama_config())?);
     let path = resolve_queue_path(queue_path)?;
-    let store = JsonlQueueStore::open(&path)?;
     let identities = load_identities()
         .iter()
         .map(|identity| identity.name().to_string())
         .collect::<Vec<_>>();
-    let sink = StoreSink::open(Box::new(store), identities)?;
+    let sink = backlog_sink(&path, identities)?;
     let client = ReqwestGithubClient::github(std::env::var("GITHUB_TOKEN").ok());
     let plane = resolve_escalation_plane(&path)?;
     let audit_model = startup_auditor_model(
@@ -2134,7 +2196,9 @@ async fn build_mcp_task_manager_with_budget(
         spawn_escalation_hook(&plane),
         Some((provider.clone(), model.to_string())),
     )?;
-    let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path);
+    let store = ClaimedQueueStore::claim(queue_path)?;
+    info!("Queue journal: {}", store.path().display());
+    let hub_paths = nanna::hub::runtime::HubPaths::resolve(queue_path).for_server(store.server());
     let mut opening = nanna::hub::runtime::HubOpen::new(provider.clone(), model, plane.clone());
     if let Some(bell) = bell {
         opening = opening.with_doorbell(bell);
@@ -2152,8 +2216,6 @@ async fn build_mcp_task_manager_with_budget(
         ),
         hub.router_weak(),
     );
-    let store = ClaimedQueueStore::claim(queue_path)?;
-    info!("Queue journal: {}", store.path().display());
     let manager = hub
         .restore(nanna::task::RestoreParts {
             max_concurrent_tasks: scheduling.max_concurrent_tasks(),
@@ -2558,8 +2620,7 @@ async fn run_delegate(
     ttl_ms: Option<u64>,
     identity: &str,
     pi_route: bool,
-    patch_only: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use nanna::mcp::client::NannaMcpClient;
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
@@ -2625,17 +2686,103 @@ async fn run_delegate(
         info!("Delegated task {task_id}; awaiting completion...");
 
         let result = client.wait_result(&task_id).await?;
-        if patch_only {
-            print!("{}", patch_from_result(&result)?);
-        } else {
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        }
-
         drop(client);
         let _ = serve_handle.await;
-        Ok::<(), Box<dyn std::error::Error>>(())
+        Ok::<serde_json::Value, Box<dyn std::error::Error>>(result)
     };
     finish_with_flush(&telemetry, None, session).await
+}
+
+struct Delegation {
+    identity: String,
+    audit_model: String,
+    max_iterations: usize,
+}
+
+#[async_trait::async_trait(?Send)]
+impl nanna::eval::replay::Delegate for Delegation {
+    async fn delegate(
+        &self,
+        task: &str,
+        repo: &std::path::Path,
+        base: &str,
+    ) -> Result<serde_json::Value, String> {
+        run_delegate(
+            task,
+            repo,
+            base,
+            (None, Some(&self.audit_model)),
+            self.max_iterations,
+            None,
+            &self.identity,
+            false,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
+async fn run_eval_command(action: EvalAction) -> Result<(), Box<dyn std::error::Error>> {
+    use nanna::eval::replay;
+
+    match action {
+        EvalAction::Compare {
+            baseline,
+            candidate,
+        } => print!(
+            "{}",
+            replay::compare(
+                &replay::load_results(&baseline)?,
+                &replay::load_results(&candidate)?
+            )
+        ),
+        EvalAction::Run {
+            cases,
+            repo_path,
+            identity,
+            image,
+            out,
+            repeat,
+            audit_model,
+            max_iterations,
+            check_timeout_secs,
+        } => {
+            let repo = repo_path.canonicalize()?;
+            let model = replay::card_model(load_identities(), &repo, &identity)?;
+            let cases = replay::load_cases(&cases, &repo)?;
+            let checks = replay::ContainerChecks::new(
+                nanna::container::detect_runtime(),
+                &image,
+                std::time::Duration::from_secs(check_timeout_secs),
+                std::sync::Arc::new(nanna::sidecar::SystemRunner),
+                replay::exec_in_work_dir,
+            )?;
+            let provider = OllamaProvider::new(ollama_config())?;
+            let audit_model = startup_auditor_model(
+                audit_model,
+                configured_model(None),
+                &provider,
+                model::default_model::DEFAULT_REGISTRY_URL,
+            )
+            .await?;
+            let delegate = Delegation {
+                identity: identity.clone(),
+                audit_model: audit_model.clone(),
+                max_iterations,
+            };
+            let settings = replay::Settings {
+                repo,
+                out,
+                repeat,
+                identity,
+                model,
+                audit_model,
+                image,
+            };
+            replay::run(&settings, &cases, &delegate, &checks, &mut io::stdout()).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3643,6 +3790,39 @@ mod tests {
         .unwrap();
         charge_ci_once(&manager).await.unwrap();
         assert!(dir.path().join("budget.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn two_mcp_task_managers_over_one_queue_both_get_a_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = manager_with_budget(dir.path(), None).await;
+        let second = manager_with_budget(dir.path(), None).await;
+        assert!(first.hub().is_some() && second.hub().is_some());
+        let own = dir.path().join("hub.server-1");
+        assert!(dir.path().join("hub.lock").is_file());
+        assert!(own.join("hub.lock").is_file());
+        assert!(own.join("sessions.jsonl").is_file());
+        assert!(own.join("messages.jsonl").is_file());
+    }
+
+    #[tokio::test]
+    async fn backlog_sync_reads_the_journals_of_the_other_servers() {
+        use nanna::backlog::BacklogSink;
+        use nanna::scheduler::{JsonlQueueStore, QueueStore, QueuedTask};
+        let dir = tempfile::tempdir().unwrap();
+        let queue = dir.path().join("queue.jsonl");
+        let other = dir.path().join("queue.jsonl.server-1");
+        let task = QueuedTask::new("t", dir.path().to_path_buf(), "HEAD", "m", 1);
+        JsonlQueueStore::open(&other)
+            .unwrap()
+            .insert(&task)
+            .unwrap();
+        let sink = backlog_sink(&queue, Vec::new()).unwrap();
+        assert_eq!(sink.known().await.unwrap().len(), 1);
+        std::fs::remove_file(&other).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let refused = backlog_sink(&queue, Vec::new()).err().unwrap();
+        assert!(refused.to_string().contains("I/O error"), "{refused}");
     }
 
     #[tokio::test]

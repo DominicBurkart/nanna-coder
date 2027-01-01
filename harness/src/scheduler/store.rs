@@ -214,7 +214,7 @@ impl QueueStore for JsonlQueueStore {
     }
 }
 
-const MAX_SERVERS: usize = 64;
+pub(crate) const MAX_SERVERS: usize = 64;
 
 fn journal(base: &Path, server: usize) -> PathBuf {
     match server {
@@ -231,8 +231,8 @@ fn own(journal: &Path) -> std::io::Result<Option<File>> {
 /// server restores or runs its entries.
 ///
 /// The first server takes `base`; each further concurrent one takes
-/// `base.server-N`. Entries left in a journal no live server owns are moved into
-/// the claimed one.
+/// `base.server-N`. Entries left in a higher-numbered journal that no live server
+/// owns are moved into the claimed one, so an entry only ever moves down.
 ///
 /// ```
 /// use nanna::scheduler::{ClaimedQueueStore, QueueStore, QueuedTask};
@@ -249,6 +249,7 @@ fn own(journal: &Path) -> std::io::Result<Option<File>> {
 #[derive(Debug)]
 pub struct ClaimedQueueStore {
     store: JsonlQueueStore,
+    server: usize,
     _owner: File,
 }
 
@@ -261,6 +262,7 @@ impl ClaimedQueueStore {
                 let store = JsonlQueueStore::open(&path)?;
                 let claimed = Self {
                     store,
+                    server,
                     _owner: owner,
                 };
                 claimed.adopt(base);
@@ -273,15 +275,31 @@ impl ClaimedQueueStore {
         )))
     }
 
+    /// Which of the servers sharing `base` this is: 0 for the one that owns `base` itself,
+    /// else the `N` of its `base.server-N`.
+    ///
+    /// ```
+    /// use nanna::scheduler::ClaimedQueueStore;
+    ///
+    /// let dir = tempfile::tempdir().unwrap();
+    /// let base = dir.path().join("queue.jsonl");
+    /// let first = ClaimedQueueStore::claim(&base).unwrap();
+    /// let second = ClaimedQueueStore::claim(&base).unwrap();
+    /// assert_eq!((first.server(), second.server()), (0, 1));
+    /// ```
+    pub fn server(&self) -> usize {
+        self.server
+    }
+
     /// The journal this store owns.
     pub fn path(&self) -> &Path {
         self.store.path()
     }
 
     fn adopt(&self, base: &Path) {
-        let others = (0..MAX_SERVERS)
+        let others = (self.server + 1..MAX_SERVERS)
             .map(|server| journal(base, server))
-            .filter(|path| path != self.path() && path.exists());
+            .filter(|path| path.exists());
         for path in others {
             if let Err(e) = self.adopt_one(&path) {
                 tracing::error!(journal = %path.display(), error = %e, "Could not adopt the entries of an unowned journal");
@@ -300,6 +318,43 @@ impl ClaimedQueueStore {
         }
         Ok(())
     }
+}
+
+/// The entries in every `base.server-N` journal, for a caller that must know what any server
+/// sharing `base` has queued. Nothing is rewritten or claimed. Journals are read from the
+/// highest number down, the opposite of the way adoption moves entries, so reading `base`
+/// afterwards cannot miss an entry that moves meanwhile. A journal that does not parse is
+/// logged and skipped, as adoption leaves it unrun.
+///
+/// ```
+/// use nanna::scheduler::{queued_by_other_servers, ClaimedQueueStore, QueueStore, QueuedTask};
+/// use std::path::PathBuf;
+///
+/// let dir = tempfile::tempdir().unwrap();
+/// let base = dir.path().join("queue.jsonl");
+/// let _first = ClaimedQueueStore::claim(&base).unwrap();
+/// let second = ClaimedQueueStore::claim(&base).unwrap();
+/// let task = QueuedTask::new("t", PathBuf::from("/r"), "HEAD", "m", 1);
+/// second.insert(&task).unwrap();
+/// assert_eq!(queued_by_other_servers(&base).unwrap(), vec![task]);
+/// ```
+pub fn queued_by_other_servers(base: &Path) -> Result<Vec<QueuedTask>, QueueStoreError> {
+    let mut found = Vec::new();
+    for server in (1..MAX_SERVERS).rev() {
+        let path = journal(base, server);
+        if !path.exists() {
+            continue;
+        }
+        let _lock = crate::filelock::exclusive(&path)?;
+        match JsonlQueueStore::open(&path)?.replay() {
+            Ok(entries) => found.extend(entries),
+            Err(QueueStoreError::Serde(error)) => {
+                tracing::error!(journal = %path.display(), %error, "Skipped an unreadable journal");
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(found)
 }
 
 impl QueueStore for ClaimedQueueStore {
@@ -368,6 +423,21 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_never_moves_up_to_a_higher_numbered_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("queue.jsonl");
+        let first = ClaimedQueueStore::claim(&base).unwrap();
+        let second = ClaimedQueueStore::claim(&base).unwrap();
+        let left = task("left behind");
+        first.insert(&left).unwrap();
+        drop(first);
+        second.adopt(&base);
+        assert!(second.load().unwrap().is_empty());
+        let next = claim_once_released(&base, 1);
+        assert_eq!(next.load().unwrap(), vec![left]);
+    }
+
+    #[test]
     fn an_unreadable_orphan_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let orphan = dir.path().join("queue.jsonl.server-3");
@@ -375,6 +445,54 @@ mod tests {
         let claimed = ClaimedQueueStore::claim(&dir.path().join("queue.jsonl")).unwrap();
         assert!(claimed.load().unwrap().is_empty());
         assert_eq!(std::fs::read_to_string(&orphan).unwrap(), "{not json}\n");
+    }
+
+    #[test]
+    fn a_claim_reports_the_server_number_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("queue.jsonl");
+        let held: Vec<ClaimedQueueStore> = (0..3)
+            .map(|_| ClaimedQueueStore::claim(&base).unwrap())
+            .collect();
+        let servers: Vec<usize> = held.iter().map(ClaimedQueueStore::server).collect();
+        assert_eq!(servers, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn other_servers_entries_are_read_without_rewriting_their_journals() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("queue.jsonl");
+        JsonlQueueStore::open(&base)
+            .unwrap()
+            .insert(&task("base"))
+            .unwrap();
+        let (one, two) = (task("one"), task("two"));
+        for (name, entry) in [
+            ("queue.jsonl.server-1", &one),
+            ("queue.jsonl.server-2", &two),
+        ] {
+            let store = JsonlQueueStore::open(&dir.path().join(name)).unwrap();
+            store.insert(entry).unwrap();
+            store.insert(entry).unwrap();
+        }
+        std::fs::write(dir.path().join("queue.jsonl.server-3"), "{not json}\n").unwrap();
+        let found = queued_by_other_servers(&base).unwrap();
+        assert_eq!(found, vec![two, one]);
+        let raw = fs::read_to_string(dir.path().join("queue.jsonl.server-1")).unwrap();
+        assert_eq!(raw.lines().count(), 2);
+    }
+
+    #[test]
+    fn a_journal_that_cannot_be_read_is_an_error_not_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("queue.jsonl");
+        std::fs::create_dir(dir.path().join("queue.jsonl.server-1")).unwrap();
+        let refused = queued_by_other_servers(&base).unwrap_err();
+        assert!(matches!(refused, QueueStoreError::Io(_)));
+        std::fs::remove_dir(dir.path().join("queue.jsonl.server-1")).unwrap();
+        std::fs::write(dir.path().join("queue.jsonl.server-1"), [0xff, b'\n']).unwrap();
+        let refused = queued_by_other_servers(&base).unwrap_err();
+        assert!(matches!(refused, QueueStoreError::Io(_)));
     }
 
     #[test]
