@@ -738,9 +738,9 @@ impl TaskWorkspace {
 
     /// The registry for this workspace restricted to `identity`: only tools
     /// in `scope.tools` at or below `scope.max_effect`, with file tools
-    /// confined to `scope.paths` / `scope.read_paths`. `run_command` is
-    /// present only with a container, a ceiling of at least `workspace` and
-    /// an identity that does not restrict paths (see
+    /// confined to `scope.paths` / `scope.read_paths`. `run_command` and
+    /// the cargo and capability tools are present only with a container, a
+    /// ceiling that reaches them and an identity that does not restrict paths (see
     /// [`AgentIdentity::restricts_paths`]).
     pub fn build_tool_registry_for(
         &self,
@@ -2067,6 +2067,18 @@ mod tests {
             .unwrap();
         assert!(workspace.get_tool("run_command").is_some());
         assert!(workspace.get_tool("github_pr_status").is_none());
+        assert!(workspace.get_tool("cargo_check").is_none());
+
+        std::fs::write(ws.workspace_path.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let cargo = ws
+            .build_tool_registry_for(&workspace_identity(EffectClass::Workspace))
+            .unwrap();
+        assert!(cargo.get_tool("cargo_check").is_some());
+        assert!(cargo.get_tool("cargo_test").is_some());
+        let mut narrow = workspace_identity(EffectClass::Workspace);
+        narrow.scope.paths = vec!["src/**".to_string()];
+        let narrow = ws.build_tool_registry_for(&narrow).unwrap();
+        assert!(narrow.get_tool("cargo_check").is_none());
 
         let read_only = ws
             .build_tool_registry_for(&workspace_identity(EffectClass::None))

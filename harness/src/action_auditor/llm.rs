@@ -2,7 +2,7 @@
 //! the ceiling (`Repository`/`Ci`) or the window and lease checks
 //! (`Sandbox`/`Production`) for a call.
 
-use super::rules::{is_networked_shell, RuleOutcome};
+use super::rules::{is_networked_command, RuleOutcome};
 use super::{ActionAuditError, ActionAuditor, ActionContext, ActionReview, ActionVerdict};
 use crate::auditor::{Reason, ReasonCode};
 use crate::leases::LeaseStore;
@@ -81,7 +81,8 @@ fn data_field(text: &str, cap: usize) -> String {
 }
 
 /// An [`ActionAuditor`] that asks a model for every `Repository`, `Ci`,
-/// `Sandbox` and `Production` call, and every `run_command` call whose
+/// `Sandbox` and `Production` call, and every call to a tool in
+/// [`PATH_UNSCOPABLE_TOOLS`](crate::tools::PATH_UNSCOPABLE_TOOLS) whose
 /// container has a network, whose [`RuleActionAuditor`] pre-checks
 /// (effect ceiling, then availability window and lease) already passed.
 ///
@@ -144,10 +145,10 @@ impl ModelActionAuditor {
             data_field(context.window.unwrap_or("(none)"), SHORT_CAP),
             context.max_effect,
         );
-        if is_networked_shell(review, context) {
+        if is_networked_command(review, context) {
             let _ = writeln!(
                 user,
-                "network: enabled (this shell command can reach the network)\n"
+                "network: enabled (this command, and any repository code it builds or runs, can reach the network)\n"
             );
         }
         let paths = context
@@ -631,6 +632,22 @@ mod tests {
             let messages = ModelActionAuditor::build_prompt(&review(tool, class), &context);
             let user = messages[1].content.as_deref().unwrap();
             assert!(!user.contains("network: enabled"), "{tool}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_networked_cargo_call_is_decided_by_the_model() {
+        let block = r#"{"verdict":"block","reasons":[{"code":"other","detail":"no"}]}"#;
+        for (reply, allowed) in [(r#"{"verdict":"allow"}"#, true), (block, false)] {
+            let (auditor, provider) = auditor(&[reply]);
+            let cargo = review("cargo_check", EffectClass::Workspace);
+            let context = repository_ctx(EffectClass::Repository);
+            let verdict = auditor.review_action(&cargo, &context).await.unwrap();
+            assert_eq!(verdict.is_allow(), allowed);
+            assert_eq!(provider.calls(), 1);
+            let sent = &provider.requests.lock().unwrap()[0];
+            let user = sent.messages[1].content.as_deref().unwrap();
+            assert!(user.contains("network: enabled"));
         }
     }
 

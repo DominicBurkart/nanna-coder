@@ -6,6 +6,7 @@ use crate::auditor::{Reason, ReasonCode};
 use crate::container::NetworkPolicy;
 use crate::effects::EffectClass;
 use crate::leases::{self, Lease, LeaseStore};
+use crate::tools::PATH_UNSCOPABLE_TOOLS;
 use crate::windows::{EffectLevel, Window, WindowSet};
 use async_trait::async_trait;
 use jiff::SignedDuration;
@@ -16,9 +17,9 @@ pub const RULE_ACTION_AUDITOR_NAME: &str = "rule-action-auditor";
 
 pub(crate) const RUN_COMMAND_TOOL: &str = "run_command";
 
-pub(super) fn is_networked_shell(review: &ActionReview, ctx: &ActionContext<'_>) -> bool {
-    review.tool == RUN_COMMAND_TOOL
-        && NetworkPolicy::for_ceiling(ctx.max_effect) == NetworkPolicy::Enabled
+pub(super) fn is_networked_command(review: &ActionReview, ctx: &ActionContext<'_>) -> bool {
+    let networked = NetworkPolicy::for_ceiling(ctx.max_effect) == NetworkPolicy::Enabled;
+    networked && PATH_UNSCOPABLE_TOOLS.contains(&review.tool.as_str())
 }
 
 type Inspector = fn(&str, &serde_json::Value) -> Result<(), String>;
@@ -48,7 +49,7 @@ pub(crate) enum RuleOutcome {
 /// the tool registry, but the gate checks again) and blocked above it, before
 /// any lease or model step. `None`/`Workspace` calls within the ceiling are
 /// allowed: the inner loop is isolated by container design. The exception is
-/// `run_command` under a ceiling whose container has a network
+/// a tool in [`PATH_UNSCOPABLE_TOOLS`] under a ceiling whose container has a network
 /// ([`NetworkPolicy::for_ceiling`]): it needs a model, takes no window or
 /// lease, and a bare rule auditor blocks it. A
 /// `Repository`/`Ci` call within the ceiling still needs a model to
@@ -152,7 +153,7 @@ impl RuleActionAuditor {
         if !ceiling.is_allow() {
             return RuleOutcome::Decided(ceiling);
         }
-        if is_networked_shell(review, ctx) && review.effect_class <= EffectClass::Workspace {
+        if is_networked_command(review, ctx) && review.effect_class <= EffectClass::Workspace {
             return RuleOutcome::NeedsModel(Vec::new());
         }
         match review.effect_class {
@@ -451,6 +452,22 @@ pub(crate) mod tests {
             assert!(verdict.reasons()[0].detail.contains("model"), "{ceiling}");
         }
         assert!(store.snapshot().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cargo_on_a_networked_card_is_never_allowed_by_rules_alone() {
+        let rules = auditor();
+        for tool in PATH_UNSCOPABLE_TOOLS {
+            let mut cargo = review(tool, EffectClass::Workspace);
+            cargo.args = serde_json::json!({ "command": "ls" });
+            let networked = ctx(EffectClass::Repository, None, LeaseContext::default());
+            let verdict = rules.review_action(&cargo, &networked).await.unwrap();
+            assert_eq!(verdict.kind(), VerdictKind::Block, "{tool}");
+            assert!(verdict.reasons()[0].detail.contains("model"), "{tool}");
+            let offline = ctx(EffectClass::Workspace, None, LeaseContext::default());
+            let verdict = rules.review_action(&cargo, &offline).await.unwrap();
+            assert!(verdict.is_allow(), "{tool}");
+        }
     }
 
     #[tokio::test]
