@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr;
 
 use super::lineage::{RootId, SessionId};
-use super::message::{MessageId, StoredMessage};
+use super::message::{DeliveryState, MessageId, StoredMessage};
 use super::operator::{inline, OperatorError};
-use super::runtime::HubPaths;
+use super::runtime::{absent, HubPaths};
 use super::session::SessionRecord;
 use super::store::{ReadOnlyMessageStore, ReadOnlySessionStore};
 use crate::task::TaskId;
@@ -37,29 +38,77 @@ impl ReadOnlyHub {
         }
     }
 
-    fn messages(&self) -> Result<ReadOnlyMessageStore, OperatorError> {
-        present(&self.paths.messages)?;
-        Ok(ReadOnlyMessageStore::open(&self.paths.messages)?)
+    fn message_stores(
+        &self,
+    ) -> impl Iterator<Item = Result<(HubPaths, ReadOnlyMessageStore), OperatorError>> {
+        let all = self.paths.every_server().into_iter();
+        let kept = all.filter(|paths| paths.server == 0 || !absent(&paths.messages));
+        kept.map(|paths| {
+            present(&paths.messages)?;
+            let store = ReadOnlyMessageStore::open(&paths.messages)?;
+            Ok((paths, store))
+        })
     }
 
-    fn sessions_store(&self) -> Result<ReadOnlySessionStore, OperatorError> {
-        present(&self.paths.sessions)?;
-        Ok(ReadOnlySessionStore::open(&self.paths.sessions)?)
+    fn session_stores(&self) -> Result<Vec<ReadOnlySessionStore>, OperatorError> {
+        let all = self.paths.every_server().into_iter();
+        let kept = all.filter(|paths| paths.server == 0 || !absent(&paths.sessions));
+        kept.map(|paths| {
+            present(&paths.sessions)?;
+            Ok(ReadOnlySessionStore::open(&paths.sessions)?)
+        })
+        .collect()
     }
 
     pub(super) fn quarantined(&self) -> Result<Vec<StoredMessage>, OperatorError> {
-        Ok(self.messages()?.quarantined())
+        let mut held = Vec::new();
+        for opened in self.message_stores() {
+            held.extend(opened?.1.quarantined());
+        }
+        held.sort_by_key(|message| message.sent_at);
+        Ok(held)
     }
 
     pub(super) fn message(&self, id: MessageId) -> Result<Option<StoredMessage>, OperatorError> {
-        Ok(self.messages()?.get(id))
+        for opened in self.message_stores() {
+            if let Some(found) = opened?.1.get(id) {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn holder(&self, id: MessageId) -> Result<Option<HubPaths>, OperatorError> {
+        for opened in self.message_stores() {
+            let (paths, store) = opened?;
+            let found = store.get(id);
+            if found.is_some_and(|message| message.state == DeliveryState::Quarantined) {
+                return Ok(Some(paths));
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn sessions(&self, root: &str) -> Result<Vec<SessionLine>, OperatorError> {
-        let store = self.sessions_store()?;
-        let resolved = resolve_root(root, &store)?;
-        let records = store.in_root(&resolved);
+        let stores = self.session_stores()?;
+        let resolved = resolve_root(root, &stores)?;
+        let mut latest = BTreeMap::new();
+        for record in stores.iter().flat_map(|store| store.in_root(&resolved)) {
+            let kept = latest.remove(&record.id);
+            let newest = kept.map_or(record.clone(), |other| newer(other, record));
+            latest.insert(newest.id.clone(), newest);
+        }
+        let mut records: Vec<SessionRecord> = latest.into_values().collect();
+        records.sort_by_key(|record| record.created_at);
         Ok(records.iter().map(line_of).collect())
+    }
+}
+
+fn newer(first: SessionRecord, second: SessionRecord) -> SessionRecord {
+    let age = |record: &SessionRecord| (record.created_at, record.last_activity);
+    match age(&second) > age(&first) {
+        true => second,
+        false => first,
     }
 }
 
@@ -82,12 +131,13 @@ fn prefixed_root(text: &str) -> Option<RootId> {
     None
 }
 
-fn resolve_root(text: &str, store: &ReadOnlySessionStore) -> Result<RootId, OperatorError> {
+fn resolve_root(text: &str, stores: &[ReadOnlySessionStore]) -> Result<RootId, OperatorError> {
     if let Some(root) = prefixed_root(text) {
         return Ok(root);
     }
     let id = SessionId::from_task(TaskId(text.to_string()));
-    let record = store.get(&id).ok_or(OperatorError::UnknownRoot)?;
+    let found = stores.iter().filter_map(|store| store.get(&id));
+    let record = found.reduce(newer).ok_or(OperatorError::UnknownRoot)?;
     Ok(record.lineage.root().clone())
 }
 
@@ -141,7 +191,7 @@ pub(super) mod seed {
     use crate::auditor::ReasonCode;
     use crate::effects::EffectClass;
     use crate::hub::lineage::Lineage;
-    use crate::hub::message::{DeliveryState, MessageKind, Seq, VerdictRef};
+    use crate::hub::message::{MessageKind, Seq, VerdictRef};
     use crate::hub::session::{ReadScope, SessionKind, SessionStatus};
     use crate::hub::store::{
         HubLock, JsonlMessageStore, JsonlSessionStore, MessageStore, SessionStore,
