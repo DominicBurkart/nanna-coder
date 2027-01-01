@@ -10,6 +10,8 @@ pub mod limits;
 pub mod lineage;
 pub mod mailbox;
 pub mod message;
+#[cfg(test)]
+mod multi_server_tests;
 pub mod notice;
 pub mod operator;
 pub mod oracle;

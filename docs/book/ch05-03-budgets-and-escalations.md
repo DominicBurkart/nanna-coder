@@ -19,7 +19,8 @@ the installed `nanna`, that includes `2>`. It is also refused while
 `NANNA_AGENT_SESSION` is set. If the installed `nanna` still refuses it,
 [update nanna](ch01-02-installation.md#update).
 
-**Messages.** Tasks can message each other through the hub. You can inspect it:
+**Messages.** Tasks on one server can message each other through its hub. You
+can inspect the hubs of [all servers](ch05-02-several-servers.md):
 
 ```console
 $ nanna hub sessions --root <id>

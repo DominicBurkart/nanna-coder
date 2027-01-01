@@ -11,6 +11,7 @@
 | `agent` | Run one prompt directly, without a card or its limits | same |
 | `chat` | Talk to a model | same |
 | `agents list` | Show the catalog | |
+| `eval run`, `eval compare` | [Score a card on your own cases](ch04-02-eval-set.md) | the card's, for tasks |
 | `models`, `tools`, `health`, `default-model` | Inspect the setup | |
 | `auditor eval` | Score an auditor model | |
 | `hub`, `escalation` | Human-only controls | |
