@@ -99,24 +99,74 @@ fn help(path: &[&str]) -> Option<String> {
     let out = command.args(path).arg("--help").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let usage = format!("nanna{} {}", std::env::consts::EXE_SUFFIX, path.join(" "));
-    (out.status.success() && text.contains(&usage)).then_some(text)
+    (out.status.success() && text.contains(usage.trim_end())).then_some(text)
+}
+
+fn tokens(text: &str) -> BTreeSet<&str> {
+    let split = text.split(|c: char| !(c.is_ascii_alphanumeric() || "-_".contains(c)));
+    split.collect()
+}
+
+fn named_words(command: &str) -> Vec<&str> {
+    let words = command.split_whitespace();
+    words.take_while(|w| !w.starts_with('-')).collect()
+}
+
+fn is_group(help: &str) -> bool {
+    help.contains("\nCommands:")
 }
 
 fn unknown_parts(command: &str) -> Vec<String> {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    let named = words.iter().take_while(|w| !w.starts_with('-')).count();
-    let shown = (1..=named).rev().find_map(|n| help(&words[..n]));
-    let complete = shown.filter(|text| !text.contains("\nCommands:"));
-    let Some(known) = complete else {
+    let named = named_words(command);
+    let shown = (1..=named.len()).rev().find_map(|n| help(&named[..n]));
+    let Some(known) = shown.filter(|text| !is_group(text)) else {
         return vec![command.to_string()];
     };
-    let flags = words.iter().filter(|w| w.starts_with("--"));
+    let known = tokens(&known);
+    let flags = command.split_whitespace().filter(|w| w.starts_with("--"));
     let flags = flags.map(|w| w.split('=').next().unwrap());
-    let known: BTreeSet<&str> = known
-        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .collect();
     let unknown = flags.filter(|flag| !known.contains(flag));
     unknown.map(|flag| format!("{flag} in {command}")).collect()
+}
+
+fn unknown_mention(command: &str) -> Vec<String> {
+    let whole = help(&named_words(command));
+    match whole.is_some_and(|text| is_group(&text)) {
+        true => Vec::new(),
+        false => unknown_parts(command),
+    }
+}
+
+fn code_spans(prose: &str) -> Vec<String> {
+    let spans = prose.split('`').skip(1).step_by(2);
+    spans.map(String::from).collect()
+}
+
+fn mentions() -> Vec<String> {
+    let pages = pages();
+    let prose = pages.values().map(|text| split_fences(text).0);
+    let spans = prose.flat_map(|text| code_spans(&text));
+    let nanna = spans.filter_map(|s| s.strip_prefix("nanna ").map(String::from));
+    let table = pages["appendix-01-commands.md"].lines();
+    let first = table.filter_map(|l| l.strip_prefix("| `")?.split(" |").next());
+    let listed = first.flat_map(|cell| code_spans(&format!("`{cell}")));
+    let all = nanna.chain(listed);
+    all.filter(|m| !m.starts_with('<')).collect()
+}
+
+fn every_help(path: &[&str]) -> String {
+    let text = help(path).unwrap();
+    let listed = text
+        .split_once("\nCommands:\n")
+        .map_or("", |(_, rest)| rest.split("\n\n").next().unwrap());
+    let names = listed.lines().filter_map(|l| {
+        let name = l.strip_prefix("  ")?.split(' ').next()?;
+        (!name.is_empty() && name != "help").then_some(name)
+    });
+    let below: String = names
+        .map(|name| every_help(&[path, &[name]].concat()))
+        .collect();
+    text.clone() + &below
 }
 
 fn source_text(dir: &Path) -> String {
@@ -185,16 +235,44 @@ fn every_command_shown_exists_with_the_flags_shown() {
 }
 
 #[test]
-fn every_environment_variable_named_is_read_somewhere() {
+fn every_command_named_in_text_or_in_the_appendix_exists() {
+    let mentions = mentions();
+    assert!(mentions.len() > 30, "{mentions:?}");
+    let unknown: Vec<String> = mentions.iter().flat_map(|m| unknown_mention(m)).collect();
+    assert_eq!(unknown, Vec::<String>::new());
+    assert_eq!(unknown_mention("hub nosuch"), ["hub nosuch"]);
+}
+
+#[test]
+fn every_flag_named_in_text_belongs_to_nanna_or_its_installer() {
+    let installer = std::fs::read_to_string(repo_root().join("scripts/install.sh")).unwrap();
+    let help = every_help(&[]) + &installer;
+    let known = tokens(&help);
+    let pages = pages();
+    let prose = pages.values().map(|text| split_fences(text).0);
+    let spans: Vec<String> = prose.flat_map(|text| code_spans(&text)).collect();
+    let flags = spans.iter().filter(|s| s.starts_with("--"));
+    let flags: BTreeSet<&str> = flags.map(|s| s.split([' ', '=']).next().unwrap()).collect();
+    assert!(flags.len() > 15, "{flags:?}");
+    let unknown: Vec<&&str> = flags.iter().filter(|f| !known.contains(**f)).collect();
+    assert_eq!(
+        unknown,
+        [&"--offline"],
+        "only cargo's --offline is not ours"
+    );
+}
+
+#[test]
+fn every_environment_variable_named_is_known_to_nanna_or_its_installer() {
     let root = repo_root();
     let installer = std::fs::read_to_string(root.join("scripts/install.sh")).unwrap();
     let source = source_text(&root.join("harness/src")) + &installer;
     let text: String = pages().into_values().collect();
-    let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-    let named: BTreeSet<&str> = words
-        .filter(|w| w.starts_with("NANNA_") && *w != "NANNA_")
-        .collect();
+    let mut named = tokens(&text);
+    named.retain(|w| w.starts_with("NANNA_") && *w != "NANNA_");
     assert!(named.len() > 15, "{named:?}");
-    let missing: Vec<&&str> = named.iter().filter(|w| !source.contains(**w)).collect();
+    let known = tokens(&source);
+    let missing: Vec<&&str> = named.difference(&known).collect();
     assert_eq!(missing, Vec::<&&str>::new());
+    assert!(!known.contains("NANNA_MODE"));
 }
