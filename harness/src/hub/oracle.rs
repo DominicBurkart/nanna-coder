@@ -15,11 +15,11 @@ fn git_env_names(vars: impl Iterator<Item = OsString>) -> Vec<OsString> {
         .collect()
 }
 
-fn process_git_env_names() -> Vec<OsString> {
+pub(crate) fn process_git_env_names() -> Vec<OsString> {
     git_env_names(std::env::vars_os().map(|(name, _)| name))
 }
 
-fn scrub_git_env(command: &mut Command, names: impl IntoIterator<Item = OsString>) {
+pub(crate) fn scrub_git_env(command: &mut Command, names: impl IntoIterator<Item = OsString>) {
     for name in names {
         command.env_remove(name);
     }

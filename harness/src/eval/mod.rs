@@ -10,6 +10,7 @@
 
 #[cfg(feature = "eval-runner")]
 pub mod claude_cli;
+pub mod replay;
 pub mod report;
 #[cfg(feature = "eval-runner")]
 pub mod runner;
