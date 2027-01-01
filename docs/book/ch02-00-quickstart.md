@@ -71,7 +71,8 @@ $ nanna delegate \
     > ../task.patch
 ```
 
-Expect minutes, not seconds. The run behind this page took 25 minutes on a busy CPU with no GPU.
+Expect 4 to 12 minutes on a recent laptop. See
+[Hardware and models](ch01-01-hardware-and-models.md).
 
 If the command fails with `spawn refused`, see
 [Troubleshooting](ch04-03-troubleshooting.md).
