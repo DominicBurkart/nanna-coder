@@ -1,4 +1,5 @@
 use super::QueuedTask;
+use crate::filelock::FileLock;
 use crate::task::TaskId;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -223,7 +224,7 @@ fn journal(base: &Path, server: usize) -> PathBuf {
     }
 }
 
-fn own(journal: &Path) -> std::io::Result<Option<File>> {
+fn own(journal: &Path) -> std::io::Result<Option<FileLock>> {
     crate::filelock::try_exclusive(&crate::filelock::beside(journal, ".owner"))
 }
 
@@ -250,7 +251,7 @@ fn own(journal: &Path) -> std::io::Result<Option<File>> {
 pub struct ClaimedQueueStore {
     store: JsonlQueueStore,
     server: usize,
-    _owner: File,
+    _owner: FileLock,
 }
 
 impl ClaimedQueueStore {
@@ -374,6 +375,21 @@ impl QueueStore for ClaimedQueueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_journal_is_free_at_once_even_while_a_child_still_has_its_lock_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("queue.jsonl");
+        let first = ClaimedQueueStore::claim(&base).unwrap();
+        let left = task("left");
+        first.insert(&left).unwrap();
+        let inherited = first._owner.handle_for_a_child();
+        drop(first);
+        let next = ClaimedQueueStore::claim(&base).unwrap();
+        assert_eq!(next.server(), 0);
+        assert_eq!(next.load().unwrap(), vec![left]);
+        drop(inherited);
+    }
 
     #[test]
     fn concurrent_servers_never_restore_each_others_entries() {

@@ -13,6 +13,22 @@ pub(crate) fn beside(target: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[derive(Debug)]
+pub(crate) struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
+
+#[cfg(test)]
+impl FileLock {
+    pub(crate) fn handle_for_a_child(&self) -> File {
+        self.0.try_clone().unwrap()
+    }
+}
+
 fn open_lock_file(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -24,9 +40,9 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-pub(crate) fn try_exclusive(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn try_exclusive(path: &Path) -> io::Result<Option<FileLock>> {
     let file = open_lock_file(path)?;
-    outcome(fs4::FileExt::try_lock(&file)).map(|held| held.then_some(file))
+    outcome(fs4::FileExt::try_lock(&file)).map(|held| held.then(|| FileLock(file)))
 }
 
 fn outcome(attempt: Result<(), TryLockError>) -> io::Result<bool> {
@@ -37,7 +53,7 @@ fn outcome(attempt: Result<(), TryLockError>) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn exclusive(target: &Path) -> io::Result<File> {
+pub(crate) fn exclusive(target: &Path) -> io::Result<FileLock> {
     let path = beside(target, ".lock");
     let started = Instant::now();
     let mut held = try_exclusive(&path)?;
