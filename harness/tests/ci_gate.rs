@@ -596,13 +596,15 @@ fn the_install_test_delegates_natively_on_both_linux_architectures() {
         let job = workflow_job_text("install-test.yml", name);
         for needle in [
             "runs-on: ${{ matrix.runner }}",
-            "- arch: x86_64\n            runner: ubuntu-latest\n",
-            "- arch: aarch64\n            runner: ubuntu-24.04-arm\n",
+            "- arch: x86_64\n            runner: ubuntu-latest\n            images: container-images\n",
+            "- arch: aarch64\n            runner: ubuntu-24.04-arm\n            images: container-images-aarch64\n",
+            "name: ${{ matrix.images }}\n",
         ] {
             assert!(job.contains(needle), "missing {needle}: {job}");
         }
     }
     let bringup = workflow_job_text("install-test.yml", "linux-bringup");
     assert!(bringup.contains("bash scripts/ci/delegate_demo.sh"));
+    assert!(bringup.contains("/bin/uname \"$image:latest\" -m)\" = \"${{ matrix.arch }}\""));
     assert!(!bringup.contains("continue-on-error"), "{bringup}");
 }

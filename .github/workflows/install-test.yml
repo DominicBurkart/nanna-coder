@@ -168,7 +168,10 @@ jobs:
             curl -fsS --max-time 2 http://localhost:18434/api/tags && break
             sleep 1
           done
-          test "$(podman run --rm --entrypoint /bin/uname nanna-coder-ollama:latest -m)" = "${{ matrix.arch }}"
+          curl -fsS --max-time 2 http://localhost:18434/api/tags
+          for image in nanna-coder-ollama nanna-coder-harness; do
+            test "$(podman run --rm --entrypoint /bin/uname "$image:latest" -m)" = "${{ matrix.arch }}"
+          done
           export PATH="$HOME/.local/bin:$PATH"
           bash scripts/ci/delegate_demo.sh "$HOME/e2e/demo"
       - name: Failure diagnostics
