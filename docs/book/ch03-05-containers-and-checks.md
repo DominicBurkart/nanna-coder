@@ -22,8 +22,9 @@ $ nanna dev-image build --commit HEAD
 This needs Podman but not Nix. The first build downloads a toolchain and can
 take many minutes. It prints the image's ID.
 
-The build runs the repository's flake in a container with network access and no
-limit on memory, processes or time. Build only commits you trust.
+The build runs the repository's flake in a container with network access, without
+the Nix sandbox and with no limit on memory, processes or time. Build only
+commits you trust.
 
 A task uses only the image of its own commit, so build again after each commit.
 Later builds reuse the repository's Nix store volume. For
@@ -99,6 +100,11 @@ wrote your flake, add `pkgs.stdenv.cc` to its `devContainerPackages`.
   under `localhost/nanna-dev/`; one volume per repository, named
   `nanna-dev-image-nix-*`; and one shared volume, named
   `nanna-dev-image-tools-*`.
+  To delete the volumes of every repository:
+
+  ```console
+  $ podman volume ls -q --filter name=nanna-dev-image | xargs podman volume rm
+  ```
 
 ## A verifier that consults no model
 
