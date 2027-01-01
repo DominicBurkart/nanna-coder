@@ -6,6 +6,10 @@ nanna=$(realpath "${1:?$usage}")
 url=${2:?$usage}
 model=${3:?$usage}
 runs=${4:-3}
+if ! command -v cargo >/dev/null; then
+  echo "bench-quickstart.sh: cargo is needed to test the patches" >&2
+  exit 1
+fi
 
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/nanna-bench.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -30,13 +34,13 @@ printf 'run\tverdict\ttotal_secs\ttask_secs\tbefore_task_secs\n'
 for run in $(seq "$runs"); do
   rm -f "$NANNA_DELEGATIONS_PATH"
   verdict=error
-  start=$(date +%s%N)
+  start=$SECONDS
   if "$nanna" delegate --identity implementer --repo-path "$demo" --patch \
     --description "Add a public function sub(a: i32, b: i32) -> i32 to src/lib.rs that returns a - b." \
     >"$work/patch" 2>"$work/run.log"; then
     verdict=fail
   fi
-  total_ms=$((($(date +%s%N) - start) / 1000000))
+  total_ms=$(((SECONDS - start) * 1000))
   if [ "$verdict" = fail ]; then
     rm -rf "$work/check"
     git clone -q "$demo" "$work/check"
@@ -47,6 +51,9 @@ for run in $(seq "$runs"); do
       if (cd "$work/check" && cargo test -q >>"$work/run.log" 2>&1); then
         verdict=pass
       fi
+    fi
+    if [ "$verdict" = fail ]; then
+      tail -n 15 "$work/run.log" >&2
     fi
   else
     tail -n 5 "$work/run.log" >&2

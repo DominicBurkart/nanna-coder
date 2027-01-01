@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update -y && sudo apt-get install -y shellcheck
-      - run: shellcheck -x scripts/install.sh
+      - run: shellcheck -x scripts/install.sh scripts/bench-quickstart.sh
 
   ps1-lint:
     name: PSScriptAnalyzer install.ps1
