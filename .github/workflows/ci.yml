@@ -265,11 +265,7 @@ jobs:
     - name: Build workspace (Cargo)
       if: runner.os == 'macOS'
       run: |
-        if [ "${{ matrix.cross }}" = "true" ]; then
-          cargo build --locked --release --target aarch64-apple-darwin
-        else
-          cargo build --locked --release
-        fi
+        cargo build --locked --release --target aarch64-apple-darwin
 
     - name: Prepare artifacts (Nix)
       if: runner.os == 'Linux'
@@ -325,13 +321,8 @@ jobs:
         # name); release artifacts keep the historical `harness-`
         # filename prefix to avoid breaking any consumers that
         # auto-download by name.
-        if [ "${{ matrix.cross }}" = "true" ]; then
-          BINARY_PATH="target/aarch64-apple-darwin/release/nanna"
-          TARGET_NAME="harness-${{ matrix.target }}"
-        else
-          BINARY_PATH="target/release/nanna"
-          TARGET_NAME="harness-${{ matrix.target }}"
-        fi
+        BINARY_PATH="target/aarch64-apple-darwin/release/nanna"
+        TARGET_NAME="harness-${{ matrix.target }}"
         if [ ! -f "$BINARY_PATH" ]; then
           echo "Expected binary not found at $BINARY_PATH"
           find target -name "nanna" -type f 2>/dev/null || true
