@@ -608,3 +608,22 @@ fn the_install_test_delegates_natively_on_both_linux_architectures() {
     assert!(bringup.contains("/bin/uname \"$image:latest\" -m)\" = \"${{ matrix.arch }}\""));
     assert!(!bringup.contains("continue-on-error"), "{bringup}");
 }
+
+#[test]
+fn dev_image_job_stays_blocking() {
+    let job = job_text("dev-image");
+    for forbidden in ["if:", "continue-on-error"] {
+        assert!(
+            !job.lines().any(|l| l
+                .trim_start()
+                .trim_start_matches("- ")
+                .starts_with(forbidden)),
+            "{forbidden} in: {job}"
+        );
+    }
+    let run = job
+        .lines()
+        .any(|l| l.trim() == "tests/dev-image/e2e.sh target/debug/nanna");
+    assert!(run, "{job}");
+    assert!(gate_job_text().lines().any(|l| l.trim() == "- dev-image"));
+}

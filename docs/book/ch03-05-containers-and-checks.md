@@ -7,10 +7,23 @@ one when the repository has both:
 - a `.devcontainer/` directory.
 
 For a pure Cargo project, the `onboard_repo` MCP tool writes both. If you have
-your own flake that defines `devContainerImage`, it adds only `.devcontainer/`. Building the image needs Nix and
-Podman, and a `nanna`
+your own flake that defines `devContainerImage`, it adds only `.devcontainer/`.
+Building the image needs Nix and Podman, and a `nanna`
 [built from source](ch01-02-installation.md#build-from-source-instead): the
 installed command runs in a container and cannot build one.
+
+To check that your flake builds without installing Nix, run
+`nanna dev-image build --commit HEAD`, also from a `nanna` built from source. It
+needs only Podman, builds the committed files and prints the image's ID. Tasks
+do not use that image yet.
+
+Use it only on repositories you trust: the flake's build has network access and
+runs without the Nix sandbox. It keeps its downloads in Podman volumes for the
+next build. To delete them for every repository:
+
+```console
+$ podman volume ls -q --filter name=nanna-dev-image | xargs podman volume rm
+```
 
 With a container, add the tools your card needs, such as `cargo_check` and
 `cargo_test`. The container has no network at a `workspace` ceiling, so
