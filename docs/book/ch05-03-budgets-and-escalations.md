@@ -13,7 +13,14 @@ production actions may happen.
 `NANNA_ESCALATION_GITHUB_TOKEN`, or `NANNA_ESCALATION_WEBHOOK_URL`. An incident
 holds production work until you run `nanna escalation resolve <id>`.
 
-**Messages.** Tasks can message each other through the hub. You can inspect it:
+When the model server is up, `nanna health` lists the live holds and their ids.
+Run the resolve command yourself in a terminal, without pipes or redirects. With
+the installed `nanna`, that includes `2>`. It is also refused while
+`NANNA_AGENT_SESSION` is set. If the installed `nanna` still refuses it,
+[update nanna](ch01-02-installation.md#update).
+
+**Messages.** Tasks on one server can message each other through its hub. You
+can inspect the hubs of [all servers](ch05-02-several-servers.md):
 
 ```console
 $ nanna hub sessions --root <id>
@@ -22,4 +29,4 @@ $ nanna hub quarantine list
 
 See [Message hub](../message-hub.md).
 
-Next: [Appendix](appendix-00.md)
+Next: [What a change touches](ch06-00-change-impact.md)

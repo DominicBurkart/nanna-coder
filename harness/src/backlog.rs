@@ -657,6 +657,7 @@ pub async fn backlog_sync(
 /// Only tasks whose `identity_hint` names one of the identities given to
 /// [`StoreSink::open`] are written; any other hint, or none, is refused.
 pub struct StoreSink {
+    elsewhere: Vec<QueuedTask>,
     store: Box<dyn QueueStore>,
     queue: Mutex<TaskQueue>,
     identities: HashSet<String>,
@@ -674,7 +675,27 @@ impl StoreSink {
             store,
             queue,
             identities: identities.into_iter().collect(),
+            elsewhere: Vec::new(),
         })
+    }
+
+    /// Count `tasks` as known without writing them: what other servers sharing the queue hold.
+    ///
+    /// ```
+    /// use nanna::backlog::{BacklogSink, StoreSink};
+    /// use nanna::scheduler::{InMemoryQueueStore, QueuedTask};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let task = QueuedTask::new("t", "/r".into(), "HEAD", "m", 1);
+    /// let store = Box::new(InMemoryQueueStore::default());
+    /// let sink = StoreSink::open(store, ["sdlc-dev".to_string()]).unwrap();
+    /// let sink = sink.also_knowing(vec![task]);
+    /// assert_eq!(sink.known().await.unwrap().len(), 1);
+    /// # });
+    /// ```
+    pub fn also_knowing(mut self, tasks: Vec<QueuedTask>) -> Self {
+        self.elsewhere = tasks;
+        self
     }
 }
 
@@ -699,12 +720,13 @@ fn unresolved_identity(name: &str) -> BacklogError {
 #[async_trait]
 impl BacklogSink for StoreSink {
     async fn known(&self) -> Result<Vec<KnownTask>, BacklogError> {
-        Ok(self
-            .queue
-            .lock()
-            .await
-            .entries()
+        let queue = self.queue.lock().await;
+        let own = queue.entries();
+        let other = self.elsewhere.iter();
+        let unseen = other.filter(|task| own.iter().all(|mine| mine.id != task.id));
+        Ok(own
             .iter()
+            .chain(unseen)
             .map(|t| KnownTask {
                 repo_path: t.repo_path.clone(),
                 origin: t.origin.clone(),
@@ -2022,6 +2044,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_issue_queued_by_another_server_is_not_queued_again() {
+        let github = github_with(vec![issue(2)]);
+        let store = InMemoryQueueStore::default();
+        let held = task_for("elsewhere", "o/n", "/repo").with_origin(Some(TaskOrigin {
+            repo: "o/n".to_string(),
+            issue: 2,
+        }));
+        let sink = sink_over(&store).also_knowing(vec![held]);
+        let cfg = config(vec![source("o/n", "/repo")], None);
+        let report = backlog_sync(&github, &sink, &cfg, &fixture_gate())
+            .await
+            .unwrap();
+        assert_eq!((report.enqueued.len(), report.duplicates), (0, 1));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_entry_seen_in_two_journals_is_known_once() {
+        let store = InMemoryQueueStore::default();
+        let moving = task_for("moving", "o/n", "/repo");
+        store.insert(&moving).unwrap();
+        let other = task_for("other", "o/n", "/repo");
+        let sink = sink_over(&store).also_knowing(vec![moving, other]);
+        assert_eq!(sink.known().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn backlog_sync_stamps_each_entry_with_its_backlog_root() {
         let github = github_with(vec![issue(2)]);
         let store = InMemoryQueueStore::default();
@@ -2764,6 +2813,7 @@ mod tests {
             store: Box::new(Broken),
             queue: Mutex::new(TaskQueue::new()),
             identities: known_identities().into_iter().collect(),
+            elsewhere: Vec::new(),
         };
         let err = sink
             .enqueue(audited_task("/r"), proof().await)

@@ -1,6 +1,9 @@
 # Installation
 
-You need Linux or macOS and `git`. The published images cover amd64 and arm64. These pages were tested on Linux only.
+You need Linux or macOS and `git`. The published images cover amd64 and arm64. On an Intel Mac, install podman from the
+[5.8.11 release package](https://github.com/containers/podman/releases/tag/v5.8.11)
+first, because Homebrew cannot install it there. On macOS, only Intel is tested,
+in CI with a stand-in model. Apple Silicon is untested.
 
 ## Install in your repository
 
@@ -85,6 +88,8 @@ $ cargo install --locked --path harness
 
 ## Update
 
-Run the installer again. It pulls the newest images and keeps your cards.
+Run the installer again. It pulls the newest images, rewrites the `nanna`
+command and keeps your cards. Pass the same flags as before, such as `--model`
+or `--tag`. It replaces the running pod, so let running tasks finish first.
 
 Next: [Quickstart: delegate a change](ch02-00-quickstart.md)
