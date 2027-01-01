@@ -14,10 +14,10 @@
 //! The order inside one call is: halted check, served check (capability
 //! granted and at most the policy ceiling), then `ToolRegistry::execute`, which
 //! looks the tool up, applies the production hold to `Production` calls, runs
-//! the action review for `Repository`-class and above calls and for
-//! `run_command`, and finally the tool, which enforces path scope and protected
-//! paths. Calls below `Repository` other than `run_command` are not reviewed by
-//! the action gate.
+//! the action review for `Repository`-class and above calls, for `run_command`,
+//! for message tools and, under a ceiling whose container has a network, for
+//! every tool that runs in it, and finally the tool, which enforces path scope
+//! and protected paths.
 //!
 //! An unarmed `Broker` cannot serve. `Broker::arm` consumes it and returns an
 //! `ArmedBroker`, the only type with `handle`, after checking the launch plan

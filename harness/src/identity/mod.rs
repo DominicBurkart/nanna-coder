@@ -25,9 +25,10 @@
 //!
 //! `scope.paths` and `scope.read_paths` are enforced by the file tools
 //! (`read_file`, `write_file`, `list_directory`, `search`) and cannot be
-//! enforced for `run_command`, which runs `sh -c`. An identity whose
+//! enforced for `run_command`, which runs `sh -c`, or for the cargo and
+//! capability tools, which run code from the worktree. An identity whose
 //! `scope.paths` does not include `**`, or that sets `scope.read_paths`,
-//! therefore never receives `run_command`, even if `scope.tools` lists it
+//! therefore never receives any of them, even if `scope.tools` lists them
 //! ([`AgentIdentity::restricts_paths`]).
 //!
 //! [`AgentIdentity::from_toml_str`] parses and validates a single file;

@@ -8,7 +8,7 @@
 | `spawn refused: block: ...` | Read the reason in `audit.jsonl`. Check that the task fits the card's `description`, `loop` and `repos`. Small auditors also refuse for wrong reasons. |
 | `widens ... of its global base` | The repository card asks for more than the global card. See [Narrowing cards](ch03-03-per-repository.md). |
 | Task hits `max_iterations` | Make the task smaller, say which file to change, or raise `--max-iterations`. |
-| No `cargo_*` tools | The repository has no [dev container](ch03-05-containers-and-checks.md). |
+| No `cargo_*` tools | The repository has no [dev container](ch03-05-containers-and-checks.md) or no root `Cargo.toml`, or the card limits `paths` or `read_paths`, or its `max_effect` is too low. |
 | `finished without changing any file` | Name the file and the change in the description. |
 | Completed, but the change is wrong | Tighten the description and `AGENTS.md`, or try a stronger model. Measure with an [eval set](ch04-02-eval-set.md). |
 

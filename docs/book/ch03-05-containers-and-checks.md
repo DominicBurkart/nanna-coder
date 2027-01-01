@@ -17,9 +17,35 @@ To check that your flake builds without installing Nix, run
 needs only Podman, builds the committed files and prints the image's ID. Tasks
 do not use that image yet.
 
-With a container, add the tools your card needs, such as `cargo_check` and
-`cargo_test`. The container has no network at a `workspace` ceiling, so
-dependencies must already be in the image.
+With a container and a root `Cargo.toml`, a card whose `max_effect` is
+`workspace` or higher gets the tools below that it lists in `scope.tools`. This
+scope lets a task edit, build and test without a network:
+
+```toml
+[scope]
+repos = ["github.com/you/your-repo"]
+paths = ["**"]
+max_effect = "workspace"
+tools = ["read_file", "write_file", "list_directory", "search", "cargo_check", "cargo_test"]
+```
+
+| Tools | Also needed |
+| --- | --- |
+| `cargo_check`, `cargo_build`, `cargo_test`, `cargo_bench`, `cargo_run` | |
+| `cargo_deny` | `deny.toml`, `max_effect` of `repository` or higher |
+| `cargo_audit` | `audit.toml`, `max_effect` of `repository` or higher |
+| `trunk_build` | `Trunk.toml` at the root or in a workspace member |
+| `sqlx_migrate` | `migrations/` at the root or in a workspace member |
+
+**The card must set `paths = ["**"]` and leave `read_paths` unset.** Cargo runs
+build scripts and tests, which can read and write any file in the worktree, so a
+card with narrower paths gets none of these tools, even if it lists them. To
+check the work of such a card, apply its patch to a branch and assign that
+branch to a [verifier](#a-verifier-that-consults-no-model).
+
+The container has no network at a `workspace` ceiling, so dependencies must
+already be in the image. At a `repository` or higher ceiling the container has a
+network, and the auditor model [reviews every call](ch03-02-limiting-a-task.md).
 
 ## A verifier that consults no model
 
