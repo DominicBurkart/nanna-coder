@@ -80,6 +80,8 @@ wrote your flake, add `pkgs.stdenv.cc` to its `devContainerPackages`.
 
 - **Only `nanna delegate` can check.** In a repository with both files, a task
   that an agent starts through `nanna mcp-serve` still fails.
+- **Only Linux has been tested.** The command has macOS support for these checks,
+  but nobody has run them there.
 - **Files a check writes are discarded.** A changed `Cargo.lock` never reaches
   the patch, and every check compiles from scratch.
 - **Each check is limited** to 8 GiB of memory, 4096 processes and 30 minutes.

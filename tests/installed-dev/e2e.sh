@@ -134,7 +134,7 @@ grep -qF 'test a_check_is_confined ... ok' <<<"$(results)" || fail "the test did
 [ "$(offered | grep -E '^(cargo_|run_)' | tr '\n' ' ')" = "cargo_build cargo_check cargo_test " ] \
   || fail "offered: $(offered)"
 grep -qF 'tests/limits.rs' "$work/task.patch" || fail "the patch lacks the change"
-! grep -E 'target/|written-by-a-check' "$work/task.patch" || fail "a check changed the patch"
+! grep -E '^diff .*(target/|written-by-a-check)' "$work/task.patch" || fail "a check changed the patch"
 settled "the task"
 
 echo "== a forged request is refused, and TERM leaves nothing"

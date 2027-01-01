@@ -46,6 +46,10 @@ fn executable(path: &Path, body: &str) {
 
 impl Host {
     fn new() -> Self {
+        Self::on("Linux")
+    }
+
+    fn on(system: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().canonicalize().unwrap();
         let wrapper = base.join("home/.local/bin/nanna");
@@ -63,6 +67,8 @@ impl Host {
         }
         let podman = include_str!("fixtures/installed/podman.sh");
         executable(&base.join("shim/podman"), podman);
+        let uname = "#!/bin/sh\ncase \"$1\" in -m) echo x86_64 ;; *) echo SYSTEM ;; esac\n";
+        executable(&base.join("shim/uname"), &uname.replace("SYSTEM", system));
         let host = Self {
             root,
             wrapper,
@@ -553,6 +559,18 @@ fn a_caller_cannot_set_the_channel() {
     let run = &host.calls("/bin/nanna delegate")[0];
     assert!(!run.contains("-e NANNA_DEV_CHECK_WORKTREE "), "{run}");
     host.settled();
+}
+
+#[test]
+fn a_mac_gets_no_flag_that_its_remote_podman_lacks() {
+    let host = Host::on("Darwin");
+    assert!(build(&host).status.success());
+    host.task(&format!("ask '{ID} cargo-check - -'; answer_to {ID}\n"));
+    let out = host.delegate(&["--description", "x"]);
+    assert!(text(&out.stdout).contains("exit 101"), "{out:?}");
+    host.settled();
+    assert!(host.calls("--env-host").is_empty(), "{:?}", host.log());
+    assert_eq!(host.checks().len(), 1);
 }
 
 fn build(host: &Host) -> Output {
