@@ -2728,7 +2728,7 @@ async fn run_eval_command(action: EvalAction) -> Result<(), Box<dyn std::error::
                 std::sync::Arc::new(nanna::sidecar::SystemRunner),
                 replay::exec_in_work_dir,
             )?;
-            let provider = OllamaProvider::new(ollama_config())?;
+            let provider = OllamaProvider::new(ollama_config()?)?;
             let audit_model = startup_auditor_model(
                 audit_model,
                 configured_model(None),
