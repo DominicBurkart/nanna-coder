@@ -1,19 +1,38 @@
 # Delegate from your coding agent
 
+Add one instruction to your agent's personal instructions file. In Claude Code,
+use the [MCP version](#over-mcp); the installer has already registered the
+server. For other agents, use the [shell version](#from-the-agents-shell).
+
+Then ask for work as usual:
+
+> Add doc comments to the public functions in this repository.
+
+Your agent decides what to hand over. It is still responsible for reading the
+patch, running the tests and finishing the job.
+
+Do not put the instruction in the repository's `AGENTS.md` or `CLAUDE.md`.
+Nanna's tasks [read those](ch03-04-project-instructions.md) too, and would be
+told to delegate, which they cannot do.
+
+It works in repositories where you have run `nanna init`. Elsewhere, nanna
+refuses the task.
+
 ## From the agent's shell
 
-Any coding agent that can run commands can delegate. Start your agent in the
-demo repository and ask, for example:
+Any coding agent that can run commands can delegate. Add this to your personal
+instructions file, such as `~/.codex/AGENTS.md` for Codex:
 
-> Run `nanna delegate --identity implementer --repo-path "$PWD"` with a
-> `--description` asking for doc comments on the public functions. Run it in the
-> background and save the output. Add `--patch` so the saved output is only the patch.
-> Review the patch before applying it.
+```text
+For small, self-contained coding tasks, run
+`nanna delegate --identity implementer --repo-path "$PWD" --patch --description "<task>"`
+in the background, saving the output to a new file outside the repository. Review
+each patch, apply it, then run the tests. If nanna refuses or fails, do the task
+yourself.
+```
 
-A run can outlast an agent's command timeout, so ask for it in the background.
-
-Your agent is still responsible for reading the patch, running the tests and
-finishing the job.
+A run can outlast an agent's command timeout, which is why it goes in the
+background.
 
 ## Over MCP
 
@@ -27,10 +46,15 @@ $ claude mcp add --scope user nanna-coder -- "$(command -v nanna)" mcp-serve --m
 The server can see the repository it is started in, and no other.
 
 `assign_task` waits for the task to finish and returns the patch, so expect the
-call to take minutes. Then ask your agent, for example:
+call to take minutes. Use this instruction instead of the shell one:
 
-> Use nanna's `implementer` identity to add doc comments to the public functions
-> in this repository. Review the patch before applying it.
+Filename: ~/.claude/CLAUDE.md
+
+```text
+Give small, self-contained coding tasks to the assign_task tool of the
+nanna-coder MCP server, with the implementer identity. Review each patch, apply
+it, then run the tests. If nanna refuses or fails, do the task yourself.
+```
 
 The tools, task lifecycle and failure kinds are described in the
 [MCP API reference](../mcp-api.md).
