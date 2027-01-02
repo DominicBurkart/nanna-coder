@@ -220,9 +220,6 @@ jobs:
           - target: aarch64-linux
             runner: ubuntu-latest
             cross: true
-          - target: x86_64-darwin
-            runner: macos-latest
-            cross: false
           - target: aarch64-darwin
             runner: macos-latest
             cross: true
@@ -268,11 +265,7 @@ jobs:
     - name: Build workspace (Cargo)
       if: runner.os == 'macOS'
       run: |
-        if [ "${{ matrix.cross }}" = "true" ]; then
-          cargo build --locked --release --target aarch64-apple-darwin
-        else
-          cargo build --locked --release
-        fi
+        cargo build --locked --release --target aarch64-apple-darwin
 
     - name: Prepare artifacts (Nix)
       if: runner.os == 'Linux'
@@ -328,13 +321,8 @@ jobs:
         # name); release artifacts keep the historical `harness-`
         # filename prefix to avoid breaking any consumers that
         # auto-download by name.
-        if [ "${{ matrix.cross }}" = "true" ]; then
-          BINARY_PATH="target/aarch64-apple-darwin/release/nanna"
-          TARGET_NAME="harness-${{ matrix.target }}"
-        else
-          BINARY_PATH="target/release/nanna"
-          TARGET_NAME="harness-${{ matrix.target }}"
-        fi
+        BINARY_PATH="target/aarch64-apple-darwin/release/nanna"
+        TARGET_NAME="harness-${{ matrix.target }}"
         if [ ! -f "$BINARY_PATH" ]; then
           echo "Expected binary not found at $BINARY_PATH"
           find target -name "nanna" -type f 2>/dev/null || true
@@ -661,8 +649,6 @@ jobs:
             runner: ubuntu-latest
           - target: aarch64-linux
             runner: ubuntu-latest
-          - target: x86_64-darwin
-            runner: macos-latest
           - target: aarch64-darwin
             runner: macos-latest
 
@@ -703,14 +689,9 @@ jobs:
     - name: Build release artifact (macOS)
       if: runner.os == 'macOS'
       run: |
-        if [ "${{ matrix.target }}" = "aarch64-darwin" ]; then
-          rustup target add aarch64-apple-darwin
-          cargo build --locked --release --target aarch64-apple-darwin
-          cp target/aarch64-apple-darwin/release/nanna harness-${{ matrix.target }}
-        else
-          cargo build --locked --release
-          cp target/release/nanna harness-${{ matrix.target }}
-        fi
+        rustup target add aarch64-apple-darwin
+        cargo build --locked --release --target aarch64-apple-darwin
+        cp target/aarch64-apple-darwin/release/nanna harness-${{ matrix.target }}
 
     - name: Upload release artifact
       env:

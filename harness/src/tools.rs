@@ -2,6 +2,7 @@ use crate::action_auditor::{
     ActionAuditLogEntry, ActionContext, ActionDenied, ActionGate, ActionReview, ActionVerdict,
 };
 use crate::auditor::{Reason, ReasonCode};
+use crate::container::NetworkPolicy;
 use crate::effects::EffectClass;
 use crate::escalation::{Escalation, EscalationLog, EscalationSource, Escalator, Severity};
 use crate::hub::activity_sink::ActivitySink;
@@ -112,6 +113,7 @@ pub struct ActionSubject {
 pub struct ToolRegistry {
     tools: HashMap<String, Box<dyn Tool>>,
     identity: Option<String>,
+    networked: bool,
     denials: Mutex<Vec<ScopeDenial>>,
     production_hold: Option<ProductionHold>,
     action_gate: Option<Arc<ActionGate>>,
@@ -148,17 +150,32 @@ impl InstalledLayers {
     };
 }
 
-/// Tools whose reach cannot be confined to path globs. `run_command` hands
-/// the model `sh -c` inside the container, so `scope.paths` and
-/// `scope.read_paths` cannot apply to it; [`ToolRegistry::scoped_for`] removes
-/// these tools for any identity where [`AgentIdentity::restricts_paths`] holds.
-pub const PATH_UNSCOPABLE_TOOLS: &[&str] = &["run_command"];
+/// Tools whose reach cannot be confined to path globs: every tool that runs a
+/// process in the dev container. `run_command` hands the model `sh -c`, and
+/// cargo runs build scripts, tests and `.cargo/config.toml` settings that the
+/// model may have written, so `scope.paths` and `scope.read_paths` cannot
+/// apply to them; [`ToolRegistry::scoped_for`] removes these tools for any
+/// identity where [`AgentIdentity::restricts_paths`] holds. Under an identity
+/// whose container has a network, every call to one is reviewed.
+pub const PATH_UNSCOPABLE_TOOLS: &[&str] = &[
+    "run_command",
+    "cargo_build",
+    "cargo_test",
+    "cargo_check",
+    "cargo_bench",
+    "cargo_run",
+    "cargo_deny",
+    "cargo_audit",
+    "trunk_build",
+    "sqlx_migrate",
+];
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: HashMap::new(),
             identity: None,
+            networked: false,
             denials: Mutex::new(Vec::new()),
             production_hold: None,
             action_gate: None,
@@ -237,7 +254,8 @@ impl ToolRegistry {
     /// are refused with [`ToolError::ScopeDenied`] and recorded.
     ///
     /// A tool in [`PATH_UNSCOPABLE_TOOLS`] is also dropped when the identity
-    /// restricts paths, because path globs cannot be applied to a shell.
+    /// restricts paths, because path globs cannot be applied to a shell or
+    /// to code that cargo runs.
     ///
     /// ```
     /// use nanna::effects::EffectClass;
@@ -282,6 +300,8 @@ impl ToolRegistry {
                 && !(restricted && PATH_UNSCOPABLE_TOOLS.contains(&name.as_str()))
         };
         self.tools.retain(keep);
+        let policy = NetworkPolicy::for_ceiling(identity.scope.max_effect);
+        self.networked = policy == NetworkPolicy::Enabled;
         self.identity = Some(identity.name().to_string());
         self
     }
@@ -363,7 +383,9 @@ impl ToolRegistry {
     /// rather than something each `Tool` implementation must remember.
     /// `run_command` is also reviewed, whatever its effect class, and is
     /// refused when no gate is attached; under a ceiling whose container has
-    /// a network the reviewing model must allow each `run_command` call.
+    /// a network the reviewing model must allow each `run_command` call. Under
+    /// an identity with such a ceiling the same holds for every tool in
+    /// [`PATH_UNSCOPABLE_TOOLS`].
     /// Other calls below `Repository` reach the tool with no action review.
     pub async fn execute(&self, name: &str, args: Value) -> ToolResult<Value> {
         let outcome = match (self.tools.get(name), &self.identity) {
@@ -405,7 +427,8 @@ impl ToolRegistry {
         args: Value,
     ) -> ToolResult<Value> {
         self.check_production_hold(class)?;
-        if class >= EffectClass::Repository || self.inspects_content(name) {
+        let networked = self.networked && PATH_UNSCOPABLE_TOOLS.contains(&name);
+        if class >= EffectClass::Repository || networked || self.inspects_content(name) {
             if let Err(denied) = self.review_action(name, &args, class).await {
                 if denied.is_escalation() {
                     self.escalate_denial(name, &denied).await;
@@ -3473,6 +3496,17 @@ pub fn create_container_tool_registry_guarded(
     protected: ProtectedPaths,
 ) -> ToolRegistry {
     let mut registry = create_tool_registry_guarded(workspace_root, protected);
+    let working_dir = container_working_dir;
+    register_container_tools(&mut registry, workspace_root, container_handle, working_dir);
+    registry
+}
+
+fn register_container_tools(
+    registry: &mut ToolRegistry,
+    workspace_root: &std::path::Path,
+    container_handle: std::sync::Arc<crate::container::ContainerHandle>,
+    container_working_dir: &str,
+) {
     // Deliberately overrides any `run_command` entry from `create_tool_registry`
     // with a container-bound version; if `create_tool_registry` ever adds a
     // `run_command` tool, this override is intentional and expected.
@@ -3526,12 +3560,13 @@ pub fn create_container_tool_registry_guarded(
             }
         }
     }
-    registry
 }
 
-/// The container-bound tools restricted to `identity`. `run_command`
-/// survives the scoping only when `scope.tools` names it and the ceiling is
-/// at least [`EffectClass::Workspace`], the class it declares.
+/// The container-bound tools restricted to `identity`: the same tools
+/// [`create_container_tool_registry`] offers, of which a tool that runs in the
+/// container survives the scoping only when `scope.tools` names it, the
+/// ceiling is at least the class it declares and the identity does not
+/// restrict paths.
 pub fn create_container_tool_registry_for(
     workspace_root: &std::path::Path,
     container_handle: std::sync::Arc<crate::container::ContainerHandle>,
@@ -3560,8 +3595,8 @@ pub fn create_container_tool_registry_for_guarded(
     let scope = PathScope::from_identity(identity)?;
     let mut registry =
         create_tool_registry_with_scope(workspace_root, Some(scope), Some(identity), protected);
-    let working_dir = Some(container_working_dir.to_string());
-    registry.register(Box::new(RunCommandTool::new(container_handle, working_dir)));
+    let working_dir = container_working_dir;
+    register_container_tools(&mut registry, workspace_root, container_handle, working_dir);
     Ok(registry.scoped_for(identity))
 }
 
@@ -5681,6 +5716,194 @@ mod tests {
         assert!(registry.get_tool("cargo_check").is_none());
         assert!(registry.get_tool("cargo_bench").is_none());
         assert!(registry.get_tool("cargo_run").is_none());
+    }
+
+    const CONTAINER_TOOLS: [&str; 10] = [
+        "cargo_audit",
+        "cargo_bench",
+        "cargo_build",
+        "cargo_check",
+        "cargo_deny",
+        "cargo_run",
+        "cargo_test",
+        "run_command",
+        "sqlx_migrate",
+        "trunk_build",
+    ];
+
+    const NETWORKED_CEILINGS: [EffectClass; 4] = [
+        EffectClass::Repository,
+        EffectClass::Ci,
+        EffectClass::Sandbox,
+        EffectClass::Production,
+    ];
+
+    fn cargo_workspace() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "[package]\nname = \"test\"\nversion = \"0.1.0\"\n";
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).unwrap();
+        for signal in ["deny.toml", "audit.toml", "Trunk.toml"] {
+            std::fs::write(dir.path().join(signal), "").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("migrations")).unwrap();
+        dir
+    }
+
+    fn no_runtime_handle() -> Arc<crate::container::ContainerHandle> {
+        Arc::new(crate::container::ContainerHandle {
+            name: "card-test".to_string(),
+            runtime: crate::container::ContainerRuntime::None,
+            port: None,
+            needs_cleanup: false,
+        })
+    }
+
+    fn open_card(ceiling: EffectClass, tools: &[&str]) -> AgentIdentity {
+        let mut identity = identity_with(ceiling, tools);
+        identity.scope.paths = vec!["**".to_string()];
+        identity.scope.read_paths = None;
+        identity
+    }
+
+    fn card_registry(root: &Path, identity: &AgentIdentity) -> ToolRegistry {
+        let handle = no_runtime_handle();
+        create_container_tool_registry_for(root, handle, CONTAINER_WORKSPACE_DIR, identity).unwrap()
+    }
+
+    #[test]
+    fn a_card_gets_exactly_the_cargo_tools_it_lists() {
+        let ws = cargo_workspace();
+        let card = open_card(EffectClass::Workspace, &["cargo_check", "cargo_test"]);
+        let registry = card_registry(ws.path(), &card);
+        assert_eq!(sorted_names(&registry), vec!["cargo_check", "cargo_test"]);
+    }
+
+    #[test]
+    fn a_card_gets_no_cargo_tools_outside_a_cargo_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let card = open_card(EffectClass::Production, &["cargo_*", "read_file"]);
+        let registry = card_registry(ws.path(), &card);
+        assert_eq!(sorted_names(&registry), vec!["read_file"]);
+    }
+
+    #[test]
+    fn a_cargo_pattern_is_still_capped_by_the_ceiling() {
+        let ws = cargo_workspace();
+        let patterns = ["cargo_*", "trunk_build", "sqlx_migrate"];
+        let none = card_registry(ws.path(), &open_card(EffectClass::None, &patterns));
+        assert!(none.list_tools().is_empty());
+        let workspace = card_registry(ws.path(), &open_card(EffectClass::Workspace, &patterns));
+        assert_eq!(
+            sorted_names(&workspace),
+            vec![
+                "cargo_bench",
+                "cargo_build",
+                "cargo_check",
+                "cargo_run",
+                "cargo_test",
+                "sqlx_migrate",
+                "trunk_build"
+            ]
+        );
+        let repository = card_registry(ws.path(), &open_card(EffectClass::Repository, &patterns));
+        assert!(repository.get_tool("cargo_audit").is_some());
+        assert!(repository.get_tool("cargo_deny").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_path_restricted_card_gets_no_tool_that_runs_in_the_container() {
+        let ws = cargo_workspace();
+        let mut writes = open_card(EffectClass::Production, &["*"]);
+        writes.scope.paths = vec!["src/**".to_string()];
+        let mut nothing = open_card(EffectClass::Production, &["*"]);
+        nothing.scope.paths = vec![];
+        let mut reads = open_card(EffectClass::Production, &["*"]);
+        reads.scope.read_paths = Some(vec!["src/**".to_string()]);
+        for card in [writes, nothing, reads] {
+            let registry = card_registry(ws.path(), &card);
+            assert!(registry.get_tool("read_file").is_some());
+            for tool in CONTAINER_TOOLS {
+                assert!(registry.get_tool(tool).is_none(), "{tool}");
+                let err = registry.execute(tool, json!({})).await.unwrap_err();
+                assert_eq!(denial(err).reason, DenialReason::ToolNotInScope);
+            }
+        }
+    }
+
+    #[test]
+    fn every_container_tool_is_marked_as_unable_to_honour_path_scope() {
+        let ws = cargo_workspace();
+        let plain = create_tool_registry(ws.path());
+        let handle = no_runtime_handle();
+        let contained = create_container_tool_registry(ws.path(), handle, CONTAINER_WORKSPACE_DIR);
+        let mut added = sorted_names(&contained);
+        added.retain(|name| plain.get_tool(name).is_none());
+        assert_eq!(added, CONTAINER_TOOLS);
+        let mut marked = PATH_UNSCOPABLE_TOOLS.to_vec();
+        marked.sort_unstable();
+        assert_eq!(marked, CONTAINER_TOOLS);
+        let card = open_card(EffectClass::Production, &CONTAINER_TOOLS);
+        assert_eq!(
+            sorted_names(&card_registry(ws.path(), &card)),
+            CONTAINER_TOOLS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_networked_card_has_every_container_tool_call_reviewed() {
+        let ws = cargo_workspace();
+        for ceiling in NETWORKED_CEILINGS {
+            for tool in CONTAINER_TOOLS {
+                let (auditor, gate) = counting_gate();
+                let registry = card_registry(ws.path(), &open_card(ceiling, &[tool]))
+                    .with_action_gate(gate, subject(ceiling));
+                let err = registry.execute(tool, json!({})).await.unwrap_err();
+                assert!(matches!(err, ToolError::ActionDenied(_)), "{tool}: {err}");
+                assert_eq!(auditor.calls(), 1, "{ceiling} {tool}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_networked_card_without_a_gate_cannot_run_cargo() {
+        let ws = cargo_workspace();
+        let card = open_card(EffectClass::Repository, &["cargo_check"]);
+        let registry = card_registry(ws.path(), &card);
+        let err = registry
+            .execute("cargo_check", json!({}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::ActionDenied(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn cargo_reaches_the_container_unreviewed_when_there_is_no_network_or_no_card() {
+        let ws = cargo_workspace();
+        let (auditor, gate) = counting_gate();
+        let card = open_card(EffectClass::Workspace, &["cargo_check"]);
+        let scoped =
+            card_registry(ws.path(), &card).with_action_gate(gate, subject(EffectClass::Workspace));
+        let handle = no_runtime_handle();
+        let cardless = create_container_tool_registry(ws.path(), handle, CONTAINER_WORKSPACE_DIR);
+        for registry in [scoped, cardless] {
+            let err = registry
+                .execute("cargo_check", json!({}))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err}");
+        }
+        assert_eq!(auditor.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_networked_cargo_call_runs_only_when_the_reviewer_allows_it() {
+        let ws = cargo_workspace();
+        let card = open_card(EffectClass::Repository, &["cargo_test"]);
+        let registry = card_registry(ws.path(), &card)
+            .with_action_gate(allow_gate(), subject(EffectClass::Repository));
+        let err = registry.execute("cargo_test", json!({})).await.unwrap_err();
+        assert!(matches!(err, ToolError::ExecutionFailed { .. }), "{err}");
+        assert_eq!(registry.action_reviews().len(), 1);
     }
 
     #[test]

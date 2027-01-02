@@ -13,8 +13,10 @@ Four settings in `[scope]` decide what a task can touch.
 `sandbox`, `production`. Editing code needs `workspace`. Pushing a branch or
 opening a pull request needs `repository`.
 
-**A card with restricted paths gets no shell.** `run_command` cannot be confined
-to globs, so it is withheld unless `paths = ["**"]` and `read_paths` is unset.
+**A model on a card with restricted paths cannot run code.** A shell command, a
+build script or a test can touch any file in the worktree, so `run_command` and
+the [cargo tools](ch03-05-containers-and-checks.md) are withheld, without an
+error, unless `paths = ["**"]` and `read_paths` is unset.
 
 **`.nanna/**` and `.git/**` are always protected.** A task cannot rewrite its own
 cards or checks.
@@ -22,12 +24,14 @@ cards or checks.
 **Your checkout is not modified.** A task works in its own worktree and returns
 a patch.
 
-**A shell with a network is reviewed command by command.** A card with a
-`repository` or higher ceiling runs in a container with a network, so after the
-command rules pass, the auditor model must also allow each `run_command` call.
-If the call fails or no answer arrives within the audit wait, the command does
-not run. Expect one extra model reply per command. Review is a judgement, not a
-sandbox: `paths` still does not limit what an allowed command can reach. The
-full rules are in [Identities](../identities.md).
+**Code that runs with a network is reviewed call by call.** A card with a
+`repository` or higher ceiling runs in a container with a network, so the
+auditor model must allow each `run_command` and cargo tool call. A `run_command`
+call must first pass a fixed check of its text. If the auditor refuses, or does
+not answer within the [audit wait](ch01-01-hardware-and-models.md#the-audit-wait),
+the call does not run, and repeated refusals halt the task. Expect one extra
+model reply per call; a `workspace` ceiling avoids that. Review is a judgement,
+not a sandbox: the auditor sees the call, not the code it runs. The full rules
+are in [Identities](../identities.md#scope-limits).
 
 Next: [Narrowing cards per repository](ch03-03-per-repository.md)

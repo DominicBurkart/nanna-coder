@@ -34,6 +34,8 @@ $ nanna backlog-sync --repo you/demo --repo-path /path/to/demo \
 
 This queues open issues labelled `nanna`. If your server has its own
 `NANNA_QUEUE_PATH`, pass the same path as `--queue-path`. On `backlog-sync`, `--max-per-repo` limits how
-many wait in the queue, not how many run.
+many wait in the queue, not how many run. It reads the queues of
+[all servers](ch05-02-several-servers.md), both to count waiting issues and to
+skip ones already queued.
 
 Next: [Several servers at once](ch05-02-several-servers.md)

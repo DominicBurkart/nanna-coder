@@ -1,9 +1,15 @@
 # Installation
 
-You need Linux or macOS and `git`. The published images cover amd64 and arm64. On an Intel Mac, install podman from the
+You need `git` and Linux or macOS. The published images cover amd64 and arm64.
+
+CI installs nanna and delegates a task, with a stand-in model, on:
+
+- Linux, amd64 and arm64
+- macOS, Intel only; Apple Silicon is untested
+
+On an Intel Mac, install podman from the
 [5.8.11 release package](https://github.com/containers/podman/releases/tag/v5.8.11)
-first, because Homebrew cannot install it there. On macOS, only Intel is tested,
-in CI with a stand-in model. Apple Silicon is untested.
+first, because Homebrew cannot install it there.
 
 ## Install in your repository
 
@@ -75,7 +81,8 @@ $ nanna delegate --identity implementer --repo-path "$PWD" --patch \
 ## Build from source instead
 
 The containerized `nanna` cannot build a repository's
-[dev container](ch03-05-containers-and-checks.md). For that, and on Windows,
+[dev container](ch03-05-containers-and-checks.md), or start the check containers
+of [`nanna eval`](ch04-02-eval-set.md). For those, and on Windows,
 build it with a [Rust toolchain](https://rustup.rs), a C compiler, `pkg-config`
 and the OpenSSL headers:
 

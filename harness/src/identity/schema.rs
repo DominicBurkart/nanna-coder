@@ -96,12 +96,13 @@ pub struct ScopeSection {
     /// Repositories the identity may be spawned against.
     pub repos: Vec<String>,
     /// Writable globs relative to the worktree root. Enforced by the file
-    /// tools only: `run_command` cannot be confined to globs, so it is
-    /// withheld from any identity whose paths do not include `**`.
+    /// tools only: tools that run in the dev container cannot be confined to
+    /// globs, so [`crate::tools::PATH_UNSCOPABLE_TOOLS`] are withheld from any
+    /// identity whose paths do not include `**`.
     pub paths: Vec<String>,
     /// Readable globs; `None` leaves reads unrestricted inside the worktree.
     /// Enforced by the file tools only; setting it at all withholds
-    /// `run_command` from the identity.
+    /// [`crate::tools::PATH_UNSCOPABLE_TOOLS`] from the identity.
     pub read_paths: Option<Vec<String>>,
     /// Highest [`EffectClass`] any tool call may reach.
     pub max_effect: EffectClass,
@@ -553,8 +554,8 @@ impl AgentIdentity {
     }
 
     /// Whether `[scope]` restricts paths: `scope.paths` does not include
-    /// `**`, or `scope.read_paths` is set at all. Tools that run arbitrary
-    /// shell commands cannot be confined to globs, so the registry refuses
+    /// `**`, or `scope.read_paths` is set at all. Tools that run shell
+    /// commands or repository code cannot be confined to globs, so the registry refuses
     /// them for such an identity (see [`crate::tools::PATH_UNSCOPABLE_TOOLS`]).
     ///
     /// ```

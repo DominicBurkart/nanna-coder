@@ -19,11 +19,12 @@ State sits next to the queue file unless a variable says otherwise:
 | `NANNA_QUEUE_PATH` | Queue file |
 | `NANNA_LEASE_PATH` | Leases |
 | `NANNA_ROLLOUT_PATH` | Rollout log |
-| `NANNA_SESSIONS_PATH`, `NANNA_MESSAGES_PATH`, `NANNA_ACTIVITY_PATH` | Message hub journals |
+| `NANNA_SESSIONS_PATH`, `NANNA_MESSAGES_PATH`, `NANNA_ACTIVITY_PATH` | Message hub journals. Server `N` above 0 puts its file in `hub.server-N/` beside the named one |
 | `NANNA_BUDGET_PATH` | Budget counts |
 | `NANNA_ESCALATION_PATH` | Escalation log |
 | `NANNA_DELEGATIONS_PATH` | Finished-task records (default in `~/.local/share/nanna/`) |
 | `NANNA_MODEL`, `NANNA_PLANNER_MODEL` | Models |
+| `NANNA_OLLAMA_URL` | Address of the Ollama to use, see [Use a GPU](ch01-01-hardware-and-models.md#use-a-gpu) |
 | `NANNA_AUDIT_TIMEOUT_SECS` | Seconds to wait for a model audit (1 to 3600, default 300) |
 | `NANNA_MODEL_TIMEOUT_SECS` | Seconds to wait for a model request (10 to 86400, default 300). Below 300 it also shortens audits, unless the audit variable is set |
 | `NANNA_NUM_CTX` | Context window requested from Ollama (2048 to 131072, default 16384; `gemma4:e4b` always gets at least 65536) |
