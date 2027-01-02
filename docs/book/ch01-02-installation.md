@@ -81,8 +81,8 @@ $ nanna delegate --identity implementer --repo-path "$PWD" --patch \
 ## Build from source instead
 
 The installed `nanna` can run `cargo check`, `cargo build` and `cargo test` in a
-repository's [dev container](ch03-05-containers-and-checks.md), but only for
-`nanna delegate`. Build from source if you are on Windows, or need:
+repository's [dev container](ch03-05-containers-and-checks.md). Build from source
+if you are on Windows, or need:
 
 - the other tools listed there;
 - a verifier card;

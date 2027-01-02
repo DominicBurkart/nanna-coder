@@ -2729,6 +2729,10 @@ impl TaskRunner {
                 let conversation_snapshot: Vec<ChatMessage> = conv_slice.to_vec();
                 let last_agent_state = Some(format!("{:?}", diag_state));
                 let last_tool_call = tool_call_history.last().cloned();
+                let mut error = e.to_string();
+                if let Some(why) = no_cargo_tools {
+                    error = format!("{error} (the task had no cargo tools: {why})");
+                }
                 let diagnostics = FailureDiagnostics {
                     error_type: agent_error_type(&e).to_string(),
                     iterations_completed,
@@ -2744,7 +2748,7 @@ impl TaskRunner {
                     &task_id,
                     TaskStatus::Failed {
                         finished_at: Timestamp::now(),
-                        error: e.to_string(),
+                        error,
                         diagnostics,
                     },
                 )
@@ -10396,6 +10400,11 @@ mod pi_route_tests {
         };
         let json = result.to_json();
         assert_eq!(json["no_cargo_tools"], "podman has no limits");
+        let id = spawn(&manager, repo.path(), MockProvider::new(vec![])).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let (_, error) = failed(&task.status);
+        let why = "(the task had no cargo tools: podman has no limits)";
+        assert!(error.ends_with(why), "{error}");
     }
 
     #[tokio::test]

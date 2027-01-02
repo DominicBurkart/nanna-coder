@@ -2202,6 +2202,58 @@ mod tests {
         HostChecks::with_slots(slots.with_patience(patience))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_task_of_a_server_gets_cargo_tools_for_the_commit_in_its_slot() {
+        use std::io::BufRead;
+        let source = TempDir::new().unwrap();
+        init_git_repo(source.path());
+        std::fs::write(source.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        add_dev_container(source.path());
+        let head = git_cmd(source.path()).args(["rev-parse", "HEAD"]).output();
+        let head = String::from_utf8(head.unwrap().stdout).unwrap();
+
+        let volumes = TempDir::new().unwrap();
+        std::fs::create_dir(volumes.path().join("0")).unwrap();
+        let channel = TempDir::new().unwrap();
+        let requests = channel.path().join(crate::dev_check::REQUESTS);
+        let made = std::process::Command::new("mkfifo").arg(&requests).status();
+        assert!(made.unwrap().success());
+        let mut options = std::fs::OpenOptions::new();
+        let pipe = options.read(true).write(true).open(&requests).unwrap();
+        let replies = channel.path().to_path_buf();
+        let host = std::thread::spawn(move || {
+            let lines = std::io::BufReader::new(pipe).lines();
+            let answer = |line: std::io::Result<String>| {
+                let line = line.unwrap();
+                let (id, asked) = line.split_once(' ').unwrap();
+                std::fs::write(replies.join("part"), "exit 0\n").unwrap();
+                let reply = replies.join(format!("reply-{id}"));
+                std::fs::rename(replies.join("part"), reply).unwrap();
+                asked.to_string()
+            };
+            lines.take(2).map(answer).collect::<Vec<_>>()
+        });
+
+        let slots = crate::dev_check::Slots::new(channel.path(), volumes.path(), 1);
+        let checks = HostChecks::with_slots(slots);
+        let id = unique_id("ws-served");
+        let made = TaskWorkspace::create_with_host_checks(source.path(), &id, "HEAD", checks);
+        let workspace = made.unwrap();
+        assert!(workspace.workspace_path.starts_with(volumes.path()));
+        assert_eq!(workspace.no_cargo_tools(), None);
+        let card = workspace_identity(crate::effects::EffectClass::Workspace);
+        let registry = workspace.build_tool_registry_for(&card).unwrap();
+        assert!(registry.get_tool("cargo_check").is_some());
+        drop(workspace);
+        let commit = head.trim();
+        let asked = [
+            format!("image - - 0 {commit}"),
+            format!("stop - - 0 {commit}"),
+        ];
+        assert_eq!(host.join().unwrap(), asked);
+    }
+
     #[test]
     fn a_task_of_a_server_runs_without_cargo_tools_and_says_why() {
         let source = TempDir::new().unwrap();

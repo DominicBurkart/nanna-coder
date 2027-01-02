@@ -8,7 +8,7 @@ You need:
 - Podman or Docker, and a `nanna`
   [built from source](ch01-02-installation.md#build-from-source-instead). The
   installed command can start containers only for
-  [`delegate` and `dev-image build`](ch03-05-containers-and-checks.md).
+  [`delegate`, `mcp-serve` and `dev-image build`](ch03-05-containers-and-checks.md).
 - A card with `max_effect = "workspace"` or lower. Every case runs several
   times, so a card that may push or open pull requests is refused.
 
