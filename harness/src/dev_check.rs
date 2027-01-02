@@ -263,8 +263,8 @@ impl Slots {
     pub fn new(channel: impl Into<PathBuf>, volumes: impl Into<PathBuf>, count: usize) -> Self {
         let channel = channel.into();
         let volumes = volumes.into();
-        let free = (0..count).rev().collect();
-        let usable = count;
+        let free: Vec<usize> = (0..count).rev().collect();
+        let usable = free.len();
         let vacancies = Mutex::new(Vacancies { free, usable });
         Self {
             channel,
