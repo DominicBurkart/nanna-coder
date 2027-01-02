@@ -264,10 +264,8 @@ impl Slots {
         let channel = channel.into();
         let volumes = volumes.into();
         let free = (0..count).rev().collect();
-        let vacancies = Mutex::new(Vacancies {
-            free,
-            usable: count,
-        });
+        let usable = count;
+        let vacancies = Mutex::new(Vacancies { free, usable });
         Self {
             channel,
             volumes,

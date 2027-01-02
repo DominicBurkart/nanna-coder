@@ -690,7 +690,8 @@ option() {
 }
 
 identify_repository() {
-  dev_common=$(unset CDPATH && cd -- "$1" && cd -- "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
+  dev_common=$(git -C "$1" rev-parse --git-common-dir) || return 1
+  dev_common=$(unset CDPATH && cd -- "$1" && cd -- "$dev_common" && pwd -P) || return 1
   dev_repository=$(printf '%s' "$dev_common" | digest 16) || return 1
 }
 
@@ -906,6 +907,7 @@ stop_check() {
     podman rm -f -t 0 "$name" >/dev/null 2>&1 || true
     sleep 0.1
   done
+  busy[slot]=
   reply 0 ""
 }
 
