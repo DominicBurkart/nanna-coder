@@ -24,8 +24,9 @@ A coding agent for coding agents. Designed to let background agents delegate str
 ### One-line install (Linux / macOS)
 
 Bootstraps Podman, pulls the prebuilt harness + ollama containers, brings up the
-Nanna pod, and pulls the Gemma 4 model. The script prints a clear notification
-before each step that requires `sudo`.
+Nanna pod, and pulls the Gemma 4 model. The script asks you to confirm before
+the large downloads, and prints a clear notification before each step that
+requires `sudo`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/DominicBurkart/nanna-coder/main/scripts/install.sh | bash
@@ -39,7 +40,7 @@ Useful flags (pass after `bash -s --` for the curl form):
 | `--no-start`        | Install + pull images, but don't create the pod.                |
 | `--model NAME`      | Pull a different Ollama model (default `gemma4:e4b`).           |
 | `--registry URL`    | Use a different container registry.                             |
-| `--yes`             | Skip the sudo confirmation prompts (for unattended installs).   |
+| `--yes`             | Accept the downloads without a prompt (unattended installs).    |
 
 After install:
 ```bash
