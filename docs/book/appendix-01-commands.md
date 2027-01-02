@@ -12,6 +12,7 @@
 | `chat` | Talk to a model | same |
 | `agents list` | Show the catalog | |
 | `eval run`, `eval compare` | [Score a card on your own cases](ch04-02-eval-set.md) | the card's, for tasks |
+| `dev-image build` | [Build a dev container's image](ch03-05-containers-and-checks.md) without Nix on the host | |
 | `models`, `tools`, `health`, `default-model` | Inspect the setup | |
 | `auditor eval` | Score an auditor model | |
 | `hub`, `escalation` | Human-only controls | |

@@ -7,6 +7,7 @@ use crate::container::{
     cleanup_container, start_container_with_fallback, ContainerConfig, ContainerError,
     ContainerHandle, NetworkPolicy, ReadOnlyMount,
 };
+use crate::dev_check::{DevCheck, HostChecks, SlotLease};
 use crate::identity::AgentIdentity;
 use crate::onboarding::fullstack::{FullStackRust, CHECKS_FILE};
 use crate::onboarding::OnboardingError;
@@ -211,12 +212,102 @@ pub struct TaskWorkspace {
     sandboxes: Arc<crate::sandbox_tools::SandboxRegistry>,
     sandbox_target: Option<Arc<dyn crate::sandbox_tools::SandboxTarget>>,
     sandbox_pr: Option<u64>,
+    dev_check: Option<Arc<DevCheck>>,
+    dev_slot: Option<SlotLease>,
+    no_cargo_tools: Option<String>,
 }
 
 impl TaskWorkspace {
     pub fn create(source_repo: &Path, task_id: &str, branch: &str) -> Result<Self, WorkspaceError> {
-        let policy = RepoPolicy::load(source_repo)?;
         let workspace_path = std::env::temp_dir().join(format!("nanna-task-{}", task_id));
+        Self::create_at(source_repo, task_id, branch, workspace_path)
+    }
+
+    pub fn create_with_host_checks(
+        source_repo: &Path,
+        task_id: &str,
+        branch: &str,
+        checks: HostChecks,
+    ) -> Result<Self, WorkspaceError> {
+        let Some(check) = checks.served() else {
+            return Self::create_in_a_slot(source_repo, task_id, branch, &checks);
+        };
+        let path = check.worktree().to_path_buf();
+        let mut workspace = Self::create_at(source_repo, task_id, branch, path)?;
+        let head = git_cmd(&workspace.workspace_path)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        if String::from_utf8_lossy(&head.stdout).trim() == check.commit() {
+            workspace.dev_check = Some(check);
+        } else {
+            warn!("task {task_id}: the dev container image is of another commit; no cargo tools");
+        }
+        Ok(workspace)
+    }
+
+    fn create_in_a_slot(
+        source_repo: &Path,
+        task_id: &str,
+        branch: &str,
+        checks: &HostChecks,
+    ) -> Result<Self, WorkspaceError> {
+        let why = match checks.lease() {
+            Ok(lease) => match Self::create_at(source_repo, task_id, branch, lease.worktree()) {
+                Ok(mut workspace) => {
+                    workspace.look_up_image(lease)?;
+                    return Ok(workspace);
+                }
+                Err(e) => Some(format!(
+                    "no worktree could be made for a dev container: {e}"
+                )),
+            },
+            Err(why) => why,
+        };
+        let mut workspace = Self::create(source_repo, task_id, branch)?;
+        if let Some(why) = why.filter(|_| workspace.has_dev_container()) {
+            workspace.go_without_cargo(why);
+        }
+        Ok(workspace)
+    }
+
+    fn has_dev_container(&self) -> bool {
+        let here = |name| self.workspace_path.join(name).exists();
+        here("flake.nix") && here(".devcontainer")
+    }
+
+    fn go_without_cargo(&mut self, why: String) {
+        warn!("task {} has no cargo tools: {why}", self.task_id);
+        self.no_cargo_tools = Some(why);
+    }
+
+    fn look_up_image(&mut self, lease: SlotLease) -> Result<(), WorkspaceError> {
+        let wanted = self.has_dev_container();
+        let lease = self.dev_slot.insert(lease);
+        if !wanted {
+            return Ok(());
+        }
+        let head = git_cmd(&self.workspace_path)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        let head = String::from_utf8_lossy(&head.stdout);
+        match lease.look_up(head.trim()) {
+            Ok(check) => self.dev_check = Some(check),
+            Err(why) => self.go_without_cargo(why),
+        }
+        Ok(())
+    }
+
+    pub fn no_cargo_tools(&self) -> Option<&str> {
+        self.no_cargo_tools.as_deref()
+    }
+
+    fn create_at(
+        source_repo: &Path,
+        task_id: &str,
+        branch: &str,
+        workspace_path: PathBuf,
+    ) -> Result<Self, WorkspaceError> {
+        let policy = RepoPolicy::load(source_repo)?;
         let output = git_cmd(source_repo)
             .args([
                 "worktree",
@@ -255,6 +346,9 @@ impl TaskWorkspace {
             sandboxes: Arc::new(crate::sandbox_tools::SandboxRegistry::new()),
             sandbox_target: None,
             sandbox_pr: None,
+            dev_check: None,
+            dev_slot: None,
+            no_cargo_tools: None,
         })
     }
 
@@ -492,6 +586,9 @@ impl TaskWorkspace {
             sandboxes: Arc::new(crate::sandbox_tools::SandboxRegistry::new()),
             sandbox_target: None,
             sandbox_pr: None,
+            dev_check: None,
+            dev_slot: None,
+            no_cargo_tools: None,
         })
     }
 
@@ -760,6 +857,9 @@ impl TaskWorkspace {
             }
             None => create_tool_registry_for_guarded(root, identity, self.protected.clone()),
         }?;
+        if let Some(check) = &self.dev_check {
+            crate::dev_check::register(&mut registry, root, check);
+        }
         let context = crate::ci_tools::CiContext {
             accountant: self.budget_accountant(),
             task_id: self.task_id.clone(),
@@ -2044,6 +2144,151 @@ mod tests {
         bad.scope.paths = vec!["[".to_string()];
         assert!(ws.build_tool_registry_for(&bad).is_err());
         ws.cleanup().unwrap();
+    }
+
+    fn offered_through(commit: &str, source: &Path) -> (bool, PathBuf) {
+        let volume = TempDir::new().unwrap();
+        let tree = volume.path().join("tree");
+        let check = DevCheck::new("/c", &tree, commit);
+        let checks = HostChecks::new(Some(check));
+        let made = TaskWorkspace::create_with_host_checks(source, "host", "HEAD", checks);
+        let mut ws = made.unwrap();
+        assert_eq!(ws.workspace_path, tree);
+        let card = workspace_identity(crate::effects::EffectClass::Workspace);
+        let before = ws.build_tool_registry_for(&card).unwrap();
+        assert!(before.get_tool("cargo_check").is_none());
+        std::fs::write(tree.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let registry = ws.build_tool_registry_for(&card).unwrap();
+        for absent in ["run_command", "cargo_run", "cargo_bench"] {
+            assert!(registry.get_tool(absent).is_none(), "{absent}");
+        }
+        let offered = registry.get_tool("cargo_check").is_some();
+        ws.cleanup().unwrap();
+        (offered, tree)
+    }
+
+    #[test]
+    fn the_host_runs_cargo_only_for_the_commit_it_has_an_image_of() {
+        let source = TempDir::new().unwrap();
+        init_git_repo(source.path());
+        let head = git_cmd(source.path()).args(["rev-parse", "HEAD"]).output();
+        let head = String::from_utf8(head.unwrap().stdout).unwrap();
+        let (offered, tree) = offered_through(head.trim(), source.path());
+        assert!(offered && !tree.exists());
+        let (offered, tree) = offered_through("abc", source.path());
+        assert!(!offered && !tree.exists());
+        let checks = HostChecks::default();
+        let id = unique_id("ws-no-image");
+        let made = TaskWorkspace::create_with_host_checks(source.path(), &id, "HEAD", checks);
+        let mut plain = made.unwrap();
+        assert!(plain.workspace_path.starts_with(std::env::temp_dir()));
+        plain.cleanup().unwrap();
+    }
+
+    fn add_dev_container(repo: &Path) {
+        std::fs::create_dir(repo.join(".devcontainer")).unwrap();
+        std::fs::write(repo.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+        std::fs::write(repo.join("flake.nix"), "{}").unwrap();
+        for args in [["add", "-A"].as_slice(), &["commit", "-m", "flake"]] {
+            let out = git_cmd(repo).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    fn unserved_slots(volumes: &Path) -> HostChecks {
+        std::fs::create_dir(volumes.join("0")).unwrap();
+        let patience = std::time::Duration::from_millis(50);
+        let slots = crate::dev_check::Slots::new(volumes.join("none"), volumes, 1);
+        HostChecks::with_slots(slots.with_patience(patience))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_task_of_a_server_gets_cargo_tools_for_the_commit_in_its_slot() {
+        use std::io::BufRead;
+        let source = TempDir::new().unwrap();
+        init_git_repo(source.path());
+        std::fs::write(source.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        add_dev_container(source.path());
+        let head = git_cmd(source.path()).args(["rev-parse", "HEAD"]).output();
+        let head = String::from_utf8(head.unwrap().stdout).unwrap();
+
+        let volumes = TempDir::new().unwrap();
+        std::fs::create_dir(volumes.path().join("0")).unwrap();
+        let channel = TempDir::new().unwrap();
+        let requests = channel.path().join(crate::dev_check::REQUESTS);
+        let made = std::process::Command::new("mkfifo").arg(&requests).status();
+        assert!(made.unwrap().success());
+        let mut options = std::fs::OpenOptions::new();
+        let pipe = options.read(true).write(true).open(&requests).unwrap();
+        let replies = channel.path().to_path_buf();
+        let host = std::thread::spawn(move || {
+            let lines = std::io::BufReader::new(pipe).lines();
+            let answer = |line: std::io::Result<String>| {
+                let line = line.unwrap();
+                let (id, asked) = line.split_once(' ').unwrap();
+                std::fs::write(replies.join("part"), "exit 0\n").unwrap();
+                let reply = replies.join(format!("reply-{id}"));
+                std::fs::rename(replies.join("part"), reply).unwrap();
+                asked.to_string()
+            };
+            lines.take(2).map(answer).collect::<Vec<_>>()
+        });
+
+        let slots = crate::dev_check::Slots::new(channel.path(), volumes.path(), 1);
+        let checks = HostChecks::with_slots(slots);
+        let id = unique_id("ws-served");
+        let made = TaskWorkspace::create_with_host_checks(source.path(), &id, "HEAD", checks);
+        let workspace = made.unwrap();
+        assert!(workspace.workspace_path.starts_with(volumes.path()));
+        assert_eq!(workspace.no_cargo_tools(), None);
+        let card = workspace_identity(crate::effects::EffectClass::Workspace);
+        let registry = workspace.build_tool_registry_for(&card).unwrap();
+        assert!(registry.get_tool("cargo_check").is_some());
+        drop(workspace);
+        let commit = head.trim();
+        let asked = [
+            format!("image - - 0 {commit}"),
+            format!("stop - - 0 {commit}"),
+        ];
+        assert_eq!(host.join().unwrap(), asked);
+    }
+
+    #[test]
+    fn a_task_of_a_server_runs_without_cargo_tools_and_says_why() {
+        let source = TempDir::new().unwrap();
+        init_git_repo(source.path());
+        let volumes = TempDir::new().unwrap();
+        let checks = unserved_slots(volumes.path());
+        let create = |checks| {
+            let id = unique_id("ws-slot");
+            TaskWorkspace::create_with_host_checks(source.path(), &id, "HEAD", checks).unwrap()
+        };
+        let plain = create(checks.clone());
+        assert_eq!(plain.workspace_path, volumes.path().join("0").join("tree"));
+        assert_eq!(plain.no_cargo_tools(), None);
+        add_dev_container(source.path());
+
+        let crowded = create(checks);
+        assert!(crowded.workspace_path.starts_with(std::env::temp_dir()));
+        let why = crowded.no_cargo_tools().unwrap();
+        assert!(why.contains("no dev container slot is free"), "{why}");
+
+        let volumes = TempDir::new().unwrap();
+        let unserved = create(unserved_slots(volumes.path()));
+        assert!(unserved.workspace_path.starts_with(volumes.path()));
+        let why = unserved.no_cargo_tools().unwrap();
+        assert!(why.contains("not serving"), "{why}");
+
+        let volumes = TempDir::new().unwrap();
+        let checks = unserved_slots(volumes.path());
+        let left = volumes.path().join("0").join("tree");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("left"), "").unwrap();
+        let blocked = create(checks);
+        assert!(!blocked.workspace_path.starts_with(volumes.path()));
+        let why = blocked.no_cargo_tools().unwrap();
+        assert!(why.contains("no worktree"), "{why}");
     }
 
     #[test]

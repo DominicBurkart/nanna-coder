@@ -190,6 +190,7 @@ pub fn status_from_outcomes(
                 ..QaSummary::default()
             },
             budget,
+            no_cargo_tools: None,
         },
     }
 }

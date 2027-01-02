@@ -241,6 +241,7 @@ impl TaskRunner {
                     blast_radius: None,
                     qa_summary: Default::default(),
                     budget,
+                    no_cargo_tools: None,
                 };
                 TaskStatus::Completed {
                     finished_at: Timestamp::now(),

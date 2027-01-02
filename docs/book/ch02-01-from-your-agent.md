@@ -32,6 +32,11 @@ call to take minutes. Then ask your agent, for example:
 > Use nanna's `implementer` identity to add doc comments to the public functions
 > in this repository. Review the patch before applying it.
 
+A task can also run `cargo check`, `cargo build` and `cargo test` if the
+repository has a [dev container](ch03-05-containers-and-checks.md), the card
+lists those tools, and you have built an image of the commit the task starts
+from. Build again after each commit.
+
 The tools, task lifecycle and failure kinds are described in the
 [MCP API reference](../mcp-api.md).
 

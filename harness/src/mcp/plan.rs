@@ -1353,6 +1353,7 @@ mod tests {
             blast_radius: None,
             qa_summary: Default::default(),
             budget: Default::default(),
+            no_cargo_tools: None,
         }
     }
 

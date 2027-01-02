@@ -573,8 +573,9 @@ fn neither_script_uses_syntax_or_flags_that_macos_lacks() {
                     || code.contains(&format!(" {construct}"))
                     || code.contains(&format!("({construct}"))
                     || (!construct.starts_with(char::is_alphabetic) && code.contains(construct));
+                let guarded = code.contains(&format!("command -v {construct} "));
                 assert!(
-                    !used,
+                    !used || guarded,
                     "{}:{}: `{construct}` does not work on macOS: {line}",
                     script.display(),
                     number + 1

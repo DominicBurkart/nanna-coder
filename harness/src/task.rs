@@ -203,6 +203,8 @@ pub struct TaskResult {
     pub qa_summary: QaSummary,
     #[serde(default)]
     pub budget: BudgetReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_cargo_tools: Option<String>,
 }
 
 impl TaskResult {
@@ -222,7 +224,7 @@ impl TaskResult {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "result_summary": self.result_summary,
             "changes_patch": self.changes_patch,
             "format_patch": self.format_patch,
@@ -237,7 +239,11 @@ impl TaskResult {
             "blast_radius": self.blast_radius,
             "qa_summary": self.qa_summary.to_json(),
             "budget": self.budget.to_json(),
-        })
+        });
+        if let Some(why) = &self.no_cargo_tools {
+            json["no_cargo_tools"] = why.as_str().into();
+        }
+        json
     }
 }
 
@@ -427,6 +433,7 @@ struct TaskRunner {
     ci_client: std::sync::RwLock<Option<Arc<dyn crate::backlog::GithubActionsClient>>>,
     pi_route: std::sync::RwLock<Option<Arc<crate::harness_adapter::PiRoute>>>,
     check_runner: std::sync::RwLock<Option<Arc<dyn crate::verify::CheckRunner>>>,
+    host_checks: std::sync::RwLock<Option<crate::dev_check::HostChecks>>,
     sessions: std::sync::RwLock<Option<Arc<SessionRegistry>>>,
     hub: std::sync::RwLock<Option<Arc<crate::hub::router::HubRouter>>>,
     librarian_tools: std::sync::Mutex<HashMap<TaskId, librarian::LibrarianTools>>,
@@ -1230,6 +1237,7 @@ impl TaskManager {
             ci_client: std::sync::RwLock::new(None),
             pi_route: std::sync::RwLock::new(None),
             check_runner: std::sync::RwLock::new(None),
+            host_checks: std::sync::RwLock::new(None),
             sessions: std::sync::RwLock::new(None),
             hub: std::sync::RwLock::new(None),
             librarian_tools: std::sync::Mutex::new(HashMap::new()),
@@ -1420,6 +1428,11 @@ assert!(!TaskManager::new(1).with_pi_route(None).has_pi_route());
 ```"#]
     pub fn with_pi_route(self, route: Option<crate::harness_adapter::PiRoute>) -> Self {
         *self.runner.pi_route.write().unwrap() = route.map(Arc::new);
+        self
+    }
+
+    pub fn with_host_checks(self, checks: Option<crate::dev_check::HostChecks>) -> Self {
+        *self.runner.host_checks.write().unwrap() = checks;
         self
     }
 
@@ -2422,7 +2435,22 @@ impl TaskRunner {
         )
         .await;
 
-        let workspace_result = if use_container {
+        let host_checks = self.host_checks.read().unwrap().clone();
+        if host_checks.is_some() && verifier_checks.is_some() {
+            let refused = crate::dev_check::NO_RUN_CHECKS.to_string();
+            let label = crate::verify::ERROR_REQUIRES_CONTAINER;
+            self.fail(&task_id, refused, label).await;
+            return;
+        }
+        let workspace_result = if let Some(checks) = host_checks {
+            let (repo, branch) = (queued.repo_path.clone(), queued.branch.clone());
+            let id = task_id.0.clone();
+            let create =
+                move || TaskWorkspace::create_with_host_checks(&repo, &id, &branch, checks);
+            let created = tokio::task::spawn_blocking(create).await;
+            let created = created.expect("creating a worktree does not panic");
+            created.map_err(|e| e.to_string())
+        } else if use_container {
             let image_result = TaskManager::get_or_build_image(
                 &self.image_cache,
                 &self.build_locks,
@@ -2642,6 +2670,7 @@ impl TaskRunner {
             _ => workspace.format_patch().ok().flatten(),
         };
         let qa_summary = workspace.persist_qa_summary();
+        let no_cargo_tools = workspace.no_cargo_tools().map(str::to_string);
         let budget = self
             .cost_accountant()
             .task_summary(identity.as_ref().map_or("", |i| i.name()), &task_id.0);
@@ -2681,6 +2710,7 @@ impl TaskRunner {
                     blast_radius,
                     qa_summary,
                     budget,
+                    no_cargo_tools,
                 };
                 self.set_status(
                     &task_id,
@@ -2699,6 +2729,10 @@ impl TaskRunner {
                 let conversation_snapshot: Vec<ChatMessage> = conv_slice.to_vec();
                 let last_agent_state = Some(format!("{:?}", diag_state));
                 let last_tool_call = tool_call_history.last().cloned();
+                let mut error = e.to_string();
+                if let Some(why) = no_cargo_tools {
+                    error = format!("{error} (the task had no cargo tools: {why})");
+                }
                 let diagnostics = FailureDiagnostics {
                     error_type: agent_error_type(&e).to_string(),
                     iterations_completed,
@@ -2714,7 +2748,7 @@ impl TaskRunner {
                     &task_id,
                     TaskStatus::Failed {
                         finished_at: Timestamp::now(),
-                        error: e.to_string(),
+                        error,
                         diagnostics,
                     },
                 )
@@ -3162,9 +3196,11 @@ max_concurrent = 1
                 },
                 sandbox: crate::budget::Usage::default(),
             },
+            no_cargo_tools: None,
         };
         assert_eq!(result.denial_count(), 1);
         let json = result.to_json();
+        assert!(json.get("no_cargo_tools").is_none());
         assert_eq!(json["denial_count"], 1);
         assert_eq!(json["denials"][0]["identity"], "rust-implementer");
         assert_eq!(json["denials"][0]["tool"], "write_file");
@@ -3282,6 +3318,7 @@ max_concurrent = 1
             blast_radius: None,
             qa_summary: QaSummary::default(),
             budget: Default::default(),
+            no_cargo_tools: None,
         }
     }
 
@@ -5683,6 +5720,21 @@ mod identity_tests {
         assert!(!std::env::temp_dir()
             .join(format!("nanna-task-{}", task.id.0))
             .exists());
+    }
+
+    #[tokio::test]
+    async fn test_the_installed_command_refuses_a_verifier_before_any_worktree() {
+        let repo = repo_with_origin("git@github.com:example/repo.git");
+        declare_checks(repo.path(), TWO_CHECKS);
+        let taken = tempfile::tempdir().unwrap();
+        let check = crate::dev_check::DevCheck::new("/c", taken.path().join("tree"), "abc");
+        let checks = crate::dev_check::HostChecks::new(Some(check));
+        let manager = TaskManager::new(1).with_host_checks(Some(checks));
+        let (_, task) = run_verifier(&manager, repo.path()).await;
+        let (error_type, error) = failed_with(&task.status);
+        assert_eq!(error_type, "VerifierRequiresContainer");
+        assert_eq!(error, crate::dev_check::NO_RUN_CHECKS);
+        assert!(!taken.path().join("tree").exists());
     }
 
     #[tokio::test]
@@ -10310,6 +10362,62 @@ mod pi_route_tests {
         }
         assert_eq!(model.remaining(), 0);
         assert!(touching(&fake, &id, repo.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_the_installed_command_without_an_image_runs_the_task_and_starts_no_container() {
+        let fake = FakePodman::install_async(None).await;
+        let checks = crate::dev_check::HostChecks::default();
+        let manager = TaskManager::new(1).with_host_checks(Some(checks));
+        let repo = container_shaped_repo();
+        let id = spawn(&manager, repo.path(), provider()).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let completed = matches!(task.status, TaskStatus::Completed { .. });
+        assert!(completed, "{:?}", task.status);
+        assert!(touching(&fake, &id, repo.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_server_that_cannot_check_runs_the_task_and_its_result_says_why() {
+        let note = |key: &str| match key {
+            crate::dev_check::COMMIT_ENV => Some("".into()),
+            crate::dev_check::NOTE_ENV => Some("podman has no limits".into()),
+            _ => None,
+        };
+        let checks = crate::dev_check::HostChecks::from_env(&note);
+        let manager = TaskManager::new(1).with_host_checks(checks);
+        let repo = container_shaped_repo();
+        std::fs::write(repo.path().join(".devcontainer/devcontainer.json"), "{}").unwrap();
+        for args in [["add", "-A"].as_slice(), &["commit", "-qm", "flake"]] {
+            let mut git = std::process::Command::new("git");
+            let out = git.current_dir(repo.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let id = spawn(&manager, repo.path(), provider()).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let TaskStatus::Completed { result, .. } = &task.status else {
+            panic!("{:?}", task.status);
+        };
+        let json = result.to_json();
+        assert_eq!(json["no_cargo_tools"], "podman has no limits");
+        let id = spawn(&manager, repo.path(), MockProvider::new(vec![])).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let (_, error) = failed(&task.status);
+        let why = "(the task had no cargo tools: podman has no limits)";
+        assert!(error.ends_with(why), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_the_installed_command_reports_a_worktree_it_cannot_create() {
+        let taken = tempfile::tempdir().unwrap();
+        std::fs::write(taken.path().join("file"), "").unwrap();
+        let check = crate::dev_check::DevCheck::new("/c", taken.path(), "abc");
+        let checks = crate::dev_check::HostChecks::new(Some(check));
+        let manager = TaskManager::new(1).with_host_checks(Some(checks));
+        let repo = container_shaped_repo();
+        let id = spawn(&manager, repo.path(), provider()).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        assert_eq!(failed(&task.status).0, "WorkspaceCreationFailed");
     }
 
     #[tokio::test]

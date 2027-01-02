@@ -651,6 +651,453 @@ if [[ $manage_machine == 1 ]] && ! podman info >/dev/null 2>&1; then
   podman machine start </dev/null >&2
 fi
 
+builder=docker.io/nixos/nix@sha256:b49cb33f3a7e5cf3933ad8774529de0e3807ec5cf54987aa7ccdfb49f2fc55ed
+session=
+dev=()
+dev_commit=
+dev_common=
+dev_repository=
+dev_image=
+slots=0
+busy=()
+unlimited="podman here cannot limit a rootless container's memory and processes"
+local_only=()
+[[ $os == macos ]] || local_only=(--env-host=false)
+
+say() {
+  printf 'nanna: %s\n' "$*" >&2
+}
+
+digest() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -c "1-$1"
+}
+
+option() {
+  local long=$1 short=$2 value=$3 previous='' arg
+  shift 3
+  for arg in "$@"; do
+    case "$previous" in "$long" | "$short") value=$arg ;; esac
+    case "$arg" in
+      "$long="*) value=${arg#*=} ;;
+      "$short"?*)
+        value=${arg#"$short"}
+        value=${value#=}
+        ;;
+    esac
+    previous=$arg
+  done
+  printf '%s' "$value"
+}
+
+identify_repository() {
+  dev_common=$(git -C "$1" rev-parse --git-common-dir) || return 1
+  dev_common=$(unset CDPATH && cd -- "$1" && cd -- "$dev_common" && pwd -P) || return 1
+  dev_repository=$(printf '%s' "$dev_common" | digest 16) || return 1
+}
+
+identify() {
+  case "$2" in -*) return 1 ;; esac
+  dev_commit=$(git -C "$1" rev-parse --verify --quiet "$2^{commit}") || return 1
+  identify_repository "$1" || return 1
+  dev_image=localhost/nanna-dev/$dev_repository:$dev_commit
+}
+
+image_id() {
+  local id
+  id=$(podman image inspect --format '{{.Id}}' "$1" 2>/dev/null) || return 1
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$id"
+}
+
+name_session() {
+  session=nanna-dev-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+}
+
+drop_secrets() {
+  local name
+  unset GITHUB_TOKEN
+  for name in "${!NANNA_@}"; do unset "$name"; done
+}
+
+remove_containers() {
+  local id
+  podman ps -aq --filter "label=nanna.session=$session" 2>/dev/null | while IFS= read -r id; do
+    podman rm -f -t 0 "$id" >/dev/null 2>&1 || true
+  done || true
+}
+
+remove_volume() {
+  local tries=0
+  while podman volume exists "$1" 2>/dev/null; do
+    podman volume rm "$1" >/dev/null 2>&1 && return 0
+    tries=$((tries + 1))
+    [[ $tries -lt 50 ]] || return 1
+    sleep 0.2
+  done
+}
+
+step() {
+  local name=$1
+  shift
+  podman run --rm --name "$session-$name" --label "nanna.session=$session" \
+    --http-proxy=false ${local_only[@]+"${local_only[@]}"} \
+    --security-opt no-new-privileges "$@" </dev/null
+}
+
+build_dev_image() {
+  local script tools store path id loaded
+  step stage --network=none --cap-drop=all --security-opt label=disable \
+    -v "$dev_common:/repository:ro" -v "$session-src:/stage" "$image" \
+    /bin/nanna dev-image stage --repo-path /repository --commit "$dev_commit" \
+    --into /stage/src >/dev/null || return 1
+  script=$(step script --network=none --cap-drop=all "$image" \
+    /bin/nanna dev-image exporter-script) || return 1
+  tools=nanna-dev-image-tools-$(printf '%s%s' "$builder" "$script" | digest 16)
+  store=nanna-dev-image-nix-$(printf '%s' "$builder" | digest 12)-$dev_repository
+  say "building the dev container of ${dev_commit:0:12}; a first build downloads a toolchain"
+  step tools -v "$tools:/nix" "$builder" sh -c "$script" >&2 || return 1
+  path=$(step build -v "$store:/nix" -v "$session-src:/stage:ro" "$builder" \
+    nix --extra-experimental-features 'nix-command flakes' --option sandbox false \
+    --option build-users-group nixbld --option accept-flake-config false \
+    build 'path:/stage/src#devContainerImage' --no-write-lock-file --print-out-paths --no-link) || return 1
+  if ! [[ $path =~ ^/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+$ ]]; then
+    say "the build did not print one store path"
+    return 1
+  fi
+  step export --network=none --read-only --cap-drop=all \
+    -v "$tools:/tools:ro" -v "$store:/nix:ro" -v "$session-out:/out" \
+    --entrypoint /tools/var/nanna/skopeo "$builder" \
+    --insecure-policy copy "nix:$path" oci:/out/image >&2 || return 1
+  id=$(step check --network=none --cap-drop=all -v "$session-out:/out:ro" "$image" \
+    /bin/nanna dev-image check /out/image) || return 1
+  if ! [[ $id =~ ^[0-9a-f]{64}$ ]]; then
+    say "the exported image has no usable ID"
+    return 1
+  fi
+  loaded=$(step load --network=none -v "$session-out:/out:ro" "$builder" \
+    tar -C /out/image -c . | podman load -q) || return 1
+  if [[ ${loaded##*:} != "$id" ]]; then
+    say "podman loaded $loaded, expected $id"
+    return 1
+  fi
+  podman tag "$id" "$dev_image" || return 1
+  say "tagged $dev_image"
+  printf '%s\n' "$id"
+}
+
+end_build() {
+  local tries=0
+  trap '' HUP INT TERM
+  if [[ -n $1 ]]; then
+    kill -TERM -- "-$1" 2>/dev/null || true
+    while kill -0 -- "-$1" 2>/dev/null; do
+      remove_containers
+      tries=$((tries + 1))
+      [[ $tries -lt 50 ]] || kill -KILL -- "-$1" 2>/dev/null || true
+      sleep 0.2
+    done
+  fi
+  remove_containers
+  remove_volume "$session-src" || say "could not remove the volume $session-src"
+  remove_volume "$session-out" || say "could not remove the volume $session-out"
+}
+
+build_command() {
+  local commit='' repo=$PWD id building='' status=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --commit=*) commit=${1#*=} ;;
+      --repo-path=*) repo=${1#*=} ;;
+      --commit | --repo-path)
+        [[ $# -ge 2 ]] || return 0
+        if [[ $1 == --commit ]]; then commit=$2; else repo=$2; fi
+        shift
+        ;;
+      *) return 0 ;;
+    esac
+    shift
+  done
+  [[ -n $commit ]] || return 0
+  drop_secrets
+  if ! identify "$repo" "$commit"; then
+    say "no commit $commit in $repo"
+    exit 1
+  fi
+  if id=$(image_id "$dev_image"); then
+    say "already built: $dev_image"
+    printf '%s\n' "$id"
+    exit 0
+  fi
+  name_session
+  trap 'end_build "$building"; exit 129' HUP
+  trap 'end_build "$building"; exit 130' INT
+  trap 'end_build "$building"; exit 143' TERM
+  if ! podman volume create "$session-src" >/dev/null || ! podman volume create "$session-out" >/dev/null; then
+    end_build ""
+    exit 1
+  fi
+  set -m
+  build_dev_image </dev/null &
+  building=$!
+  set +m
+  wait "$building" || status=$?
+  end_build ""
+  if [[ $status != 0 ]]; then
+    say "could not build the dev container of $commit"
+    exit 1
+  fi
+  exit 0
+}
+
+if [[ ${1-} == dev-image && ${2-} == build ]]; then
+  build_command "${@:3}"
+fi
+
+session_exists() {
+  local status=0
+  podman container exists "$session" 2>/dev/null || status=$?
+  [[ $status == 0 ]] || { [[ $status != 1 ]] && kill -0 "$$" 2>/dev/null; }
+}
+
+refuse() {
+  refused=$((refused + 1))
+  [[ $refused -gt 100 ]] || echo "$session: refused a malformed request"
+}
+
+reply() {
+  printf 'exit %s\n%s\n' "$1" "$2" | podman exec -i "$session" /bin/sh -c \
+    'cat >"$1.part" && mv "$1.part" "$1"' sh "/run/nanna-dev/reply-$id" >/dev/null 2>&1 || true
+}
+
+run_cargo() {
+  local code=0 out cargo
+  case "$verb" in
+    cargo-build-release) cargo=(build --release) ;;
+    *) cargo=("${verb#cargo-}") ;;
+  esac
+  [[ $package == - ]] || cargo+=(--package "$package")
+  [[ $verb != cargo-test || $filter == - ]] || cargo+=("$filter")
+  out=$(
+    podman run --rm --name "$name" --label "nanna.session=$session" \
+      --pull=never --network=none --http-proxy=false ${local_only[@]+"${local_only[@]}"} \
+      --userns=keep-id --cap-drop=all --security-opt no-new-privileges \
+      --pids-limit=4096 --memory=8g --memory-swap=8g --timeout=1800 \
+      --image-volume=ignore --tmpfs /tmp:rw,mode=1777 \
+      -v "$volume:/workspace:O" -w /workspace/tree -e HOME=/tmp -e CARGO_NET_OFFLINE=true \
+      --entrypoint cargo "$from" "${cargo[@]}" 2>&1 </dev/null | tail -c 65536 | tr -d '\000'
+    exit "${PIPESTATUS[0]}"
+  ) || code=$?
+  reply "$code" "$out"
+}
+
+container_absent() {
+  local status=0
+  podman container exists "$1" 2>/dev/null || status=$?
+  [[ $status == 1 ]]
+}
+
+stop_check() {
+  local pid=${busy[$slot]-} tries=0
+  until { [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; } && container_absent "$name"; do
+    tries=$((tries + 1))
+    if [[ $tries -ge 100 ]]; then
+      reply 1 "the check in slot $slot did not stop"
+      return 0
+    fi
+    podman rm -f -t 0 "$name" >/dev/null 2>&1 || true
+    sleep 0.1
+  done
+  busy[slot]=
+  reply 0 ""
+}
+
+answer_slot() {
+  if [[ -z $slot || $slot -ge $slots ]]; then
+    refuse
+    return 0
+  fi
+  name=$session-$slot-check
+  volume=$session-$slot
+  if [[ $verb == stop ]]; then
+    stop_check
+    return 0
+  fi
+  if ! from=$(image_id "localhost/nanna-dev/$dev_repository:$commit"); then
+    if [[ $verb == image ]]; then reply 1 ""; else reply 125 "the dev container image is gone"; fi
+    return 0
+  fi
+  if [[ $verb == image ]]; then
+    reply 0 ""
+    return 0
+  fi
+  [[ -z ${busy[$slot]-} ]] || wait "${busy[$slot]}" 2>/dev/null || true
+  run_cargo </dev/null &
+  busy[slot]=$!
+}
+
+answer() {
+  local id verb package filter slot commit
+  local from=$dev_image volume=$session name=$session-check
+  local request='^([0-9a-f]{32}) (cargo-check|cargo-build|cargo-build-release|cargo-test|image|stop) (-|[A-Za-z0-9_][A-Za-z0-9_-]{0,63}) (-|[A-Za-z0-9_][A-Za-z0-9_:]{0,99})( (0|[1-9][0-9]?) ([0-9a-f]{40}))?$'
+  if ! [[ $1 =~ $request ]]; then
+    refuse
+    return 0
+  fi
+  id=${BASH_REMATCH[1]}
+  verb=${BASH_REMATCH[2]}
+  package=${BASH_REMATCH[3]}
+  filter=${BASH_REMATCH[4]}
+  slot=${BASH_REMATCH[6]-}
+  commit=${BASH_REMATCH[7]-}
+  if [[ $slots != 0 ]]; then
+    answer_slot
+  elif [[ -n $slot || $verb != cargo-* ]]; then
+    refuse
+  else
+    run_cargo
+  fi
+}
+
+answer_requests() {
+  local line refused=0 longest=256
+  [[ $slots == 0 ]] || longest=300
+  while session_exists; do
+    while IFS= read -r -n "$longest" line; do
+      session_exists || break
+      answer "$line"
+    done < <(podman exec "$session" /bin/sh -c 'exec cat <>/run/nanna-dev/requests' 2>/dev/null)
+    sleep 0.5
+  done
+  wait
+}
+
+outlive_server() {
+  local tries=0 seconds=0
+  while kill -0 "$$" 2>/dev/null; do
+    sleep 1
+    seconds=$((seconds + 1))
+    [[ $((seconds % 10)) != 0 ]] || session_exists || return 0
+  done
+  while session_exists && [[ $tries -lt 50 ]]; do
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+  while session_exists; do
+    podman stop -t 10 "$session" >/dev/null 2>&1 || true
+    podman rm -f -t 0 "$session" >/dev/null 2>&1 || true
+    sleep 0.2
+  done
+}
+
+remove_session_volumes() {
+  local slot=0
+  if [[ $slots == 0 ]]; then
+    remove_volume "$session" || echo "$session: could not remove the volume"
+  fi
+  while [[ $slot -lt $slots ]]; do
+    remove_volume "$session-$slot" || echo "$session: could not remove the volume of slot $slot"
+    slot=$((slot + 1))
+  done
+}
+
+serve_checks() {
+  local tries=0 answering
+  trap '' HUP INT TERM
+  drop_secrets
+  export LC_ALL=C
+  until podman exec "$session" mkfifo -m 600 /run/nanna-dev/requests 2>/dev/null; do
+    tries=$((tries + 1))
+    if [[ $tries -ge 1200 ]] || ! kill -0 "$$" 2>/dev/null; then break; fi
+    sleep 0.5
+  done
+  answer_requests &
+  answering=$!
+  [[ $slots == 0 ]] || outlive_server
+  while session_exists; do
+    podman wait "$session" >/dev/null 2>&1 || true
+    sleep 0.2
+  done
+  while kill -0 "$answering" 2>/dev/null; do
+    remove_containers
+    sleep 0.2
+  done
+  remove_containers
+  remove_session_volumes
+  [[ -s $log ]] || rm -f "$log"
+}
+
+podman_limits() {
+  local host
+  host=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupControllers}}' 2>/dev/null) || host=
+  case "$host" in
+    "true "*memory*pids* | "true "*pids*memory*) ;;
+    *) return 1 ;;
+  esac
+}
+
+offer_checks() {
+  local repo revision id log hint
+  repo=$(option --repo-path -r "$PWD" "$@")
+  revision=$(option --branch -b HEAD "$@")
+  dev=(-e NANNA_DEV_CHECK_COMMIT=)
+  identify "$repo" "$revision" || return 0
+  git -C "$repo" cat-file -e "$dev_commit:flake.nix" 2>/dev/null || return 0
+  git -C "$repo" cat-file -e "$dev_commit:.devcontainer" 2>/dev/null || return 0
+  if ! id=$(image_id "$dev_image"); then
+    hint=$(printf 'nanna dev-image build --commit %q' "$revision")
+    [[ $repo == "$PWD" ]] || hint="$hint $(printf -- '--repo-path %q' "$repo")"
+    say "commit ${dev_commit:0:12} has no dev container image, so this task has no cargo tools."
+    say "to build one: $hint"
+    return 0
+  fi
+  if ! podman_limits; then
+    say "$unlimited, so this task has no cargo tools."
+    return 0
+  fi
+  dev_image=$id
+  name_session
+  log=$(mktemp "${TMPDIR:-/tmp}/nanna-dev-check.XXXXXX")
+  if ! podman volume create "$session" >/dev/null; then
+    rm -f "$log"
+    exit 1
+  fi
+  dev=(--name "$session" -v "$session:/nanna-dev/$session" --tmpfs /run/nanna-dev
+    -e "NANNA_DEV_CHECK_COMMIT=$dev_commit" -e NANNA_DEV_CHECK_CHANNEL=/run/nanna-dev
+    -e "NANNA_DEV_CHECK_WORKTREE=/nanna-dev/$session/tree")
+  serve_checks </dev/null >"$log" 2>&1 &
+}
+
+offer_slots() {
+  local wanted log slot=0
+  dev=(-e NANNA_DEV_CHECK_COMMIT=)
+  identify_repository "$PWD" 2>/dev/null || return 0
+  if ! podman_limits; then
+    dev+=(-e "NANNA_DEV_CHECK_NOTE=$unlimited")
+    return 0
+  fi
+  wanted=$(option --max-concurrent-tasks --max-concurrent-tasks "${NANNA_MAX_CONCURRENT_TASKS:-2}" "$@")
+  [[ $wanted =~ ^[1-9][0-9]*$ ]] || wanted=2
+  [[ ${#wanted} -le 2 ]] || wanted=99
+  name_session
+  log=$(mktemp "${TMPDIR:-/tmp}/nanna-dev-check.XXXXXX") || return 0
+  dev+=(--name "$session" --tmpfs /run/nanna-dev -e NANNA_DEV_CHECK_CHANNEL=/run/nanna-dev
+    -e "NANNA_DEV_CHECK_WORKTREE=/nanna-dev/$session" -e "NANNA_DEV_CHECK_SLOTS=$wanted")
+  slots=$wanted
+  while [[ $slot -lt $slots ]]; do
+    if ! podman volume create "$session-$slot" >/dev/null; then
+      remove_session_volumes
+      rm -f "$log"
+      dev=(-e NANNA_DEV_CHECK_COMMIT= -e "NANNA_DEV_CHECK_NOTE=podman could not create a volume for a task's files")
+      return 0
+    fi
+    dev+=(-v "$session-$slot:/nanna-dev/$session/$slot")
+    slot=$((slot + 1))
+  done
+  set -m
+  serve_checks </dev/null >"$log" 2>&1 3<&- 4>&- &
+  set +m
+}
+
 mounted=:
 mounts=()
 mount_at() {
@@ -661,8 +1108,8 @@ mount_at() {
 
 mount_dir() {
   local logical physical
-  logical=$(CDPATH= cd -- "$1" && pwd)
-  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  logical=$(CDPATH='' cd -- "$1" && pwd)
+  physical=$(CDPATH='' cd -- "$1" && pwd -P)
   mount_at "$physical" "$logical"
 }
 
@@ -673,8 +1120,8 @@ mount_repo() {
   common=$(cd "$1" && cd "$(git rev-parse --git-common-dir)" && pwd -P)
   mount_at "$top" "$top"
   [[ "$common" == "$top"/* ]] || mount_at "$common" "$common"
-  logical=$(CDPATH= cd -- "$1" && pwd)
-  physical=$(CDPATH= cd -- "$1" && pwd -P)
+  logical=$(CDPATH='' cd -- "$1" && pwd)
+  physical=$(CDPATH='' cd -- "$1" && pwd -P)
   inside=${physical#"$top"}
   if [[ "$logical" != "$physical" && "$logical" == *"$inside" ]]; then
     mount_at "$top" "${logical%"$inside"}"
@@ -722,7 +1169,7 @@ fi
 forwarded=()
 for name in "${!NANNA_@}" ${GITHUB_TOKEN+GITHUB_TOKEN}; do
   case "$name" in
-    NANNA_CONFIG_DIR | NANNA_MODEL) ;;
+    NANNA_CONFIG_DIR | NANNA_MODEL | NANNA_DEV_CHECK_*) ;;
     NANNA_*_PATH)
       mkdir -p "$(dirname "${!name}")"
       mount_dir "$(dirname "${!name}")"
@@ -737,9 +1184,17 @@ if [[ -t 0 && -t 1 && -t 2 && ${1-} != mcp-serve ]]; then
   tty=(-t)
 fi
 
+[[ ${1-} != delegate ]] || offer_checks "$@"
+if [[ ${1-} == mcp-serve ]]; then
+  exec 3<&0 4>&1 </dev/null >&2
+  offer_slots "$@"
+  exec <&3 >&4 3<&- 4>&-
+fi
+
 exec podman run --rm -i ${tty[@]+"${tty[@]}"} "${network[@]}" \
   --security-opt label=disable --tmpfs /tmp \
   "${mounts[@]}" ${workdir[@]+"${workdir[@]}"} \
+  ${dev[@]+"${dev[@]}"} \
   -e HOME="$HOME" -e XDG_DATA_HOME="$data" -e NANNA_CONFIG_DIR="$config" \
   -e NANNA_MODEL="${NANNA_MODEL:-$default_model}" \
   -e RUST_LOG="${RUST_LOG:-warn}" \

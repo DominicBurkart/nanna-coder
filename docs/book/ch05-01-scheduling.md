@@ -4,7 +4,11 @@ One `mcp-serve` runs two tasks at once and queues the rest. Tasks that share one
 local model wait for each other, so raise the number only if your machine can
 keep up. With several slots, half take the newest tasks and half the oldest, so
 new work starts quickly and old work is not starved. A card's `max_concurrent`
-limits how many of its tasks one server runs at once.
+limits how many of its tasks one server runs at once. The `implementer` card
+that `nanna init` writes sets it to 1.
+
+With the installed command, each running task can use up to 8 GiB for a
+[cargo check](ch03-05-containers-and-checks.md), so two can use 16 GiB.
 
 What you can set, for every task a server runs:
 
