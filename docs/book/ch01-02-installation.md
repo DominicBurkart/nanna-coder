@@ -22,7 +22,7 @@ $ cd ~/code/your-project
 $ curl -fsSL https://dominic.computer/nanna-install.sh | bash
 ```
 
-It shows what it found and its plan, then goes ahead without asking:
+It shows what it found and its plan:
 
 ```text
 Nanna Coder installer
@@ -44,6 +44,10 @@ Plan:
   5. Pull model gemma4:e4b (multi-GB, the slow step)
   · write the nanna command to /home/you/.local/bin/nanna and run nanna init
 ```
+
+Before downloading the images (about 600 MB) and the model (about 6.6 GB for the
+default), it asks you to confirm. Answer `y` to go on. With no terminal to answer
+at, it stops unless you add `-s -- --yes` after `bash`.
 
 Add `-s -- --dry-run` after `bash` to see the plan and stop there. The install
 may ask for `sudo`, and it replaces an existing `nanna-coder-pod`. It needs

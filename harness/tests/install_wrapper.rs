@@ -366,3 +366,70 @@ fn an_install_from_a_terminal_runs_init_without_one() {
     assert!(run.ends_with("/bin/nanna init"), "{run}");
     assert!(!allocates_a_terminal(&run), "{run}");
 }
+
+fn pull_install(host: &Host, answer: Option<&str>) -> std::process::Output {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let repo = host.repo("project");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install.sh");
+    let mut command = host.command(Path::new("bash"), &repo);
+    command
+        .arg(script)
+        .args(["--no-start", "--no-claude-mcp"])
+        .stdin(std::process::Stdio::null());
+    let terminal = answer.map(|answer| {
+        let (master, slave) = pty();
+        let mut master = std::fs::File::from(master);
+        writeln!(master, "{answer}").unwrap();
+        (master, slave)
+    });
+    let slave = terminal.as_ref().map(|(_, slave)| slave.as_raw_fd());
+    // A new session has no controlling terminal until it is given one.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if let Some(fd) = slave {
+                if libc::ioctl(fd, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    command.output().unwrap()
+}
+
+fn pulled(host: &Host) -> bool {
+    host.log().lines().any(|line| line.starts_with("pull "))
+}
+
+#[test]
+fn downloads_start_once_confirmed_at_the_terminal() {
+    let host = Host::new();
+    let out = pull_install(&host, Some("y"));
+    assert!(out.status.success(), "{out:?}");
+    assert!(pulled(&host), "{}", host.log());
+}
+
+#[test]
+fn nothing_is_downloaded_unless_the_answer_is_yes() {
+    for answer in ["", "n"] {
+        let host = Host::new();
+        let out = pull_install(&host, Some(answer));
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!pulled(&host), "{}", host.log());
+    }
+}
+
+#[test]
+fn nothing_is_downloaded_without_a_terminal_to_confirm_on() {
+    let host = Host::new();
+    let out = pull_install(&host, None);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    assert!(!pulled(&host), "{}", host.log());
+}

@@ -20,7 +20,8 @@
 #   --dry-run           Print what the installer would do for the detected OS and exit.
 #                       Doesn't install anything. Used by CI to validate the script
 #                       across platforms without depending on container runtimes.
-#   --yes               Don't prompt; assume yes for sudo notices.
+#   --yes               Don't prompt; accept the plan and its downloads. Required
+#                       when there is no terminal to confirm on.
 #   --no-claude-mcp     Don't register nanna-coder as a Claude Code MCP server even
 #                       if a Claude Code config is detected.
 #   -h, --help          Show this help.
@@ -64,7 +65,7 @@ while [[ $# -gt 0 ]]; do
     --ollama-image)    OLLAMA_IMAGE_OVERRIDE="$2"; shift 2;;
     --yes|-y)          ASSUME_YES=1; shift;;
     --no-claude-mcp)   NO_CLAUDE_MCP=1; shift;;
-    -h|--help)         sed -n '2,32p' "$0" 2>/dev/null || true; exit 0;;
+    -h|--help)         sed -n '2,33p' "$0" 2>/dev/null || true; exit 0;;
     *) echo "unknown flag: $1" >&2; exit 64;;
   esac
 done
@@ -364,18 +365,47 @@ EOF
   exit 1
 }
 
+large_downloads() {
+  local what=()
+  if [[ $NO_PULL -eq 0 ]]; then
+    what+=("container images (about 600 MB)")
+  fi
+  if [[ $NO_START -eq 0 && $SKIP_MODEL_PULL -eq 0 ]]; then
+    if [[ "$MODEL" == gemma4:e4b ]]; then
+      what+=("the $MODEL model (about 6.6 GB)")
+    else
+      what+=("the $MODEL model (may be several GB)")
+    fi
+  fi
+  [[ ${#what[@]} -eq 0 ]] || printf '  - %s\n' "${what[@]}"
+}
+
 confirm_plan() {
   if [[ $ASSUME_YES -eq 1 ]]; then
     log "--yes set: proceeding without prompt"
     return 0
   fi
-  if [[ ! -t 0 ]]; then
-    log "non-interactive (no tty): proceeding"
+  local downloads ans=""
+  downloads="$(large_downloads)"
+  if [[ -z "$downloads" ]]; then
+    if [[ ! -t 0 ]]; then
+      log "non-interactive (no tty): proceeding"
+      return 0
+    fi
+    printf '\n'
+    read -r -p "Proceed with the plan above? [Y/n] " ans
+    case "$ans" in N|n|no|No) die "aborted by user" ;; esac
     return 0
   fi
   printf '\n'
-  read -r -p "Proceed with the plan above? [Y/n] " ans
-  case "$ans" in N|n|no|No) die "aborted by user" ;; esac
+  warn "large download ahead; anything not already on this machine is fetched:"
+  printf '%s\n' "$downloads" >&2
+  # Under `curl ... | bash` stdin is the script itself, so ask the terminal.
+  if ! { : </dev/tty; } 2>/dev/null; then
+    die "no terminal to confirm on. Re-run with --yes to accept the download."
+  fi
+  read -r -p "Download and proceed with the plan above? [y/N] " ans </dev/tty || true
+  case "$ans" in y|Y|yes|Yes) ;; *) die "aborted by user" ;; esac
 }
 
 register_claude_mcp() {
