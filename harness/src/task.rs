@@ -203,6 +203,8 @@ pub struct TaskResult {
     pub qa_summary: QaSummary,
     #[serde(default)]
     pub budget: BudgetReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_cargo_tools: Option<String>,
 }
 
 impl TaskResult {
@@ -222,7 +224,7 @@ impl TaskResult {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut json = serde_json::json!({
             "result_summary": self.result_summary,
             "changes_patch": self.changes_patch,
             "format_patch": self.format_patch,
@@ -237,7 +239,11 @@ impl TaskResult {
             "blast_radius": self.blast_radius,
             "qa_summary": self.qa_summary.to_json(),
             "budget": self.budget.to_json(),
-        })
+        });
+        if let Some(why) = &self.no_cargo_tools {
+            json["no_cargo_tools"] = why.as_str().into();
+        }
+        json
     }
 }
 
@@ -2437,9 +2443,13 @@ impl TaskRunner {
             return;
         }
         let workspace_result = if let Some(checks) = host_checks {
-            let (repo, branch) = (&queued.repo_path, &queued.branch);
-            TaskWorkspace::create_with_host_checks(repo, &task_id.0, branch, checks)
-                .map_err(|e| e.to_string())
+            let (repo, branch) = (queued.repo_path.clone(), queued.branch.clone());
+            let id = task_id.0.clone();
+            let create =
+                move || TaskWorkspace::create_with_host_checks(&repo, &id, &branch, checks);
+            let created = tokio::task::spawn_blocking(create).await;
+            let created = created.expect("creating a worktree does not panic");
+            created.map_err(|e| e.to_string())
         } else if use_container {
             let image_result = TaskManager::get_or_build_image(
                 &self.image_cache,
@@ -2660,6 +2670,7 @@ impl TaskRunner {
             _ => workspace.format_patch().ok().flatten(),
         };
         let qa_summary = workspace.persist_qa_summary();
+        let no_cargo_tools = workspace.no_cargo_tools().map(str::to_string);
         let budget = self
             .cost_accountant()
             .task_summary(identity.as_ref().map_or("", |i| i.name()), &task_id.0);
@@ -2699,6 +2710,7 @@ impl TaskRunner {
                     blast_radius,
                     qa_summary,
                     budget,
+                    no_cargo_tools,
                 };
                 self.set_status(
                     &task_id,
@@ -3180,9 +3192,11 @@ max_concurrent = 1
                 },
                 sandbox: crate::budget::Usage::default(),
             },
+            no_cargo_tools: None,
         };
         assert_eq!(result.denial_count(), 1);
         let json = result.to_json();
+        assert!(json.get("no_cargo_tools").is_none());
         assert_eq!(json["denial_count"], 1);
         assert_eq!(json["denials"][0]["identity"], "rust-implementer");
         assert_eq!(json["denials"][0]["tool"], "write_file");
@@ -3300,6 +3314,7 @@ max_concurrent = 1
             blast_radius: None,
             qa_summary: QaSummary::default(),
             budget: Default::default(),
+            no_cargo_tools: None,
         }
     }
 
@@ -10356,6 +10371,31 @@ mod pi_route_tests {
         let completed = matches!(task.status, TaskStatus::Completed { .. });
         assert!(completed, "{:?}", task.status);
         assert!(touching(&fake, &id, repo.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_server_that_cannot_check_runs_the_task_and_its_result_says_why() {
+        let note = |key: &str| match key {
+            crate::dev_check::COMMIT_ENV => Some("".into()),
+            crate::dev_check::NOTE_ENV => Some("podman has no limits".into()),
+            _ => None,
+        };
+        let checks = crate::dev_check::HostChecks::from_env(&note);
+        let manager = TaskManager::new(1).with_host_checks(checks);
+        let repo = container_shaped_repo();
+        std::fs::write(repo.path().join(".devcontainer/devcontainer.json"), "{}").unwrap();
+        for args in [["add", "-A"].as_slice(), &["commit", "-qm", "flake"]] {
+            let mut git = std::process::Command::new("git");
+            let out = git.current_dir(repo.path()).args(args).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let id = spawn(&manager, repo.path(), provider()).await;
+        let task = wait_for(&manager, &id, |status| status.is_terminal()).await;
+        let TaskStatus::Completed { result, .. } = &task.status else {
+            panic!("{:?}", task.status);
+        };
+        let json = result.to_json();
+        assert_eq!(json["no_cargo_tools"], "podman has no limits");
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,11 +15,15 @@ use crate::tools::{Tool, ToolError, ToolRegistry, ToolResult};
 pub const COMMIT_ENV: &str = "NANNA_DEV_CHECK_COMMIT";
 pub const CHANNEL_ENV: &str = "NANNA_DEV_CHECK_CHANNEL";
 pub const WORKTREE_ENV: &str = "NANNA_DEV_CHECK_WORKTREE";
+pub const SLOTS_ENV: &str = "NANNA_DEV_CHECK_SLOTS";
+pub const NOTE_ENV: &str = "NANNA_DEV_CHECK_NOTE";
 pub const REQUESTS: &str = "requests";
 pub const NO_RUN_CHECKS: &str = "the installed nanna command cannot run `run_checks`, because it cannot start the dev container a verifier needs; use a nanna built from source";
 
 const REPLY_DEADLINE: Duration = Duration::from_secs(2100);
 const HOST_GRACE: Duration = Duration::from_secs(60);
+const PROBE_DEADLINE: Duration = Duration::from_secs(60);
+const SLOT_WAIT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PACKAGE_LEN: usize = 64;
 const MAX_FILTER_LEN: usize = 100;
@@ -36,6 +40,8 @@ pub enum DevCheckError {
     Deadline(Duration),
     #[error("the host sent a malformed reply")]
     Reply,
+    #[error("the task that owned this check has ended")]
+    Ended,
     #[error("cargo did not start in the dev container: {0}")]
     NotStarted(String),
 }
@@ -127,12 +133,14 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     options.open(path)?.write_all(line.as_bytes())
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct DevCheck {
     channel: PathBuf,
     worktree: PathBuf,
     commit: String,
     grace: Duration,
+    slot: Option<usize>,
+    ended: Mutex<bool>,
 }
 
 impl DevCheck {
@@ -145,11 +153,14 @@ impl DevCheck {
         let worktree = worktree.into();
         let commit = commit.into();
         let grace = HOST_GRACE;
+        let ended = Mutex::new(false);
         Self {
             channel,
             worktree,
             commit,
             grace,
+            slot: None,
+            ended,
         }
     }
     pub fn with_grace(mut self, grace: Duration) -> Self {
@@ -180,8 +191,20 @@ impl DevCheck {
         filter: Option<&str>,
         deadline: Duration,
     ) -> Result<CargoOutput, DevCheckError> {
-        let id = uuid::Uuid::new_v4().simple().to_string();
+        let id = new_id();
         let line = request_line(&id, verb, package, filter)?;
+        let ended = self.ended.lock().unwrap();
+        if *ended {
+            return Err(DevCheckError::Ended);
+        }
+        self.ask(&id, line.trim_end(), deadline)
+    }
+
+    fn ask(&self, id: &str, line: &str, deadline: Duration) -> Result<CargoOutput, DevCheckError> {
+        let line = match self.slot {
+            Some(slot) => format!("{line} {slot} {}\n", self.commit),
+            None => format!("{line}\n"),
+        };
         let started = Instant::now();
         self.post(&line, started)?;
         let reply = self.channel.join(format!("reply-{id}"));
@@ -194,16 +217,157 @@ impl DevCheck {
         }
         Err(DevCheckError::Deadline(deadline))
     }
+
+    fn probe(&self, verb: &str) -> Result<bool, DevCheckError> {
+        let id = new_id();
+        let line = format!("{id} {verb} - -");
+        let reply = self.ask(&id, &line, PROBE_DEADLINE)?;
+        Ok(reply.exit_code == 0)
+    }
+
+    fn end(&self) -> bool {
+        loop {
+            let idle = self.ended.try_lock();
+            if self.probe("stop") != Ok(true) {
+                return false;
+            }
+            if let Ok(mut ended) = idle {
+                *ended = true;
+                return true;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+#[derive(Debug)]
+struct Vacancies {
+    free: Vec<usize>,
+    usable: usize,
+}
+#[derive(Debug)]
+pub struct Slots {
+    channel: PathBuf,
+    volumes: PathBuf,
+    grace: Duration,
+    wait: Duration,
+    vacancies: Mutex<Vacancies>,
+    returned: Condvar,
+}
+
+impl Slots {
+    pub fn new(channel: impl Into<PathBuf>, volumes: impl Into<PathBuf>, count: usize) -> Self {
+        let channel = channel.into();
+        let volumes = volumes.into();
+        let free = (0..count).rev().collect();
+        let vacancies = Mutex::new(Vacancies {
+            free,
+            usable: count,
+        });
+        Self {
+            channel,
+            volumes,
+            grace: HOST_GRACE,
+            wait: SLOT_WAIT,
+            vacancies,
+            returned: Condvar::new(),
+        }
+    }
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.grace = patience;
+        self.wait = patience;
+        self
+    }
+
+    fn lease(self: &Arc<Self>) -> Option<SlotLease> {
+        let vacancies = self.vacancies.lock().unwrap();
+        let taken = |v: &mut Vacancies| v.free.is_empty() && v.usable > 0;
+        let waited = self
+            .returned
+            .wait_timeout_while(vacancies, self.wait, taken);
+        let slot = waited.unwrap().0.free.pop()?;
+        let slots = Arc::clone(self);
+        let check = None;
+        Some(SlotLease { slots, slot, check })
+    }
+
+    fn volume(&self, slot: usize) -> PathBuf {
+        self.volumes.join(slot.to_string())
+    }
+
+    fn give_back(&self, slot: usize, check: Option<&DevCheck>) {
+        let stopped = check.is_none_or(DevCheck::end);
+        let entries = std::fs::read_dir(self.volume(slot));
+        let empty = entries.is_ok_and(|mut entries| entries.next().is_none());
+        let mut vacancies = self.vacancies.lock().unwrap();
+        if stopped && empty {
+            vacancies.free.push(slot);
+        } else {
+            tracing::warn!(slot, stopped, empty, "a dev container slot is not reused");
+            vacancies.usable -= 1;
+        }
+        self.returned.notify_all();
+    }
+}
+#[derive(Debug)]
+pub struct SlotLease {
+    slots: Arc<Slots>,
+    slot: usize,
+    check: Option<Arc<DevCheck>>,
+}
+
+impl SlotLease {
+    pub fn worktree(&self) -> PathBuf {
+        self.slots.volume(self.slot).join("tree")
+    }
+    pub fn look_up(&mut self, commit: &str) -> Result<Arc<DevCheck>, String> {
+        let worktree = self.worktree();
+        let mut check = DevCheck::new(&self.slots.channel, worktree, commit);
+        check.grace = self.slots.grace;
+        check.slot = Some(self.slot);
+        let built = check.probe("image").map_err(|e| e.to_string())?;
+        if !built {
+            return Err(format!("commit {commit} has no dev container image; to build one, run `nanna dev-image build --commit {commit}` in the repository, then start the task again"));
+        }
+        let check = Arc::new(check);
+        self.check = Some(Arc::clone(&check));
+        Ok(check)
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        let slots = Arc::clone(&self.slots);
+        let slot = self.slot;
+        let check = self.check.take();
+        std::thread::spawn(move || slots.give_back(slot, check.as_deref()));
+    }
+}
+#[derive(Debug, Clone, Default)]
 pub struct HostChecks {
     check: Option<Arc<DevCheck>>,
+    slots: Option<Arc<Slots>>,
+    note: Option<String>,
 }
 
 impl HostChecks {
     pub fn new(check: Option<DevCheck>) -> Self {
         let check = check.map(Arc::new);
-        Self { check }
+        Self {
+            check,
+            ..Self::default()
+        }
+    }
+    pub fn with_slots(slots: Slots) -> Self {
+        let slots = Some(Arc::new(slots));
+        Self {
+            slots,
+            ..Self::default()
+        }
     }
     #[doc = r#"What the installed command told this process, or `None` when it did not start it.
 
@@ -217,16 +381,28 @@ assert!(no_image.served().is_none());
     pub fn from_env(lookup: &dyn Fn(&str) -> Option<OsString>) -> Option<Self> {
         let commit = lookup(COMMIT_ENV)?.to_string_lossy().into_owned();
         let set = |key| lookup(key).filter(|value| !value.is_empty());
-        let check = match (set(CHANNEL_ENV), set(WORKTREE_ENV)) {
-            (Some(channel), Some(worktree)) if !commit.is_empty() => {
-                Some(DevCheck::new(channel, worktree, commit))
+        let count = set(SLOTS_ENV).and_then(|count| count.to_str()?.parse().ok());
+        let mut checks = match (set(CHANNEL_ENV), set(WORKTREE_ENV), count) {
+            (Some(channel), Some(volumes), Some(count)) => {
+                Self::with_slots(Slots::new(channel, volumes, count))
             }
-            _ => None,
+            (Some(channel), Some(worktree), None) if !commit.is_empty() => {
+                Self::new(Some(DevCheck::new(channel, worktree, commit)))
+            }
+            _ => Self::default(),
         };
-        Some(Self::new(check))
+        checks.note = set(NOTE_ENV).map(|note| note.to_string_lossy().into_owned());
+        Some(checks)
     }
     pub fn served(&self) -> Option<Arc<DevCheck>> {
         self.check.clone()
+    }
+    pub fn lease(&self) -> Result<SlotLease, Option<String>> {
+        let Some(slots) = &self.slots else {
+            return Err(self.note.clone());
+        };
+        let busy = || Some("no dev container slot is free".to_string());
+        slots.lease().ok_or_else(busy)
     }
 }
 pub fn register(registry: &mut ToolRegistry, root: &Path, check: &Arc<DevCheck>) {

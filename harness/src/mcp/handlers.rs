@@ -458,6 +458,7 @@ mod tests {
             blast_radius: None,
             qa_summary: crate::qa::QaSummary::default(),
             budget: Default::default(),
+            no_cargo_tools: None,
         }
     }
 

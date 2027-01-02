@@ -2585,7 +2585,10 @@ async fn run_mcp_server(
             &scheduling,
         )
         .await?
-        .with_pi_route(pi_route_from_env(pi_route, bell)?),
+        .with_pi_route(pi_route_from_env(pi_route, bell)?)
+        .with_host_checks(nanna::dev_check::HostChecks::from_env(&|key| {
+            std::env::var_os(key)
+        })),
     );
     seam.attach(&task_manager);
 

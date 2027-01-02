@@ -555,7 +555,10 @@ fn a_caller_cannot_set_the_channel() {
         command.output().unwrap();
     }
     let served = &host.calls("/bin/nanna mcp-serve")[0];
-    assert!(!served.contains("NANNA_DEV_CHECK"), "{served}");
+    for name in ["WORKTREE", "CHANNEL"] {
+        assert!(!served.contains(&format!("-e NANNA_DEV_CHECK_{name} ")));
+    }
+    assert!(!served.contains("/x"), "{served}");
     let run = &host.calls("/bin/nanna delegate")[0];
     assert!(!run.contains("-e NANNA_DEV_CHECK_WORKTREE "), "{run}");
     host.settled();
@@ -726,4 +729,281 @@ fn the_wrapper_builds_with_the_image_and_options_nanna_uses() {
     ] {
         assert!(wrapper.contains(word) && native.contains(word), "{word}");
     }
+}
+
+const NEXT: &str = "00000000000000000000000000000002";
+const LAST: &str = "00000000000000000000000000000003";
+
+impl Host {
+    fn serve(&self, args: &[&str]) -> Command {
+        self.nanna(&[&["mcp-serve"], args].concat())
+    }
+
+    fn served_run(&self) -> String {
+        self.calls("/bin/nanna mcp-serve").pop().unwrap()
+    }
+
+    fn serve_without_cargo(&self) -> String {
+        let out = self.serve(&[]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(text(&out.stdout), "ran\n");
+        self.settled();
+        let run = self.served_run();
+        assert!(run.contains(" -e NANNA_DEV_CHECK_COMMIT= "), "{run}");
+        assert!(!run.contains("nanna-dev") && !run.contains("SLOTS"));
+        run
+    }
+}
+
+fn session_of(run: &str) -> String {
+    let named = run.split("--name ").nth(1).unwrap();
+    named.split(' ').next().unwrap().to_string()
+}
+
+#[test]
+fn two_tasks_of_a_server_are_checked_at_once_in_their_own_volume_and_image() {
+    let host = Host::new();
+    let first = host.git(&["rev-parse", "HEAD"]);
+    std::fs::write(host.repo.join("new"), "").unwrap();
+    let second = host.commit();
+    host.built(&first, IMAGE);
+    host.write("state/hang-slow", "");
+    host.task(&format!(
+        "ask '{ID} image - - 1 {second}'; answer_to {ID}; rm \"$CHANNEL/reply-{ID}\"\n\
+         touch \"$CHANNEL/../../asked\"\n\
+         until [ -e \"$CHANNEL/../../go\" ]; do sleep 0.05; done\n\
+         ask '{ID} image - - 1 {second}'; answer_to {ID}; rm \"$CHANNEL/reply-{ID}\"\n\
+         ask '{ID} cargo-test - slow 0 {first}'\n\
+         until [ -e \"$CHANNEL/../../hanging\" ]; do sleep 0.05; done\n\
+         ask '{NEXT} cargo-check demo - 1 {second}'; answer_to {NEXT}\n\
+         ls \"$CHANNEL\"\n\
+         ask '{LAST} stop - - 0 {first}'; answer_to {LAST}; rm \"$CHANNEL/reply-{LAST}\"\n\
+         answer_to {ID}\n\
+         ask '{LAST} cargo-check - - 0 {second}'; answer_to {LAST}\n"
+    ));
+    let child = host.serve(&[]).spawn().unwrap();
+    wait_until("the image was not looked up", || {
+        host.path("state/asked").exists()
+    });
+    host.built(&second, OTHER_IMAGE);
+    host.write("state/go", "");
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "exit 1\n\nexit 0\n\n\
+             exit 101\nchecked {OTHER_IMAGE} check --package demo\n\
+             reply-{NEXT}\nrequests\n\
+             exit 0\n\n\
+             exit 137\nchecked {IMAGE} test slow\n\
+             exit 101\nchecked {OTHER_IMAGE} check\n"
+        )
+    );
+    host.settled();
+    let run = host.served_run();
+    let session = session_of(&run);
+    for slot in 0..2 {
+        let mount = format!(" -v {session}-{slot}:/nanna-dev/{session}/{slot} ");
+        assert!(run.contains(&mount), "{run}");
+    }
+    let checks = host.checks();
+    let slots = [0, 1, 0];
+    assert_eq!(checks.len(), slots.len(), "{checks:?}");
+    for (check, slot) in checks.iter().zip(slots) {
+        let start = format!(
+            "clean run --rm --name {session}-{slot}-check --label nanna.session={session} \
+             --pull=never --network=none --http-proxy=false --env-host=false \
+             --userns=keep-id --cap-drop=all --security-opt no-new-privileges \
+             --pids-limit=4096 --memory=8g --memory-swap=8g --timeout=1800 \
+             --image-volume=ignore --tmpfs /tmp:rw,mode=1777 \
+             -v {session}-{slot}:/workspace:O -w /workspace/tree "
+        );
+        assert!(check.starts_with(&start), "{check}");
+        assert_eq!(check.matches(" -v ").count(), 1, "{check}");
+    }
+}
+
+#[test]
+fn a_second_check_in_a_slot_waits_for_the_first() {
+    let host = Host::new();
+    let head = host.git(&["rev-parse", "HEAD"]);
+    host.built(&head, IMAGE);
+    host.task(&format!(
+        "ask '{ID} cargo-check - - 0 {head}'\nask '{NEXT} cargo-build - - 0 {head}'\n\
+         answer_to {NEXT}; answer_to {ID}\n"
+    ));
+    let out = host.serve(&[]).output().unwrap();
+    let answers = format!("exit 101\nchecked {IMAGE} build\nexit 101\nchecked {IMAGE} check\n");
+    assert_eq!(text(&out.stdout), answers);
+    host.settled();
+}
+
+#[test]
+fn a_server_refuses_a_hostile_slot_or_commit() {
+    let host = Host::new();
+    let head = host.git(&["rev-parse", "HEAD"]);
+    host.built(&head, IMAGE);
+    let upper = "A".repeat(40);
+    let refused = [
+        format!("{ID} cargo-check - -"),
+        format!("{ID} cargo-check - - {head}"),
+        format!("{ID} cargo-check - - 2 {head}"),
+        format!("{ID} cargo-check - - 00 {head}"),
+        format!("{ID} cargo-check - - 08 {head}"),
+        format!("{ID} cargo-check - - -1 {head}"),
+        format!("{ID} cargo-check - - 100 {head}"),
+        format!("{ID} cargo-check - - 0/../1 {head}"),
+        format!("{ID} cargo-check - - a[$(touch$IFS$CHANNEL/pwned)] {head}"),
+        format!("{ID} cargo-check - - 0 {}", &head[..39]),
+        format!("{ID} cargo-check - - 0 {head}0"),
+        format!("{ID} cargo-check - - 0 {upper}"),
+        format!("{ID} cargo-check - - 0 latest"),
+        format!("{ID} cargo-check - - 0 {head} --privileged"),
+        format!("{ID} cargo-check - - 0 {head}@sha256:0"),
+        format!("{ID} image - - 2 {head}"),
+        format!("{ID} stop - -"),
+        format!("{ID} run - - 0 {head}"),
+    ];
+    let quoted: String = refused.iter().map(|l| format!("ask '{l}'\n")).collect();
+    let unknown = "0".repeat(40);
+    host.task(&format!(
+        "{quoted}ask '{ID} cargo-check - - 0 {unknown}'; answer_to {ID}; ls \"$CHANNEL\"\n"
+    ));
+    let out = host.serve(&[]).output().unwrap();
+    let gone = "exit 125\nthe dev container image is gone\n";
+    let listed = format!("{gone}reply-{ID}\nrequests\n");
+    assert_eq!(text(&out.stdout), listed);
+    host.settled();
+    assert!(host.checks().is_empty(), "{:?}", host.checks());
+    assert_eq!(host.refusals(), refused.len());
+}
+
+#[test]
+fn a_delegate_refuses_what_only_a_server_may_ask() {
+    let commit = "0".repeat(40);
+    let host = Host::ready(&format!(
+        "ask '{ID} cargo-check - - 0 {commit}'; ask '{ID} image - - 0 {commit}'\n\
+         ask '{ID} image - -'; ask '{ID} stop - -'\n\
+         ask '{ID} cargo-check - -'; answer_to {ID}\n"
+    ));
+    assert!(host.delegate(&["--description", "x"]).status.success());
+    host.settled();
+    assert_eq!(host.refusals(), 4);
+    assert_eq!(host.checks().len(), 1);
+}
+
+#[test]
+fn a_check_that_will_not_stop_is_reported() {
+    let host = Host::new();
+    let head = host.git(&["rev-parse", "HEAD"]);
+    host.built(&head, IMAGE);
+    host.write("state/hang-cargo", "");
+    host.task(&format!(
+        "ask '{ID} cargo-check - - 0 {head}'\n\
+         until [ -e \"$CHANNEL/../../hanging\" ]; do sleep 0.05; done\n\
+         touch \"$CHANNEL/../../fail-rm\"\n\
+         ask '{NEXT} stop - - 0 {head}'; answer_to {NEXT}; rm \"$CHANNEL/../../fail-rm\"\n"
+    ));
+    let out = host.serve(&[]).output().unwrap();
+    let said = "exit 1\nthe check in slot 0 did not stop\n";
+    assert_eq!(text(&out.stdout), said);
+    host.settled();
+}
+
+#[test]
+fn the_protocol_stream_carries_only_what_the_server_writes() {
+    let host = Host::ready("cat\n");
+    host.write("state/greedy", "");
+    let mut command = host.serve(&["--model", "gemma4:e4b"]);
+    let mut child = command.stdin(Stdio::piped()).spawn().unwrap();
+    let sent = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".repeat(50);
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, sent.as_bytes()).unwrap();
+    wait_until("the server did not start", || {
+        !host.calls("/bin/nanna mcp-serve").is_empty()
+    });
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(text(&out.stdout), sent);
+    assert_eq!(text(&out.stderr), "");
+    host.settled();
+}
+
+#[test]
+fn a_client_that_leaves_or_kills_the_server_leaves_nothing() {
+    for killed in [None, Some(false), Some(true)] {
+        let host = Host::new();
+        let head = host.git(&["rev-parse", "HEAD"]);
+        host.built(&head, IMAGE);
+        host.write("state/hang-cargo", "");
+        host.task(&format!("ask '{ID} cargo-test - - 1 {head}'\ncat\n"));
+        let mut command = host.serve(&[]);
+        command.stdin(Stdio::piped());
+        let mut child = spawn_in_group(command);
+        wait_until("no check ran", || !host.read("state/hanging").is_empty());
+        if let Some(group) = killed {
+            let target = if group { -pid(&child) } else { pid(&child) };
+            signal(target, libc::SIGKILL);
+        }
+        drop(child.stdin.take());
+        if killed.is_some() {
+            child.wait().unwrap();
+        }
+        host.settled();
+        child.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_server_that_cannot_check_still_runs_its_tasks_and_says_why() {
+    let limits = Host::ready("echo ran");
+    limits.write("state/info", "false []\n");
+    let run = limits.serve_without_cargo();
+    let why = "-e NANNA_DEV_CHECK_NOTE=podman here cannot limit";
+    assert!(run.contains(why), "{run}");
+    let volumes = Host::ready("echo ran");
+    volumes.write("state/fail-volume-1", "");
+    let run = volumes.serve_without_cargo();
+    let why = "-e NANNA_DEV_CHECK_NOTE=podman could not create a volume";
+    assert!(run.contains(why), "{run}");
+    assert_eq!(std::fs::read_dir(volumes.path("tmp")).unwrap().count(), 0);
+    let outside = Host::ready("echo ran");
+    std::fs::remove_dir_all(outside.repo.join(".git")).unwrap();
+    let run = outside.serve_without_cargo();
+    assert!(!run.contains("NANNA_DEV_CHECK_NOTE"), "{run}");
+}
+
+#[test]
+fn a_server_gets_one_volume_for_each_task_it_runs_at_once() {
+    let host = Host::ready("");
+    let flag = "--max-concurrent-tasks";
+    for (args, variable, expected) in [
+        (&[][..], None, 2),
+        (&[flag, "3"], Some("5"), 3),
+        (&["--max-concurrent-tasks=1"], None, 1),
+        (&[], Some("4"), 4),
+        (&[flag, "x$(id)"], None, 2),
+        (&[], Some("250"), 99),
+    ] {
+        let mut command = host.serve(args);
+        if let Some(variable) = variable {
+            command.env("NANNA_MAX_CONCURRENT_TASKS", variable);
+        }
+        assert!(command.output().unwrap().status.success());
+        host.settled();
+        let run = host.served_run();
+        assert!(run.contains(&format!("-e NANNA_DEV_CHECK_SLOTS={expected} ")));
+        assert_eq!(run.matches(":/nanna-dev/").count(), expected, "{run}");
+    }
+}
+
+#[test]
+fn a_server_started_before_the_first_commit_can_still_check() {
+    let host = Host::ready("");
+    std::fs::remove_dir_all(host.repo.join(".git")).unwrap();
+    host.git(&["init", "-q"]);
+    assert!(host.serve(&[]).output().unwrap().status.success());
+    assert!(host.served_run().contains("NANNA_DEV_CHECK_SLOTS=2"));
+    host.settled();
 }

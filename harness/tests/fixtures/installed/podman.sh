@@ -45,7 +45,7 @@ run() {
     *"/bin/nanna dev-image stage"*) build_step stage; echo 0123 ;;
     *"/bin/nanna dev-image exporter-script"*) build_step script; echo 'echo exporter' ;;
     *"/bin/nanna dev-image check"*) build_step check; cat "$S/exported" ;;
-    *"/bin/nanna delegate"*)
+    *"/bin/nanna delegate"* | *"/bin/nanna mcp-serve"*)
       if [ -e "$S/refuse-start" ]; then ended 125; fi
       trap '' TERM
       mkdir "$S/channel/$name"
@@ -57,6 +57,7 @@ run() {
       words=$*
       echo "checked ${words##* --entrypoint cargo }"
       hangs cargo
+      hangs "${words##* }"
       ended 101
       ;;
     *" nix --extra-experimental-features "*) build_step build; cat "$S/store-path" ;;
@@ -89,6 +90,7 @@ execute() {
 }
 
 remove() {
+  [ ! -e "$S/fail-rm" ] || exit 1
   for name in "$@"; do :; done
   read -r pid _ <"$S/containers/$name" || exit 1
   kill -KILL "$pid"
@@ -98,9 +100,13 @@ remove() {
 command=$1
 shift
 case "$command" in
+  run | exec | load | pod) ;;
+  *) [ ! -e "$S/greedy" ] || cat >/dev/null ;;
+esac
+case "$command" in
   run) run "$@" ;;
   exec) execute "$@" ;;
-  rm) remove "$@" ;;
+  rm | stop) remove "$@" ;;
   wait) while [ -e "$S/containers/$1" ]; do sleep 0.05; done ;;
   ps) grep -l " ${3#label=}\$" "$S"/containers/* 2>/dev/null | sed 's|.*/||' ;;
   info) cat "$S/info" ;;
@@ -117,7 +123,7 @@ case "$command" in
     ;;
   volume)
     case "$1" in
-      create) fails "volume-${2##*-}"; : >"$S/volumes/$2" ;;
+      create) fails "volume-${2##*-}"; : >"$S/volumes/$2"; echo "$2" ;;
       exists) test -e "$S/volumes/$2" ;;
       rm) rm "$S/volumes/$2" ;;
     esac

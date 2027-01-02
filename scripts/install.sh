@@ -658,6 +658,9 @@ dev_commit=
 dev_common=
 dev_repository=
 dev_image=
+slots=0
+busy=()
+unlimited="podman here cannot limit a rootless container's memory and processes"
 local_only=()
 [[ $os == macos ]] || local_only=(--env-host=false)
 
@@ -686,11 +689,15 @@ option() {
   printf '%s' "$value"
 }
 
+identify_repository() {
+  dev_common=$(unset CDPATH && cd -- "$1" && cd -- "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
+  dev_repository=$(printf '%s' "$dev_common" | digest 16) || return 1
+}
+
 identify() {
   case "$2" in -*) return 1 ;; esac
   dev_commit=$(git -C "$1" rev-parse --verify --quiet "$2^{commit}") || return 1
-  dev_common=$(unset CDPATH && cd -- "$1" && cd -- "$(git rev-parse --git-common-dir)" && pwd -P) || return 1
-  dev_repository=$(printf '%s' "$dev_common" | digest 16) || return 1
+  identify_repository "$1" || return 1
   dev_image=localhost/nanna-dev/$dev_repository:$dev_commit
 }
 
@@ -851,47 +858,143 @@ session_exists() {
   [[ $status == 0 ]] || { [[ $status != 1 ]] && kill -0 "$$" 2>/dev/null; }
 }
 
+refuse() {
+  refused=$((refused + 1))
+  [[ $refused -gt 100 ]] || echo "$session: refused a malformed request"
+}
+
+reply() {
+  printf 'exit %s\n%s\n' "$1" "$2" | podman exec -i "$session" /bin/sh -c \
+    'cat >"$1.part" && mv "$1.part" "$1"' sh "/run/nanna-dev/reply-$id" >/dev/null 2>&1 || true
+}
+
+run_cargo() {
+  local code=0 out cargo
+  case "$verb" in
+    cargo-build-release) cargo=(build --release) ;;
+    *) cargo=("${verb#cargo-}") ;;
+  esac
+  [[ $package == - ]] || cargo+=(--package "$package")
+  [[ $verb != cargo-test || $filter == - ]] || cargo+=("$filter")
+  out=$(
+    podman run --rm --name "$name" --label "nanna.session=$session" \
+      --pull=never --network=none --http-proxy=false ${local_only[@]+"${local_only[@]}"} \
+      --userns=keep-id --cap-drop=all --security-opt no-new-privileges \
+      --pids-limit=4096 --memory=8g --memory-swap=8g --timeout=1800 \
+      --image-volume=ignore --tmpfs /tmp:rw,mode=1777 \
+      -v "$volume:/workspace:O" -w /workspace/tree -e HOME=/tmp -e CARGO_NET_OFFLINE=true \
+      --entrypoint cargo "$from" "${cargo[@]}" 2>&1 </dev/null | tail -c 65536 | tr -d '\000'
+    exit "${PIPESTATUS[0]}"
+  ) || code=$?
+  reply "$code" "$out"
+}
+
+container_absent() {
+  local status=0
+  podman container exists "$1" 2>/dev/null || status=$?
+  [[ $status == 1 ]]
+}
+
+stop_check() {
+  local pid=${busy[$slot]-} tries=0
+  until { [[ -z $pid ]] || ! kill -0 "$pid" 2>/dev/null; } && container_absent "$name"; do
+    tries=$((tries + 1))
+    if [[ $tries -ge 100 ]]; then
+      reply 1 "the check in slot $slot did not stop"
+      return 0
+    fi
+    podman rm -f -t 0 "$name" >/dev/null 2>&1 || true
+    sleep 0.1
+  done
+  reply 0 ""
+}
+
+answer_slot() {
+  if [[ -z $slot || $slot -ge $slots ]]; then
+    refuse
+    return 0
+  fi
+  name=$session-$slot-check
+  volume=$session-$slot
+  if [[ $verb == stop ]]; then
+    stop_check
+    return 0
+  fi
+  if ! from=$(image_id "localhost/nanna-dev/$dev_repository:$commit"); then
+    if [[ $verb == image ]]; then reply 1 ""; else reply 125 "the dev container image is gone"; fi
+    return 0
+  fi
+  if [[ $verb == image ]]; then
+    reply 0 ""
+    return 0
+  fi
+  [[ -z ${busy[$slot]-} ]] || wait "${busy[$slot]}" 2>/dev/null || true
+  run_cargo </dev/null &
+  busy[slot]=$!
+}
+
 answer() {
-  local code=0 out id verb package filter cargo
-  local request='^([0-9a-f]{32}) cargo-(check|build|build-release|test) (-|[A-Za-z0-9_][A-Za-z0-9_-]{0,63}) (-|[A-Za-z0-9_][A-Za-z0-9_:]{0,99})$'
+  local id verb package filter slot commit
+  local from=$dev_image volume=$session name=$session-check
+  local request='^([0-9a-f]{32}) (cargo-check|cargo-build|cargo-build-release|cargo-test|image|stop) (-|[A-Za-z0-9_][A-Za-z0-9_-]{0,63}) (-|[A-Za-z0-9_][A-Za-z0-9_:]{0,99})( (0|[1-9][0-9]?) ([0-9a-f]{40}))?$'
   if ! [[ $1 =~ $request ]]; then
-    refused=$((refused + 1))
-    [[ $refused -gt 100 ]] || echo "$session: refused a malformed request"
+    refuse
     return 0
   fi
   id=${BASH_REMATCH[1]}
   verb=${BASH_REMATCH[2]}
   package=${BASH_REMATCH[3]}
   filter=${BASH_REMATCH[4]}
-  case "$verb" in
-    build-release) cargo=(build --release) ;;
-    *) cargo=("$verb") ;;
-  esac
-  [[ $package == - ]] || cargo+=(--package "$package")
-  [[ $verb != test || $filter == - ]] || cargo+=("$filter")
-  out=$(
-    podman run --rm --name "$session-check" --label "nanna.session=$session" \
-      --pull=never --network=none --http-proxy=false ${local_only[@]+"${local_only[@]}"} \
-      --userns=keep-id --cap-drop=all --security-opt no-new-privileges \
-      --pids-limit=4096 --memory=8g --memory-swap=8g --timeout=1800 \
-      --image-volume=ignore --tmpfs /tmp:rw,mode=1777 \
-      -v "$session:/workspace:O" -w /workspace/tree -e HOME=/tmp -e CARGO_NET_OFFLINE=true \
-      --entrypoint cargo "$dev_image" "${cargo[@]}" 2>&1 </dev/null | tail -c 65536 | tr -d '\000'
-    exit "${PIPESTATUS[0]}"
-  ) || code=$?
-  printf 'exit %s\n%s\n' "$code" "$out" | podman exec -i "$session" /bin/sh -c \
-    'cat >"$1.part" && mv "$1.part" "$1"' sh "/run/nanna-dev/reply-$id" >/dev/null 2>&1 || true
+  slot=${BASH_REMATCH[6]-}
+  commit=${BASH_REMATCH[7]-}
+  if [[ $slots != 0 ]]; then
+    answer_slot
+  elif [[ -n $slot || $verb != cargo-* ]]; then
+    refuse
+  else
+    run_cargo
+  fi
 }
 
 answer_requests() {
-  local line refused=0
+  local line refused=0 longest=256
+  [[ $slots == 0 ]] || longest=300
   while session_exists; do
-    podman exec "$session" /bin/sh -c 'exec cat <>/run/nanna-dev/requests' 2>/dev/null \
-      | while IFS= read -r -n 256 line; do
-        session_exists || break
-        answer "$line"
-      done || true
+    while IFS= read -r -n "$longest" line; do
+      session_exists || break
+      answer "$line"
+    done < <(podman exec "$session" /bin/sh -c 'exec cat <>/run/nanna-dev/requests' 2>/dev/null)
     sleep 0.5
+  done
+  wait
+}
+
+outlive_server() {
+  local tries=0 seconds=0
+  while kill -0 "$$" 2>/dev/null; do
+    sleep 1
+    seconds=$((seconds + 1))
+    [[ $((seconds % 10)) != 0 ]] || session_exists || return 0
+  done
+  while session_exists && [[ $tries -lt 50 ]]; do
+    tries=$((tries + 1))
+    sleep 0.2
+  done
+  while session_exists; do
+    podman stop -t 10 "$session" >/dev/null 2>&1 || true
+    podman rm -f -t 0 "$session" >/dev/null 2>&1 || true
+    sleep 0.2
+  done
+}
+
+remove_session_volumes() {
+  local slot=0
+  if [[ $slots == 0 ]]; then
+    remove_volume "$session" || echo "$session: could not remove the volume"
+  fi
+  while [[ $slot -lt $slots ]]; do
+    remove_volume "$session-$slot" || echo "$session: could not remove the volume of slot $slot"
+    slot=$((slot + 1))
   done
 }
 
@@ -907,6 +1010,7 @@ serve_checks() {
   done
   answer_requests &
   answering=$!
+  [[ $slots == 0 ]] || outlive_server
   while session_exists; do
     podman wait "$session" >/dev/null 2>&1 || true
     sleep 0.2
@@ -916,12 +1020,21 @@ serve_checks() {
     sleep 0.2
   done
   remove_containers
-  remove_volume "$session" || echo "$session: could not remove the volume"
+  remove_session_volumes
   [[ -s $log ]] || rm -f "$log"
 }
 
+podman_limits() {
+  local host
+  host=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupControllers}}' 2>/dev/null) || host=
+  case "$host" in
+    "true "*memory*pids* | "true "*pids*memory*) ;;
+    *) return 1 ;;
+  esac
+}
+
 offer_checks() {
-  local repo revision id host log hint
+  local repo revision id log hint
   repo=$(option --repo-path -r "$PWD" "$@")
   revision=$(option --branch -b HEAD "$@")
   dev=(-e NANNA_DEV_CHECK_COMMIT=)
@@ -935,14 +1048,10 @@ offer_checks() {
     say "to build one: $hint"
     return 0
   fi
-  host=$(podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupControllers}}' 2>/dev/null) || host=
-  case "$host" in
-    "true "*memory*pids* | "true "*pids*memory*) ;;
-    *)
-      say "podman here cannot limit a rootless container's memory and processes, so this task has no cargo tools."
-      return 0
-      ;;
-  esac
+  if ! podman_limits; then
+    say "$unlimited, so this task has no cargo tools."
+    return 0
+  fi
   dev_image=$id
   name_session
   log=$(mktemp "${TMPDIR:-/tmp}/nanna-dev-check.XXXXXX")
@@ -954,6 +1063,37 @@ offer_checks() {
     -e "NANNA_DEV_CHECK_COMMIT=$dev_commit" -e NANNA_DEV_CHECK_CHANNEL=/run/nanna-dev
     -e "NANNA_DEV_CHECK_WORKTREE=/nanna-dev/$session/tree")
   serve_checks </dev/null >"$log" 2>&1 &
+}
+
+offer_slots() {
+  local wanted log slot=0
+  dev=(-e NANNA_DEV_CHECK_COMMIT=)
+  identify_repository "$PWD" 2>/dev/null || return 0
+  if ! podman_limits; then
+    dev+=(-e "NANNA_DEV_CHECK_NOTE=$unlimited")
+    return 0
+  fi
+  wanted=$(option --max-concurrent-tasks --max-concurrent-tasks "${NANNA_MAX_CONCURRENT_TASKS:-2}" "$@")
+  [[ $wanted =~ ^[1-9][0-9]*$ ]] || wanted=2
+  [[ ${#wanted} -le 2 ]] || wanted=99
+  name_session
+  log=$(mktemp "${TMPDIR:-/tmp}/nanna-dev-check.XXXXXX") || return 0
+  dev+=(--name "$session" --tmpfs /run/nanna-dev -e NANNA_DEV_CHECK_CHANNEL=/run/nanna-dev
+    -e "NANNA_DEV_CHECK_WORKTREE=/nanna-dev/$session" -e "NANNA_DEV_CHECK_SLOTS=$wanted")
+  slots=$wanted
+  while [[ $slot -lt $slots ]]; do
+    if ! podman volume create "$session-$slot" >/dev/null; then
+      remove_session_volumes
+      rm -f "$log"
+      dev=(-e NANNA_DEV_CHECK_COMMIT= -e "NANNA_DEV_CHECK_NOTE=podman could not create a volume for a task's files")
+      return 0
+    fi
+    dev+=(-v "$session-$slot:/nanna-dev/$session/$slot")
+    slot=$((slot + 1))
+  done
+  set -m
+  serve_checks </dev/null >"$log" 2>&1 3<&- 4>&- &
+  set +m
 }
 
 mounted=:
@@ -1043,6 +1183,11 @@ if [[ -t 0 && -t 1 && -t 2 && ${1-} != mcp-serve ]]; then
 fi
 
 [[ ${1-} != delegate ]] || offer_checks "$@"
+if [[ ${1-} == mcp-serve ]]; then
+  exec 3<&0 4>&1 </dev/null >&2
+  offer_slots "$@"
+  exec <&3 >&4 3<&- 4>&-
+fi
 
 exec podman run --rm -i ${tty[@]+"${tty[@]}"} "${network[@]}" \
   --security-opt label=disable --tmpfs /tmp \

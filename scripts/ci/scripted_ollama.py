@@ -8,6 +8,9 @@ port, script, log = sys.argv[1:]
 def reply(request):
     with open(script) as f:
         steps = json.load(f)
+    if isinstance(steps, dict):
+        sent = json.dumps(request.get("messages", []))
+        steps = next((steps[name] for name in steps if f"{name}: change" in sent), [])
     answered = sum(m.get("role") == "tool" for m in request.get("messages", []))
     if not request.get("tools"):
         message = {"role": "assistant", "content": '{"verdict":"allow"}'}

@@ -28,6 +28,10 @@ fn the_longest_request_fits_one_read_of_the_wrapper() {
     let line = request_line(ID, verb, Some(&package), Some(&filter)).unwrap();
     assert!(line.len() < 256, "{}", line.len());
     assert!(wrapper_grammar().is_match(line.trim_end()));
+    let commit = "0".repeat(40);
+    let slotted = format!("{} 99 {commit}", line.trim_end());
+    assert!(slotted.len() < 299, "{}", slotted.len());
+    assert!(wrapper_grammar().is_match(&slotted));
     let package = "p".repeat(MAX_PACKAGE_LEN + 1);
     let refused = request_line(ID, verb, Some(&package), None);
     assert_eq!(refused, Err(DevCheckError::Package(package)));
@@ -69,16 +73,49 @@ fn environment(values: [Option<&'static str>; 3]) -> Option<HostChecks> {
 
 #[test]
 fn only_a_complete_environment_is_served() {
-    assert_eq!(environment([None, Some("/c"), Some("/w")]), None);
-    let none = Some(HostChecks::default());
-    assert_eq!(environment([Some(""), Some("/c"), Some("/w")]), none);
-    assert_eq!(environment([Some("abc"), None, Some("/w")]), none);
-    assert_eq!(environment([Some("abc"), Some("/c"), Some("")]), none);
+    assert!(environment([None, Some("/c"), Some("/w")]).is_none());
+    for partial in [
+        [Some(""), Some("/c"), Some("/w")],
+        [Some("abc"), None, Some("/w")],
+        [Some("abc"), Some("/c"), Some("")],
+    ] {
+        let checks = environment(partial).unwrap();
+        assert!(checks.served().is_none());
+        assert!(matches!(checks.lease(), Err(None)));
+    }
     let all = environment([Some("abc"), Some("/c"), Some("/w")]).unwrap();
     let check = all.served().unwrap();
-    assert_eq!(*check, DevCheck::new("/c", "/w", "abc"));
+    assert_eq!(check.channel, Path::new("/c"));
+    assert_eq!(check.slot, None);
     assert_eq!(check.worktree(), Path::new("/w"));
     assert_eq!(check.commit(), "abc");
+}
+
+fn server_environment(slots: &'static str, note: &'static str) -> HostChecks {
+    let values = [
+        (COMMIT_ENV, ""),
+        (CHANNEL_ENV, "/c"),
+        (WORKTREE_ENV, "/v"),
+        (SLOTS_ENV, slots),
+        (NOTE_ENV, note),
+    ];
+    let lookup = |key: &str| {
+        let found = values.iter().find(|(known, _)| *known == key);
+        found.map(|(_, value)| OsString::from(value))
+    };
+    HostChecks::from_env(&lookup).unwrap()
+}
+
+#[test]
+fn a_server_is_told_its_slots_or_why_it_has_none() {
+    let checks = server_environment("2", "");
+    assert!(checks.served().is_none());
+    let first = checks.lease().unwrap();
+    let second = checks.lease().unwrap();
+    assert_eq!(first.worktree(), Path::new("/v").join("0").join("tree"));
+    assert_eq!(second.worktree(), Path::new("/v").join("1").join("tree"));
+    let refused = server_environment("", "no limits").lease().unwrap_err();
+    assert_eq!(refused.as_deref(), Some("no limits"));
 }
 
 fn cargo_root() -> tempfile::TempDir {
@@ -272,6 +309,102 @@ mod channel {
         let host = served(dir.path(), "exit 0\n");
         assert_eq!(asking.join().unwrap().unwrap().exit_code, 0);
         assert_eq!(host.join().unwrap(), "cargo-check - -\n");
+    }
+
+    const COMMIT: &str = "0123456789012345678901234567890123456789";
+
+    fn host(dir: &Path, lines: usize, code: &'static str) -> std::thread::JoinHandle<Vec<String>> {
+        fifo(dir);
+        let mut options = std::fs::OpenOptions::new();
+        let pipe = options.read(true).write(true).open(dir.join(REQUESTS));
+        let mut pipe = BufReader::new(pipe.unwrap()).lines();
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let mut heard = Vec::new();
+            let mut held = None;
+            while heard.len() < lines {
+                let line = pipe.next().unwrap().unwrap();
+                let (id, rest) = line.split_once(' ').unwrap();
+                heard.push(rest.to_string());
+                let reply = dir.join(format!("reply-{id}"));
+                if rest.starts_with("cargo-") {
+                    held = Some(reply);
+                    continue;
+                }
+                let code = if rest.starts_with("stop") { "0" } else { code };
+                std::fs::write(reply, format!("exit {code}\n")).unwrap();
+                if let Some(held) = held.take() {
+                    std::fs::write(held, "exit 137\n").unwrap();
+                }
+            }
+            heard
+        })
+    }
+
+    fn slots(dir: &Path, patience: u64) -> Arc<Slots> {
+        std::fs::create_dir(dir.join("0")).unwrap();
+        let patience = Duration::from_millis(patience);
+        Arc::new(Slots::new(dir, dir, 1).with_patience(patience))
+    }
+
+    #[test]
+    fn a_slot_is_reused_only_once_its_check_has_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = slots(dir.path(), 20_000);
+        let host = host(dir.path(), 4, "0");
+        let mut lease = slots.lease().unwrap();
+        let check = lease.look_up(COMMIT).unwrap();
+        assert_eq!(check.commit(), COMMIT);
+        let running = Arc::clone(&check);
+        let deadline = Duration::from_secs(30);
+        let run = move || running.run(CargoVerb::Test, None, Some("slow"), deadline);
+        let run = std::thread::spawn(run);
+        while check.ended.try_lock().is_ok() {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        drop(lease);
+        let next = slots.lease().unwrap();
+        assert_eq!(next.slot, 0);
+        assert_eq!(run.join().unwrap().unwrap().exit_code, 137);
+        let late = check.run(CargoVerb::Check, None, None, deadline);
+        assert_eq!(late, Err(DevCheckError::Ended));
+        let heard = host.join().unwrap();
+        assert_eq!(heard[0], format!("image - - 0 {COMMIT}"));
+        assert_eq!(heard[1], format!("cargo-test - slow 0 {COMMIT}"));
+        assert_eq!(heard[2], format!("stop - - 0 {COMMIT}"));
+        assert_eq!(heard[3], heard[2]);
+    }
+
+    #[test]
+    fn a_commit_without_an_image_names_the_build_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = slots(dir.path(), 20_000);
+        let host = host(dir.path(), 1, "1");
+        let mut lease = slots.lease().unwrap();
+        let why = lease.look_up(COMMIT).unwrap_err();
+        assert!(why.contains(&format!("nanna dev-image build --commit {COMMIT}")));
+        drop(lease);
+        assert!(slots.lease().is_some());
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn a_slot_that_is_not_empty_or_cannot_be_stopped_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = slots(dir.path(), 20_000);
+        let lease = slots.lease().unwrap();
+        std::fs::write(dir.path().join("0").join("left"), "").unwrap();
+        drop(lease);
+        assert!(slots.lease().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let slots = self::slots(dir.path(), 200);
+        let host = host(dir.path(), 1, "0");
+        let mut lease = slots.lease().unwrap();
+        lease.look_up(COMMIT).unwrap();
+        host.join().unwrap();
+        drop(lease);
+        assert!(slots.lease().is_none());
     }
 
     #[test]

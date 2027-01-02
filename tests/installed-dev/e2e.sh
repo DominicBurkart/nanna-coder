@@ -80,6 +80,8 @@ trap cleanup EXIT
 nanna init
 card=${NANNA_CONFIG_DIR:-$HOME/.config/nanna}/agents/implementer.toml
 sed -i 's/"write_file"/"write_file", "run_command", "run_checks", "cargo_*"/' "$card"
+sed -i 's/^max_concurrent = 1$/max_concurrent = 2/' "$card"
+grep -qx 'max_concurrent = 2' "$card"
 
 python3 "$root/scripts/ci/scripted_ollama.py" "$port" "$work/script.json" "$work/model.jsonl" \
   >"$work/server.log" 2>&1 &
@@ -155,4 +157,11 @@ wait "$task" || true
 settled "the signalled task"
 grep -rqF 'refused a malformed request' "$TMPDIR" || fail "the forged request was not refused"
 grep -qF 'test slow ... ok' <<<"$(results)" || fail "the signalled task did not finish"
+
+echo "== an MCP session"
+rm -f "$TMPDIR"/nanna-dev-check.*
+NANNA_OLLAMA_URL=$url python3 "$here/mcp_client.py" "$repo" "$work/script.json" \
+  "$work/model.jsonl" "$work/mcp.err" || fail "the MCP session failed"
+settled "the MCP session"
+! cat "$TMPDIR"/nanna-dev-check.* 2>/dev/null | grep . || fail "the checks logged an error"
 echo OK
