@@ -2,7 +2,21 @@
 
 Add one instruction to your agent's personal instructions file. In Claude Code,
 use the [MCP version](#over-mcp); the installer has already registered the
-server. For other agents, use the shell version.
+server. For other agents, use the [shell version](#from-the-agents-shell).
+
+Then ask for work as usual:
+
+> Add doc comments to the public functions in this repository.
+
+Your agent decides what to hand over. It is still responsible for reading the
+patch, running the tests and finishing the job.
+
+Do not put the instruction in the repository's `AGENTS.md` or `CLAUDE.md`.
+Nanna's tasks [read those](ch03-04-project-instructions.md) too, and would be
+told to delegate, which they cannot do.
+
+It works in repositories where you have run `nanna init`. Elsewhere, nanna
+refuses the task.
 
 ## From the agent's shell
 
@@ -20,20 +34,6 @@ yourself.
 A run can outlast an agent's command timeout, which is why it goes in the
 background.
 
-Do not put it in the repository's `AGENTS.md` or `CLAUDE.md`. Nanna's tasks
-[read those](ch03-04-project-instructions.md) too, and would be told to delegate,
-which they cannot do.
-
-It works in repositories where you have run `nanna init`. Elsewhere, nanna
-refuses the task.
-
-Then ask for work as usual:
-
-> Add doc comments to the public functions in this repository.
-
-Your agent decides what to hand over. It is still responsible for reading the
-patch, running the tests and finishing the job.
-
 ## Over MCP
 
 `nanna mcp-serve` offers the same work as an `assign_task` tool. The installer
@@ -46,8 +46,7 @@ $ claude mcp add --scope user nanna-coder -- "$(command -v nanna)" mcp-serve --m
 The server can see the repository it is started in, and no other.
 
 `assign_task` waits for the task to finish and returns the patch, so expect the
-call to take minutes. Use this instruction instead of the
-shell one:
+call to take minutes. Use this instruction instead of the shell one:
 
 Filename: ~/.claude/CLAUDE.md
 
