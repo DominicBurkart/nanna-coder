@@ -608,3 +608,42 @@ fn the_install_test_delegates_natively_on_both_linux_architectures() {
     assert!(bringup.contains("/bin/uname \"$image:latest\" -m)\" = \"${{ matrix.arch }}\""));
     assert!(!bringup.contains("continue-on-error"), "{bringup}");
 }
+
+#[test]
+fn the_installed_command_is_checked_with_real_containers_and_blocks() {
+    let job = workflow_job_text("install-test.yml", "installed-dev-containers");
+    for leg in [
+        "runner: ubuntu-latest\n            podman: \"5\"",
+        "runner: ubuntu-24.04\n            podman: \"4.9\"",
+    ] {
+        assert!(job.contains(leg), "{job}");
+    }
+    let run = |line: &str| line.trim() == "tests/installed-dev/e2e.sh";
+    assert!(job.lines().any(run), "{job}");
+    assert!(!job.contains("continue-on-error"), "{job}");
+    assert_eq!(job.matches(" if: ").count(), 1, "{job}");
+    let gate = workflow_job_text("install-test.yml", "install-test-gate");
+    let needed = "needs.installed-dev-containers.result != 'success'";
+    assert!(gate.contains(needed), "{gate}");
+    let lint = workflow_job_text("install-test.yml", "shellcheck");
+    assert!(lint.contains("scripts/ci/render_wrapper.sh \"$RUNNER_TEMP/nanna\""));
+}
+
+#[test]
+fn dev_image_job_stays_blocking() {
+    let job = job_text("dev-image");
+    for forbidden in ["if:", "continue-on-error"] {
+        assert!(
+            !job.lines().any(|l| l
+                .trim_start()
+                .trim_start_matches("- ")
+                .starts_with(forbidden)),
+            "{forbidden} in: {job}"
+        );
+    }
+    let run = job
+        .lines()
+        .any(|l| l.trim() == "tests/dev-image/e2e.sh target/debug/nanna");
+    assert!(run, "{job}");
+    assert!(gate_job_text().lines().any(|l| l.trim() == "- dev-image"));
+}

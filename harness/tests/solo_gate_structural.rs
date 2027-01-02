@@ -65,6 +65,7 @@ const TOOL_TABLE: &[(&str, Solo)] = &[
     ("GithubPrCommentsTool", Solo::Read),
     ("GithubPrOpenTool", Solo::OpensDraftOnly),
     ("GithubPrPromoteTool", Solo::RefusedPromote),
+    ("HostCargoTool", Solo::Local),
     ("HubTool", Solo::Local),
     ("IndexTool", Solo::Local),
     ("ListDirTool", Solo::Local),

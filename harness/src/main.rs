@@ -256,6 +256,11 @@ enum Commands {
         #[command(subcommand)]
         command: DeployCommands,
     },
+    #[command(about = "Build a repository's dev container image in containers (podman only)")]
+    DevImage {
+        #[command(subcommand)]
+        command: DevImageCommands,
+    },
     /// Inspect the state-asset manifest (.nanna/effects.toml)
     Effects {
         #[command(subcommand)]
@@ -467,6 +472,30 @@ enum AgentsAction {
 enum GraphFormat {
     Text,
     Mermaid,
+}
+
+#[derive(Subcommand)]
+enum DevImageCommands {
+    #[command(about = "Build devContainerImage from a commit and print the image ID")]
+    Build {
+        #[arg(long, help = "Commit to build; uncommitted changes are ignored")]
+        commit: String,
+        #[arg(long, default_value = ".", help = "Path inside the repository")]
+        repo_path: std::path::PathBuf,
+    },
+    #[command(hide = true)]
+    ExporterScript,
+    #[command(hide = true)]
+    Stage {
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        repo_path: std::path::PathBuf,
+        #[arg(long)]
+        into: std::path::PathBuf,
+    },
+    #[command(hide = true)]
+    Check { layout: std::path::PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -992,6 +1021,32 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
+        Commands::DevImage {
+            command: DevImageCommands::Build { commit, repo_path },
+        } => {
+            let image = nanna::dev_image::build(
+                &nanna::dev_image::Podman::default(),
+                &repo_path,
+                &commit,
+                &nanna::dev_image::default_work_base(),
+            )?;
+            eprintln!("tagged {} from commit {}", image.tag, image.commit);
+            println!("{}", image.id);
+        }
+        Commands::DevImage {
+            command: DevImageCommands::ExporterScript,
+        } => print!("{}", nanna::dev_image::exporter_script()),
+        Commands::DevImage {
+            command:
+                DevImageCommands::Stage {
+                    commit,
+                    repo_path,
+                    into,
+                },
+        } => println!("{}", nanna::dev_image::stage(&repo_path, &commit, &into)?),
+        Commands::DevImage {
+            command: DevImageCommands::Check { layout },
+        } => println!("{}", nanna::dev_image::exported_image_id(&layout)?),
         Commands::Impact {
             diff,
             repo_path,
@@ -2610,7 +2665,10 @@ async fn run_delegate(
     let plane = resolve_escalation_plane(&queue_path)?;
     let task_manager = Arc::new(
         build_delegate_task_manager(provider.clone(), Some(auditor_name.as_str()), plane.clone())
-            .with_pi_route(pi_route_from_env(pi_route, None)?),
+            .with_pi_route(pi_route_from_env(pi_route, None)?)
+            .with_host_checks(nanna::dev_check::HostChecks::from_env(&|key| {
+                std::env::var_os(key)
+            })),
     );
     let telemetry = export_action_audit(
         &task_manager.action_gate(),
@@ -3322,6 +3380,21 @@ mod tests {
         assert_eq!(outcome, 7);
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(telemetry.get_buffered_metrics_count(), 0);
+    }
+
+    #[test]
+    fn dev_image_build_needs_a_commit_and_defaults_to_the_current_repository() {
+        assert!(Cli::try_parse_from(["nanna", "dev-image", "build"]).is_err());
+        let cli = Cli::try_parse_from(["nanna", "dev-image", "build", "--commit", "HEAD"]);
+        match cli.unwrap().command {
+            Commands::DevImage {
+                command: DevImageCommands::Build { commit, repo_path },
+            } => {
+                assert_eq!(commit, "HEAD");
+                assert_eq!(repo_path, std::path::PathBuf::from("."));
+            }
+            _ => panic!("expected dev-image build"),
+        }
     }
 
     #[test]

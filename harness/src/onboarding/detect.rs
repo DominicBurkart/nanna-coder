@@ -181,6 +181,7 @@ impl ProjectSignals {
             "pkgs.coreutils".to_string(),
             "pkgs.git".to_string(),
             "pkgs.cacert".to_string(),
+            "pkgs.stdenv.cc".to_string(),
         ];
 
         if manifest.dependencies.iter().any(|d| d == "openssl") {
@@ -386,6 +387,8 @@ edition = "2021"
         assert!(profile.nix_packages.contains(&"pkgs.coreutils".to_string()));
         assert!(profile.nix_packages.contains(&"pkgs.git".to_string()));
         assert!(profile.nix_packages.contains(&"pkgs.cacert".to_string()));
+        let linker = "pkgs.stdenv.cc".to_string();
+        assert!(profile.nix_packages.contains(&linker));
         assert!(!profile.nix_packages.contains(&"pkgs.openssl".to_string()));
         assert_eq!(profile.tools.len(), 4);
     }
