@@ -19,6 +19,9 @@ fn a_check_sees_one_worktree() {
 }
 """
 
+with open(f"{repo}/src/lib.rs") as f:
+    LIBRARY = f.read()
+
 
 class Server:
     def __init__(self):
@@ -124,9 +127,9 @@ def write(path, content):
 def steps(name, body):
     return [
         write(f"src/{name}.rs", body),
-        write("src/lib.rs", f"mod {name};\n"),
+        write("src/lib.rs", f"pub mod {name};\n{LIBRARY}"),
         ["cargo_check", {}],
-        write(f"src/{name}.rs", ""),
+        write(f"src/{name}.rs", "pub fn fixed() {}\n"),
         write("tests/alone.rs", ALONE.replace("MARK", name)),
         write("tests/slow.rs", SLOW % 20),
         ["cargo_test", {}],
@@ -146,19 +149,18 @@ open(log, "w").close()
 
 server = Server()
 
-git("branch", "first")
+first = git("rev-parse", "HEAD")
 git("commit", "-q", "--allow-empty", "-m", "made while the server runs")
-git("branch", "second")
-commit = git("rev-parse", "second")
+second = git("rev-parse", "HEAD")
 
 print("== a commit without an image runs, and its result names the build command")
-result = server.task(server.assign("unbuilt", "second"))
-assert f"nanna dev-image build --commit {commit}" in result["no_cargo_tools"], result
-subprocess.run(["nanna", "dev-image", "build", "--commit", "second"], cwd=repo, check=True)
+result = server.task(server.assign("unbuilt", second))
+assert f"nanna dev-image build --commit {second}" in result["no_cargo_tools"], result
+subprocess.run(["nanna", "dev-image", "build", "--commit", second], cwd=repo, check=True)
 
 print("== two tasks at once each get their own compiler error and their own worktree")
-alpha = server.assign("alpha", "first")
-beta = server.assign("beta", "second")
+alpha = server.assign("alpha", first)
+beta = server.assign("beta", second)
 until("the checks never overlapped", lambda: sorted(checks()) == ["0", "1"])
 for name, number, code, other in [("alpha", alpha, "E0308", "E0425"), ("beta", beta, "E0425", "E0308")]:
     result = server.task(number)
@@ -168,21 +170,22 @@ for name, number, code, other in [("alpha", alpha, "E0308", "E0425"), ("beta", b
     assert f"error[{code}]" in said and f"src/{name}.rs" in said, said
     assert other not in said, said
     assert "test a_check_sees_one_worktree ... ok" in said and "test slow ... ok" in said, said
-    assert sorted(result["files_modified"]) == ["src/lib.rs", f"src/{name}.rs", "tests/alone.rs", "tests/slow.rs"], result
+    changed = {"src/lib.rs", f"src/{name}.rs", "tests/alone.rs", "tests/slow.rs"}
+    assert set(result["files_modified"]) == changed, result
 
 print("== a cancelled task's check is stopped, and both slots serve again")
-number = server.assign("endless", "first")
+number = server.assign("endless", first)
 until("the endless check never ran", lambda: len(checks()) == 1)
 server.notify("notifications/cancelled", {"requestId": number})
 until("the cancelled check still runs", lambda: not checks(), 60)
-for number in [server.assign("after", "first"), server.assign("after", "second")]:
+for number in [server.assign("after", first), server.assign("after", second)]:
     result = server.task(number)
     assert "no_cargo_tools" not in result, result
     assert [call["tool_name"] for call in result["tool_calls_made"]] == ["cargo_check"], result
 assert '"success":true' in heard("after").replace(" ", "").replace("\\", ""), heard("after")
 
 print("== closing the client's end during a check ends the server")
-server.assign("endless", "second")
+server.assign("endless", second)
 until("the last check never ran", lambda: len(checks()) == 1)
 server.process.stdin.close()
 assert server.closed() == 0
@@ -190,7 +193,7 @@ until("a check outlived the server", lambda: not checks(), 60)
 
 print("== so does killing the server")
 server = Server()
-server.assign("endless", "second")
+server.assign("endless", second)
 until("the killed server's check never ran", lambda: len(checks()) == 1)
 os.kill(server.process.pid, signal.SIGKILL)
 assert server.closed() == -signal.SIGKILL
