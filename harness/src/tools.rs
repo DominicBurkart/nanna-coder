@@ -762,6 +762,7 @@ impl Tool for EchoTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "echo".to_string(),
                 description: "Echo back the provided message".to_string(),
                 parameters: JsonSchema {
@@ -826,6 +827,7 @@ impl Tool for CalculatorTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "calculate".to_string(),
                 description: "Perform basic arithmetic calculations".to_string(),
                 parameters: JsonSchema {
@@ -952,6 +954,7 @@ impl Tool for ReadFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "read_file".to_string(),
                 description:
                     "Read the contents of a file. Returns the file content with line numbers."
@@ -1088,6 +1091,7 @@ impl Tool for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "write_file".to_string(),
                 description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does.".to_string(),
                 parameters: JsonSchema {
@@ -1257,6 +1261,7 @@ impl Tool for ListDirTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "list_directory".to_string(),
                 description: "List files and directories in a path.".to_string(),
                 parameters: JsonSchema {
@@ -1464,6 +1469,7 @@ impl Tool for SearchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "search".to_string(),
                 description: "Search for a pattern in files. Returns matching lines with context."
                     .to_string(),
@@ -1574,6 +1580,7 @@ impl Tool for GitStatusTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "git_status".to_string(),
                 description: "Get the current git repository status including branch, staged files, and modified files.".to_string(),
                 parameters: JsonSchema {
@@ -1629,6 +1636,7 @@ impl Tool for GitDiffTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "git_diff".to_string(),
                 description: "Show git diff for files. Can show staged or unstaged changes."
                     .to_string(),
@@ -1736,6 +1744,7 @@ impl Tool for RunCommandTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "run_command".to_string(),
                 description: "Run a shell command in the dev container workspace.".to_string(),
                 parameters: JsonSchema {
@@ -1958,6 +1967,7 @@ impl Tool for CargoBuildTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_build".to_string(),
                 description: "Build the cargo project inside the dev container.".to_string(),
                 parameters: JsonSchema {
@@ -2031,6 +2041,7 @@ impl Tool for CargoTestTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_test".to_string(),
                 description: "Run cargo tests inside the dev container.".to_string(),
                 parameters: JsonSchema {
@@ -2103,6 +2114,7 @@ impl Tool for CargoCheckTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_check".to_string(),
                 description: "Run cargo check (type and borrow checking without compilation) inside the dev container.".to_string(),
                 parameters: JsonSchema {
@@ -2163,6 +2175,7 @@ impl Tool for CargoBenchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_bench".to_string(),
                 description: "Run cargo benchmarks inside the dev container.".to_string(),
                 parameters: JsonSchema {
@@ -2237,6 +2250,7 @@ impl Tool for CargoRunTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_run".to_string(),
                 description: "Run a cargo binary inside the dev container.".to_string(),
                 parameters: JsonSchema {
@@ -2325,6 +2339,7 @@ impl Tool for CargoDenyTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_deny".to_string(),
                 description: "Check dependencies for license violations and security advisories. \
                               Reads deny.toml for policy. \
@@ -2394,6 +2409,7 @@ impl Tool for CargoAuditTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "cargo_audit".to_string(),
                 description: "Audit Cargo.lock for known security vulnerabilities. \
                               Example: call with {} to audit all dependencies. \
@@ -2444,6 +2460,7 @@ impl Tool for TrunkBuildTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "trunk_build".to_string(),
                 description: crate::capabilities::find_capability("trunk_build")
                     .map(|c| c.description)
@@ -2524,6 +2541,7 @@ impl Tool for SqlxMigrateTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "sqlx_migrate".to_string(),
                 description: crate::capabilities::find_capability("sqlx_migrate")
                     .map(|c| c.description)
@@ -3293,6 +3311,7 @@ impl Tool for GitHubPrStatusTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             function: FunctionDefinition {
+                raw_parameters: None,
                 name: "github_pr_status".to_string(),
                 description: "Get GitHub PR status. L0: compact single-line status. L1: detailed expansion of a specific field.".to_string(),
                 parameters: JsonSchema {
@@ -3606,6 +3625,7 @@ mod tests {
         fn definition(&self) -> ToolDefinition {
             ToolDefinition {
                 function: FunctionDefinition {
+                    raw_parameters: None,
                     name: self.name.clone(),
                     description: String::new(),
                     parameters: JsonSchema {

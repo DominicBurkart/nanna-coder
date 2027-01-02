@@ -575,17 +575,16 @@ fn run_to_completion<F: std::future::Future>(
     outcome
 }
 
-fn ollama_config() -> OllamaConfig {
+fn ollama_config() -> Result<OllamaConfig, String> {
     let audit = nanna::auditor::audit_timeout_from(&|key| std::env::var_os(key));
-    let config = ollama_config_for(audit.ok().flatten());
-    match std::env::var("NANNA_OLLAMA_URL") {
+    let config = ollama_config_for(OllamaConfig::from_env()?, audit.ok().flatten());
+    Ok(match std::env::var("NANNA_OLLAMA_URL") {
         Ok(url) if !url.trim().is_empty() => config.with_base_url(url),
         _ => config,
-    }
+    })
 }
 
-fn ollama_config_for(audit: Option<std::time::Duration>) -> OllamaConfig {
-    let config = OllamaConfig::default();
+fn ollama_config_for(config: OllamaConfig, audit: Option<std::time::Duration>) -> OllamaConfig {
     let timeout = audit.map_or(config.timeout, |audit| audit.max(config.timeout));
     config.with_timeout(timeout)
 }
@@ -660,7 +659,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             no_ensure_pod,
         } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(ollama_config())?;
+            let provider = OllamaProvider::new(ollama_config()?)?;
             let model = command_model(model, &provider).await?;
             let workspace_root = std::env::current_dir()?;
             let tool_registry = registry_for_checkout(&workspace_root)?;
@@ -689,7 +688,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Models => {
-            let provider = OllamaProvider::new(ollama_config())?;
+            let provider = OllamaProvider::new(ollama_config()?)?;
             list_models(&provider).await?;
         }
         Commands::Tools => {
@@ -718,7 +717,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Health { no_ensure_pod } => {
             ensure_pod_or_exit(no_ensure_pod).await;
-            let provider = OllamaProvider::new(ollama_config())?;
+            let provider = OllamaProvider::new(ollama_config()?)?;
             health_check(&provider).await?;
         }
         Commands::Agent {
@@ -737,7 +736,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Some(p) => p,
                 None => std::env::current_dir()?,
             };
-            let mut config = ollama_config();
+            let mut config = ollama_config()?;
             if let Some(url) = ollama_url {
                 config = config.with_base_url(url);
             }
@@ -933,7 +932,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .await;
                 std::process::exit(code);
             }
-            let mut ollama = ollama_config();
+            let mut ollama = ollama_config()?;
             if let Some(url) = base_url {
                 ollama = ollama.with_base_url(url);
             }
@@ -1744,7 +1743,7 @@ async fn run_backlog_sync(
     use nanna::backlog::{backlog_sync, ReqwestGithubClient};
     use std::sync::Arc;
 
-    let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama_config())?);
+    let provider: Arc<dyn model::ModelProvider> = Arc::new(OllamaProvider::new(ollama_config()?)?);
     let path = resolve_queue_path(queue_path)?;
     let identities = load_identities()
         .iter()
@@ -2470,7 +2469,7 @@ async fn run_default_model(
         }
         return Ok(());
     }
-    let provider = OllamaProvider::new(ollama_config())?;
+    let provider = OllamaProvider::new(ollama_config()?)?;
     let name = startup_auditor_model(
         None,
         configured_model(model),
@@ -2493,7 +2492,7 @@ async fn run_mcp_server(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = ollama_config();
+    let config = ollama_config()?;
     let provider = Arc::new(OllamaProvider::new(config)?);
     let configured = configured_model(model.clone()).map(|config| config.name);
     let auditor_name = startup_auditor_model(
@@ -2597,7 +2596,7 @@ async fn run_delegate(
     use nanna::mcp::NannaMcpServer;
     use std::sync::Arc;
 
-    let config = ollama_config();
+    let config = ollama_config()?;
     let provider = Arc::new(OllamaProvider::new(config)?);
     let auditor_name = startup_auditor_model(
         audit_model.map(str::to_string),
@@ -2729,7 +2728,7 @@ async fn run_eval_command(action: EvalAction) -> Result<(), Box<dyn std::error::
                 std::sync::Arc::new(nanna::sidecar::SystemRunner),
                 replay::exec_in_work_dir,
             )?;
-            let provider = OllamaProvider::new(ollama_config())?;
+            let provider = OllamaProvider::new(ollama_config()?)?;
             let audit_model = startup_auditor_model(
                 audit_model,
                 configured_model(None),
@@ -3129,9 +3128,21 @@ mod tests {
     #[test]
     fn a_model_request_outlasts_a_longer_audit_wait() {
         let secs = std::time::Duration::from_secs;
-        let default = super::ollama_config_for(None).timeout;
-        assert_eq!(super::ollama_config_for(Some(secs(5))).timeout, default);
-        assert_eq!(super::ollama_config_for(Some(secs(900))).timeout, secs(900));
+        let base = model::config::OllamaConfig::default;
+        let default = super::ollama_config_for(base(), None).timeout;
+        assert_eq!(
+            super::ollama_config_for(base(), Some(secs(5))).timeout,
+            default
+        );
+        assert_eq!(
+            super::ollama_config_for(base(), Some(secs(900))).timeout,
+            secs(900)
+        );
+        let slow = base().with_timeout(secs(1200));
+        assert_eq!(
+            super::ollama_config_for(slow, Some(secs(900))).timeout,
+            secs(1200)
+        );
     }
 
     #[tokio::test]

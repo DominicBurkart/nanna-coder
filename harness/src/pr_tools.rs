@@ -1864,6 +1864,7 @@ pub(crate) fn object_schema(
 pub(crate) fn definition(name: &str, description: &str, parameters: JsonSchema) -> ToolDefinition {
     ToolDefinition {
         function: FunctionDefinition {
+            raw_parameters: None,
             name: name.to_string(),
             description: description.to_string(),
             parameters,

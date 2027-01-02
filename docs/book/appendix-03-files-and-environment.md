@@ -26,5 +26,7 @@ State sits next to the queue file unless a variable says otherwise:
 | `NANNA_MODEL`, `NANNA_PLANNER_MODEL` | Models |
 | `NANNA_OLLAMA_URL` | Address of the Ollama to use, see [Use a GPU](ch01-01-hardware-and-models.md#use-a-gpu) |
 | `NANNA_AUDIT_TIMEOUT_SECS` | Seconds to wait for a model audit (1 to 3600, default 300) |
+| `NANNA_MODEL_TIMEOUT_SECS` | Seconds to wait for a model request (10 to 86400, default 300). Below 300 it also shortens audits, unless the audit variable is set |
+| `NANNA_NUM_CTX` | Context window requested from Ollama (2048 to 131072, default 16384; `gemma4:e4b` always gets at least 65536) |
 | `NANNA_MAX_CONCURRENT_TASKS`, `NANNA_NEWEST_SHARE`, `NANNA_MAX_PER_REPO` | Scheduling, see [Scheduling](ch05-01-scheduling.md) |
 | `NANNA_BIN_DIR` | Where the installer writes the `nanna` command |
