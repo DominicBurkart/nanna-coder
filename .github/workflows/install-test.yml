@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - run: sudo apt-get update -y && sudo apt-get install -y shellcheck
-      - run: shellcheck -x scripts/install.sh scripts/ci/render_wrapper.sh tests/installed-dev/e2e.sh
+      - run: shellcheck -x scripts/install.sh scripts/bench-quickstart.sh scripts/ci/render_wrapper.sh tests/installed-dev/e2e.sh
       - name: shellcheck the command the installer writes
         run: |
           bash scripts/ci/render_wrapper.sh "$RUNNER_TEMP/nanna"
